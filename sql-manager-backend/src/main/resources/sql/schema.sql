@@ -1,0 +1,232 @@
+-- ============================================================
+-- PostgreSQL 建表脚本（schema: supersql）
+-- ============================================================
+
+-- 数据源表
+CREATE TABLE IF NOT EXISTS t_data_source (
+    id BIGSERIAL NOT NULL,
+    name VARCHAR(128) NOT NULL,
+    db_type VARCHAR(32) NOT NULL,
+    host VARCHAR(128) NOT NULL,
+    port INT NOT NULL,
+    db_name VARCHAR(128) NOT NULL,
+    username VARCHAR(64) NOT NULL,
+    password VARCHAR(256) NOT NULL,
+    charset VARCHAR(32) NOT NULL DEFAULT 'utf8mb4',
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted SMALLINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    CONSTRAINT uk_ds_name UNIQUE (name, deleted)
+);
+
+-- 迁移项目表
+CREATE TABLE IF NOT EXISTS t_migration_project (
+    id BIGSERIAL NOT NULL,
+    name VARCHAR(128) NOT NULL,
+    src_source_id BIGINT NOT NULL,
+    dest_source_id BIGINT NOT NULL,
+    src_schema VARCHAR(512) DEFAULT NULL,
+    dest_schema VARCHAR(512) DEFAULT NULL,
+    status INT NOT NULL DEFAULT 1,
+    conflict_strategy INT NOT NULL DEFAULT 1,
+    description VARCHAR(512) DEFAULT NULL,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted SMALLINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id)
+);
+
+-- 兼容升级：为已存在的 t_migration_project 添加 src_schema / dest_schema 列
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='t_migration_project' AND column_name='src_schema') THEN
+        ALTER TABLE t_migration_project ADD COLUMN src_schema VARCHAR(512) DEFAULT NULL;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='t_migration_project' AND column_name='dest_schema') THEN
+        ALTER TABLE t_migration_project ADD COLUMN dest_schema VARCHAR(512) DEFAULT NULL;
+    END IF;
+END $$;
+
+-- 迁移任务表
+CREATE TABLE IF NOT EXISTS t_migration_task (
+    id BIGSERIAL NOT NULL,
+    project_id BIGINT NOT NULL,
+    src_schema VARCHAR(128) NOT NULL,
+    src_table VARCHAR(128) NOT NULL,
+    dest_schema VARCHAR(128) NOT NULL,
+    dest_table VARCHAR(128) NOT NULL,
+    migrate_mode INT NOT NULL DEFAULT 3,
+    where_condition VARCHAR(1024) DEFAULT NULL,
+    batch_size INT NOT NULL DEFAULT 10000,
+    batch_interval_ms INT NOT NULL DEFAULT 0,
+    status INT NOT NULL DEFAULT 1,
+    total_rows BIGINT DEFAULT NULL,
+    migrated_rows BIGINT DEFAULT 0,
+    last_pk_value VARCHAR(256) DEFAULT NULL,
+    checkpoint_time TIMESTAMP DEFAULT NULL,
+    last_error VARCHAR(1024) DEFAULT NULL,
+    start_time TIMESTAMP DEFAULT NULL,
+    end_time TIMESTAMP DEFAULT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted SMALLINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id)
+);
+
+-- 类型映射规则表
+CREATE TABLE IF NOT EXISTS t_type_mapping (
+    id BIGSERIAL NOT NULL,
+    src_db_type VARCHAR(32) NOT NULL,
+    dest_db_type VARCHAR(32) NOT NULL,
+    src_type VARCHAR(64) NOT NULL,
+    dest_type VARCHAR(64) NOT NULL,
+    priority INT NOT NULL DEFAULT 100,
+    is_system SMALLINT NOT NULL DEFAULT 0,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+);
+
+-- 数据校验报告表
+CREATE TABLE IF NOT EXISTS t_validation_report (
+    id BIGSERIAL NOT NULL,
+    task_id BIGINT NOT NULL,
+    check_type INT NOT NULL,
+    src_count BIGINT DEFAULT NULL,
+    dest_count BIGINT DEFAULT NULL,
+    diff_count BIGINT DEFAULT NULL,
+    diff_detail TEXT DEFAULT NULL,
+    result INT NOT NULL,
+    duration_ms BIGINT DEFAULT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+);
+
+-- 操作日志表
+CREATE TABLE IF NOT EXISTS t_operation_log (
+    id BIGSERIAL NOT NULL,
+    user_id BIGINT NOT NULL,
+    action VARCHAR(128) NOT NULL,
+    target VARCHAR(256) DEFAULT NULL,
+    detail TEXT DEFAULT NULL,
+    ip_address VARCHAR(64) DEFAULT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id)
+);
+
+-- 系统配置表
+CREATE TABLE IF NOT EXISTS t_migration_config (
+    id BIGSERIAL NOT NULL,
+    config_key VARCHAR(64) NOT NULL,
+    config_value VARCHAR(256) NOT NULL,
+    config_label VARCHAR(128) NOT NULL,
+    options VARCHAR(512) DEFAULT NULL,
+    description VARCHAR(512) DEFAULT NULL,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    CONSTRAINT uk_config_key UNIQUE (config_key)
+);
+
+-- 系统用户表
+CREATE TABLE IF NOT EXISTS t_sys_user (
+    id BIGSERIAL NOT NULL,
+    username VARCHAR(64) NOT NULL,
+    password VARCHAR(128) NOT NULL,
+    real_name VARCHAR(64) DEFAULT NULL,
+    role VARCHAR(32) NOT NULL DEFAULT 'VIEWER',
+    status SMALLINT NOT NULL DEFAULT 1,
+    create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    deleted SMALLINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    CONSTRAINT uk_username UNIQUE (username, deleted)
+);
+
+-- ============================================================
+-- 字段注释（PostgreSQL 使用 COMMENT ON 语法）
+-- ============================================================
+
+COMMENT ON TABLE t_data_source IS '数据源';
+COMMENT ON COLUMN t_data_source.id IS '主键';
+COMMENT ON COLUMN t_data_source.name IS '数据源名称';
+COMMENT ON COLUMN t_data_source.db_type IS '数据库类型';
+COMMENT ON COLUMN t_data_source.host IS 'IP地址';
+COMMENT ON COLUMN t_data_source.port IS '端口';
+COMMENT ON COLUMN t_data_source.db_name IS '数据库名';
+COMMENT ON COLUMN t_data_source.username IS '连接用户名';
+COMMENT ON COLUMN t_data_source.password IS '连接密码(AES加密)';
+COMMENT ON COLUMN t_data_source.charset IS '字符集';
+COMMENT ON COLUMN t_data_source.create_by IS '创建人';
+COMMENT ON COLUMN t_data_source.deleted IS '逻辑删除';
+
+COMMENT ON TABLE t_migration_project IS '迁移项目';
+COMMENT ON COLUMN t_migration_project.name IS '项目名称';
+COMMENT ON COLUMN t_migration_project.src_source_id IS '源数据源ID';
+COMMENT ON COLUMN t_migration_project.dest_source_id IS '目标数据源ID';
+COMMENT ON COLUMN t_migration_project.src_schema IS '源Schema(多个逗号分隔)';
+COMMENT ON COLUMN t_migration_project.dest_schema IS '目标Schema(多个逗号分隔)';
+COMMENT ON COLUMN t_migration_project.status IS '状态';
+COMMENT ON COLUMN t_migration_project.conflict_strategy IS 'DDL冲突策略';
+COMMENT ON COLUMN t_migration_project.deleted IS '逻辑删除';
+
+COMMENT ON TABLE t_migration_task IS '迁移任务';
+COMMENT ON COLUMN t_migration_task.project_id IS '所属项目ID';
+COMMENT ON COLUMN t_migration_task.src_schema IS '源schema';
+COMMENT ON COLUMN t_migration_task.src_table IS '源表名';
+COMMENT ON COLUMN t_migration_task.dest_schema IS '目标schema';
+COMMENT ON COLUMN t_migration_task.dest_table IS '目标表名';
+COMMENT ON COLUMN t_migration_task.migrate_mode IS '迁移模式: 1=仅结构 2=仅数据 3=结构+数据';
+COMMENT ON COLUMN t_migration_task.where_condition IS '过滤条件';
+COMMENT ON COLUMN t_migration_task.batch_size IS '批次大小';
+COMMENT ON COLUMN t_migration_task.batch_interval_ms IS '批次间隔(毫秒)';
+COMMENT ON COLUMN t_migration_task.status IS '任务状态';
+COMMENT ON COLUMN t_migration_task.total_rows IS '总行数';
+COMMENT ON COLUMN t_migration_task.migrated_rows IS '已迁移行数';
+COMMENT ON COLUMN t_migration_task.last_pk_value IS '断点续传: 最后一行主键值';
+COMMENT ON COLUMN t_migration_task.checkpoint_time IS '最近断点更新时间';
+COMMENT ON COLUMN t_migration_task.last_error IS '错误信息';
+COMMENT ON COLUMN t_migration_task.deleted IS '逻辑删除';
+
+COMMENT ON TABLE t_type_mapping IS '类型映射规则';
+COMMENT ON COLUMN t_type_mapping.src_db_type IS '源库类型';
+COMMENT ON COLUMN t_type_mapping.dest_db_type IS '目标库类型';
+COMMENT ON COLUMN t_type_mapping.src_type IS '源类型表达式';
+COMMENT ON COLUMN t_type_mapping.dest_type IS '目标类型';
+COMMENT ON COLUMN t_type_mapping.priority IS '优先级';
+COMMENT ON COLUMN t_type_mapping.is_system IS '是否系统内置';
+
+COMMENT ON TABLE t_validation_report IS '数据校验报告';
+COMMENT ON COLUMN t_validation_report.task_id IS '关联任务';
+COMMENT ON COLUMN t_validation_report.check_type IS '校验方式';
+COMMENT ON COLUMN t_validation_report.src_count IS '源端记录数';
+COMMENT ON COLUMN t_validation_report.dest_count IS '目标端记录数';
+COMMENT ON COLUMN t_validation_report.diff_count IS '差异行数';
+COMMENT ON COLUMN t_validation_report.diff_detail IS '差异明细JSON';
+COMMENT ON COLUMN t_validation_report.result IS '校验结论';
+COMMENT ON COLUMN t_validation_report.duration_ms IS '校验耗时(毫秒)';
+
+COMMENT ON TABLE t_operation_log IS '操作日志';
+COMMENT ON COLUMN t_operation_log.user_id IS '操作用户';
+COMMENT ON COLUMN t_operation_log.action IS '操作类型';
+COMMENT ON COLUMN t_operation_log.target IS '操作对象';
+COMMENT ON COLUMN t_operation_log.detail IS '操作详情';
+COMMENT ON COLUMN t_operation_log.ip_address IS '操作IP';
+
+COMMENT ON TABLE t_migration_config IS '系统配置';
+COMMENT ON COLUMN t_migration_config.config_key IS '配置键';
+COMMENT ON COLUMN t_migration_config.config_value IS '配置值';
+COMMENT ON COLUMN t_migration_config.config_label IS '配置展示名';
+COMMENT ON COLUMN t_migration_config.options IS '可选值JSON';
+COMMENT ON COLUMN t_migration_config.description IS '说明';
+
+COMMENT ON TABLE t_sys_user IS '系统用户';
+COMMENT ON COLUMN t_sys_user.username IS '用户名';
+COMMENT ON COLUMN t_sys_user.password IS '密码(BCrypt)';
+COMMENT ON COLUMN t_sys_user.real_name IS '真实姓名';
+COMMENT ON COLUMN t_sys_user.role IS '角色';
+COMMENT ON COLUMN t_sys_user.status IS '状态';
+COMMENT ON COLUMN t_sys_user.deleted IS '逻辑删除';

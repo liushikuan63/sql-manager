@@ -1,0 +1,82 @@
+<!--
+  AuditLog.vue - 审计日志页
+  功能：分页列表、按操作类型/用户筛选
+-->
+<template>
+  <div class="audit-log">
+    <el-card shadow="never" class="search-card">
+      <el-row :gutter="16" align="middle">
+        <el-col :span="5">
+          <el-input v-model="searchParams.action" placeholder="操作类型" clearable @clear="loadData" />
+        </el-col>
+        <el-col :span="5">
+          <el-input v-model="searchParams.userId" placeholder="用户ID" clearable @clear="loadData" />
+        </el-col>
+        <el-col :span="4">
+          <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> 查询</el-button>
+        </el-col>
+      </el-row>
+    </el-card>
+
+    <el-card shadow="never">
+      <el-table :data="tableData" v-loading="loading" stripe>
+        <el-table-column prop="id" label="ID" width="80" />
+        <el-table-column prop="userId" label="用户ID" width="80" />
+        <el-table-column prop="action" label="操作类型" width="150" />
+        <el-table-column prop="target" label="操作对象" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="detail" label="详情" min-width="200" show-overflow-tooltip />
+        <el-table-column prop="ipAddress" label="IP" width="130" />
+        <el-table-column prop="createTime" label="操作时间" width="180" />
+      </el-table>
+      <el-pagination
+        v-model:current-page="searchParams.page"
+        v-model:page-size="searchParams.size"
+        :total="total"
+        :page-sizes="[10, 20, 50]"
+        layout="total, sizes, prev, pager, next"
+        style="margin-top: 16px; justify-content: flex-end"
+        @size-change="loadData"
+        @current-change="loadData"
+      />
+      <el-empty v-if="!loading && tableData.length === 0" description="暂无审计日志" />
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+/**
+ * 审计日志页
+ * 分页列表、按操作类型/用户筛选
+ */
+import { ref, reactive, onMounted } from 'vue'
+import { getAuditLogList } from '@/api/auditLog'
+
+const loading = ref(false)
+const tableData = ref([])
+const total = ref(0)
+const searchParams = reactive({ action: '', userId: '', page: 1, size: 10 })
+
+async function loadData() {
+  loading.value = true
+  try {
+    // userId 需要转为数字传给后端
+    const params = { ...searchParams }
+    if (params.userId) params.userId = Number(params.userId)
+    else delete params.userId
+    const res = await getAuditLogList(params)
+    tableData.value = res.records || []
+    total.value = res.total || 0
+  } catch (err) {
+    console.error('加载审计日志失败：', err)
+  } finally {
+    loading.value = false
+  }
+}
+
+onMounted(() => { loadData() })
+</script>
+
+<style scoped>
+.audit-log { display: flex; flex-direction: column; gap: 16px; }
+.search-card :deep(.el-card__body) { padding-bottom: 0; }
+</style>

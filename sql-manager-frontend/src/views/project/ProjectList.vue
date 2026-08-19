@@ -1,0 +1,196 @@
+<!--
+  ProjectList.vue - 迁移项目列表页
+  
+  功能：
+  - 分页展示所有迁移项目
+  - 显示源→目标链路、状态
+  - 支持创建新项目（跳转向导页）
+  - 支持进入项目详情、删除项目
+-->
+<template>
+  <div class="project-list">
+    <!-- 顶部操作栏 -->
+    <el-card shadow="never" class="search-card">
+      <el-row :gutter="16" align="middle">
+        <el-col :span="6">
+          <el-input
+            v-model="searchParams.name"
+            placeholder="项目名称"
+            clearable
+            @clear="loadData"
+          />
+        </el-col>
+        <el-col :span="6">
+          <el-button type="primary" @click="loadData">
+            <el-icon><Search /></el-icon> 查询
+          </el-button>
+        </el-col>
+        <el-col :span="12" style="text-align: right">
+          <el-button type="primary" @click="router.push('/project/create')">
+            <el-icon><Plus /></el-icon> 创建项目
+          </el-button>
+        </el-col>
+      </el-row>
+    </el-card>
+
+    <!-- 项目列表 -->
+    <el-card shadow="never" class="table-card">
+      <el-table :data="tableData" v-loading="loading" stripe>
+        <el-table-column prop="id" label="ID" width="80" />
+        <el-table-column prop="name" label="项目名称" min-width="150" />
+        <el-table-column label="源 → 目标" min-width="220">
+          <template #default="{ row }">
+            <span>{{ getSourceName(row.srcSourceId) }}</span>
+            <el-icon style="margin: 0 6px; color: #409eff"><Right /></el-icon>
+            <span>{{ getSourceName(row.destSourceId) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag :type="statusTagType(row.status)" size="small">
+              {{ statusLabel(row.status) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="createTime" label="创建时间" width="180" />
+        <el-table-column label="操作" width="200" fixed="right">
+          <template #default="{ row }">
+            <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
+              详情
+            </el-button>
+            <el-button link type="danger" @click="handleDelete(row)">
+              删除
+            </el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <!-- 分页 -->
+      <el-pagination
+        v-model:current-page="searchParams.page"
+        v-model:page-size="searchParams.size"
+        :total="total"
+        :page-sizes="[10, 20, 50]"
+        layout="total, sizes, prev, pager, next, jumper"
+        style="margin-top: 16px; justify-content: flex-end"
+        @size-change="loadData"
+        @current-change="loadData"
+      />
+
+      <el-empty v-if="!loading && tableData.length === 0" description="暂无迁移项目，点击右上角创建">
+        <el-button type="primary" @click="router.push('/project/create')">创建项目</el-button>
+      </el-empty>
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+/**
+ * 迁移项目列表页
+ * 展示所有项目，支持搜索、创建、删除
+ */
+import { ref, reactive, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { getProjectList, deleteProject } from '@/api/project'
+import { getSourceList } from '@/api/datasource'
+
+const router = useRouter()
+
+// ========== 状态 ==========
+const loading = ref(false)
+const tableData = ref([])
+const total = ref(0)
+const sourceMap = ref({}) // id → DataSource 映射
+
+/** 搜索参数 */
+const searchParams = reactive({
+  name: '',
+  page: 1,
+  size: 10
+})
+
+// ========== 方法 ==========
+
+/** 加载项目列表 */
+async function loadData() {
+  loading.value = true
+  try {
+    const res = await getProjectList(searchParams)
+    tableData.value = res.records || []
+    total.value = res.total || 0
+  } catch (err) {
+    console.error('加载项目列表失败：', err)
+  } finally {
+    loading.value = false
+  }
+}
+
+/** 加载数据源列表（用于显示名称） */
+async function loadSources() {
+  try {
+    const res = await getSourceList({ page: 1, size: 100 })
+    const list = res.records || []
+    const map = {}
+    list.forEach(ds => { map[ds.id] = ds })
+    sourceMap.value = map
+  } catch (err) {
+    console.error('加载数据源失败：', err)
+  }
+}
+
+/** 根据数据源 ID 获取展示名称 */
+function getSourceName(sourceId) {
+  const ds = sourceMap.value[sourceId]
+  if (!ds) return `数据源#${sourceId}`
+  return `${ds.name} (${ds.dbType})`
+}
+
+/** 删除项目 */
+async function handleDelete(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认删除项目「${row.name}」？删除后不可恢复。`,
+      '删除确认',
+      { type: 'warning' }
+    )
+    await deleteProject(row.id)
+    ElMessage.success('删除成功')
+    loadData()
+  } catch (err) {
+    if (err !== 'cancel') {
+      console.error('删除失败：', err)
+    }
+  }
+}
+
+/** 状态标签类型映射 */
+function statusTagType(status) {
+  const map = { 1: 'info', 2: '', 3: 'success', 4: 'danger', 5: 'warning', 6: 'info' }
+  return map[status] || 'info'
+}
+
+/** 状态文案映射 */
+function statusLabel(status) {
+  const map = { 1: '待执行', 2: '运行中', 3: '已完成', 4: '失败', 5: '已暂停', 6: '已取消' }
+  return map[status] || '未知'
+}
+
+// ========== 生命周期 ==========
+onMounted(() => {
+  loadData()
+  loadSources()
+})
+</script>
+
+<style scoped>
+.project-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.search-card :deep(.el-card__body) {
+  padding-bottom: 0;
+}
+</style>
