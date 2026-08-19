@@ -9,7 +9,10 @@
       <template #header>
         <div class="card-header">
           <span>项目详情</span>
-          <el-button @click="$router.back()">返回</el-button>
+          <div>
+            <el-button type="primary" @click="editVisible = true">修改</el-button>
+            <el-button @click="$router.back()">返回</el-button>
+          </div>
         </div>
       </template>
       <el-descriptions v-if="project" :column="3" border>
@@ -130,13 +133,14 @@
             </template>
           </template>
         </el-table-column>
-        <el-table-column label="断点" width="150">
+        <el-table-column label="断点" width="160">
           <template #default="{ row }">
             <div v-if="row.status === 2 || row.status === 7 || row.lastPkValue">
               <div v-if="row.currentBatch">第 {{ row.currentBatch }} 批</div>
               <el-tooltip v-if="row.lastPkValue" :content="'断点主键: ' + row.lastPkValue" placement="top">
-                <el-tag type="info" size="small" effect="plain">
-                  <el-icon><Position /></el-icon> {{ row.lastPkValue }}
+                <el-tag type="info" size="small" effect="plain" class="pk-tag">
+                  <el-icon><Position /></el-icon>
+                  <span class="pk-text">{{ row.lastPkValue }}</span>
                 </el-tag>
               </el-tooltip>
               <span v-if="!row.currentBatch && !row.lastPkValue" style="color: #999">-</span>
@@ -206,6 +210,9 @@
 
       <el-empty v-if="!loading && tasks.length === 0" description="暂无任务" />
     </el-card>
+
+    <!-- 项目修改弹窗 -->
+    <ProjectEditDialog v-model="editVisible" :project="project" @saved="loadProject" />
   </div>
 </template>
 
@@ -222,6 +229,7 @@ import { getProjectDetail } from '@/api/project'
 import { getTaskList, getTaskProgress, taskAction as apiTaskAction, batchTaskAction } from '@/api/task'
 import { startValidation as apiStartValidation } from '@/api/validation'
 import { getSourceList } from '@/api/datasource'
+import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -231,6 +239,8 @@ const loading = ref(false)
 const project = ref(null)
 const tasks = ref([])
 const sourceList = ref([])
+// 项目修改弹窗显隐
+const editVisible = ref(false)
 let pollTimer = null
 
 // ========== 分页 ==========
@@ -492,6 +502,17 @@ onUnmounted(() => {
   color: #909399;
   font-size: 12px;
   padding: 6px 0;
+}
+/* 断点值可能很长（UUID/复合主键拼接），标签必须限宽省略，
+   否则会撑破列宽挤压相邻列布局；完整值悬浮 tooltip 展示 */
+.pk-tag { max-width: 100%; }
+.pk-text {
+  display: inline-block;
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 @keyframes status-pulse {
   0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(64, 158, 255, 0.45); }

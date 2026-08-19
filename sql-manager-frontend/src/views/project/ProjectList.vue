@@ -45,13 +45,17 @@
             <span>{{ getSourceName(row.destSourceId) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="160">
+        <el-table-column label="状态" width="90" align="center">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)" size="small">
               {{ statusLabel(row.status) }}
             </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="任务进度" min-width="230">
+          <template #default="{ row }">
             <span v-if="row.taskTotal > 0" class="task-stats">
-              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain" style="margin-left: 6px">
+              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">
                 运行 {{ row.taskRunning }}
               </el-tag>
               <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">
@@ -61,13 +65,17 @@
                 完成 {{ row.taskCompleted }}/{{ row.taskTotal }}
               </el-tag>
             </span>
+            <span v-else style="color: #999">-</span>
           </template>
         </el-table-column>
         <el-table-column prop="createTime" label="创建时间" width="180" />
-        <el-table-column label="操作" width="280" fixed="right">
+        <el-table-column label="操作" width="320" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
               详情
+            </el-button>
+            <el-button link type="primary" @click="openEdit(row)">
+              修改
             </el-button>
             <el-button
               link type="success"
@@ -99,6 +107,9 @@
         <el-button type="primary" @click="router.push('/project/create')">创建项目</el-button>
       </el-empty>
     </el-card>
+
+    <!-- 项目修改弹窗 -->
+    <ProjectEditDialog v-model="editVisible" :project="editingProject" @saved="loadData" />
   </div>
 </template>
 
@@ -113,6 +124,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
 import { executeProjectTasks } from '@/api/task'
+import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const router = useRouter()
 
@@ -122,6 +134,16 @@ const tableData = ref([])
 const total = ref(0)
 const sourceMap = ref({}) // id → DataSource 映射
 const executingId = ref(null) // 当前正在执行一键执行的项目 ID
+
+// ========== 项目修改弹窗 ==========
+const editVisible = ref(false)
+const editingProject = ref(null)
+
+/** 打开修改弹窗 */
+function openEdit(row) {
+  editingProject.value = row
+  editVisible.value = true
+}
 
 /** 搜索参数 */
 const searchParams = reactive({
@@ -237,6 +259,7 @@ onMounted(() => {
 .task-stats {
   display: inline-flex;
   align-items: center;
-  margin-left: 4px;
+  flex-wrap: wrap;
+  gap: 0;
 }
 </style>

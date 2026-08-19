@@ -39,6 +39,15 @@ export function createProject(data) {
   })
 }
 
+/** 修改迁移项目（名称/备注/建表策略/冲突策略） */
+export function updateProject(id, data) {
+  return request({
+    url: `/projects/${id}`,
+    method: 'put',
+    data
+  })
+}
+
 /** 删除迁移项目 */
 export function deleteProject(id) {
   return request({

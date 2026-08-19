@@ -114,6 +114,30 @@ public class ProjectController {
         return Result.success(project);
     }
 
+    @ApiOperation("修改迁移项目（名称/备注/建表策略/冲突策略）")
+    @PutMapping("/{id}")
+    public Result<?> update(@PathVariable Long id, @RequestBody MigrationProject body) {
+        MigrationProject existing = projectMapper.selectById(id);
+        if (existing == null) {
+            return Result.fail(404, "项目不存在");
+        }
+        // 仅开放安全字段修改：源/目标数据源与 Schema 已被项目下任务引用，
+        // 中途变更会造成任务与项目配置不一致，故不提供修改
+        if (body.getName() != null && body.getName().trim().isEmpty()) {
+            return Result.fail(400, "项目名称不能为空");
+        }
+        MigrationProject update = new MigrationProject();
+        update.setId(id);
+        if (body.getName() != null) {
+            update.setName(body.getName().trim());
+        }
+        update.setDescription(body.getDescription());
+        update.setCreateTableStrategy(body.getCreateTableStrategy());
+        update.setConflictStrategy(body.getConflictStrategy());
+        projectMapper.updateById(update);
+        return Result.success(projectMapper.selectById(id));
+    }
+
     @ApiOperation("批量创建任务（项目创建后为每张表生成任务）")
     @PostMapping("/{projectId}/tasks")
     public Result<?> batchCreateTasks(@PathVariable Long projectId,
