@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS t_migration_project (
     dest_schema VARCHAR(512) DEFAULT NULL,
     status INT NOT NULL DEFAULT 1,
     conflict_strategy INT NOT NULL DEFAULT 1,
+    create_table_strategy INT DEFAULT 1,
     description VARCHAR(512) DEFAULT NULL,
     create_by BIGINT NOT NULL,
     create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -38,17 +39,6 @@ CREATE TABLE IF NOT EXISTS t_migration_project (
     deleted SMALLINT NOT NULL DEFAULT 0,
     PRIMARY KEY (id)
 );
-
--- 兼容升级：为已存在的 t_migration_project 添加 src_schema / dest_schema 列
-DO $$
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='t_migration_project' AND column_name='src_schema') THEN
-        ALTER TABLE t_migration_project ADD COLUMN src_schema VARCHAR(512) DEFAULT NULL;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='t_migration_project' AND column_name='dest_schema') THEN
-        ALTER TABLE t_migration_project ADD COLUMN dest_schema VARCHAR(512) DEFAULT NULL;
-    END IF;
-END $$;
 
 -- 迁移任务表
 CREATE TABLE IF NOT EXISTS t_migration_task (
@@ -167,10 +157,9 @@ COMMENT ON TABLE t_migration_project IS '迁移项目';
 COMMENT ON COLUMN t_migration_project.name IS '项目名称';
 COMMENT ON COLUMN t_migration_project.src_source_id IS '源数据源ID';
 COMMENT ON COLUMN t_migration_project.dest_source_id IS '目标数据源ID';
-COMMENT ON COLUMN t_migration_project.src_schema IS '源Schema(多个逗号分隔)';
-COMMENT ON COLUMN t_migration_project.dest_schema IS '目标Schema(多个逗号分隔)';
 COMMENT ON COLUMN t_migration_project.status IS '状态';
-COMMENT ON COLUMN t_migration_project.conflict_strategy IS 'DDL冲突策略';
+COMMENT ON COLUMN t_migration_project.conflict_strategy IS 'DDL冲突策略(旧字段，仅建表策略=1自动建表时生效)';
+COMMENT ON COLUMN t_migration_project.create_table_strategy IS '建表策略: 1=自动建表 2=覆盖建表 3=跳过建表 4=仅当不存在时建表';
 COMMENT ON COLUMN t_migration_project.deleted IS '逻辑删除';
 
 COMMENT ON TABLE t_migration_task IS '迁移任务';

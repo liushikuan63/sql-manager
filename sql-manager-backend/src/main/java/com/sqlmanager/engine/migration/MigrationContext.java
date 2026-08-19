@@ -74,8 +74,10 @@ public class MigrationContext {
     private int batchIntervalMs;
     /** WHERE 过滤条件（可选） */
     private String whereCondition;
-    /** DDL 冲突策略：1=跳过 2=覆盖 3=报错 */
+    /** DDL 冲突策略（旧字段，仅建表策略=1自动建表时参考）：1=跳过 2=覆盖 3=报错 */
     private int conflictStrategy;
+    /** 建表策略：1=自动建表 2=覆盖建表(DROP+CREATE) 3=跳过建表 4=仅当不存在时建表 */
+    private int createTableStrategy;
     /** 迁移模式：1=仅结构 2=仅数据 3=结构+数据 */
     private int migrateMode;
 

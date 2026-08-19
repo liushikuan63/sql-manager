@@ -26,6 +26,12 @@ import java.util.List;
  * - MySQL 的 schema 对应 database name
  * - ENUM/SET 类型需要从 COLUMN_TYPE 中提取枚举值列表
  * - UNSIGNED 属性需要从 COLUMN_TYPE 中识别
+ * 
+ * 版本兼容策略（适配 MySQL 5.7 / 8.0）：
+ * - INFORMATION_SCHEMA 及各查询列（CHARACTER_SET_NAME、COLLATION_NAME、EXTRA 等）
+ *   自 MySQL 5.0 起可用，5.7/8.0 均兼容，无需版本分支
+ * - 8.0 中 INFORMATION_SCHEMA 改为视图实现但列名保持一致，查询无需调整
+ * - 不查询仅 8.0 新增的列（如 SRS_ID），避免 5.7 上报 unknown column
  */
 @Slf4j
 @Component

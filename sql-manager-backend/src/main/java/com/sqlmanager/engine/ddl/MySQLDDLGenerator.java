@@ -18,6 +18,14 @@ import java.util.stream.Collectors;
  * - 内联 COMMENT 语法
  * - ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
  * - 支持 IF NOT EXISTS
+ * 
+ * 版本兼容策略（适配 MySQL 5.7 / 8.0 及 MariaDB 主流版本）：
+ * - 排序规则固定使用 utf8mb4_general_ci（5.5.3+ 通用），
+ *   刻意不使用 8.0 新增的 utf8mb4_0900_ai_ci（5.7 会报 unknown collation）
+ * - utf8mb4 字符集最低要求 MySQL 5.5.3，5.7/8.0 均支持
+ * - AUTO_INCREMENT / CREATE TABLE IF NOT EXISTS / 内联 COMMENT 为各版本通用语法
+ * - 不生成 GENERATED ALWAYS AS IDENTITY（8.0.13+ 才支持），保证低版本兼容
+ * - 若目标版本不支持某语法，执行层捕获异常后由冲突策略（跳过/覆盖/报错）兜底
  */
 @Component
 public class MySQLDDLGenerator implements DDLGenerator {

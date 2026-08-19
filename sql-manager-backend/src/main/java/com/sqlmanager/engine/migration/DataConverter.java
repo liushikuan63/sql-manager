@@ -46,6 +46,9 @@ public class DataConverter {
         }
 
         try {
+            // 先将源厂商特有类型（如 oracle.sql.TIMESTAMP）转为标准 Java 类型
+            value = convertVendorType(value, srcJdbcType);
+
             // 根据目标类型进行转换
             String destUpper = destTypeName != null ? destTypeName.toUpperCase() : "";
 
@@ -71,10 +74,10 @@ public class DataConverter {
 
             // ===== 二进制类型：直接透传 =====
             if (isBinaryType(destUpper)) {
-                return value;
+                return convertBinaryValue(value);
             }
 
-            // 默认：直接返回原值（JDBC 驱动会尝试自动转换）
+            // 默认：返回转换后的标准 Java 类型值
             return value;
 
         } catch (Exception e) {
@@ -95,6 +98,87 @@ public class DataConverter {
                     mapping.getDestTypeName(), mapping.getDestJdbcType());
         }
         return destRow;
+    }
+
+    // ===== 厂商特有类型转换 =====
+
+    /**
+     * 将数据库厂商特有类型（如 oracle.sql.TIMESTAMP、oracle.sql.DATE）
+     * 转换为标准 Java 类型（java.sql.Timestamp、java.sql.Date 等），
+     * 避免目标数据库 JDBC 驱动无法识别源端厂商类型。
+     * 
+     * 典型场景：
+     * - oracle.sql.TIMESTAMP → java.sql.Timestamp（Oracle → PostgreSQL/HighGo）
+     * - oracle.sql.DATE → java.sql.Timestamp（Oracle DATE 含时分秒）
+     * - oracle.sql.NUMBER → BigDecimal
+     * - oracle.sql.ROWID → String
+     */
+    private Object convertVendorType(Object value, int srcJdbcType) {
+        if (value == null) {
+            return null;
+        }
+        String className = value.getClass().getName();
+
+        // Oracle 特有类型处理
+        if (className.startsWith("oracle.sql.")) {
+            // oracle.sql.TIMESTAMP / oracle.sql.DATE → java.sql.Timestamp
+            if (className.equals("oracle.sql.TIMESTAMP") || className.equals("oracle.sql.DATE")) {
+                try {
+                    // 优先通过反射调用 timestampValue() 方法
+                    java.lang.reflect.Method m = value.getClass().getMethod("timestampValue");
+                    Object result = m.invoke(value);
+                    if (result instanceof java.sql.Timestamp) {
+                        return result;
+                    }
+                } catch (Exception e) {
+                    log.debug("反射调用 timestampValue() 失败，尝试字符串解析: {}", e.getMessage());
+                }
+                // 降级：通过字符串解析
+                try {
+                    return java.sql.Timestamp.valueOf(value.toString());
+                } catch (Exception e2) {
+                    log.warn("Oracle {} 转 Timestamp 失败: {}", className, value);
+                }
+            }
+
+            // oracle.sql.NUMBER → BigDecimal
+            if (className.equals("oracle.sql.NUMBER")) {
+                try {
+                    java.lang.reflect.Method m = value.getClass().getMethod("bigDecimalValue");
+                    return m.invoke(value);
+                } catch (Exception e) {
+                    return new BigDecimal(value.toString());
+                }
+            }
+
+            // oracle.sql.ROWID / oracle.sql.CHAR → String
+            if (className.equals("oracle.sql.ROWID") || className.equals("oracle.sql.CHAR")) {
+                return value.toString();
+            }
+
+            // 其他 oracle.sql 类型：尝试 toString()
+            log.debug("Oracle 厂商类型 {} 使用 toString() 转换", className);
+            return value.toString();
+        }
+
+        return value;
+    }
+
+    /**
+     * 转换二进制类型值，处理厂商特有 LOB 类型
+     */
+    private Object convertBinaryValue(Object value) {
+        if (value == null) return null;
+        String className = value.getClass().getName();
+        // Oracle BLOB/CLOB 处理
+        if (className.startsWith("oracle.sql.")) {
+            try {
+                return value.toString();
+            } catch (Exception e) {
+                log.warn("Oracle 二进制类型转换失败: {}", className);
+            }
+        }
+        return value;
     }
 
     // ===== 类型判断方法 =====

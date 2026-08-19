@@ -70,6 +70,14 @@ public class DataSourceController {
     @PutMapping("/{id}")
     public Result<?> update(@PathVariable Long id, @RequestBody DataSource dataSource) {
         dataSource.setId(id);
+        // 如果密码为空或脱敏值 "******"，则保留原密码不更新
+        String pwd = dataSource.getPassword();
+        if (pwd == null || pwd.isEmpty() || "******".equals(pwd)) {
+            DataSource existing = dataSourceMapper.selectById(id);
+            if (existing != null) {
+                dataSource.setPassword(existing.getPassword());
+            }
+        }
         dataSourceMapper.updateById(dataSource);
         return Result.success("更新成功");
     }
@@ -85,11 +93,20 @@ public class DataSourceController {
     @PostMapping("/test")
     public Result<?> testConnection(@RequestBody DataSource dataSource) {
         try {
+            String password = dataSource.getPassword();
+            // 编辑模式下密码为空或脱敏值时，从 DB 读取真实密码
+            if ((password == null || password.isEmpty() || "******".equals(password))
+                    && dataSource.getId() != null) {
+                DataSource existing = dataSourceMapper.selectById(dataSource.getId());
+                if (existing != null) {
+                    password = existing.getPassword();
+                }
+            }
             String url = buildJdbcUrl(dataSource.getDbType(), dataSource.getHost(),
                     dataSource.getPort(), dataSource.getDbName());
             Class.forName(getDriverClass(dataSource.getDbType()));
             java.sql.Connection conn = java.sql.DriverManager.getConnection(
-                    url, dataSource.getUsername(), dataSource.getPassword());
+                    url, dataSource.getUsername(), password);
             conn.close();
             return Result.success("连接成功");
         } catch (Exception e) {

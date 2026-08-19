@@ -48,12 +48,22 @@
               <el-option v-for="s in destSchemaList" :key="s" :label="s" :value="s" />
             </el-select>
           </el-form-item>
-          <el-form-item label="冲突策略">
-            <el-radio-group v-model="form.conflictStrategy">
-              <el-radio :label="1">跳过</el-radio>
-              <el-radio :label="2">覆盖</el-radio>
-              <el-radio :label="3">报错</el-radio>
+          <el-form-item label="迁移模式">
+            <el-radio-group v-model="form.migrateMode">
+              <el-radio :label="1">仅结构</el-radio>
+              <el-radio :label="2">仅数据</el-radio>
+              <el-radio :label="3">结构+数据</el-radio>
             </el-radio-group>
+            <div class="strategy-hint">{{ migrateModeHint }}</div>
+          </el-form-item>
+          <el-form-item label="建表策略">
+            <el-radio-group v-model="form.createTableStrategy" :disabled="form.migrateMode === 2">
+              <el-radio :label="1">自动建表</el-radio>
+              <el-radio :label="2">覆盖建表</el-radio>
+              <el-radio :label="3">跳过建表</el-radio>
+              <el-radio :label="4">仅当不存在时建表</el-radio>
+            </el-radio-group>
+            <div class="strategy-hint">{{ createTableStrategyHint }}</div>
           </el-form-item>
           <el-form-item label="备注">
             <el-input v-model="form.description" type="textarea" :rows="3" style="width: 400px" placeholder="可选，描述本次迁移的目的" />
@@ -101,7 +111,8 @@
           <el-descriptions-item label="目标数据源">{{ destSourceName }}</el-descriptions-item>
           <el-descriptions-item label="目标 Schema">{{ form.destSchema.length ? form.destSchema.join(', ') : '-' }}</el-descriptions-item>
           <el-descriptions-item label="迁移表数">{{ selectedTables.length }} 张</el-descriptions-item>
-          <el-descriptions-item label="冲突策略">{{ conflictLabel }}</el-descriptions-item>
+          <el-descriptions-item label="迁移模式">{{ migrateModeLabel }}</el-descriptions-item>
+          <el-descriptions-item label="建表策略">{{ form.migrateMode === 2 ? '不适用（仅数据模式不涉及建表）' : createTableStrategyLabel }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ form.description || '-' }}</el-descriptions-item>
         </el-descriptions>
         <div style="margin-top: 16px">
@@ -160,7 +171,9 @@ const form = reactive({
   destSourceId: null,
   srcSchema: [],      // 多选 Schema，存储为数组
   destSchema: [],     // 多选 Schema，存储为数组
-  conflictStrategy: 1,
+  migrateMode: 3,     // 迁移模式: 1=仅结构 2=仅数据 3=结构+数据
+  createTableStrategy: 1,  // 建表策略: 1=自动建表 2=覆盖建表 3=跳过建表 4=仅当不存在时建表（仅 migrateMode=1/3 时生效）
+  conflictStrategy: 1, // 旧冲突策略（仅建表策略=自动建表且目标表已存在时作为兼容回退，默认跳过）
   description: ''
 })
 
@@ -188,9 +201,38 @@ const destSourceName = computed(() => {
   return ds ? `${ds.name} (${ds.dbType})` : '-'
 })
 
-const conflictLabel = computed(() => {
-  const map = { 1: '跳过', 2: '覆盖', 3: '报错' }
-  return map[form.conflictStrategy] || '-'
+const migrateModeLabel = computed(() => {
+  const map = { 1: '仅结构', 2: '仅数据', 3: '结构+数据' }
+  return map[form.migrateMode] || '-'
+})
+
+/** 迁移模式选项说明 */
+const migrateModeHint = computed(() => {
+  const map = {
+    1: '只执行建表 DDL，不迁移数据。',
+    2: '跳过建表直接迁移数据，要求目标表已预先存在；此时建表策略不适用。',
+    3: '先按建表策略处理目标表结构，再迁移数据。'
+  }
+  return map[form.migrateMode] || ''
+})
+
+const createTableStrategyLabel = computed(() => {
+  const map = { 1: '自动建表', 2: '覆盖建表', 3: '跳过建表', 4: '仅当不存在时建表' }
+  return map[form.createTableStrategy] || '-'
+})
+
+/** 建表策略选项说明；仅数据迁移任务不涉及建表，策略自动被忽略 */
+const createTableStrategyHint = computed(() => {
+  if (form.migrateMode === 2) {
+    return '仅数据模式不涉及建表，该策略将被忽略。'
+  }
+  const map = {
+    1: '目标表不存在时自动创建；已存在时按旧冲突策略处理（默认跳过）。与旧冲突策略的关系：仅本选项下冲突策略才生效。',
+    2: '无论目标表是否存在，均先 DROP 再 CREATE，确保结构与源端一致。注意：目标表原有数据将被清空！',
+    3: '不执行任何 DDL，要求目标表已预先存在，直接进入数据迁移；目标表不存在时任务将报错。',
+    4: 'IF NOT EXISTS 语义：目标表存在则跳过建表并保留原数据，不存在则自动创建。'
+  }
+  return map[form.createTableStrategy] || ''
 })
 
 onMounted(async () => {
@@ -339,6 +381,7 @@ async function submitProject() {
       destSourceId: form.destSourceId,
       srcSchema: srcSchemaStr,
       destSchema: destSchemaStr,
+      createTableStrategy: form.createTableStrategy,
       conflictStrategy: form.conflictStrategy,
       description: form.description
     })
@@ -350,7 +393,7 @@ async function submitProject() {
       srcTable: table.tableName,
       destSchema: destSchemaFirst,
       destTable: table.tableName,
-      migrateMode: 3,
+      migrateMode: form.migrateMode,
       batchSize: 10000
     }))
     await batchCreateTasks(project.id, taskList)
@@ -369,14 +412,17 @@ async function submitProject() {
 .project-wizard { padding: 0; padding-bottom: 80px; }
 .card-header { display: flex; align-items: center; font-size: 16px; font-weight: 600; gap: 16px; }
 .step-content { padding: 20px 0; min-height: 300px; }
+.strategy-hint { font-size: 12px; color: #909399; line-height: 1.6; margin-top: 4px; max-width: 560px; }
 .wizard-footer {
-  position: sticky;
+  position: fixed;
   bottom: 0;
-  z-index: 10;
+  left: 0;
+  right: 0;
+  z-index: 100;
   background: #fff;
   padding: 16px 0;
   text-align: center;
-  border-top: 1px solid #ebeef5;
-  margin-top: 24px;
+  border-top: 2px solid #e4e7ed;
+  box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.06);
 }
 </style>

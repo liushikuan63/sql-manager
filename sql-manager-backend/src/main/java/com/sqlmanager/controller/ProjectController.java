@@ -39,7 +39,7 @@ public class ProjectController {
     @Autowired
     private DataSourceMapper dataSourceMapper;
 
-    @ApiOperation("分页查询项目列表")
+    @ApiOperation("分页查询项目列表（含任务统计）")
     @GetMapping
     public Result<?> list(@RequestParam(required = false) String name,
                           @RequestParam(defaultValue = "1") Integer page,
@@ -50,7 +50,52 @@ public class ProjectController {
             wrapper.like(MigrationProject::getName, name);
         }
         wrapper.orderByDesc(MigrationProject::getCreateTime);
-        return Result.success(projectMapper.selectPage(pageObj, wrapper));
+        Page<MigrationProject> result = projectMapper.selectPage(pageObj, wrapper);
+
+        // 为每个项目附加任务统计信息
+        java.util.List<java.util.Map<String, Object>> records = new java.util.ArrayList<>();
+        for (MigrationProject p : result.getRecords()) {
+            java.util.Map<String, Object> record = new java.util.HashMap<>();
+            record.put("id", p.getId());
+            record.put("name", p.getName());
+            record.put("srcSourceId", p.getSrcSourceId());
+            record.put("destSourceId", p.getDestSourceId());
+            record.put("srcSchema", p.getSrcSchema());
+            record.put("destSchema", p.getDestSchema());
+            record.put("status", p.getStatus());
+            record.put("conflictStrategy", p.getConflictStrategy());
+            record.put("createTableStrategy", p.getCreateTableStrategy());
+            record.put("description", p.getDescription());
+            record.put("createBy", p.getCreateBy());
+            record.put("createTime", p.getCreateTime());
+            record.put("updateTime", p.getUpdateTime());
+
+            // 查询任务统计
+            java.util.List<MigrationTask> tasks = taskMapper.selectList(
+                    new LambdaQueryWrapper<MigrationTask>()
+                            .eq(MigrationTask::getProjectId, p.getId())
+                            .select(MigrationTask::getStatus));
+            int total = tasks.size();
+            int failedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 4).count();
+            int runningCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 2).count();
+            int completedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 3).count();
+            int pendingCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 1).count();
+            int queuedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 7).count();
+            record.put("taskTotal", total);
+            record.put("taskFailed", failedCount);
+            record.put("taskRunning", runningCount);
+            record.put("taskCompleted", completedCount);
+            record.put("taskPending", pendingCount);
+            record.put("taskQueued", queuedCount);
+            records.add(record);
+        }
+
+        java.util.Map<String, Object> pageResult = new java.util.HashMap<>();
+        pageResult.put("records", records);
+        pageResult.put("total", result.getTotal());
+        pageResult.put("size", result.getSize());
+        pageResult.put("current", result.getCurrent());
+        return Result.success(pageResult);
     }
 
     @ApiOperation("获取项目详情")
@@ -101,14 +146,43 @@ public class ProjectController {
         return Result.success("删除成功");
     }
 
-    @ApiOperation("查询项目下的任务列表")
+    @ApiOperation("查询项目下的任务列表（支持分页与状态筛选）")
     @GetMapping("/{projectId}/tasks")
-    public Result<List<MigrationTask>> taskList(@PathVariable Long projectId) {
-        List<MigrationTask> tasks = taskMapper.selectList(
-                new LambdaQueryWrapper<MigrationTask>()
-                        .eq(MigrationTask::getProjectId, projectId)
-                        .orderByAsc(MigrationTask::getId));
-        return Result.success(tasks);
+    public Result<?> taskList(@PathVariable Long projectId,
+                              @RequestParam(defaultValue = "1") Integer page,
+                              @RequestParam(defaultValue = "20") Integer size,
+                              @RequestParam(defaultValue = "all") String statusGroup) {
+        Page<MigrationTask> pageParam = new Page<>(page, size);
+        LambdaQueryWrapper<MigrationTask> wrapper = new LambdaQueryWrapper<MigrationTask>()
+                .eq(MigrationTask::getProjectId, projectId);
+
+        // 状态筛选：all=全部 / unfinished=未完成(待执行/排队中/运行中/失败/已暂停/已取消) / completed=已完成
+        // 也兼容直接传具体状态码（如 statusGroup=4 仅看失败任务）
+        switch (statusGroup) {
+            case "unfinished":
+                wrapper.in(MigrationTask::getStatus, 1, 2, 4, 5, 6, 7);
+                break;
+            case "completed":
+                wrapper.eq(MigrationTask::getStatus, 3);
+                break;
+            case "all":
+                break;
+            default:
+                if (statusGroup.matches("\\d+")) {
+                    wrapper.eq(MigrationTask::getStatus, Integer.parseInt(statusGroup));
+                }
+                break;
+        }
+
+        // 按状态优先级排序（在 SQL 层实现，保证分页数据绝对准确）：
+        // 运行中(2) > 排队中(7) > 失败(4) > 待执行(1) > 已暂停(5) > 已取消(6) > 已完成(3)，
+        // 同状态任务按 ID 正序
+        wrapper.last("ORDER BY CASE status "
+                + "WHEN 2 THEN 0 WHEN 7 THEN 1 WHEN 4 THEN 2 WHEN 1 THEN 3 "
+                + "WHEN 5 THEN 4 WHEN 6 THEN 5 WHEN 3 THEN 6 ELSE 7 END ASC, id ASC");
+
+        Page<MigrationTask> result = taskMapper.selectPage(pageParam, wrapper);
+        return Result.success(result);
     }
 
     @ApiOperation("预览目标DDL")

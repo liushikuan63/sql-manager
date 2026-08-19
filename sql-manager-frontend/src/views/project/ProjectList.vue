@@ -45,18 +45,36 @@
             <span>{{ getSourceName(row.destSourceId) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="100">
+        <el-table-column label="状态" width="160">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)" size="small">
               {{ statusLabel(row.status) }}
             </el-tag>
+            <span v-if="row.taskTotal > 0" class="task-stats">
+              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain" style="margin-left: 6px">
+                运行 {{ row.taskRunning }}
+              </el-tag>
+              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">
+                失败 {{ row.taskFailed }}
+              </el-tag>
+              <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">
+                完成 {{ row.taskCompleted }}/{{ row.taskTotal }}
+              </el-tag>
+            </span>
           </template>
         </el-table-column>
         <el-table-column prop="createTime" label="创建时间" width="180" />
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="280" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
               详情
+            </el-button>
+            <el-button
+              link type="success"
+              :loading="executingId === row.id"
+              @click="handleExecuteAll(row)"
+            >
+              一键执行
             </el-button>
             <el-button link type="danger" @click="handleDelete(row)">
               删除
@@ -94,6 +112,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
+import { executeProjectTasks } from '@/api/task'
 
 const router = useRouter()
 
@@ -102,6 +121,7 @@ const loading = ref(false)
 const tableData = ref([])
 const total = ref(0)
 const sourceMap = ref({}) // id → DataSource 映射
+const executingId = ref(null) // 当前正在执行一键执行的项目 ID
 
 /** 搜索参数 */
 const searchParams = reactive({
@@ -164,6 +184,27 @@ async function handleDelete(row) {
   }
 }
 
+/** 一键执行项目下所有待执行任务 */
+async function handleExecuteAll(row) {
+  try {
+    await ElMessageBox.confirm(
+      `确认启动项目「${row.name}」下所有待执行任务？`,
+      '一键执行确认',
+      { type: 'warning' }
+    )
+    executingId.value = row.id
+    const res = await executeProjectTasks(row.id)
+    ElMessage.success(`已启动 ${res.startedCount} 个任务`)
+    loadData()
+  } catch (err) {
+    if (err !== 'cancel') {
+      ElMessage.error('执行失败: ' + (err.message || '未知错误'))
+    }
+  } finally {
+    executingId.value = null
+  }
+}
+
 /** 状态标签类型映射 */
 function statusTagType(status) {
   const map = { 1: 'info', 2: '', 3: 'success', 4: 'danger', 5: 'warning', 6: 'info' }
@@ -192,5 +233,10 @@ onMounted(() => {
 
 .search-card :deep(.el-card__body) {
   padding-bottom: 0;
+}
+.task-stats {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 4px;
 }
 </style>

@@ -60,15 +60,22 @@ public class MigrationExecutor {
      */
     public void execute(MigrationContext context) {
         Long taskId = context.getTaskId();
-        log.info("开始执行迁移任务: taskId={}, {} → {}", taskId, context.getSrcTable(), context.getDestTable());
+        String srcTable = (context.getSrcSchema() != null ? context.getSrcSchema() + "." : "") + context.getSrcTable();
+        String destTable = (context.getDestSchema() != null ? context.getDestSchema() + "." : "") + context.getDestTable();
+        log.info("开始执行迁移任务: taskId={}, {} → {}", taskId, srcTable, destTable);
 
         context.setStartTime(System.currentTimeMillis());
 
         try {
             // Step 1: 查询源表总行数
-            long totalRows = batchReader.countTotalRows(context.getSourceConnection(), context);
+            long totalRows;
+            try {
+                totalRows = batchReader.countTotalRows(context.getSourceConnection(), context);
+            } catch (SQLException e) {
+                throw new RuntimeException("源表行数统计失败 [" + srcTable + "]: " + e.getMessage(), e);
+            }
             context.setTotalRows(totalRows);
-            log.info("源表 {} 总行数: {}", context.getSrcTable(), totalRows);
+            log.info("源表 {} 总行数: {}", srcTable, totalRows);
 
             // Step 2: 检查断点位点（断点续传，支持服务重启后从 DB 恢复）
             Object lastPkValue = null;
@@ -76,11 +83,42 @@ public class MigrationExecutor {
 
             CheckpointManager.CheckpointInfo checkpoint = checkpointManager.loadCheckpoint(taskId);
             if (checkpoint != null) {
-                lastPkValue = checkpoint.getLastPkValue();
-                startMigratedRows = checkpoint.getMigratedRows();
-                context.setMigratedRows(startMigratedRows);
-                log.info("检测到断点位点: taskId={}, lastPk={}, 已迁移{}行, 从位点继续",
-                        taskId, lastPkValue, startMigratedRows);
+                Object restoredPk = checkpoint.getLastPkValue();
+                boolean compositePk = context.getPrimaryKeyColumns() != null
+                        && context.getPrimaryKeyColumns().size() > 1;
+                // 复合主键断点格式校验：新格式为 '|' 分隔的各列值；旧版本断点仅存第一列值，
+                // 段数与主键列数不符，无法用于元组游标，清除后从头迁移避免绑定参数不匹配报错
+                boolean incompatibleCheckpoint = compositePk && restoredPk instanceof String
+                        && ((String) restoredPk).split("\\|", -1).length != context.getPrimaryKeyColumns().size();
+                if (incompatibleCheckpoint) {
+                    // 旧断点无法用于新元组游标；若目标表已有数据，从头重迁必然主键冲突，
+                    // 直接报明确错误而非静默失败
+                    long destRows = countDestRows(context);
+                    if (destRows > 0) {
+                        throw new RuntimeException("检测到旧版本断点（" + restoredPk + "）与复合主键游标不兼容，"
+                                + "且目标表已有 " + destRows + " 行数据，无法安全续传："
+                                + "请先清空目标表数据或将项目冲突策略改为重建表后重试 [taskId=" + taskId + "]");
+                    }
+                    log.warn("检测到不兼容的旧断点（复合主键段数不匹配）且目标表为空: taskId={}, lastPk={}, 清除断点并从头迁移",
+                            taskId, restoredPk);
+                    checkpointManager.clearCheckpoint(taskId);
+                } else {
+                    lastPkValue = restoredPk;
+                    startMigratedRows = checkpoint.getMigratedRows();
+                    // 断点续传一致性校验：目标表实际行数不得少于断点记录的已迁移行数。
+                    // 若断点产生后目标表被 DROP 重建/清空（如改用覆盖建表后续传），
+                    // 直接续传会使累计行数虚高并通过完成校验，造成目标表缺数据的假完成
+                    long destRows = countDestRows(context);
+                    if (destRows >= 0 && destRows < startMigratedRows) {
+                        throw new RuntimeException("断点与目标表数据不一致：断点记录已迁移 " + startMigratedRows
+                                + " 行，但目标表仅有 " + destRows + " 行（目标表可能已被删除重建或清空），"
+                                + "无法安全续传：请改用覆盖建表策略后重试，或清空目标表数据后清除任务断点再执行"
+                                + " [taskId=" + taskId + "]");
+                    }
+                    context.setMigratedRows(startMigratedRows);
+                    log.info("检测到断点位点: taskId={}, lastPk={}, 已迁移{}行, 从位点继续",
+                            taskId, lastPkValue, startMigratedRows);
+                }
             }
 
             // Step 3: 分批读取 → 转换 → 写入
@@ -97,15 +135,27 @@ public class MigrationExecutor {
 
                 List<Object[]> rows = batchResult.getRows();
                 if (rows.isEmpty()) {
-                    log.info("无更多数据可读，迁移完成");
-                    break;
+                    // 空批只在"源表本身为空"或"已迁移行数已达总行数"时才是正常结束；
+                    // 否则说明源表读取提前终止（如游标跳行/连接异常），必须判定为失败，
+                    // 避免数据不完整却被标记为"已完成"
+                    if (totalRows == 0 || accumulatedRows >= totalRows) {
+                        log.info("无更多数据可读，迁移完成");
+                        break;
+                    }
+                    throw new RuntimeException("源表读取提前终止，数据迁移不完整: taskId=" + taskId
+                            + ", 表=" + srcTable + ", 已迁移 " + accumulatedRows
+                            + " 行, 源表总行数 " + totalRows + " 行");
                 }
 
                 long batchStartMs = System.currentTimeMillis();
 
                 // 3b. 逐行类型转换
-                for (int i = 0; i < rows.size(); i++) {
-                    rows.set(i, dataConverter.convertRow(rows.get(i), context));
+                try {
+                    for (int i = 0; i < rows.size(); i++) {
+                        rows.set(i, dataConverter.convertRow(rows.get(i), context));
+                    }
+                } catch (Exception e) {
+                    throw new RuntimeException("数据转换失败 [第" + batchNumber + "批, 源表" + srcTable + "]: " + e.getMessage(), e);
                 }
 
                 // 3c. 批量写入目标端
@@ -162,14 +212,42 @@ public class MigrationExecutor {
             if (context.isCancelled()) {
                 log.info("迁移任务被取消: taskId={}, 已完成{}行, 位点已持久化", taskId, context.getMigratedRows());
             } else {
+                // 完成前完整性校验：非空表的已迁移行数必须达到总行数，否则判定为失败
+                // （覆盖 hasMore=false 提前退出、批次间隔被中断等异常路径）
+                if (totalRows > 0 && accumulatedRows < totalRows) {
+                    throw new RuntimeException("迁移数据不完整: taskId=" + taskId
+                            + ", 表=" + srcTable + ", 已迁移 " + accumulatedRows
+                            + " 行, 源表总行数 " + totalRows + " 行，拒绝标记为已完成");
+                }
                 // 迁移成功完成，清除位点
                 checkpointManager.clearCheckpoint(taskId);
                 log.info("迁移任务完成: taskId={}, 共迁移{}行", taskId, context.getMigratedRows());
             }
 
+        } catch (RuntimeException e) {
+            // 已经是包装过的异常，直接向上抛
+            log.error("迁移任务执行失败: taskId={}", taskId, e);
+            throw e;
         } catch (Exception e) {
             log.error("迁移任务执行失败: taskId={}", taskId, e);
-            throw new RuntimeException("迁移执行失败: " + e.getMessage(), e);
+            throw new RuntimeException("迁移执行失败 [" + srcTable + " → " + destTable + "]: " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * 查询目标表当前行数（用于不兼容断点场景下的安全校验），查询失败返回 -1
+     */
+    private long countDestRows(MigrationContext context) {
+        String destTable = com.sqlmanager.common.util.SqlDialectUtil.quoteTableName(
+                context.getDestSchema(), context.getDestTable(), context.getDestDbType());
+        try (java.sql.Statement stmt = context.getTargetConnection().createStatement();
+             java.sql.ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM " + destTable)) {
+            if (rs.next()) {
+                return rs.getLong(1);
+            }
+        } catch (Exception e) {
+            log.warn("目标表行数查询失败（表可能不存在）: {}", e.getMessage());
+        }
+        return -1;
     }
 }

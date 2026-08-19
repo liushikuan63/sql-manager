@@ -8,7 +8,10 @@ import org.springframework.stereotype.Component;
 
 import java.sql.*;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * Oracle 元数据采集器
@@ -18,6 +21,12 @@ import java.util.List;
  * - 列定义：ALL_TAB_COLUMNS（含 DATA_TYPE、DATA_LENGTH、DATA_PRECISION、DATA_SCALE 等）
  * - 主键：ALL_CONSTRAINTS + ALL_CONS_COLUMNS
  * - 索引：ALL_INDEXES + ALL_IND_COLUMNS
+ * 
+ * 版本兼容策略（支持 Oracle 11g / 12c / 19c 等）：
+ * - 基础查询仅使用各版本通用的列（COLUMN_ID 自 9i 起可用）
+ * - CHARACTER_SET_NAME 列仅 Oracle 12.1+ 存在，COLLATION_NAME 列仅 Oracle 12.2+ 存在，
+ *   通过 DatabaseMetaData 运行时探测版本，满足则启用增强查询，否则降级为基础查询并输出 WARN 日志
+ * - 若版本探测结果与实际不符（执行时报 ORA-00904），自动降级重试基础查询兜底
  * 
  * Oracle 特殊处理：
  * - Oracle 的 schema 对应 username
@@ -32,6 +41,30 @@ import java.util.List;
 @Slf4j
 @Component
 public class OracleMetadataExtractor implements MetadataExtractor {
+
+    /**
+     * 列定义基础查询（所有版本通用列）
+     * 注意：COLUMN_ID 自 Oracle 9i 起可用；CHAR_LENGTH 自 9i 起可用
+     */
+    private static final String BASE_COLUMN_SELECT =
+            "SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, " +
+            "NULLABLE, DATA_DEFAULT, CHAR_LENGTH, COLUMN_ID";
+
+    private static final String COLUMN_FROM_CLAUSE =
+            " FROM ALL_TAB_COLUMNS WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID";
+
+    /**
+     * 版本相关列（不得在基础查询中直接引用，需版本探测后按需拼接）：
+     * - CHARACTER_SET_NAME：最低支持版本 Oracle 12.1
+     * - COLLATION_NAME：最低支持版本 Oracle 12.2
+     * 在 11g 及以下版本引用会报 ORA-00904（标识符无效）
+     */
+    private static final int MIN_MAJOR_FOR_CHARSET = 12;   // 12.1+
+    private static final int MIN_MINOR_FOR_COLLATION = 2;  // 12.2+
+
+    /** 已输出过降级 WARN 的连接集合（弱引用，连接关闭后可被 GC 回收，避免逐表重复告警） */
+    private final Set<Connection> downgradeWarnedConns =
+            Collections.newSetFromMap(new WeakHashMap<>());
 
     @Override
     public String getDbType() {
@@ -69,16 +102,52 @@ public class OracleMetadataExtractor implements MetadataExtractor {
 
     @Override
     public List<ColumnMeta> extractColumns(Connection conn, String schema, String tableName) {
-        List<ColumnMeta> columns = new ArrayList<>();
         List<String> pkColumns = getPrimaryKeyColumns(conn, schema, tableName);
 
-        String sql = "SELECT COLUMN_NAME, DATA_TYPE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE, " +
-                "NULLABLE, DATA_DEFAULT, CHAR_LENGTH, CHARACTER_SET_NAME, COLLATION_NAME, " +
-                "COLUMN_ID " +
-                "FROM ALL_TAB_COLUMNS " +
-                "WHERE OWNER = ? AND TABLE_NAME = ? " +
-                "ORDER BY COLUMN_ID";
+        // 版本探测：决定是否可启用含字符集/排序规则列的增强查询
+        int[] ver = getDbVersion(conn);
+        boolean withCharset = ver[0] > MIN_MAJOR_FOR_CHARSET
+                || ver[0] == MIN_MAJOR_FOR_CHARSET;
+        boolean withCollation = ver[0] > MIN_MAJOR_FOR_CHARSET
+                || (ver[0] == MIN_MAJOR_FOR_CHARSET && ver[1] >= MIN_MINOR_FOR_COLLATION);
+        warnDowngradeOnce(conn, ver, withCharset, withCollation);
 
+        String sql = BASE_COLUMN_SELECT
+                + (withCharset ? ", CHARACTER_SET_NAME" : "")
+                + (withCollation ? ", COLLATION_NAME" : "")
+                + COLUMN_FROM_CLAUSE;
+
+        try {
+            return queryColumns(conn, schema, tableName, pkColumns, sql, withCharset, withCollation);
+        } catch (SQLException e) {
+            // 兜底：版本探测可能与实际不符（如驱动返回错误版本），遇到 ORA-00904 时降级为基础查询重试
+            if (e.getErrorCode() == 904 && (withCharset || withCollation)) {
+                log.warn("Oracle 列查询报标识符无效 (ORA-00904)，版本探测可能与实际不符，降级为基础列查询: {}.{} - {}",
+                        schema, tableName, e.getMessage());
+                try {
+                    return queryColumns(conn, schema, tableName, pkColumns,
+                            BASE_COLUMN_SELECT + COLUMN_FROM_CLAUSE, false, false);
+                } catch (SQLException ex) {
+                    log.error("Oracle 列定义采集失败: {}.{}", schema, tableName, ex);
+                }
+            } else {
+                log.error("Oracle 列定义采集失败: {}.{}", schema, tableName, e);
+            }
+        }
+
+        return new ArrayList<>();
+    }
+
+    /**
+     * 执行列定义查询
+     *
+     * @param withCharset   SQL 中是否包含 CHARACTER_SET_NAME 列
+     * @param withCollation SQL 中是否包含 COLLATION_NAME 列
+     */
+    private List<ColumnMeta> queryColumns(Connection conn, String schema, String tableName,
+                                          List<String> pkColumns, String sql,
+                                          boolean withCharset, boolean withCollation) throws SQLException {
+        List<ColumnMeta> columns = new ArrayList<>();
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, schema.toUpperCase());
             ps.setString(2, tableName.toUpperCase());
@@ -87,7 +156,7 @@ public class OracleMetadataExtractor implements MetadataExtractor {
                     String columnName = rs.getString("COLUMN_NAME");
                     String dataType = rs.getString("DATA_TYPE").toUpperCase();
 
-                    ColumnMeta col = ColumnMeta.builder()
+                    ColumnMeta.ColumnMetaBuilder builder = ColumnMeta.builder()
                             .columnName(columnName)
                             .originalTypeName(buildOriginalTypeName(dataType, rs))
                             .jdbcType(mapOracleTypeToJdbc(dataType))
@@ -98,18 +167,58 @@ public class OracleMetadataExtractor implements MetadataExtractor {
                             .nullable("Y".equals(rs.getString("NULLABLE")))
                             .defaultValue(trimOrNull(rs.getString("DATA_DEFAULT")))
                             .primaryKey(pkColumns.contains(columnName))
-                            .autoIncrement(false) // Oracle 使用 SEQUENCE + TRIGGER
-                            .ordinalPosition(rs.getInt("COLUMN_ID"))
-                            .build();
+                            // 注：Oracle 12c 起支持 IDENTITY 自增列，11g 使用 SEQUENCE + TRIGGER，此处暂统一为 false
+                            .autoIncrement(false)
+                            .ordinalPosition(rs.getInt("COLUMN_ID"));
 
-                    columns.add(col);
+                    // 字符集/排序规则：仅当查询中包含对应列时读取（Oracle 12.1+ / 12.2+）
+                    if (withCharset) {
+                        builder.charset(rs.getString("CHARACTER_SET_NAME"));
+                    }
+                    if (withCollation) {
+                        builder.collation(rs.getString("COLLATION_NAME"));
+                    }
+
+                    columns.add(builder.build());
                 }
             }
-        } catch (SQLException e) {
-            log.error("Oracle 列定义采集失败: {}.{}", schema, tableName, e);
         }
-
         return columns;
+    }
+
+    /**
+     * 获取数据库版本 [major, minor]
+     * 获取失败时保守返回 11.0（使用兼容性最广的基础查询）
+     */
+    private int[] getDbVersion(Connection conn) {
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            return new int[]{md.getDatabaseMajorVersion(), md.getDatabaseMinorVersion()};
+        } catch (Exception e) {
+            log.warn("无法获取 Oracle 数据库版本，降级使用兼容 11g 的基础列查询: {}", e.getMessage());
+            return new int[]{11, 0};
+        }
+    }
+
+    /**
+     * 同一连接的降级行为只输出一次 WARN（避免逐表重复告警刷屏）
+     */
+    private void warnDowngradeOnce(Connection conn, int[] ver, boolean withCharset, boolean withCollation) {
+        if (withCharset && withCollation) {
+            return;
+        }
+        synchronized (downgradeWarnedConns) {
+            if (!downgradeWarnedConns.add(conn)) {
+                return;
+            }
+        }
+        if (!withCharset) {
+            log.warn("Oracle 版本 {}.{} 不支持 CHARACTER_SET_NAME/COLLATION_NAME 列（最低要求 12.1/12.2），跳过字符集与排序规则采集",
+                    ver[0], ver[1]);
+        } else {
+            log.warn("Oracle 版本 {}.{} 不支持 COLLATION_NAME 列（最低要求 12.2），跳过排序规则采集",
+                    ver[0], ver[1]);
+        }
     }
 
     @Override

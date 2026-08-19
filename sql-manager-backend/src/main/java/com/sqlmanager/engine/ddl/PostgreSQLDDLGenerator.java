@@ -18,6 +18,13 @@ import java.util.stream.Collectors;
  * - COMMENT ON TABLE / COMMENT ON COLUMN 独立语句
  * - 无 ENGINE/CHARSET 声明（数据库级设置）
  * - 支持 IF NOT EXISTS
+ * 
+ * 版本兼容策略（适配 PostgreSQL 10 / 12 / 14 / 16）：
+ * - 自增列统一使用 SERIAL/BIGSERIAL（7.2+ 通用），
+ *   刻意不使用 GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY（10+ 才支持），
+ *   保证在更老版本上同样可执行
+ * - CREATE TABLE IF NOT EXISTS 最低要求 9.1，COMMENT ON 为各版本通用语法
+ * - 不生成 INCLUDE/分区等新版本特性 DDL，避免低版本报语法错误
  */
 @Component
 public class PostgreSQLDDLGenerator implements DDLGenerator {

@@ -1,0 +1,100 @@
+package com.sqlmanager.service;
+
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.mapper.MigrationTaskMapper;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
+import org.springframework.stereotype.Service;
+
+import java.util.List;
+
+/**
+ * 启动时孤儿任务恢复
+ *
+ * 背景：迁移任务在 worker 线程中执行，任务状态（运行中=2 / 排队中=7）仅存在于
+ * 当前 JVM 的线程池与内存上下文中。后端进程重启（或异常崩溃）后，这些任务在
+ * 数据库中仍停留在"运行中/排队中"，但实际已无线程在执行，形成"僵尸任务"，
+ * 前端会持续显示为运行中。
+ *
+ * 恢复策略：应用启动完成后，将所有 status IN (2,7) 的任务重置为"待执行(1)"，
+ * 并在 lastError 中记录重置原因。断点位点（lastPkValue/checkpointTime）予以保留，
+ * 用户重新启动任务时可从断点续传，不会重复迁移已写入的数据批次之外的部分。
+ */
+@Slf4j
+@Service
+public class TaskRecoveryService {
+
+    @Autowired
+    private MigrationTaskMapper taskMapper;
+
+    @Autowired
+    private RowCountPrefetchService rowCountPrefetchService;
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void recoverOrphanTasks() {
+        try {
+            LambdaUpdateWrapper<MigrationTask> wrapper = new LambdaUpdateWrapper<MigrationTask>()
+                    .in(MigrationTask::getStatus, 2, 7)
+                    .set(MigrationTask::getStatus, 1)
+                    .set(MigrationTask::getLastError, "系统重启导致任务中断，已重置为待执行（断点保留，重新启动可续传）");
+            int count = taskMapper.update(null, wrapper);
+            if (count > 0) {
+                log.warn("启动恢复：检测到 {} 个上一进程中断的孤儿任务（运行中/排队中），已全部重置为待执行(1)，可重新启动", count);
+            } else {
+                log.info("启动恢复：未发现需要处理的孤儿任务");
+            }
+
+            // 假完成任务审计：历史版本缺陷或异常路径可能将数据未迁移完的任务误标为"已完成"
+            // （已迁移行数 < 源表总行数），启动时统一降级为"失败"并记录原因，
+            // 避免前端继续展示虚假完成状态；用户可选择重试（目标表已有部分数据时建议配合覆盖建表策略）
+            auditFakeCompletedTasks();
+
+            // 补偿预统计：重启会丢失上一进程的预统计队列，对所有待执行且尚未统计总量的任务
+            // 重新提交异步预统计，让任务未启动即可显示真实进度分母（低并发限流，不影响源库）
+            List<MigrationTask> needCount = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                    .eq(MigrationTask::getStatus, 1)
+                    .and(w -> w.isNull(MigrationTask::getTotalRows).or().eq(MigrationTask::getTotalRows, 0)));
+            if (!needCount.isEmpty()) {
+                for (MigrationTask t : needCount) {
+                    rowCountPrefetchService.ensureTotalRowsAsync(t.getId());
+                }
+                log.info("启动补偿：已提交 {} 个待执行任务的源表行数预统计", needCount.size());
+            }
+        } catch (Exception e) {
+            // 恢复失败不应阻断应用启动，仅记录错误
+            log.error("启动恢复：孤儿任务重置失败，请人工检查 status=2/7 的任务", e);
+        }
+    }
+
+    /**
+     * 审计假完成任务：status=3 但已迁移行数小于源表总行数的任务降级为失败(4)
+     */
+    private void auditFakeCompletedTasks() {
+        try {
+            List<MigrationTask> fakeCompleted = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                    .eq(MigrationTask::getStatus, 3)
+                    .gt(MigrationTask::getTotalRows, 0)
+                    .apply("COALESCE(migrated_rows, 0) < total_rows"));
+            if (fakeCompleted.isEmpty()) {
+                return;
+            }
+            for (MigrationTask t : fakeCompleted) {
+                long migrated = t.getMigratedRows() != null ? t.getMigratedRows() : 0L;
+                taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, t.getId())
+                        .eq(MigrationTask::getStatus, 3)
+                        .set(MigrationTask::getStatus, 4)
+                        .set(MigrationTask::getLastError, "启动自检发现迁移数据不完整（历史假完成）：已迁移 "
+                                + migrated + " 行，源表总行数 " + t.getTotalRows()
+                                + " 行。请重试任务（目标表已有部分数据时建议先改用覆盖建表策略）"));
+            }
+            log.warn("启动审计：发现 {} 个假完成任务（已迁移行数 < 源表总行数），已全部降级为失败(4)，可重试", fakeCompleted.size());
+        } catch (Exception e) {
+            log.error("启动审计：假完成任务检查失败，请人工核查 status=3 且 migrated_rows < total_rows 的任务", e);
+        }
+    }
+}

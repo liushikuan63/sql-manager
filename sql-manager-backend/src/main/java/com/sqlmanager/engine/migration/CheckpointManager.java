@@ -1,5 +1,6 @@
 package com.sqlmanager.engine.migration;
 
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.entity.MigrationTask;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import lombok.AllArgsConstructor;
@@ -45,7 +46,7 @@ public class CheckpointManager {
      * 保存位点信息（双层写入：内存 + 数据库）
      *
      * @param taskId       任务 ID
-     * @param lastPkValue  最后成功迁移记录的主键值
+     * @param lastPkValue  最后成功迁移记录的主键值（复合主键为 Object[]，无主键降级时为偏移量）
      * @param migratedRows 已迁移总行数
      */
     public void saveCheckpoint(Long taskId, Object lastPkValue, long migratedRows) {
@@ -63,14 +64,33 @@ public class CheckpointManager {
             MigrationTask task = new MigrationTask();
             task.setId(taskId);
             task.setMigratedRows(migratedRows);
-            task.setLastPkValue(lastPkValue != null ? lastPkValue.toString() : null);
+            task.setLastPkValue(serializePk(lastPkValue));
             task.setCheckpointTime(LocalDateTime.now());
             taskMapper.updateById(task);
         } catch (Exception e) {
             log.warn("断点持久化到数据库失败: taskId={}, 内存位点仍可用", taskId, e);
         }
 
-        log.debug("断点位点更新: taskId={}, lastPk={}, migratedRows={}", taskId, lastPkValue, migratedRows);
+        log.debug("断点位点更新: taskId={}, lastPk={}, migratedRows={}", taskId, serializePk(lastPkValue), migratedRows);
+    }
+
+    /**
+     * 序列化主键位点：复合主键用 | 拼接各列值，供断点恢复时拆回各列参数
+     */
+    private String serializePk(Object lastPkValue) {
+        if (lastPkValue == null) {
+            return null;
+        }
+        if (lastPkValue instanceof Object[]) {
+            Object[] arr = (Object[]) lastPkValue;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < arr.length; i++) {
+                if (i > 0) sb.append('|');
+                sb.append(arr[i] != null ? arr[i].toString() : "");
+            }
+            return sb.toString();
+        }
+        return lastPkValue.toString();
     }
 
     /**
@@ -121,13 +141,13 @@ public class CheckpointManager {
     public void clearCheckpoint(Long taskId) {
         checkpointStore.remove(taskId);
 
-        // 清除数据库中的断点信息
+        // 清除数据库中的断点信息：必须用条件更新显式 SET NULL，
+        // updateById 会跳过 null 字段，导致旧断点残留（已完成任务误报可续传）
         try {
-            MigrationTask task = new MigrationTask();
-            task.setId(taskId);
-            task.setLastPkValue(null);
-            task.setCheckpointTime(null);
-            taskMapper.updateById(task);
+            taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                    .eq(MigrationTask::getId, taskId)
+                    .set(MigrationTask::getLastPkValue, null)
+                    .set(MigrationTask::getCheckpointTime, null));
         } catch (Exception e) {
             log.warn("清除数据库断点失败: taskId={}", taskId, e);
         }

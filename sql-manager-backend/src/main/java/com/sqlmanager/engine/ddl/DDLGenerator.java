@@ -44,7 +44,13 @@ public interface DDLGenerator {
 
     /**
      * 根据冲突策略处理已存在的表
-     * 
+     *
+     * 与项目级建表策略(createTableStrategy)的配合关系（由 TaskController 结构迁移阶段编排）：
+     * - createTableStrategy=1 自动建表：目标表已存在时按 conflictStrategy 调用本方法（向后兼容）
+     * - createTableStrategy=2 覆盖建表：无条件以 strategy=2 调用本方法（生成 DROP TABLE IF EXISTS + CREATE）
+     * - createTableStrategy=3 跳过建表：不调用本方法，不执行任何 DDL
+     * - createTableStrategy=4 仅当不存在时建表：目标表不存在时以 strategy=1 调用本方法（IF NOT EXISTS 语义）
+     *
      * @param tableMeta 表元数据
      * @param strategy  冲突策略：1=跳过 2=覆盖(先删后建) 3=报错
      * @return 处理后的完整 DDL（可能包含 DROP + CREATE 或 IF NOT EXISTS）

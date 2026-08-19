@@ -4,11 +4,12 @@
  */
 import request from '@/utils/request'
 
-/** 查询项目下的任务列表 */
-export function getTaskList(projectId) {
+/** 查询项目下的任务列表（支持分页） */
+export function getTaskList(projectId, params) {
   return request({
     url: `/projects/${projectId}/tasks`,
-    method: 'get'
+    method: 'get',
+    params
   })
 }
 
@@ -44,6 +45,30 @@ export function getTaskCheckpoint(taskId) {
 export function taskAction(taskId, action) {
   return request({
     url: `/tasks/${taskId}/${action}`,
+    method: 'post'
+  })
+}
+
+/**
+ * 批量任务操作（启动/暂停/取消）
+ * @param {number[]} taskIds 任务 ID 列表
+ * @param {string} action 操作类型：start / pause / cancel
+ */
+export function batchTaskAction(taskIds, action) {
+  return request({
+    url: '/tasks/batch-action',
+    method: 'post',
+    data: { taskIds, action }
+  })
+}
+
+/**
+ * 一键执行项目下所有待执行任务
+ * @param {number} projectId 项目 ID
+ */
+export function executeProjectTasks(projectId) {
+  return request({
+    url: `/tasks/project/${projectId}/execute-all`,
     method: 'post'
   })
 }

@@ -23,9 +23,9 @@ import java.util.regex.Pattern;
 @Component
 public class TypeExpressionParser {
 
-    /** 匹配带参数的类型表达式，如 NUMBER(10,2)、VARCHAR(255) */
+    /** 匹配带参数的类型表达式，如 NUMBER(10,2)、VARCHAR(255)、VARCHAR(N) */
     private static final Pattern PARAM_PATTERN = Pattern.compile(
-            "^([A-Za-z_][A-Za-z0-9_]*)\\s*\\(\\s*(\\d+)\\s*(?:,\\s*(\\d+)\\s*)?\\)$"
+            "^([A-Za-z_][A-Za-z0-9_]*)\\s*\\(\\s*([a-zA-Z0-9_]+)\\s*(?:,\\s*([a-zA-Z0-9_]+)\\s*)?\\)$"
     );
 
     /** 匹配规则模板，如 NUMBER(p,s)、VARCHAR2(n) */
@@ -50,8 +50,12 @@ public class TypeExpressionParser {
         Matcher matcher = PARAM_PATTERN.matcher(trimmed);
         if (matcher.matches()) {
             String baseType = matcher.group(1);
-            Integer param1 = Integer.parseInt(matcher.group(2));
-            Integer param2 = matcher.group(3) != null ? Integer.parseInt(matcher.group(3)) : null;
+            String rawParam1 = matcher.group(2);
+            String rawParam2 = matcher.group(3);
+
+            // 尝试将参数解析为整数，失败则保留为 null（表示通配符模板参数）
+            Integer param1 = tryParseInt(rawParam1);
+            Integer param2 = rawParam2 != null ? tryParseInt(rawParam2) : null;
 
             return TypeExpression.builder()
                     .baseType(baseType)
@@ -134,5 +138,17 @@ public class TypeExpressionParser {
         String lower = param.toLowerCase();
         return "n".equals(lower) || "p".equals(lower) || "s".equals(lower)
                 || "len".equals(lower) || "length".equals(lower);
+    }
+
+    /**
+     * 尝试将字符串解析为整数，失败返回 null
+     */
+    private static Integer tryParseInt(String value) {
+        if (value == null) return null;
+        try {
+            return Integer.parseInt(value);
+        } catch (NumberFormatException e) {
+            return null; // 字母参数（如 N/P/S）返回 null
+        }
     }
 }

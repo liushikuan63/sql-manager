@@ -217,14 +217,19 @@ async function handleTestConnection() {
 
   dialogTesting.value = true
   try {
-    await testConnection({
+    const params = {
       dbType: editForm.dbType,
       host: editForm.host,
       port: editForm.port,
       dbName: editForm.dbName,
       username: editForm.username,
       password: editForm.password
-    })
+    }
+    // 编辑模式下传递 id，后端可在密码为空/脱敏时回查真实密码
+    if (isEdit.value && editId.value) {
+      params.id = editId.value
+    }
+    await testConnection(params)
     ElMessage.success('连接成功')
   } catch (err) {
     ElMessage.error('连接失败: ' + (err.message || '请检查网络及连接参数'))

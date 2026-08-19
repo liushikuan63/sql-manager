@@ -112,4 +112,40 @@ public final class SqlDialectUtil {
         String clean = identifier.replace("\"", "");
         return "\"" + clean + "\"";
     }
+
+    /**
+     * 生成数据库方言特定的 LIMIT 子句
+     * 
+     * @param dbType   数据库类型
+     * @param limit    限制行数
+     * @return LIMIT 子句字符串（如 "LIMIT 100" 或 "FETCH FIRST 100 ROWS ONLY"）
+     */
+    public static String buildLimitClause(String dbType, int limit) {
+        if (limit <= 0) return "";
+        String type = (dbType != null) ? dbType.toUpperCase() : "";
+        switch (type) {
+            case "ORACLE":
+            case "DAMENG":
+                // Oracle/达梦使用 ROWNUM（兼容所有版本）
+                // 注意：ROWNUM 需要在 WHERE 子句中使用，此处返回空字符串，由调用方处理
+                return "";
+            case "SQLSERVER":
+                // SQL Server 2012+ 支持 OFFSET-FETCH
+                return " OFFSET 0 ROWS FETCH NEXT " + limit + " ROWS ONLY";
+            default:
+                // MySQL / PostgreSQL / HighGo 使用标准 LIMIT
+                return " LIMIT " + limit;
+        }
+    }
+
+    /**
+     * 为 Oracle/达梦生成 ROWNUM 限制条件
+     * 
+     * @param limit 限制行数
+     * @return ROWNUM 条件字符串（如 " AND ROWNUM <= 100"）
+     */
+    public static String buildRowNumClause(int limit) {
+        if (limit <= 0) return "";
+        return " AND ROWNUM <= " + limit;
+    }
 }
