@@ -20,7 +20,9 @@ export default defineConfig({
       dts: 'src/auto-imports.d.ts'
     }),
     Components({
-      resolvers: [ElementPlusResolver()],
+      // directives: true 使 v-loading 等 Element Plus 指令也按需自动导入
+      // （模板中大量使用 v-loading，移除全量引入后必须开启，否则指令失效）
+      resolvers: [ElementPlusResolver({ directives: true })],
       dts: 'src/components.d.ts'
     })
   ],

@@ -13,10 +13,12 @@
   └────────┴─────────────────────────────────┘
 -->
 <template>
-  <!-- 登录页：不显示布局框架 -->
-  <router-view v-if="isPublicPage" />
-  <!-- 业务页：经典后台管理布局 -->
-  <el-container v-else class="app-container">
+  <!-- 全局中文语言包（Element Plus 按需引入后不再在 main.js 配置 locale，改由此处提供） -->
+  <el-config-provider :locale="zhCn">
+    <!-- 登录页：不显示布局框架 -->
+    <router-view v-if="isPublicPage" />
+    <!-- 业务页：经典后台管理布局 -->
+    <el-container v-else class="app-container">
     <!-- 左侧菜单栏 -->
     <el-aside :width="isCollapse ? '64px' : '220px'" class="app-aside">
       <!-- 系统 Logo -->
@@ -114,7 +116,8 @@
         <router-view />
       </el-main>
     </el-container>
-  </el-container>
+    </el-container>
+  </el-config-provider>
 </template>
 
 <script setup>
@@ -126,6 +129,7 @@ import { ref, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
+import zhCn from 'element-plus/es/locale/lang/zh-cn'
 
 const route = useRoute()
 const router = useRouter()
@@ -148,10 +152,10 @@ const activeMenu = computed(() => {
 /** 当前页面标题（用于面包屑显示） */
 const currentTitle = computed(() => route.meta?.title || '')
 
-/** 退出登录 */
+/** 退出登录：清空登录态后跳转登录页（路由守卫会拦截未登录状态） */
 function handleLogout() {
   userStore.logout()
-  router.push('/')
+  router.push('/login')
   ElMessage.success('已退出登录')
 }
 </script>

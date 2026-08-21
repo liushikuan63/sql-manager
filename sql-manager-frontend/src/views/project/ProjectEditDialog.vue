@@ -18,18 +18,13 @@
       </el-form-item>
       <el-form-item label="建表策略">
         <el-radio-group v-model="form.createTableStrategy">
-          <el-radio :label="1">自动建表</el-radio>
-          <el-radio :label="2">覆盖建表</el-radio>
-          <el-radio :label="3">跳过建表</el-radio>
-          <el-radio :label="4">仅当不存在时建表</el-radio>
+          <el-radio v-for="opt in CREATE_TABLE_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">{{ createTableStrategyHint }}</div>
       </el-form-item>
       <el-form-item label="冲突策略">
         <el-radio-group v-model="form.conflictStrategy" :disabled="form.createTableStrategy !== 1">
-          <el-radio :label="1">跳过</el-radio>
-          <el-radio :label="2">覆盖</el-radio>
-          <el-radio :label="3">报错</el-radio>
+          <el-radio v-for="opt in CONFLICT_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">
           {{ form.createTableStrategy === 1
@@ -63,6 +58,7 @@
 import { reactive, ref, computed } from 'vue'
 import { ElMessage } from 'element-plus'
 import { updateProject } from '@/api/project'
+import { CREATE_TABLE_STRATEGY_OPTIONS, CONFLICT_STRATEGY_OPTIONS } from '@/constants'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -88,6 +84,7 @@ function initForm() {
   form.description = props.project.description || ''
 }
 
+/** 建表策略说明文案（策略字典见 constants/CREATE_TABLE_STRATEGY_OPTIONS） */
 const createTableStrategyHint = computed(() => {
   const map = {
     1: '目标表不存在时自动创建；已存在时按冲突策略处理',
@@ -98,6 +95,10 @@ const createTableStrategyHint = computed(() => {
   return map[form.createTableStrategy] || ''
 })
 
+/**
+ * 提交修改：名称空校验 → 调 updateProject → 触发 saved 事件刷新父页
+ * saving 防重复点击；错误提示由 request.js 统一弹出（此处仅提取文案补充上下文）
+ */
 async function submit() {
   if (!form.name.trim()) {
     ElMessage.warning('项目名称不能为空')
@@ -115,7 +116,8 @@ async function submit() {
     emit('update:modelValue', false)
     emit('saved')
   } catch (err) {
-    ElMessage.error('修改失败: ' + (err.response?.data?.message || err.message || '未知错误'))
+    // request.js 已弹出后端错误；此处再弹会重复，直接记录日志
+    console.error('项目修改失败：', err)
   } finally {
     saving.value = false
   }

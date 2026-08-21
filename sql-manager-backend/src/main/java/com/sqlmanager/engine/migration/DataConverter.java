@@ -31,6 +31,43 @@ public class DataConverter {
 
     private static final TypeExpressionParser PARSER = new TypeExpressionParser();
 
+    // ===== 转换失败告警限流（企业级日志治理：避免脏数据按行刷爆日志文件） =====
+    /** 限流窗口长度：60 秒 */
+    private static final long WARN_WINDOW_MS = 60_000L;
+    /** 每个窗口内最多输出多少条 WARN，超出部分只计数不输出 */
+    private static final int WARN_MAX_PER_WINDOW = 20;
+    /** 当前窗口起始时间戳（CAS 竞争失败者沿用旧窗口，限流粒度最多偏差一个窗口，可接受） */
+    private static final java.util.concurrent.atomic.AtomicLong warnWindowStart = new java.util.concurrent.atomic.AtomicLong();
+    /** 当前窗口已输出的 WARN 条数 */
+    private static final java.util.concurrent.atomic.AtomicInteger warnCountInWindow = new java.util.concurrent.atomic.AtomicInteger();
+    /** 当前窗口被静默抑制的条数（窗口切换时汇总输出一次） */
+    private static final java.util.concurrent.atomic.AtomicInteger warnSuppressed = new java.util.concurrent.atomic.AtomicInteger();
+
+    /**
+     * 限流式 WARN 输出：每个 60 秒窗口最多输出 20 条，超出部分静默计数，
+     * 窗口切换时汇总输出一次抑制总量。多任务并发下全局共享窗口，
+     * 限流目标是保护日志系统而非精确计数（阿里手册：日志要可控，避免刷屏）
+     */
+    private void warnThrottled(String message) {
+        long now = System.currentTimeMillis();
+        long window = warnWindowStart.get();
+        if (window == 0 || now - window > WARN_WINDOW_MS) {
+            if (warnWindowStart.compareAndSet(window, now)) {
+                // 窗口切换：先汇总上一窗口的抑制量，再清零计数
+                int suppressed = warnSuppressed.getAndSet(0);
+                warnCountInWindow.set(0);
+                if (suppressed > 0) {
+                    log.warn("类型转换失败告警在上一个 60s 窗口被限流抑制 {} 条（详见单条样例）", suppressed);
+                }
+            }
+        }
+        if (warnCountInWindow.incrementAndGet() <= WARN_MAX_PER_WINDOW) {
+            log.warn(message);
+        } else {
+            warnSuppressed.incrementAndGet();
+        }
+    }
+
     /**
      * 转换单行单列的数据
      * 
@@ -81,8 +118,9 @@ public class DataConverter {
             return value;
 
         } catch (Exception e) {
-            log.warn("类型转换失败: {} (srcType={}) → {}, 保留原值. 原因: {}",
-                    value, srcJdbcType, destTypeName, e.getMessage());
+            // 转换失败保留原值（fail-safe，由目标库驱动再次尝试），但限流告警避免刷屏
+            warnThrottled("类型转换失败: " + value + " (srcJdbcType=" + srcJdbcType + ") → " + destTypeName
+                    + ", 保留原值. 原因: " + e.getMessage());
             return value;
         }
     }
@@ -137,7 +175,7 @@ public class DataConverter {
                 try {
                     return java.sql.Timestamp.valueOf(value.toString());
                 } catch (Exception e2) {
-                    log.warn("Oracle {} 转 Timestamp 失败: {}", className, value);
+                    warnThrottled("Oracle " + className + " 转 Timestamp 失败: " + value);
                 }
             }
 
@@ -175,7 +213,7 @@ public class DataConverter {
             try {
                 return value.toString();
             } catch (Exception e) {
-                log.warn("Oracle 二进制类型转换失败: {}", className);
+                warnThrottled("Oracle 二进制类型转换失败: " + className);
             }
         }
         return value;
@@ -256,7 +294,7 @@ public class DataConverter {
             try {
                 return new BigDecimal(str);
             } catch (NumberFormatException e) {
-                log.warn("字符串转数值失败: '{}'", str);
+                warnThrottled("字符串转数值失败: '" + str + "'，按 null 处理");
                 return null;
             }
         }
@@ -298,7 +336,7 @@ public class DataConverter {
             try {
                 return java.sql.Timestamp.valueOf((String) value);
             } catch (Exception e) {
-                log.warn("字符串转时间戳失败: '{}'", value);
+                warnThrottled("字符串转时间戳失败: '" + value + "'，保留原值");
                 return value;
             }
         }

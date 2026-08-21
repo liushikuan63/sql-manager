@@ -35,13 +35,16 @@ public enum ErrorCode {
     TASK_NOT_FOUND(30003, "迁移任务不存在"),
     TASK_RUNNING(30004, "有任务正在运行，请先停止"),
     CONCURRENCY_LIMIT(30005, "已达最大并发任务数限制"),
+    TASK_STATE_CONFLICT(30006, "任务状态已被并发修改，请刷新后重试"),
 
     // ===== 引擎模块 4xxxx =====
     TYPE_MAPPING_NOT_FOUND(40001, "未找到匹配的类型映射规则"),
     DDL_GENERATE_FAIL(40002, "DDL 生成失败"),
     METADATA_EXTRACT_FAIL(40003, "元数据采集失败"),
     MIGRATION_EXECUTE_FAIL(40004, "迁移执行失败"),
-    VALIDATION_EXECUTE_FAIL(40005, "数据校验执行失败");
+    VALIDATION_EXECUTE_FAIL(40005, "数据校验执行失败"),
+    CHECKPOINT_INVALID(40006, "断点数据异常，无法安全续传"),
+    MIGRATION_DATA_INCOMPLETE(40007, "迁移数据不完整，拒绝标记为已完成");
 
     private final int code;
     private final String message;

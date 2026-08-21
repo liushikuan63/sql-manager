@@ -1,8 +1,10 @@
 package com.sqlmanager.engine.migration;
 
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -53,10 +55,39 @@ public class MigrationExecutor {
     private final BatchWriter batchWriter = new BatchWriter();
     private final DataConverter dataConverter = new DataConverter();
 
+    /** 游标分批读取语句超时（秒），可通过 application.yml 的 migration.read-query-timeout-seconds 覆盖 */
+    @Value("${migration.read-query-timeout-seconds:600}")
+    private int readQueryTimeoutSeconds;
+
+    /** 批量写入语句超时（秒），可通过 application.yml 的 migration.write-query-timeout-seconds 覆盖 */
+    @Value("${migration.write-query-timeout-seconds:600}")
+    private int writeQueryTimeoutSeconds;
+
+    /** 行数统计语句超时（秒），可通过 application.yml 的 migration.count-query-timeout-seconds 覆盖 */
+    @Value("${migration.count-query-timeout-seconds:300}")
+    private int countQueryTimeoutSeconds;
+
+    /** 周期性 INFO 进度日志的批次间隔（每 N 批输出一次摘要，避免逐批刷屏） */
+    private static final int PROGRESS_LOG_BATCH_INTERVAL = 50;
+
+    /**
+     * 初始化：将外部化超时配置注入到非 Spring 管理的 BatchReader/BatchWriter 实例。
+     * 这些类保持无框架依赖以便单元测试，配置通过 setter 由容器装配。
+     */
+    @PostConstruct
+    public void init() {
+        batchReader.setQueryTimeoutSeconds(readQueryTimeoutSeconds);
+        batchReader.setCountTimeoutSeconds(countQueryTimeoutSeconds);
+        batchWriter.setQueryTimeoutSeconds(writeQueryTimeoutSeconds);
+        log.info("迁移引擎超时配置: 读={}s, 写={}s, 统计={}s",
+                readQueryTimeoutSeconds, writeQueryTimeoutSeconds, countQueryTimeoutSeconds);
+    }
+
     /**
      * 执行数据迁移（仅数据阶段，不含结构迁移）
      *
      * @param context 迁移上下文（已包含连接、元数据、配置等信息）
+     * @throws RuntimeException 迁移失败（包装后的可读错误信息，供任务失败原因展示）
      */
     public void execute(MigrationContext context) {
         Long taskId = context.getTaskId();
@@ -67,15 +98,21 @@ public class MigrationExecutor {
         context.setStartTime(System.currentTimeMillis());
 
         try {
-            // Step 1: 查询源表总行数
-            long totalRows;
-            try {
-                totalRows = batchReader.countTotalRows(context.getSourceConnection(), context);
-            } catch (SQLException e) {
-                throw new RuntimeException("源表行数统计失败 [" + srcTable + "]: " + e.getMessage(), e);
+            // Step 1: 行数统计 —— 优先复用预统计服务已回写的 total_rows，
+            // 避免对大表重复执行昂贵的 COUNT(*)（阿里手册：避免重复全表扫描）。
+            // 预统计与任务 WHERE 条件一致，仅在值缺失/为 0 时现场统计兜底
+            long totalRows = context.getTotalRows();
+            if (totalRows > 0) {
+                log.info("复用预统计源表行数: taskId={}, 源表={}, totalRows={}", taskId, srcTable, totalRows);
+            } else {
+                try {
+                    totalRows = batchReader.countTotalRows(context.getSourceConnection(), context);
+                } catch (SQLException e) {
+                    throw new RuntimeException("源表行数统计失败 [" + srcTable + "]: " + e.getMessage(), e);
+                }
+                context.setTotalRows(totalRows);
+                log.info("源表 {} 总行数（现场统计）: {}", srcTable, totalRows);
             }
-            context.setTotalRows(totalRows);
-            log.info("源表 {} 总行数: {}", srcTable, totalRows);
 
             // Step 2: 检查断点位点（断点续传，支持服务重启后从 DB 恢复）
             Object lastPkValue = null;
@@ -191,6 +228,15 @@ public class MigrationExecutor {
                         batchNumber, rows.size(), accumulatedRows, totalRows,
                         String.format("%.1f%%", context.getProgressPercent()));
 
+                // 周期性 INFO 进度摘要（结构化日志：taskId/表/批次/累计行数/耗时/速率），
+                // 保证数小时长任务在日志中可追踪进度（阿里手册：关键路径记录耗时）
+                if (batchNumber % PROGRESS_LOG_BATCH_INTERVAL == 0) {
+                    log.info("迁移进度: taskId={}, 表={}, 批次={}, 累计{}/{}行 ({}), 本批耗时{}ms, 平均速率{}行/s",
+                            taskId, srcTable, batchNumber, accumulatedRows, totalRows,
+                            String.format("%.2f%%", context.getProgressPercent()),
+                            batchElapsed, String.format("%.0f", context.getSpeed()));
+                }
+
                 // 3f. 批次间隔（降低对源/目标库的压力）
                 if (context.getBatchIntervalMs() > 0 && batchResult.isHasMore()) {
                     try {
@@ -235,7 +281,10 @@ public class MigrationExecutor {
     }
 
     /**
-     * 查询目标表当前行数（用于不兼容断点场景下的安全校验），查询失败返回 -1
+     * 查询目标表当前行数（用于不兼容断点/断点一致性场景下的安全校验）
+     *
+     * @param context 迁移上下文（目标连接、schema、表名）
+     * @return 目标表行数；表不存在或查询失败时返回 -1（由调用方按安全策略处理）
      */
     private long countDestRows(MigrationContext context) {
         String destTable = com.sqlmanager.common.util.SqlDialectUtil.quoteTableName(

@@ -43,14 +43,25 @@
 </template>
 
 <script setup>
+/**
+ * 系统配置页
+ * 职责：展示全部配置项；编辑时若配置项带有 options（JSON 枚举），渲染为下拉选择，否则渲染为文本输入
+ * 注意：配置值修改即时保存（单键更新），错误提示由 request.js 统一弹出
+ */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { getConfigList, updateConfig } from '@/api/config'
 
-const loading = ref(false); const submitting = ref(false)
-const configList = ref([]); const dialogVisible = ref(false)
+const loading = ref(false)
+const submitting = ref(false)
+const configList = ref([])
+const dialogVisible = ref(false)
 const editForm = reactive({ configKey: '', configLabel: '', configValue: '', options: '', description: '' })
 
+/**
+ * 解析配置项的 options JSON 为下拉选项
+ * 兼容两种格式：[{"v1":"标签1"},...] 与 ["v1","v2"]；解析失败时降级为空数组（渲染为文本输入）
+ */
 const parsedOptions = computed(() => {
   if (!editForm.options) return []
   try {
@@ -65,21 +76,31 @@ const parsedOptions = computed(() => {
   } catch { return [] }
 })
 
+/** 加载配置列表，错误提示由 request.js 统一弹出 */
 async function loadData() {
   loading.value = true
   try { configList.value = await getConfigList() }
-  catch (err) { console.error(err) } finally { loading.value = false }
+  catch (err) { console.error('加载系统配置失败：', err) } finally { loading.value = false }
 }
 
+/** 打开编辑弹窗：整行回填，含 options 原始 JSON（供 parsedOptions 解析） */
 function openEdit(row) {
   Object.assign(editForm, { ...row })
   dialogVisible.value = true
 }
 
+/** 保存配置值：submitting 防重复点击，成功后刷新列表 */
 async function handleSave() {
   submitting.value = true
-  try { await updateConfig(editForm.configKey, editForm.configValue); ElMessage.success('保存成功'); dialogVisible.value = false; loadData() }
-  catch (err) { ElMessage.error('保存失败') } finally { submitting.value = false }
+  try {
+    await updateConfig(editForm.configKey, editForm.configValue)
+    ElMessage.success('保存成功')
+    dialogVisible.value = false
+    loadData()
+  } catch (err) {
+    // 错误提示已由 request.js 统一弹出，避免双重弹窗
+    console.error('保存配置失败：', err)
+  } finally { submitting.value = false }
 }
 
 onMounted(() => { loadData() })

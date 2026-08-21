@@ -15,13 +15,15 @@ export function getTaskList(projectId, params) {
 
 /**
  * 获取任务实时进度（含速率/ETA/批次/断点）
+ * 轮询高频调用，配置 silent 跳过全局错误弹窗，由调用方静默重试
  * @param {number} taskId 任务 ID
  * @returns {Promise<{ status, totalRows, migratedRows, progress, speed, estimatedRemainingSec, currentBatch, lastPkValue, checkpointTime }>}
  */
 export function getTaskProgress(taskId) {
   return request({
     url: `/tasks/${taskId}/progress`,
-    method: 'get'
+    method: 'get',
+    silent: true
   })
 }
 

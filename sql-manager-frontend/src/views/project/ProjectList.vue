@@ -120,10 +120,13 @@
  */
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
 import { executeProjectTasks } from '@/api/task'
+import { taskStatusLabel, taskStatusTagType } from '@/constants'
+import { confirmDanger } from '@/utils/confirm'
+import { getErrorMessage } from '@/utils/error'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const router = useRouter()
@@ -188,56 +191,45 @@ function getSourceName(sourceId) {
   return `${ds.name} (${ds.dbType})`
 }
 
-/** 删除项目 */
+/** 删除项目（危险操作：二次确认后执行，取消静默） */
 async function handleDelete(row) {
+  const confirmed = await confirmDanger(`确认删除项目「${row.name}」？删除后不可恢复。`, {
+    title: '删除确认',
+    confirmText: '删除'
+  })
+  if (!confirmed) return
   try {
-    await ElMessageBox.confirm(
-      `确认删除项目「${row.name}」？删除后不可恢复。`,
-      '删除确认',
-      { type: 'warning' }
-    )
     await deleteProject(row.id)
     ElMessage.success('删除成功')
     loadData()
   } catch (err) {
-    if (err !== 'cancel') {
-      console.error('删除失败：', err)
-    }
+    // 错误提示已由 request.js 统一弹出，此处仅记录日志
+    console.error('删除失败：', err)
   }
 }
 
-/** 一键执行项目下所有待执行任务 */
+/** 一键执行项目下所有待执行任务（危险操作：二次确认 + 按钮 loading 防重复提交） */
 async function handleExecuteAll(row) {
+  const confirmed = await confirmDanger(`确认启动项目「${row.name}」下所有待执行任务？`, {
+    title: '一键执行确认',
+    confirmText: '启动'
+  })
+  if (!confirmed) return
+  executingId.value = row.id
   try {
-    await ElMessageBox.confirm(
-      `确认启动项目「${row.name}」下所有待执行任务？`,
-      '一键执行确认',
-      { type: 'warning' }
-    )
-    executingId.value = row.id
     const res = await executeProjectTasks(row.id)
     ElMessage.success(`已启动 ${res.startedCount} 个任务`)
     loadData()
   } catch (err) {
-    if (err !== 'cancel') {
-      ElMessage.error('执行失败: ' + (err.message || '未知错误'))
-    }
+    ElMessage.error(getErrorMessage(err, '执行失败'))
   } finally {
     executingId.value = null
   }
 }
 
-/** 状态标签类型映射 */
-function statusTagType(status) {
-  const map = { 1: 'info', 2: '', 3: 'success', 4: 'danger', 5: 'warning', 6: 'info' }
-  return map[status] || 'info'
-}
-
-/** 状态文案映射 */
-function statusLabel(status) {
-  const map = { 1: '待执行', 2: '运行中', 3: '已完成', 4: '失败', 5: '已暂停', 6: '已取消' }
-  return map[status] || '未知'
-}
+// 状态标签映射统一从 constants 取（与后端 1~7 状态字典一致，避免多页重复定义）
+const statusTagType = taskStatusTagType
+const statusLabel = taskStatusLabel
 
 // ========== 生命周期 ==========
 onMounted(() => {

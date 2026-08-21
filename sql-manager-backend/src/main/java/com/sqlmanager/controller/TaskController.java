@@ -31,6 +31,8 @@ import org.springframework.web.bind.annotation.*;
 
 import java.sql.Connection;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -134,6 +136,39 @@ public class TaskController {
                     executorService.getQueue().size());
             return SubmitStatus.CALLER_RUN;
         }
+    }
+
+    /**
+     * 小表优先排序：按预统计 total_rows 升序重排待提交任务（方案 B）
+     *
+     * 需求背景：一键执行/批量启动时，若按任务创建顺序提交，大表会长期占用
+     * worker 线程阻塞后续小表，延长中小表的等待时间。本方法在提交线程池前按
+     * 预统计行数升序排序，让数据量小的表优先进入 FIFO 队列被执行。
+     *
+     * 方案取舍：
+     * - 方案 A：线程池队列换成 PriorityBlockingQueue + 自定义 Comparator。
+     *   缺点：PriorityBlockingQueue 无容量上限，会破坏现有
+     *   「队列 1000 + CallerRunsPolicy」的自然限流设计（队列永不充满，
+     *   CallerRunsPolicy 永不触发，任务不再由调用线程同步兜底执行）；
+     *   且优先级队列在元素入队时定序，与方案 B 提交时定序效果等价。
+     * - 方案 B（采用）：提交前对任务列表排序，再逐个 safeSubmit 进入既有
+     *   FIFO 队列。改动最小、不动线程池结构与拒绝策略；优先级调度只影响
+     *   提交顺序，不改变已排队任务的暂停/取消能力（状态机与断点续传不受影响）。
+     *
+     * 排序键与兜底策略（保证确定性、可复现）：
+     * 1. totalRows 已统计（>0）的任务按行数升序排前（小表优先）；
+     * 2. totalRows 为 null/0（预统计未完成、统计失败或空表）的任务统一排在
+     *    已统计任务之后，组内按任务 id 升序兜底，避免因预统计完成时序不同
+     *    导致排序结果随机变动；这些任务执行时仍由 MigrationExecutor 现场
+     *    统计行数兜底，排序位次不影响迁移正确性。
+     *
+     * @param tasks 待排序的任务列表（原地排序）
+     */
+    private void sortTasksSmallFirst(List<MigrationTask> tasks) {
+        tasks.sort(Comparator
+                .comparingLong((MigrationTask t) -> t.getTotalRows() != null && t.getTotalRows() > 0
+                        ? t.getTotalRows() : Long.MAX_VALUE)
+                .thenComparingLong(MigrationTask::getId));
     }
 
     /**
@@ -249,7 +284,8 @@ public class TaskController {
                 taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
                         .eq(MigrationTask::getId, taskId)
                         .set(MigrationTask::getLastError, null));
-                // 异步执行迁移
+                // 异步执行迁移（单任务启动无需排序：小表优先仅在 execute-all/
+                // batch-action 集中提交场景生效，排序逻辑见 sortTasksSmallFirst）
                 safeSubmit(() -> executeMigration(task));
                 // 异步预统计源表行数（不阻塞提交流程），让排队期间即可显示真实进度分母
                 rowCountPrefetchService.ensureTotalRowsAsync(taskId);
@@ -281,6 +317,11 @@ public class TaskController {
                 break;
 
             case "cancel":
+                // 仅排队中(7)/运行中(2)/已暂停(5)可取消；已完成/失败/待执行等状态不允许，
+                // 防止误操作把终态任务改回已取消、破坏状态机一致性（并发竞态由 worker 侧 CAS 兜底）
+                if (task.getStatus() != 2 && task.getStatus() != 5 && task.getStatus() != 7) {
+                    return Result.fail(400, "当前状态不允许取消");
+                }
                 MigrationContext cancelCtx = runningContexts.get(taskId);
                 if (cancelCtx != null) {
                     cancelCtx.setCancelled(true);
@@ -482,6 +523,13 @@ public class TaskController {
                         executeDdlScript(destConn, ddl);
                     }
                     destConn.commit();
+                    // 覆盖建表（DROP+CREATE）后目标表数据已清空，历史断点位点随之失效：
+                    // 必须同步清除，否则执行阶段会误判"断点与目标表数据不一致"而拒绝续传。
+                    // 清除后任务从头迁移，与"重建表"语义一致（正常续传场景断点仍保留）
+                    if (createTableStrategy == 2) {
+                        checkpointManager.clearCheckpoint(taskId);
+                        log.info("覆盖建表已完成，同步清除断点位点: taskId={}", taskId);
+                    }
                     log.info("结构迁移完成: 目标表 {}.{}", task.getDestSchema(), task.getDestTable());
                 } catch (RuntimeException e) {
                     throw e;
@@ -524,6 +572,8 @@ public class TaskController {
                     .conflictStrategy(project.getConflictStrategy() != null ? project.getConflictStrategy() : 1)
                     .createTableStrategy(createTableStrategy)
                     .migrateMode(migrateMode)
+                    // 预统计行数透传：执行器优先复用预统计值，避免对大表重复 COUNT(*)
+                    .totalRows(task.getTotalRows() != null ? task.getTotalRows() : 0L)
                     .build();
 
             runningContexts.put(taskId, context);
@@ -584,14 +634,18 @@ public class TaskController {
                 errorMsg = errorMsg.substring(0, 500) + "...";
             }
             task = taskMapper.selectById(taskId);
-            if (task.getStatus() != 5 && task.getStatus() != 6) {
+            // 任务可能已被并发删除，空防护；暂停/取消状态保留不覆盖为失败
+            if (task != null && task.getStatus() != 5 && task.getStatus() != 6) {
                 task.setStatus(4); // 失败
                 task.setEndTime(LocalDateTime.now());
+                task.setLastError(errorMsg);
+                taskMapper.updateById(task);
             }
-            task.setLastError(errorMsg);
-            taskMapper.updateById(task);
         } finally {
             runningContexts.remove(taskId);
+            // 关闭前显式回滚：部分驱动在 Connection.close() 时隐式提交未决事务，
+            // 显式回滚保证失败批次不落库（阿里手册：事务需明确提交/回滚）
+            try { if (destConn != null && !destConn.isClosed()) destConn.rollback(); } catch (Exception ex) { log.warn("关闭前回滚失败: taskId={}", taskId, ex); }
             try { if (srcConn != null) srcConn.close(); } catch (Exception ex) { log.warn("关闭源连接失败", ex); }
             try { if (destConn != null) destConn.close(); } catch (Exception ex) { log.warn("关闭目标连接失败", ex); }
         }
@@ -653,51 +707,82 @@ public class TaskController {
         int successCount = 0;
         int skipCount = 0;
         int queuedCount = 0;
-        for (Number num : taskIdNums) {
-            Long taskId = num.longValue();
-            MigrationTask task = taskMapper.selectById(taskId);
-            if (task == null) { skipCount++; continue; }
+        // 去重：前端多选可能重复提交同一 taskId，重复启动会让两个 worker 并发执行同一任务
+        // （第二个 worker 的 CAS 虽会拦截，但会留下重复的队列项与日志噪音，提前去重更干净）
+        java.util.Set<Long> processedIds = new java.util.HashSet<>();
 
-            boolean ok = false;
-            switch (action) {
-                case "start":
-                    if (task.getStatus() == 1 || task.getStatus() == 4 || task.getStatus() == 5) {
-                        task.setStatus(7); // 排队中（worker 真正开始执行时再转为运行中）
-                        task.setLastError(null);
-                        taskMapper.updateById(task);
-                        // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-                        taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                                .eq(MigrationTask::getId, taskId)
-                                .set(MigrationTask::getLastError, null));
-                        SubmitStatus st = safeSubmit(() -> executeMigration(task));
-                        rowCountPrefetchService.ensureTotalRowsAsync(taskId);
-                        if (st == SubmitStatus.CALLER_RUN) {
-                            queuedCount++;
-                        }
-                        ok = true;
-                    }
-                    break;
-                case "pause":
-                    if (task.getStatus() == 2 || task.getStatus() == 7) {
-                        MigrationContext ctx = runningContexts.get(taskId);
-                        if (ctx != null) ctx.setCancelled(true);
-                        task.setStatus(5);
-                        taskMapper.updateById(task);
-                        ok = true;
-                    }
-                    break;
-                case "cancel":
-                    if (task.getStatus() == 2 || task.getStatus() == 5 || task.getStatus() == 7) {
-                        MigrationContext ctx = runningContexts.get(taskId);
-                        if (ctx != null) ctx.setCancelled(true);
-                        task.setStatus(6);
-                        task.setEndTime(LocalDateTime.now());
-                        taskMapper.updateById(task);
-                        ok = true;
-                    }
-                    break;
+        // 启动场景：先收集可启动任务，按 total_rows 升序排序（小表优先）后再逐个提交，
+        // 让数据量小的表先进入线程池执行、大表自动排在 FIFO 队列后面；
+        // 暂停/取消与执行顺序无关，保持原逐个处理逻辑
+        if ("start".equals(action)) {
+            List<MigrationTask> startTasks = new ArrayList<>();
+            for (Number num : taskIdNums) {
+                Long taskId = num.longValue();
+                if (!processedIds.add(taskId)) {
+                    continue; // 重复 taskId 直接跳过，不计数
+                }
+                MigrationTask task = taskMapper.selectById(taskId);
+                if (task == null) { skipCount++; continue; }
+                // 状态预过滤：仅待执行(1)/失败(4)/已暂停(5)可启动，其余自动跳过
+                if (task.getStatus() == 1 || task.getStatus() == 4 || task.getStatus() == 5) {
+                    startTasks.add(task);
+                } else {
+                    skipCount++;
+                }
             }
-            if (ok) successCount++; else skipCount++;
+
+            // 小表优先排序（见 sortTasksSmallFirst 的方案取舍与 null/0 兜底策略）
+            sortTasksSmallFirst(startTasks);
+
+            for (MigrationTask task : startTasks) {
+                Long taskId = task.getId();
+                task.setStatus(7); // 排队中（worker 真正开始执行时再转为运行中）
+                task.setLastError(null);
+                taskMapper.updateById(task);
+                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
+                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .set(MigrationTask::getLastError, null));
+                SubmitStatus st = safeSubmit(() -> executeMigration(task));
+                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+                if (st == SubmitStatus.CALLER_RUN) {
+                    queuedCount++;
+                }
+                successCount++;
+            }
+        } else {
+            for (Number num : taskIdNums) {
+                Long taskId = num.longValue();
+                if (!processedIds.add(taskId)) {
+                    continue; // 重复 taskId 直接跳过，不计数
+                }
+                MigrationTask task = taskMapper.selectById(taskId);
+                if (task == null) { skipCount++; continue; }
+
+                boolean ok = false;
+                switch (action) {
+                    case "pause":
+                        if (task.getStatus() == 2 || task.getStatus() == 7) {
+                            MigrationContext ctx = runningContexts.get(taskId);
+                            if (ctx != null) ctx.setCancelled(true);
+                            task.setStatus(5);
+                            taskMapper.updateById(task);
+                            ok = true;
+                        }
+                        break;
+                    case "cancel":
+                        if (task.getStatus() == 2 || task.getStatus() == 5 || task.getStatus() == 7) {
+                            MigrationContext ctx = runningContexts.get(taskId);
+                            if (ctx != null) ctx.setCancelled(true);
+                            task.setStatus(6);
+                            task.setEndTime(LocalDateTime.now());
+                            taskMapper.updateById(task);
+                            ok = true;
+                        }
+                        break;
+                }
+                if (ok) successCount++; else skipCount++;
+            }
         }
 
         Map<String, Object> data = new HashMap<>();
@@ -724,6 +809,11 @@ public class TaskController {
         if (pendingTasks.isEmpty()) {
             return Result.fail(400, "没有待执行的任务");
         }
+
+        // 小表优先：按预统计 total_rows 升序排序后再逐个提交，
+        // 让数据量小的表先进入线程池执行、大表自动排在队列后面
+        // （排序键与 null/0 兜底策略见 sortTasksSmallFirst）
+        sortTasksSmallFirst(pendingTasks);
 
         int started = 0;
         int queued = 0;

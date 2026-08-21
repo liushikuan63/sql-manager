@@ -45,7 +45,7 @@
 
         <!-- 操作按钮 -->
         <div style="margin-top: 20px; text-align: center">
-          <el-button v-if="report.result !== 1" type="primary" @click="handleRepair">差异修复</el-button>
+          <el-button v-if="report.result !== 1" type="primary" :loading="repairing" @click="handleRepair">差异修复</el-button>
           <el-button @click="$router.back()">返回</el-button>
         </div>
       </div>
@@ -56,20 +56,24 @@
 <script setup>
 /**
  * 数据校验报告页
+ * 职责：展示校验结论（通过/不通过）、差异统计与差异明细，不通过时可发起差异修复
+ * 注意：diffDetail 为后端 JSON 字符串，解析失败时静默降级为空明细（不阻塞结论展示）
  */
 import { ref, computed, onMounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { useRoute } from 'vue-router'
+import { ElMessage } from 'element-plus'
 import { getValidationReport, repairDiff } from '@/api/validation'
+import { confirmDanger } from '@/utils/confirm'
 
 const route = useRoute()
-const router = useRouter()
 const taskId = route.params.taskId
 
 const loading = ref(false)
+const repairing = ref(false)
 const report = ref(null)
 const diffDetails = ref([])
 
+/** 校验方式字典：1=行数比对 2=主键哈希 3=抽样字段 */
 const checkTypeLabel = computed(() => {
   if (!report.value) return '-'
   const map = { 1: '行数比对', 2: '主键哈希', 3: '抽样字段' }
@@ -84,25 +88,38 @@ onMounted(async () => {
       try {
         diffDetails.value = JSON.parse(report.value.diffDetail)
       } catch (e) {
+        // diffDetail 解析失败：降级为空明细，不影响校验结论展示
         diffDetails.value = []
       }
     }
   } catch (err) {
-    ElMessage.error('加载校验报告失败')
+    // 错误提示已由 request.js 统一弹出
+    console.error('加载校验报告失败：', err)
   } finally {
     loading.value = false
   }
 })
 
+/**
+ * 发起差异修复（危险操作：会改写目标端数据，二次确认后执行）
+ * repairing 防重复点击；取消时静默返回
+ */
 async function handleRepair() {
+  const confirmed = await confirmDanger('确认发起差异修复？修复将按源端数据修正目标端差异行。', {
+    title: '修复确认',
+    confirmText: '确认修复'
+  })
+  if (!confirmed) return
+
+  repairing.value = true
   try {
-    await ElMessageBox.confirm('确认发起差异修复？', '修复确认', { type: 'warning' })
     await repairDiff(report.value.id)
     ElMessage.success('修复任务已提交')
   } catch (err) {
-    if (err !== 'cancel') {
-      ElMessage.error('修复失败')
-    }
+    // 错误提示已由 request.js 统一弹出
+    console.error('发起差异修复失败：', err)
+  } finally {
+    repairing.value = false
   }
 }
 </script>

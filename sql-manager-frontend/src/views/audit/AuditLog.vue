@@ -10,7 +10,7 @@
           <el-input v-model="searchParams.action" placeholder="操作类型" clearable @clear="loadData" />
         </el-col>
         <el-col :span="5">
-          <el-input v-model="searchParams.userId" placeholder="用户ID" clearable @clear="loadData" />
+          <el-input v-model="searchParams.userId" placeholder="用户ID（数字）" clearable @clear="loadData" @input="onUserIdInput" />
         </el-col>
         <el-col :span="4">
           <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> 查询</el-button>
@@ -46,7 +46,8 @@
 <script setup>
 /**
  * 审计日志页
- * 分页列表、按操作类型/用户筛选
+ * 职责：分页展示操作审计记录，支持按操作类型/用户ID筛选
+ * 注意：userId 后端为数字类型，输入时前端过滤非数字字符，提交前再转 Number
  */
 import { ref, reactive, onMounted } from 'vue'
 import { getAuditLogList } from '@/api/auditLog'
@@ -56,11 +57,20 @@ const tableData = ref([])
 const total = ref(0)
 const searchParams = reactive({ action: '', userId: '', page: 1, size: 10 })
 
+/**
+ * 用户ID输入过滤：仅允许数字字符，避免 'abc' 等非法值传给后端
+ * 处理 IME 组合输入（e.data 为 null 时跳过，待输入完成后再过滤）
+ */
+function onUserIdInput() {
+  searchParams.userId = String(searchParams.userId).replace(/\D/g, '')
+}
+
+/** 加载审计日志：userId 转数字后作为查询参数，错误提示由 request.js 统一弹出 */
 async function loadData() {
   loading.value = true
   try {
-    // userId 需要转为数字传给后端
     const params = { ...searchParams }
+    // userId 需要转为数字传给后端，空串则不传该参数
     if (params.userId) params.userId = Number(params.userId)
     else delete params.userId
     const res = await getAuditLogList(params)

@@ -9,10 +9,10 @@
       <p class="login-subtitle">跨库迁移工具</p>
       <el-form ref="formRef" :model="form" :rules="rules" label-width="0" @submit.prevent="handleLogin">
         <el-form-item prop="username">
-          <el-input v-model="form.username" placeholder="用户名" prefix-icon="User" size="large" />
+          <el-input v-model="form.username" placeholder="用户名" :prefix-icon="User" size="large" />
         </el-form-item>
         <el-form-item prop="password">
-          <el-input v-model="form.password" type="password" placeholder="密码" prefix-icon="Lock" size="large" show-password @keyup.enter="handleLogin" />
+          <el-input v-model="form.password" type="password" placeholder="密码" :prefix-icon="Lock" size="large" show-password @keyup.enter="handleLogin" />
         </el-form-item>
         <el-form-item>
           <el-button type="primary" size="large" style="width: 100%" :loading="loading" @click="handleLogin">
@@ -26,11 +26,21 @@
 </template>
 
 <script setup>
+/**
+ * 登录页
+ *
+ * 交互链路：
+ * 1. 表单校验通过后调用 login()（silent 模式，错误不自动弹窗，由本页展示）；
+ * 2. 成功：保存 Token + 用户信息到 Pinia，跳转首页；
+ * 3. 失败：提取错误信息提示（request.js 已按 silent 静默处理）。
+ */
 import { ref, reactive } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
+import { User, Lock } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
-import request from '@/utils/request'
+import { login } from '@/api/auth'
+import { getErrorMessage } from '@/utils/error'
 
 const router = useRouter()
 const userStore = useUserStore()
@@ -47,18 +57,18 @@ const rules = {
   password: [{ required: true, message: '请输入密码', trigger: 'blur' }]
 }
 
-/** 登录处理 */
+/**
+ * 登录处理
+ * - loading 防重复提交（按钮 loading 态，登录请求进行中无法重复点击）；
+ * - 错误提示只在本页弹一次（API 已配置 silent，避免与拦截器双重弹窗）。
+ */
 const handleLogin = async () => {
   const valid = await formRef.value.validate().catch(() => false)
   if (!valid) return
 
   loading.value = true
   try {
-    const res = await request({
-      url: '/auth/login',
-      method: 'post',
-      data: { username: form.username, password: form.password }
-    })
+    const res = await login(form.username, form.password)
     // 保存 Token 和用户信息（request 已自动解包 Result.data）
     userStore.setToken(res.token)
     userStore.setUserInfo({
@@ -70,7 +80,7 @@ const handleLogin = async () => {
     ElMessage.success('登录成功')
     router.push('/')
   } catch (err) {
-    ElMessage.error(err.message || '登录失败')
+    ElMessage.error(getErrorMessage(err, '登录失败，请检查用户名和密码'))
   } finally {
     loading.value = false
   }

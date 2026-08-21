@@ -11,12 +11,7 @@
         </el-col>
         <el-col :span="5">
           <el-select v-model="searchParams.dbType" placeholder="数据库类型" clearable @change="loadData">
-            <el-option label="MySQL" value="MYSQL" />
-            <el-option label="Oracle" value="ORACLE" />
-            <el-option label="PostgreSQL" value="POSTGRESQL" />
-            <el-option label="瀚高" value="HIGHGO" />
-            <el-option label="达梦" value="DAMENG" />
-            <el-option label="SQL Server" value="SQLSERVER" />
+            <el-option v-for="opt in DB_TYPE_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </el-col>
         <el-col :span="4">
@@ -74,12 +69,7 @@
         </el-form-item>
         <el-form-item label="数据库类型" prop="dbType">
           <el-select v-model="editForm.dbType" style="width: 100%" @change="onDbTypeChange">
-            <el-option label="MySQL" value="MYSQL" />
-            <el-option label="Oracle" value="ORACLE" />
-            <el-option label="PostgreSQL" value="POSTGRESQL" />
-            <el-option label="瀚高" value="HIGHGO" />
-            <el-option label="达梦" value="DAMENG" />
-            <el-option label="SQL Server" value="SQLSERVER" />
+            <el-option v-for="opt in DB_TYPE_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </el-form-item>
         <el-form-item label="主机" prop="host">
@@ -113,8 +103,11 @@
  * 支持 CRUD + 测试连接 + 表单校验
  */
 import { ref, reactive, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { getSourceList, createSource, updateSource, deleteSource, testConnection, testConnectionById, copySource } from '@/api/datasource'
+import { DB_TYPE_OPTIONS, DB_DEFAULT_PORTS } from '@/constants'
+import { confirmDanger } from '@/utils/confirm'
+import { getErrorMessage } from '@/utils/error'
 
 const loading = ref(false)
 const submitting = ref(false)
@@ -142,8 +135,8 @@ const formRules = computed(() => ({
   password: [{ required: !isEdit.value, message: '请输入密码', trigger: 'blur' }]
 }))
 
-/** 数据库类型 → 默认端口映射 */
-const defaultPorts = { MYSQL: 3306, ORACLE: 1521, POSTGRESQL: 5432, HIGHGO: 5866, DAMENG: 5236, SQLSERVER: 1433 }
+/** 数据库类型 → 默认端口映射（新增数据源时自动填充） */
+const defaultPorts = DB_DEFAULT_PORTS
 
 function onDbTypeChange(dbType) {
   if (!isEdit.value && defaultPorts[dbType]) {
@@ -197,16 +190,20 @@ async function handleSubmit() {
   }
 }
 
+/** 删除数据源（危险操作：二次确认后执行，取消静默） */
 async function handleDelete(row) {
+  const confirmed = await confirmDanger(`确认删除数据源「${row.name}」？`, {
+    title: '删除确认',
+    confirmText: '删除'
+  })
+  if (!confirmed) return
   try {
-    await ElMessageBox.confirm(`确认删除数据源「${row.name}」？`, '删除确认', { type: 'warning' })
     await deleteSource(row.id)
     ElMessage.success('删除成功')
     loadData()
   } catch (err) {
-    if (err !== 'cancel') {
-      console.error('删除失败：', err)
-    }
+    // 错误提示已由 request.js 统一弹出，此处仅记录日志
+    console.error('删除失败：', err)
   }
 }
 
@@ -232,7 +229,8 @@ async function handleTestConnection() {
     await testConnection(params)
     ElMessage.success('连接成功')
   } catch (err) {
-    ElMessage.error('连接失败: ' + (err.message || '请检查网络及连接参数'))
+    // request.js 已弹后端错误文案，此处仅补充连接参数提示，避免双重弹窗
+    ElMessage.error(getErrorMessage(err, '连接失败，请检查网络及连接参数'))
   } finally {
     dialogTesting.value = false
   }
@@ -248,7 +246,7 @@ async function handleCopy(row) {
     ElMessage.success('数据源复制成功')
     loadData()
   } catch (err) {
-    ElMessage.error('复制失败: ' + (err.message || '未知错误'))
+    ElMessage.error('复制失败: ' + getErrorMessage(err, '未知错误'))
   } finally {
     copyingId.value = null
   }
@@ -264,7 +262,7 @@ async function testConn(row) {
     await testConnectionById(row.id)
     ElMessage.success('连接成功')
   } catch (err) {
-    ElMessage.error('连接失败: ' + (err.message || '请检查网络及连接参数'))
+    ElMessage.error(getErrorMessage(err, '连接失败，请检查网络及连接参数'))
   } finally {
     testingId.value = null
   }

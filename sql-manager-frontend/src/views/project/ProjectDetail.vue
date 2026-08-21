@@ -221,14 +221,18 @@
  * 项目详情与任务监控
  * 支持实时进度轮询、速率/ETA 展示、断点续传状态显示
  */
-import { ref, computed, onMounted, onUnmounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
 import { getProjectDetail } from '@/api/project'
 import { getTaskList, getTaskProgress, taskAction as apiTaskAction, batchTaskAction } from '@/api/task'
 import { startValidation as apiStartValidation } from '@/api/validation'
 import { getSourceList } from '@/api/datasource'
+import { taskStatusLabel, taskStatusTagType, migrateModeLabel as constMigrateModeLabel, createTableStrategyLabel as constCreateTableStrategyLabel, TASK_STATUS } from '@/constants'
+import { confirmDanger } from '@/utils/confirm'
+import { getErrorMessage } from '@/utils/error'
+import { usePolling } from '@/composables/usePolling'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const route = useRoute()
@@ -241,7 +245,11 @@ const tasks = ref([])
 const sourceList = ref([])
 // 项目修改弹窗显隐
 const editVisible = ref(false)
-let pollTimer = null
+// ========== 轮询（企业化升级：自适应节奏 + 防重入 + 页面不可见暂停） ==========
+/** 存在运行中/排队中任务时的高频轮询间隔（毫秒） */
+const POLL_ACTIVE_MS = 5000
+/** 无活跃任务时的低频轮询间隔（毫秒），降低服务端空转负载 */
+const POLL_IDLE_MS = 30000
 
 // ========== 分页 ==========
 const taskPage = ref(1)
@@ -261,6 +269,8 @@ function onFilterChange() {
 
 // ========== 多选 ==========
 const selectedTasks = ref([])
+// 校验按钮 loading（防重复点击）
+const validatingId = ref(null)
 
 function onSelectionChange(selection) {
   selectedTasks.value = selection
@@ -280,26 +290,14 @@ const destSourceName = computed(() => {
 
 const createTableStrategyLabel = computed(() => {
   if (!project.value) return '-'
-  // 存量项目未设置建表策略(NULL)时，默认行为等同自动建表
-  const map = { 1: '自动建表', 2: '覆盖建表', 3: '跳过建表', 4: '仅当不存在时建表' }
-  return map[project.value.createTableStrategy] || '自动建表'
+  // 存量项目未设置建表策略(NULL)时，默认行为等同自动建表（见 constants）
+  return constCreateTableStrategyLabel(project.value.createTableStrategy)
 })
 
-function statusTagType(status) {
-  // 排队中(7)用灰色 info 标签；运行中(2)用默认蓝色（叠加动画）
-  const map = { 1: 'info', 2: '', 3: 'success', 4: 'danger', 5: 'warning', 6: 'info', 7: 'info' }
-  return map[status] || 'info'
-}
-
-function statusLabel(status) {
-  const map = { 1: '待执行', 2: '运行中', 3: '已完成', 4: '失败', 5: '已暂停', 6: '已取消', 7: '排队中' }
-  return map[status] || '未知'
-}
-
-function migrateModeLabel(mode) {
-  const map = { 1: '仅结构', 2: '仅数据', 3: '结构+数据' }
-  return map[mode] || '-'
-}
+// 状态映射统一从 constants 取（与后端 1~7 状态字典一致，避免多页重复定义）
+const statusTagType = taskStatusTagType
+const statusLabel = taskStatusLabel
+const migrateModeLabel = constMigrateModeLabel
 
 /** 任务是否已有可展示的进度：运行中(2)始终展示（实时进度），已完成(3)始终展示（含 0 行空表）；
  * 其他状态仅在总行数已统计(totalRows>0)时展示，避免未开始任务显示 xxx/0 行 */
@@ -388,63 +386,109 @@ async function pollProgress() {
       }
     }
   }
+  // 自适应轮询节奏：有活跃任务时 5s 高频，空闲时 30s 低频，降低服务端空转负载
+  adjustPollingInterval()
 }
 
+/**
+ * 任务操作
+ * 危险操作（取消/重试）二次确认；启动/暂停/继续为可逆操作，直接执行不弹窗，
+ * 降低高频操作的确认摩擦
+ * @param {number} taskId 任务 ID
+ * @param {string} action start / pause / resume / cancel / retry
+ */
 async function taskAction(taskId, action) {
   const actionLabel = { start: '启动', pause: '暂停', resume: '继续', cancel: '取消', retry: '重试' }
+  // 危险操作确认：取消会中断迁移；重试会清空断点重新迁移
+  if (action === 'cancel' || action === 'retry') {
+    const confirmed = await confirmDanger(`确认${actionLabel[action]}该任务？`, {
+      title: '操作确认',
+      confirmText: actionLabel[action]
+    })
+    if (!confirmed) return
+  }
   try {
-    await ElMessageBox.confirm(`确认${actionLabel[action]}该任务？`, '操作确认', { type: 'warning' })
     await apiTaskAction(taskId, action)
     ElMessage.success(`${actionLabel[action]}成功`)
     loadTasks()
   } catch (err) {
-    if (err !== 'cancel') {
-      ElMessage.error(`${actionLabel[action]}失败: ` + (err.response?.data?.message || err.message || '未知错误'))
-    }
+    ElMessage.error(`${actionLabel[action]}失败: ` + getErrorMessage(err, '未知错误'))
   }
 }
 
-/** 批量操作（启动/暂停/取消） */
+/**
+ * 批量操作（启动/暂停/取消）
+ * 1. 取消为危险操作需二次确认（含数量），启动/暂停用 info 级轻确认；
+ * 2. 批量提交前按后端状态机规则预过滤（启动仅 1/4/5；暂停仅 2/7；取消仅 2/5/7），
+ *    给出准确的预期执行数提示，不符合的任务仍交给后端二次校验（双保险）；
+ * 3. 后端 batch-action 内部按 taskId 去重，防止重复提交。
+ */
 async function handleBatchAction(action) {
   if (selectedTasks.value.length === 0) return
   const actionLabel = { start: '启动', pause: '暂停', cancel: '取消' }
+  // 前端预过滤：仅保留符合状态机规则的任务，给出准确提示
+  const statusRule = {
+    start: [TASK_STATUS.PENDING, TASK_STATUS.FAILED, TASK_STATUS.PAUSED],
+    pause: [TASK_STATUS.RUNNING, TASK_STATUS.QUEUED],
+    cancel: [TASK_STATUS.RUNNING, TASK_STATUS.PAUSED, TASK_STATUS.QUEUED]
+  }[action]
+  const validTasks = selectedTasks.value.filter(t => statusRule.includes(t.status))
+  if (validTasks.length === 0) {
+    ElMessage.warning('所选任务均不符合当前操作的状态条件')
+    return
+  }
+  const skipCount = selectedTasks.value.length - validTasks.length
+  const message = `确认${actionLabel[action]}选中的 ${validTasks.length} 个任务？` +
+    (skipCount > 0 ? `另有 ${skipCount} 个不符合条件将被跳过。` : '')
+  const confirmed = await confirmDanger(message, {
+    title: '批量操作确认',
+    confirmText: actionLabel[action],
+    type: action === 'cancel' ? 'warning' : 'info'
+  })
+  if (!confirmed) return
   try {
-    await ElMessageBox.confirm(
-      `确认${actionLabel[action]}选中的 ${selectedTasks.value.length} 个任务？不符合状态条件的任务将自动跳过。`,
-      '批量操作确认',
-      { type: 'warning' }
-    )
-    const taskIds = selectedTasks.value.map(t => t.id)
+    const taskIds = validTasks.map(t => t.id)
     const res = await batchTaskAction(taskIds, action)
     ElMessage.success(`成功${actionLabel[action]} ${res.successCount} 个任务` + (res.skipCount > 0 ? `，跳过 ${res.skipCount} 个` : ''))
     loadTasks()
   } catch (err) {
-    if (err !== 'cancel') {
-      ElMessage.error('操作失败: ' + (err.message || '未知错误'))
-    }
+    ElMessage.error('操作失败: ' + getErrorMessage(err, '未知错误'))
   }
 }
 
+/**
+ * 发起数据校验（仅已完成任务可发起）
+ * validatingId 防止同一任务重复点击并发校验
+ */
 async function handleValidation(taskId) {
+  if (validatingId.value) return
+  validatingId.value = taskId
   try {
     const res = await apiStartValidation(taskId, { checkTypes: [1] })
     ElMessage.success('校验完成: ' + res.result)
     loadTasks()
   } catch (err) {
-    ElMessage.error('校验失败: ' + (err.message || '未知错误'))
+    ElMessage.error('校验失败: ' + getErrorMessage(err, '未知错误'))
+  } finally {
+    validatingId.value = null
   }
 }
 
-function startPolling() {
-  pollTimer = setInterval(pollProgress, 5000)
+/**
+ * 自适应轮询间隔：存在运行中(2)/排队中(7)任务时高频轮询（5s），
+ * 否则降为低频（30s）。仅在节奏变化时重建定时器，避免频繁 clearInterval 开销
+ */
+function adjustPollingInterval() {
+  const hasActive = tasks.value.some(t => t.status === TASK_STATUS.RUNNING || t.status === TASK_STATUS.QUEUED)
+  setIntervalMs(hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS)
 }
 
-function stopPolling() {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-}
+// 通用轮询控制器（防重入 + 页面不可见暂停 + 节奏切换 + 卸载自动清理）
+// immediate=false / autoStart=false：等 onMounted 完成初始加载后再手动启动，避免空列表无谓轮询
+const { startPolling, setIntervalMs } = usePolling(
+  pollProgress,
+  { interval: POLL_ACTIVE_MS, immediate: false, autoStart: false }
+)
 
 onMounted(async () => {
   await Promise.all([loadProject(), loadTasks()])
@@ -453,11 +497,12 @@ onMounted(async () => {
     const res = await getSourceList({ page: 1, size: 100 })
     sourceList.value = res.records || []
   } catch (err) {}
+  // 初始数据就绪后启动轮询（usePolling 的 immediate/autoStart 已关闭，此处手动启动）
   startPolling()
 })
 
 onUnmounted(() => {
-  stopPolling()
+  // usePolling 已在内部 onUnmounted 清理定时器与可见性监听，此处无需重复清理
 })
 </script>
 

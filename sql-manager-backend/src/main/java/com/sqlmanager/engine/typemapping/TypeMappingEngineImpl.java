@@ -71,7 +71,9 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
             return TypeMatchResult.fail("无可用映射规则: " + cacheKey);
         }
 
-        // 按优先级从高到低遍历规则
+        // 按优先级从高到低遍历规则（规则表已在 addRule 时按 priority DESC 排序，
+        // 三级优先级语义：同一源类型可命中多条规则，高优先级规则先匹配，
+        // 例如 NUMBER(1) 同时命中 NUMBER(p,s)→DECIMAL 与 NUMBER(1)→TINYINT，后者优先）
         for (TypeRule rule : rules) {
             if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
                 // 命中规则，执行参数替换
@@ -85,7 +87,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
             }
         }
 
-        // 所有规则均未命中
+        // 所有规则均未命中：fail-safe 策略保留原始类型，由 DDL 生成阶段最终校验；
+        // 不在此处抛异常，避免单个列的类型缺失阻断整表元数据采集
         log.warn("类型 {} 未命中任何规则 ({} → {})，保留原始类型", srcTypeExpr, srcDbType, destDbType);
         return TypeMatchResult.fail("未匹配到规则: " + srcTypeExpr);
     }
@@ -199,6 +202,11 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 
      * 第一期使用硬编码内置规则，阶段二改为从 t_type_mapping 表加载。
      * 规则来源于需求文档第 7 节的 6 条主流路径种子数据。
+     *
+     * 优先级设计（三级匹配策略，参考金仓 KDT）：
+     * 1. 精确类型匹配优先（如 NUMBER(1) → BOOLEAN，priority=300）
+     * 2. 带参数通配匹配次之（如 VARCHAR2(n) → VARCHAR(n)，priority=200）
+     * 3. 基类型兜底最后（如 NUMBER → NUMERIC，priority=100）
      */
     private void loadBuiltinRules() {
         // ===== Oracle → MySQL =====

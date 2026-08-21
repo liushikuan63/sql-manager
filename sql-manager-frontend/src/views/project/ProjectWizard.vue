@@ -50,18 +50,13 @@
           </el-form-item>
           <el-form-item label="迁移模式">
             <el-radio-group v-model="form.migrateMode">
-              <el-radio :label="1">仅结构</el-radio>
-              <el-radio :label="2">仅数据</el-radio>
-              <el-radio :label="3">结构+数据</el-radio>
+              <el-radio v-for="opt in MIGRATE_MODE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
             </el-radio-group>
             <div class="strategy-hint">{{ migrateModeHint }}</div>
           </el-form-item>
           <el-form-item label="建表策略">
             <el-radio-group v-model="form.createTableStrategy" :disabled="form.migrateMode === 2">
-              <el-radio :label="1">自动建表</el-radio>
-              <el-radio :label="2">覆盖建表</el-radio>
-              <el-radio :label="3">跳过建表</el-radio>
-              <el-radio :label="4">仅当不存在时建表</el-radio>
+              <el-radio v-for="opt in CREATE_TABLE_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
             </el-radio-group>
             <div class="strategy-hint">{{ createTableStrategyHint }}</div>
           </el-form-item>
@@ -111,8 +106,8 @@
           <el-descriptions-item label="目标数据源">{{ destSourceName }}</el-descriptions-item>
           <el-descriptions-item label="目标 Schema">{{ form.destSchema.length ? form.destSchema.join(', ') : '-' }}</el-descriptions-item>
           <el-descriptions-item label="迁移表数">{{ selectedTables.length }} 张</el-descriptions-item>
-          <el-descriptions-item label="迁移模式">{{ migrateModeLabel }}</el-descriptions-item>
-          <el-descriptions-item label="建表策略">{{ form.migrateMode === 2 ? '不适用（仅数据模式不涉及建表）' : createTableStrategyLabel }}</el-descriptions-item>
+          <el-descriptions-item label="迁移模式">{{ migrateModeLabel(form.migrateMode) }}</el-descriptions-item>
+          <el-descriptions-item label="建表策略">{{ form.migrateMode === 2 ? '不适用（仅数据模式不涉及建表）' : createTableStrategyLabel(form.createTableStrategy) }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ form.description || '-' }}</el-descriptions-item>
         </el-descriptions>
         <div style="margin-top: 16px">
@@ -148,6 +143,10 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getSourceList, getSourceTables, getSourceSchemas } from '@/api/datasource'
 import { createProject, previewDDL, batchCreateTasks } from '@/api/project'
+import { MIGRATE_MODE_OPTIONS, CREATE_TABLE_STRATEGY_OPTIONS, migrateModeLabel, createTableStrategyLabel } from '@/constants'
+
+/** 批量建任务的默认批次大小（行/批） */
+const DEFAULT_BATCH_SIZE = 10000
 
 const router = useRouter()
 const currentStep = ref(0)
@@ -201,11 +200,6 @@ const destSourceName = computed(() => {
   return ds ? `${ds.name} (${ds.dbType})` : '-'
 })
 
-const migrateModeLabel = computed(() => {
-  const map = { 1: '仅结构', 2: '仅数据', 3: '结构+数据' }
-  return map[form.migrateMode] || '-'
-})
-
 /** 迁移模式选项说明 */
 const migrateModeHint = computed(() => {
   const map = {
@@ -214,11 +208,6 @@ const migrateModeHint = computed(() => {
     3: '先按建表策略处理目标表结构，再迁移数据。'
   }
   return map[form.migrateMode] || ''
-})
-
-const createTableStrategyLabel = computed(() => {
-  const map = { 1: '自动建表', 2: '覆盖建表', 3: '跳过建表', 4: '仅当不存在时建表' }
-  return map[form.createTableStrategy] || '-'
 })
 
 /** 建表策略选项说明；仅数据迁移任务不涉及建表，策略自动被忽略 */
@@ -240,7 +229,8 @@ onMounted(async () => {
     const res = await getSourceList({ page: 1, size: 100 })
     sourceList.value = res.records || []
   } catch (err) {
-    ElMessage.error('加载数据源失败')
+    // 错误提示已由 request.js 统一弹出
+    console.error('加载数据源失败：', err)
   }
 })
 
@@ -267,7 +257,8 @@ async function onSrcSourceChange() {
         form.srcSchema = [dbName]
       }
     } catch (err) {
-      ElMessage.error('获取Schema列表失败')
+      // 错误提示已由 request.js 统一弹出
+      console.error('获取源 Schema 列表失败：', err)
     } finally {
       srcSchemaLoading.value = false
     }
@@ -298,7 +289,8 @@ async function onDestSourceChange() {
         form.destSchema = [dbName]
       }
     } catch (err) {
-      ElMessage.error('获取Schema列表失败')
+      // 错误提示已由 request.js 统一弹出
+      console.error('获取目标 Schema 列表失败：', err)
     } finally {
       destSchemaLoading.value = false
     }
@@ -313,7 +305,8 @@ async function loadTables() {
     const res = await getSourceTables(form.srcSourceId, schemaParam)
     tableList.value = res || []
   } catch (err) {
-    ElMessage.error('获取表清单失败')
+    // 错误提示已由 request.js 统一弹出
+    console.error('获取表清单失败：', err)
   } finally {
     tableLoading.value = false
   }
@@ -362,6 +355,7 @@ async function loadDDLPreview() {
     })
     ddlPreview.value = res
   } catch (err) {
+    // 预览失败：在预览区展示降级文案（接口错误提示已由 request.js 弹出）
     ddlPreview.value = '-- DDL预览失败（源数据源可能不可达）'
   }
 }
@@ -394,14 +388,15 @@ async function submitProject() {
       destSchema: destSchemaFirst,
       destTable: table.tableName,
       migrateMode: form.migrateMode,
-      batchSize: 10000
+      batchSize: DEFAULT_BATCH_SIZE
     }))
     await batchCreateTasks(project.id, taskList)
 
     ElMessage.success('项目创建成功，已生成 ' + taskList.length + ' 个迁移任务')
     router.push('/project')
   } catch (err) {
-    ElMessage.error('创建失败: ' + (err.message || '未知错误'))
+    // 错误提示已由 request.js 统一弹出（含后端具体原因），避免双重弹窗
+    console.error('创建项目失败：', err)
   } finally {
     submitting.value = false
   }

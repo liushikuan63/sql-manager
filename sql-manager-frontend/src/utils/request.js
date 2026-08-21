@@ -1,15 +1,24 @@
 /**
- * Axios 请求工具封装
+ * Axios 请求工具封装（企业级）
  *
- * 功能：
- * 1. 统一 baseURL 配置
+ * 职责：
+ * 1. 统一 baseURL 与超时配置
  * 2. JWT Token 自动携带（请求拦截器注入 Authorization 头）
- * 3. 统一错误拦截（网络错误 / HTTP 状态码 / 业务错误码）
- * 4. 响应体 Result<T> 自动解包（直接返回 data 字段）
+ * 3. 统一响应解包：Result<T> 的 code === 0 时直接返回 data 字段
+ * 4. 统一错误处理（业务错误码 / HTTP 状态码 / 网络异常 / 超时）
+ * 5. Token 过期自动清理登录态并跳转登录页（防并发请求重复触发）
+ * 6. 支持 config.silent 静默降级：跳过自动弹窗，由调用方自行处理错误
+ *    （适用于登录页、后台轮询等不需要全局弹窗的场景）
+ *
+ * 错误提示策略（单点提示原则）：
+ * - 默认所有错误由本拦截器统一弹出 ElMessage，页面层无需重复提示；
+ * - 页面仅在需要补充业务上下文时再提示（如「连接失败」附带连接参数说明），
+ *   或使用 silent 配置完全接管提示。
  */
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import router from '@/router'
+import { useUserStore } from '@/stores/user'
 
 // 创建 Axios 实例
 const service = axios.create({
@@ -20,10 +29,11 @@ const service = axios.create({
   }
 })
 
+// ==================== 请求拦截器 ====================
+
 /**
- * 请求拦截器
- * - 从 localStorage 读取 JWT Token 并注入到 Authorization 头
- * - Token 格式：Bearer <token>
+ * 请求拦截：
+ * - 从 localStorage 读取 JWT Token 注入 Authorization: Bearer <token>
  */
 service.interceptors.request.use(
   (config) => {
@@ -39,13 +49,33 @@ service.interceptors.request.use(
   }
 )
 
+// ==================== 响应拦截器 ====================
+
+/** 是否正在执行「登录过期跳转」流程（防抖：并发 401 只提示/跳转一次） */
+let redirectingToLogin = false
+
 /**
- * 响应拦截器
- * - 解包后端统一响应体 Result<T>：{ code, message, data }
- * - code === 200 表示成功，返回 data 字段
- * - code !== 200 表示业务错误，弹出提示并返回 Promise.reject
- * - HTTP 错误（401/403/500 等）统一处理
+ * 登录态失效统一处理：
+ * - 清理 Token 与用户信息（Pinia + localStorage）
+ * - 仅提示一次并跳转登录页（redirectingToLogin 防抖，避免并发请求各自触发）
  */
+function handleUnauthorized() {
+  if (redirectingToLogin) return
+  redirectingToLogin = true
+  try {
+    const userStore = useUserStore()
+    userStore.logout()
+  } catch (e) {
+    // Pinia 尚未初始化（理论上不会发生，兜底手动清理 localStorage）
+    localStorage.removeItem('token')
+  }
+  ElMessage.error('登录已过期，请重新登录')
+  router.push('/login').finally(() => {
+    // 跳转完成后重置防抖标志，允许下次过期再次触发
+    redirectingToLogin = false
+  })
+}
+
 service.interceptors.response.use(
   (response) => {
     const res = response.data
@@ -56,23 +86,23 @@ service.interceptors.response.use(
       return res.data  // 直接返回 data 字段（Result<T> 解包）
     }
 
-    // 业务错误：code !== 0
+    // ===== 业务错误：code !== 0 =====
     const errMsg = res.message || '操作失败'
 
-    // Token 过期或无效（401）→ 跳转登录页
+    // 业务 401（Token 过期或无效）→ 清理登录态并跳转登录页
     if (res.code === 401) {
-      localStorage.removeItem('token')
-      ElMessage.error('登录已过期，请重新登录')
-      router.push('/login')
+      handleUnauthorized()
       return Promise.reject(new Error(errMsg))
     }
 
-    // 其他业务错误 → 弹出错误提示
-    ElMessage.error(errMsg)
+    // 其他业务错误 → 弹窗提示（silent 场景由调用方处理，不自动提示）
+    if (!response.config.silent) {
+      ElMessage.error(errMsg)
+    }
     return Promise.reject(new Error(errMsg))
   },
   (error) => {
-    // HTTP 层错误（网络断开、超时、服务端 5xx 等）
+    // ===== HTTP 层错误（网络断开、超时、服务端 5xx 等） =====
     let message = '网络异常，请稍后重试'
 
     if (error.response) {
@@ -82,10 +112,9 @@ service.interceptors.response.use(
           message = '请求参数错误'
           break
         case 401:
-          message = '未授权，请重新登录'
-          localStorage.removeItem('token')
-          router.push('/login')
-          break
+          // HTTP 401：登录态失效（区别于业务 code=401，两者走同一处理链路）
+          handleUnauthorized()
+          return Promise.reject(error)
         case 403:
           message = '拒绝访问，权限不足'
           break
@@ -93,16 +122,20 @@ service.interceptors.response.use(
           message = '请求资源不存在'
           break
         case 500:
-          message = '服务器内部错误'
+          // 兜底响应已由后端脱敏，message 取后端返回文案（可能为 null，走通用文案）
+          message = error.response.data?.message || '服务器内部错误'
           break
         default:
           message = `请求失败 (${status})`
       }
-    } else if (error.code === 'ECONN_ABORTED') {
+    } else if (error.code === 'ECONNABORTED') {
       message = '请求超时，请稍后重试'
     }
 
-    ElMessage.error(message)
+    // silent 场景跳过自动弹窗（如后台轮询静默失败）
+    if (!error.config?.silent) {
+      ElMessage.error(message)
+    }
     return Promise.reject(error)
   }
 )
