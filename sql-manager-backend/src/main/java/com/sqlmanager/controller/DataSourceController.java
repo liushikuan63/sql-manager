@@ -3,6 +3,10 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.engine.metadata.MetadataExtractor;
+import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
+import com.sqlmanager.engine.metadata.model.ColumnMeta;
+import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
 import io.swagger.annotations.Api;
@@ -11,8 +15,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 
 /**
  * 数据源管理控制器
@@ -25,6 +28,15 @@ public class DataSourceController {
 
     @Autowired
     private DataSourceMapper dataSourceMapper;
+
+    @Autowired
+    private MetadataExtractorFactory metadataExtractorFactory;
+
+    /** Oracle 系统 schema 名单（v3.8：未指定 schema 时全库枚举需过滤，避免把 SYS/SYSTEM 等系统表纳入候选） */
+    private static final Set<String> ORACLE_SYSTEM_SCHEMAS = new HashSet<>(Arrays.asList(
+            "SYS", "SYSTEM", "SYSMAN", "DBSNMP", "OUTLN", "MDSYS", "ORDSYS", "CTXSYS", "XDB", "WMSYS",
+            "APPQOSSYS", "OJVMSYS", "DVSYS", "AUDSYS", "GSMADMIN_INTERNAL", "DIP", "LBACSYS", "OLAPSYS",
+            "SI_INFORMTN_SCHEMA", "MGMT_VIEW", "ORACLE_OCM", "SYSBACKUP", "SYSDG", "SYSKM", "ANONYMOUS", "XS$NULL"));
 
     @ApiOperation("分页查询数据源")
     @GetMapping
@@ -87,6 +99,53 @@ public class DataSourceController {
     public Result<?> delete(@PathVariable Long id) {
         dataSourceMapper.deleteById(id);
         return Result.success("删除成功");
+    }
+
+    @ApiOperation("获取指定表的时间类型字段列表（v3.23：按时间迁移配置的下拉候选）")
+    @GetMapping("/{id}/time-fields")
+    public Result<List<String>> getTimeFields(@PathVariable Long id,
+                                              @RequestParam String schema,
+                                              @RequestParam String table) {
+        DataSource ds = dataSourceMapper.selectById(id);
+        if (ds == null) {
+            return Result.fail(404, "数据源不存在");
+        }
+        List<String> timeFields = new ArrayList<>();
+        java.sql.Connection conn = null;
+        try {
+            String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
+            Class.forName(getDriverClass(ds.getDbType()));
+            conn = java.sql.DriverManager.getConnection(url, ds.getUsername(), ds.getPassword());
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
+            for (ColumnMeta col : extractor.extractColumns(conn, schema, table)) {
+                if (isTimeLikeColumn(col)) {
+                    timeFields.add(col.getColumnName());
+                }
+            }
+            return Result.success(timeFields);
+        } catch (Exception e) {
+            log.warn("获取时间字段失败（降级为空列表，前端可手输字段名）: sourceId={}, schema={}, table={}, {}",
+                    id, schema, table, e.getMessage());
+            return Result.success(timeFields);
+        } finally {
+            try { if (conn != null) conn.close(); } catch (Exception ignore) { }
+        }
+    }
+
+    /**
+     * 判断列是否为时间/日期类：JDBC 标准类型（DATE/TIME/TIMESTAMP 及 WITH_TIMEZONE 变体）
+     * + 方言扩展值（Oracle -101/-102、SQL Server -155 datetimeoffset），
+     * 并以源类型名兜底（如 MySQL DATETIME、PostgreSQL timestamptz 的驱动差异）
+     */
+    private boolean isTimeLikeColumn(ColumnMeta col) {
+        Integer t = col.getJdbcType();
+        if (t != null && (t == java.sql.Types.DATE || t == java.sql.Types.TIME
+                || t == java.sql.Types.TIMESTAMP || t == 2012 || t == 2013 || t == 2014
+                || t == -101 || t == -102 || t == -155)) {
+            return true;
+        }
+        String tn = col.getOriginalTypeName() != null ? col.getOriginalTypeName().toUpperCase() : "";
+        return tn.contains("DATE") || tn.contains("TIME");
     }
 
     @ApiOperation("测试数据源连接（提交完整连接信息，用于新增/编辑对话框）")
@@ -233,6 +292,42 @@ public class DataSourceController {
                         schemaSet.add(trimmed);
                     }
                 }
+            }
+
+            // ===== v3.8：Oracle 专用采集路径 =====
+            // DatabaseMetaData.getTables 会把数据泵外部表(ET$...)/内部全局临时表(SYS_TEMP_FBT)/
+            // 次级对象(MDRT_*)等非用户对象也标为 TABLE 返回，无法按字典属性过滤；
+            // 改为复用 OracleMetadataExtractor（内含 v3.8 属性过滤策略：SECONDARY/NESTED/DROPPED/
+            // TEMPORARY/ALL_EXTERNAL_TABLES），保证表清单与迁移引擎采集口径一致
+            if ("ORACLE".equalsIgnoreCase(ds.getDbType())) {
+                MetadataExtractor extractor = metadataExtractorFactory.getExtractor("ORACLE");
+                java.util.List<String> targetSchemas = new java.util.ArrayList<>();
+                if (schemaSet.isEmpty()) {
+                    // 未指定 schema：枚举所有非系统 schema（Oracle 系统名单见 ORACLE_SYSTEM_SCHEMAS）
+                    try (java.sql.ResultSet rs = metaData.getSchemas()) {
+                        while (rs.next()) {
+                            String sn = rs.getString("TABLE_SCHEM");
+                            if (sn != null && !sn.trim().isEmpty()
+                                    && !isSystemSchema(sn)
+                                    && !ORACLE_SYSTEM_SCHEMAS.contains(sn.toUpperCase())) {
+                                targetSchemas.add(sn);
+                            }
+                        }
+                    }
+                } else {
+                    targetSchemas.addAll(schemaSet);
+                }
+                for (String s : targetSchemas) {
+                    for (TableMeta tm : extractor.extractTables(conn, s)) {
+                        Map<String, Object> table = new HashMap<>();
+                        table.put("tableName", tm.getTableName());
+                        table.put("schema", tm.getSchemaName());
+                        table.put("remarks", tm.getComment());
+                        tables.add(table);
+                    }
+                }
+                conn.close();
+                return Result.success(tables);
             }
 
             if (schemaSet.isEmpty()) {

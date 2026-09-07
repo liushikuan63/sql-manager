@@ -29,11 +29,12 @@ public class JwtInterceptor implements HandlerInterceptor {
         }
 
         String uri = request.getRequestURI();
-        // 白名单：登录、文档、H2
+        // 白名单：登录、文档、H2、健康检查（v3.18 新增 /health，供部署探活，免鉴权）
         if (uri.contains("/auth/login") || uri.contains("/doc.html")
                 || uri.contains("/swagger") || uri.contains("/v2/api-docs")
                 || uri.contains("/webjars") || uri.contains("/h2-console")
-                || uri.equals("/api/")) {
+                || uri.contains("/health")
+                || uri.equals("/api/") || uri.equals("/")) {
             return true;
         }
 

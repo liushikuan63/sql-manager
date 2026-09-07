@@ -98,26 +98,20 @@ const handleLogin = async () => {
 .login-card {
   width: 400px;
   padding: 40px;
-  background: #fff;
+  background: var(--el-bg-color-overlay);
   border-radius: 12px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
 }
 .login-title {
   text-align: center;
   font-size: 24px;
-  color: #333;
+  color: var(--el-text-color-primary);
   margin-bottom: 4px;
 }
 .login-subtitle {
   text-align: center;
   font-size: 14px;
-  color: #999;
+  color: var(--el-text-color-secondary);
   margin-bottom: 30px;
-}
-.login-hint {
-  text-align: center;
-  font-size: 12px;
-  color: #aaa;
-  margin-top: 12px;
 }
 </style>

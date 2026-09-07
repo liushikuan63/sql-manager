@@ -33,11 +33,33 @@ import java.util.List;
 @Slf4j
 public class BatchReader {
 
-    /** 游标分批读取语句超时（秒，默认 600）：防止源库异常时查询无限阻塞；由 MigrationExecutor 注入配置 */
-    private int queryTimeoutSeconds = 600;
+    /**
+     * 游标分批读取语句超时（秒，默认 3600）：由 MigrationExecutor 注入配置。
+     *
+     * ORA-01013 根因说明（v3.14 排查结论）：本值经 Statement.setQueryTimeout 落到 Oracle
+     * JDBC 驱动；对「无索引主键游标」(ORDER BY 全表排序) 或「无主键 OFFSET 分页」(每批
+     * 全表扫描+排序) 的超大表，单批 SELECT 可能耗时数十分钟。若该值过小（原 600s），
+     * 未完成查询会被驱动主动 perform cancel() 打断 server-side SQL，Oracle 即报
+     * 「ORA-01013: 用户请求取消当前的操作」（日志异常栈顶部即 OraclePreparedStatement
+     * .executeQuery -> readBatch(L85)）。该值应作为「兜底防挂死」保护而非「正常完成阈值」，
+     * 需覆盖单批最坏查询耗时，故调大至 3600s，从根本上避免驱动误 cancel 而非事后重试。
+     */
+    private int queryTimeoutSeconds = 3600;
 
     /** 行数统计语句超时（秒，默认 300）：COUNT(*) 在大表上可能耗时数分钟，给足宽限但封顶 */
     private int countTimeoutSeconds = 300;
+
+    /** v3.31：源库读批并行提示（0=关；>0 时读批 SQL 加 PARALLEL(N) 提示，全表扫描大表提速） */
+    private int parallelHint = 0;
+
+    public void setParallelHint(int parallelHint) {
+        this.parallelHint = Math.max(parallelHint, 0);
+    }
+
+    /** v3.31：生成并行提示片段（插到内层 SELECT 关键字后） */
+    private String hint() {
+        return parallelHint > 0 ? "/*+ PARALLEL(" + parallelHint + ") */ " : "";
+    }
 
     public void setQueryTimeoutSeconds(int queryTimeoutSeconds) {
         this.queryTimeoutSeconds = Math.max(queryTimeoutSeconds, 1);
@@ -70,31 +92,67 @@ public class BatchReader {
      */
     public BatchResult readBatch(Connection conn, MigrationContext context, Object lastPkValue) throws SQLException {
         boolean hasPk = context.getPrimaryKeyColumns() != null && !context.getPrimaryKeyColumns().isEmpty();
-        String sql = buildReadSQL(context, lastPkValue);
+        // v3.31：时间列游标（大表提速核心）——任务配置了时间窗口(timeField)且时间列有索引时，
+        // 以时间列作游标（ORDER BY timeCol, ROWID），走索引范围扫描只读窗口内行，避免 ROWID 游标
+        // 在数亿行大表上的全表物理扫描（此前每批 500~900s）。断点格式 "TS|<ts>|<rowid>"。
+        // 兼容：旧断点（非 TS| 前缀）视为 ROWID 游标断点，继续走 ROWID 路径不丢数据。
+        boolean timeCursor = isTimeCursorEligible(context, lastPkValue);
+        // v3.18：源库 Oracle/达梦表（含主键/无主键）统一采用 ROWID 物理游标（O(1) 免排序）。
+        boolean rowidCursor = !timeCursor && isOracleFamilySource(context)
+                && (hasPk || !isLegacyNumericOffset(lastPkValue));
+        String sql = buildReadSQL(context, lastPkValue, timeCursor);
         List<Object[]> rows = new ArrayList<>();
         Object newLastPk = null;
-
+        
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
-            // 设置参数（仅主键游标模式需要绑定参数；无主键时 lastPkValue 存放偏移量，已内联到 SQL）
-            if (hasPk && lastPkValue != null) {
+            // v3.31：时间游标绑 (lastTs, lastTs, lastRowid)；ROWID 游标绑 rowid；主键游标绑主键
+            if (timeCursor && lastPkValue != null) {
+                Object[] tc = parseTimeCursor(lastPkValue);
+                // v3.31.3：isTimeCursorEligible 已保证格式合法，此处仅作防御——损坏断点
+                // 应被 execute() 断点兼容逻辑清除重迁，而非在此抛出无上下文的 NPE
+                if (tc == null) {
+                    throw new java.sql.SQLException("时间游标断点格式异常（无法解析）: " + lastPkValue
+                            + "，请重置任务断点后重试");
+                }
+                ps.setTimestamp(1, (Timestamp) tc[0]);
+                ps.setTimestamp(2, (Timestamp) tc[0]);
+                ps.setString(3, (String) tc[1]);
+            } else if (rowidCursor && lastPkValue != null) {
+                // v3.31.1：兼容「时间游标断点(TS|ts|rowid) 但时间游标不可用(索引探测失败/关闭)」场景——
+                // 解包出其中的 rowid 作为 ROWID 游标位点，否则把整串 "TS|..." 绑给 ROWID> 会报
+                // ORA-01410(无效的 ROWID)。见 parseTimeCursor。
+                ps.setString(1, unwrapTimeCursorRowid(lastPkValue));
+            } else if (hasPk && lastPkValue != null) {
                 bindCursorParams(ps, lastPkValue, context);
             }
             applyQueryTimeout(ps, queryTimeoutSeconds);
-            ps.setFetchSize(context.getBatchSize());
-
+            ps.setFetchSize(context.effectiveReadBatchSize());
+        
             try (ResultSet rs = ps.executeQuery()) {
                 int columnCount = context.getColumnMappings().size();
                 long offset = parseOffset(lastPkValue);
-
+                // v3.18 ROWID 游标：结果集较 columnMappings 多一列 row_id__（位于 columnCount+1）
+                // v3.31 时间游标：多两列 time_val__（columnCount+1）与 row_id__（columnCount+2）
+                int ridCol = timeCursor ? columnCount + 2 : columnCount + 1;
+                int timeCol = columnCount + 1;
+        
                 while (rs.next()) {
                     Object[] row = new Object[columnCount];
                     for (int i = 0; i < columnCount; i++) {
                         row[i] = rs.getObject(i + 1);
                     }
                     rows.add(row);
-
-                    if (hasPk) {
-                        // 记录最后一行的主键值作为新的游标位点（复合主键记录全部主键列值）
+        
+                    if (timeCursor) {
+                        // v3.31：时间游标位点 = (末行时间值, 末行rowid)，合并为 "TS|ts|rowid"
+                        java.sql.Timestamp lastTs = rs.getTimestamp(timeCol);
+                        String lastRid = rs.getString(ridCol);
+                        newLastPk = lastTs == null
+                                ? lastRid
+                                : "TS|" + lastTs.getTime() + "|" + lastRid;
+                    } else if (rowidCursor) {
+                        newLastPk = rs.getString(ridCol);
+                    } else if (hasPk) {
                         List<String> pkCols = context.getPrimaryKeyColumns();
                         if (pkCols.size() == 1) {
                             newLastPk = rs.getObject(pkCols.get(0));
@@ -106,14 +164,71 @@ public class BatchReader {
                             newLastPk = pkVals;
                         }
                     } else {
-                        // 无主键降级：新游标 = 已读偏移量
                         newLastPk = offset + rows.size();
                     }
                 }
             }
         }
+        
+        return new BatchResult(rows, newLastPk, rows.size() >= context.effectiveReadBatchSize());
+    }
 
-        return new BatchResult(rows, newLastPk, rows.size() >= context.getBatchSize());
+    /**
+     * v3.31：时间列游标是否可用——任务配置了时间窗口(timeField 非空) + 源为 Oracle/达梦 +
+     * 断点为时间游标格式（或首批无断点）。时间列是否有索引由上下文已探测结果决定（避免每批探测）。
+     * v3.31.3：完整校验断点格式（TS|<epochMillis>|<rowid>），仅校验前缀会放过损坏断点，
+     * 导致后续 parseTimeCursor 返回 null 强转 NPE；损坏断点交由 execute() 断点兼容逻辑清除。
+     * 另：并行提示(PARALLEL)会破坏索引扫描的 (timeCol, ROWID) 顺序保证（时间游标依赖该顺序），
+     * 启用并行时强制回退 ROWID 游标，避免并行执行结果乱序导致游标跳行丢数据。
+     */
+    private boolean isTimeCursorEligible(MigrationContext context, Object lastPkValue) {
+        if (!isOracleFamilySource(context)) return false;
+        if (parallelHint > 0) return false;
+        if (context.getTimeField() == null || context.getTimeField().isEmpty()) return false;
+        if (!context.isTimeCursorIndexed() || context.getTimeCursorIndexName() == null) return false;
+        if (lastPkValue == null) return true;
+        // 断点格式兼容：TS| 前缀→时间游标；其他（rowid/主键）→ 继续原游标路径
+        return isValidTimeCursorFormat(lastPkValue.toString());
+    }
+
+    /**
+     * v3.31.3：校验时间游标断点是否为完整合法格式 "TS|<epochMillis>|<rowid>"。
+     * 静态方法，供 MigrationExecutor 断点兼容逻辑复用（识别损坏断点并清除重迁）。
+     */
+    static boolean isValidTimeCursorFormat(String s) {
+        if (s == null || !s.startsWith("TS|")) return false;
+        String[] parts = s.split("\\|", -1);
+        if (parts.length < 3) return false;
+        try {
+            Long.parseLong(parts[1]);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+        return parts[2] != null && !parts[2].isEmpty();
+    }
+
+    /** v3.31：解析时间游标断点 "TS|<epochMillis>|<rowid>" → (Timestamp, rowid)；格式不符返回 null */
+    private Object[] parseTimeCursor(Object v) {
+        String s = v.toString();
+        if (!s.startsWith("TS|")) return null;
+        String[] parts = s.split("\\|", -1);
+        if (parts.length < 3) return null;
+        try {
+            long millis = Long.parseLong(parts[1]);
+            return new Object[]{new java.sql.Timestamp(millis), parts[2]};
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /**
+     * v3.31.1：从时间游标断点 "TS|ts|rowid" 中解包 rowid 段；非 TS| 格式原样返回。
+     * 用于时间游标不可用（索引探测失败/功能关闭）时，ROWID 游标能复用同一位点续传，
+     * 避免把 "TS|..." 整串绑给 ROWID>? 触发 ORA-01410（无效的 ROWID）。
+     */
+    private String unwrapTimeCursorRowid(Object v) {
+        Object[] tc = parseTimeCursor(v);
+        return tc != null ? (String) tc[1] : v.toString();
     }
 
     /**
@@ -128,15 +243,30 @@ public class BatchReader {
         StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ");
         sql.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
 
-        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
+        String timeCond = buildTimeCondition(context);
+        boolean hasWhere = context.getWhereCondition() != null && !context.getWhereCondition().isEmpty();
+        if (hasWhere) {
             sql.append(" WHERE ").append(context.getWhereCondition());
         }
+        if (!timeCond.isEmpty()) {
+            sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
+        }
+        // v3.31.3：时间游标启用时，读集排除 NULL 时间行（见 buildTimeCursorReadSQL），
+        // COUNT 口径必须一致，否则仅配置时间字段（无边界）时统计含 NULL 行而迁移不含，
+        // 完成前完整性校验（migrated < total）会误报「迁移数据不完整」。
+        if (context.isTimeCursorIndexed()
+                && context.getTimeField() != null && !context.getTimeField().isEmpty()) {
+            String tcol = quoteIdentifier(context.getTimeField(), context.getSrcDbType());
+            sql.append(hasWhere || !timeCond.isEmpty() ? " AND " : " WHERE ")
+               .append(tcol).append(" IS NOT NULL");
+        }
 
-        try (Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery(sql.toString())) {
+        try (Statement stmt = conn.createStatement()) {
             applyQueryTimeout(stmt, countTimeoutSeconds);
-            if (rs.next()) {
-                return rs.getLong(1);
+            try (ResultSet rs = stmt.executeQuery(sql.toString())) {
+                if (rs.next()) {
+                    return rs.getLong(1);
+                }
             }
         }
         return 0;
@@ -156,11 +286,29 @@ public class BatchReader {
      * @return 可直接执行的分批查询 SQL
      */
     private String buildReadSQL(MigrationContext context, Object lastPkValue) {
+        return buildReadSQL(context, lastPkValue, false);
+    }
+
+    /**
+     * v3.31：构建分批读取 SQL（主键游标/ROWID 游标/时间列游标）
+     * @param timeCursor true=时间列游标（走时间索引范围扫描，仅迁移时间窗口内行）
+     */
+    private String buildReadSQL(MigrationContext context, Object lastPkValue, boolean timeCursor) {
+        if (timeCursor) {
+            return buildTimeCursorReadSQL(context, lastPkValue);
+        }
         boolean hasPk = context.getPrimaryKeyColumns() != null && !context.getPrimaryKeyColumns().isEmpty();
         String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
         boolean isOracleFamily = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
 
-        // 无主键降级：OFFSET 偏移分页（游标位点复用 lastPkValue 存放已读行数）
+        // v3.18 修复 Oracle 复合主键游标 ORDER BY 全表排序慢/卡（如 task486 GREEN_UNSATURATED_PHA）：
+        // 源库 Oracle/达梦统一改用 ROWID 物理游标（每批 O(1) 免排序、ROWID 唯一每行只读一次），
+        // 无论有无主键均适用；仅无主键旧 OFFSET 数字位点（纯数字）兼容继续走 OFFSET。
+        if (isOracleFamily && (hasPk || !isLegacyNumericOffset(lastPkValue))) {
+            return buildRowidReadSQL(context, lastPkValue);
+        }
+
+        // 非 Oracle 无主键：OFFSET 偏移分页（游标位点复用 lastPkValue 存放已读行数）
         if (!hasPk) {
             return buildOffsetReadSQL(context, lastPkValue, isOracleFamily);
         }
@@ -211,8 +359,14 @@ public class BatchReader {
         if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
             conditions.add("(" + context.getWhereCondition() + ")");
         }
+        // v3.19 按时间范围迁移：追加到主键游标的 WHERE（与游标/自定义条件 AND 叠加）
+        String timeCond = buildTimeCondition(context);
+        if (!timeCond.isEmpty()) {
+            conditions.add(timeCond);
+        }
 
         StringBuilder inner = new StringBuilder("SELECT ");
+        inner.append(hint()); // v3.31：并行提示
         inner.append(columnList);
         inner.append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
         if (!conditions.isEmpty()) {
@@ -226,14 +380,14 @@ public class BatchReader {
         }
         inner.append(String.join(", ", orderParts));
 
-        if (isOracleFamily && context.getBatchSize() > 0) {
+        if (isOracleFamily && context.effectiveReadBatchSize() > 0) {
             // Oracle/达梦：ROWNUM 在 ORDER BY 之前生效，必须先用子查询排序，
             // 再在外层用 ROWNUM 截行，否则截取的是任意子集，主键游标会跳行丢数据
-            return "SELECT " + columnList + " FROM (" + inner + ") WHERE ROWNUM <= " + context.getBatchSize();
+            return "SELECT " + columnList + " FROM (" + inner + ") WHERE ROWNUM <= " + context.effectiveReadBatchSize();
         }
 
         // MySQL / PostgreSQL 等：标准 LIMIT 子句
-        return inner + SqlDialectUtil.buildLimitClause(context.getSrcDbType(), context.getBatchSize());
+        return inner + SqlDialectUtil.buildLimitClause(context.getSrcDbType(), context.effectiveReadBatchSize());
     }
 
     /**
@@ -251,7 +405,7 @@ public class BatchReader {
      */
     private String buildOffsetReadSQL(MigrationContext context, Object lastPkValue, boolean isOracleFamily) {
         long offset = parseOffset(lastPkValue);
-        int limit = Math.max(context.getBatchSize(), 1);
+        int limit = Math.max(context.effectiveReadBatchSize(), 1);
 
         List<String> columns = new ArrayList<>();
         for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
@@ -260,10 +414,16 @@ public class BatchReader {
         String columnList = String.join(", ", columns);
 
         StringBuilder inner = new StringBuilder("SELECT ");
+        inner.append(hint()); // v3.31：并行提示
         inner.append(columnList);
         inner.append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        String timeCond = buildTimeCondition(context);
         if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
             inner.append(" WHERE ").append(context.getWhereCondition());
+        }
+        if (!timeCond.isEmpty()) {
+            inner.append((context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()
+                    ? " AND " : " WHERE ")).append(timeCond);
         }
 
         if (isOracleFamily) {
@@ -273,6 +433,101 @@ public class BatchReader {
         }
         // MySQL / PostgreSQL 等标准偏移分页
         return inner + " LIMIT " + limit + " OFFSET " + offset;
+    }
+
+    /**
+     * 无主键表的 ROWID 游标读取（仅源库 Oracle/达梦，v3.18）：以 ROWID 作物理游标，每批 O(1)。
+     * 替代 OFFSET 深分页 O(n²)——OFFSET 每批从表头重扫到 offset；对无主键且含 BLOB/CLOB 的窄表
+     * 会出现「几万行却耗时数十分钟」的伪卡死（如 HICON.INTS_PARAMETER_HIST：4994 行、含 BLOB/CLOB，
+     * OFFSET 单批 78s+，逐批递增）。ROWID 为 Oracle 伪列（物理行标识），无主键表仍可稳定分页：
+     * WHERE rowid > ? ORDER BY rowid，默认内层先排序再 ROWNUM 截行（与主键游标截行逻辑一致）。
+     * 注意：ROWID 排序按物理分布，非业务序，但作为迁移游标仅需稳定、不重不漏。
+     *
+     * @param context     迁移上下文
+     * @param lastRowid   上一批末行 ROWID（null 表示首批）
+     * @return 分批查询 SQL（结果集最后一列为 row_id__，为 rowid 游标位点）
+     */
+    private String buildRowidReadSQL(MigrationContext context, Object lastRowid) {
+        List<String> columns = new ArrayList<>();
+        for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
+            columns.add(quoteIdentifier(mapping.getSrcColumnName(), context.getSrcDbType()));
+        }
+        String columnList = String.join(", ", columns);
+        int limit = Math.max(context.effectiveReadBatchSize(), 1);
+
+        StringBuilder inner = new StringBuilder("SELECT ");
+        inner.append(hint()); // v3.31：并行提示
+        inner.append(columnList).append(", ROWID row_id__ FROM ");
+        inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        String timeCond = buildTimeCondition(context);
+        if (lastRowid != null) {
+            inner.append(" WHERE ROWID > ?");
+        }
+        if (!timeCond.isEmpty()) {
+            inner.append((lastRowid != null ? " AND " : " WHERE ")).append(timeCond);
+        }
+        inner.append(" ORDER BY ROWID");
+
+        return "SELECT " + columnList + ", ROWID row_id__ FROM (" + inner + ") WHERE ROWNUM <= " + limit;
+    }
+
+    /**
+     * v3.31：时间列游标读取（大表提速核心，仅 Oracle/达梦）。任务配置了时间窗口(timeField 非空)且
+     * 时间列有索引时，以 (timeCol, ROWID) 作复合游标：ORDER BY timeCol, ROWID 走索引范围扫描，
+     * 只读时间窗口内的行——避免 ROWID 游标在数亿行大表上"ROWID>? + 时间条件"被迫全表物理扫描。
+     * 断点位点 = "TS|<epochMillis>|<rowid>"（见 readBatch），恢复时绑定 (lastTs, lastTs, lastRowid)。
+     * 结果集额外返回两列：time_val__（末行时间值）与 row_id__（末行 ROWID，作同时间戳 tie-breaker）。
+     *
+     * @param context    迁移上下文（须含非空 timeField）
+     * @param lastCursor 上一批位点（null=首批；"TS|ts|rowid" 格式）
+     */
+    private String buildTimeCursorReadSQL(MigrationContext context, Object lastCursor) {
+        String timeCol = quoteIdentifier(context.getTimeField(), context.getSrcDbType());
+        List<String> columns = new ArrayList<>();
+        for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
+            columns.add(quoteIdentifier(mapping.getSrcColumnName(), context.getSrcDbType()));
+        }
+        String columnList = String.join(", ", columns);
+        int limit = Math.max(context.effectiveReadBatchSize(), 1);
+
+        // 时间窗口条件（与 buildTimeCondition 同口径：timeField >= timeStart AND timeField <= timeEnd）
+        String windowCond = buildTimeCondition(context);
+
+        // v3.31：索引提示——强制走已探测到的时间列索引（LOCAL/全局均可），
+        // 避免 Oracle 对分区表仍选全表扫描（12M+ 行、耗时数百秒）
+        String idxName = context.getTimeCursorIndexName();
+        String indexHint = (idxName != null && !idxName.isEmpty())
+                ? "/*+ INDEX(t " + idxName + ") */ " : "";
+
+        StringBuilder inner = new StringBuilder("SELECT ");
+        inner.append(hint()).append(indexHint);
+        inner.append(columnList).append(", ").append(timeCol).append(" time_val__, ROWID row_id__ FROM ");
+        inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType())).append(" t");
+
+        List<String> conds = new ArrayList<>();
+        if (!windowCond.isEmpty()) conds.add(windowCond);
+        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
+            conds.add("(" + context.getWhereCondition() + ")");
+        }
+        // v3.31.3：时间游标读集必须排除 NULL 时间行——断点位点依赖 (timeCol, ROWID) 有序性，
+        // 末行时间为 NULL 时无法构造 "TS|ts|rowid" 断点（历史实现会静默退化为纯 ROWID 断点，
+        // 下一批回退 ROWID 全表扫描，且与 countTotalRows 口径不一致触发完成校验误报）。
+        // 时间窗口(>=start AND <=end)天然排除 NULL；此处保证仅配置字段无边界时口径一致。
+        conds.add(timeCol + " IS NOT NULL");
+        if (lastCursor != null) {
+            // v3.31.1：游标条件改为 access 谓词（timeCol >= ? 作为索引范围扫描起点）：
+            // 原 OR 写法 (timeCol > ? OR (timeCol = ? AND ROWID > ?)) 是 filter 谓词，
+            // 深分页时优化器从时间窗口起点重新扫描全部已读行再过滤（数千万行每批重扫，
+            // 越到后面越慢，实测窗口尾部单批 ORA-01013 超时）。
+            // 改为：timeCol >= ?（access，索引直接跳到游标时间戳）+ NOT(timeCol = ? AND ROWID <= ?)
+            // （filter，仅排除同时间戳已读行），扫描范围 = 游标 → 窗口尾，稳定 O(batch)。
+            // 去掉 ORDER BY：LOCAL/全局时间索引扫描天然按 (timeCol, ROWID) 有序，无需排序；
+            // 保留 ORDER BY 会让优化器做全量 SORT ORDER BY（TempSpc GB 级，单批数十秒）。
+            conds.add(timeCol + " >= ? AND NOT (" + timeCol + " = ? AND ROWID <= ?)");
+        }
+        if (!conds.isEmpty()) inner.append(" WHERE ").append(String.join(" AND ", conds));
+
+        return "SELECT " + columnList + ", time_val__, row_id__ FROM (" + inner + ") WHERE ROWNUM <= " + limit;
     }
 
     /**
@@ -393,6 +648,16 @@ public class BatchReader {
             case java.sql.Types.BOOLEAN:
             case java.sql.Types.BIT:
                 return Boolean.parseBoolean(value);
+            case java.sql.Types.VARCHAR:
+            case java.sql.Types.CHAR:
+            case java.sql.Types.LONGVARCHAR:
+            case java.sql.Types.NVARCHAR:
+            case java.sql.Types.NCHAR:
+            case java.sql.Types.LONGNVARCHAR:
+                // v3.13：字符类主键列保持原字符串。此前字符类列落入 default 分支的
+                // “纯数字→Long”启发式，数字串主键被误转 Long 后绑定 VARCHAR2 列，
+                // Oracle 隐式 TO_NUMBER(列) 遇到非数字行时报 ORA-01722（无效数字）
+                return value;
             default:
                 // 未知类型：沿用启发式（纯数字→Long，其余字符串），与历史行为兼容
                 return restoreScalar(value);
@@ -468,6 +733,118 @@ public class BatchReader {
 
     private String quoteIdentifier(String name, String dbType) {
         return SqlDialectUtil.quoteIdentifier(name, dbType);
+    }
+
+    /** v3.18：是否为 Oracle/达梦（支持 ROWID 游标的源库方言） */
+    private boolean isOracleFamilySource(MigrationContext context) {
+        String d = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
+        return "ORACLE".equals(d) || "DAMENG".equals(d);
+    }
+
+    /** v3.18：是否旧版无主键 OFFSET 数字位点（纯数字字符串），是则继续走 OFFSET 而非 ROWID，兼容断点 */
+    private boolean isLegacyNumericOffset(Object v) {
+        return v instanceof Number || (v != null && v.toString().matches("\\d+"));
+    }
+
+    /**
+     * v3.19 单大表表内分片并行读：求数字单列主键 min/max 以均分红片区间。
+     * 仅当主键为数字（可安全均分）且窗口/自定义条件可叠加时返回 [min,max]；否则返回 null（不启用分片）。
+     */
+    public long[] readPkMinMax(Connection conn, MigrationContext context, String pkCol) throws SQLException {
+        String table = quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
+        StringBuilder sql = new StringBuilder("SELECT MIN(").append(pkCol).append("), MAX(").append(pkCol).append(") FROM ").append(table);
+        String where = context.getWhereCondition();
+        String timeCond = buildTimeCondition(context);
+        boolean hasWhere = where != null && !where.isEmpty();
+        if (hasWhere) sql.append(" WHERE ").append(where);
+        if (!timeCond.isEmpty()) sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
+        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql.toString())) {
+            if (rs.next()) {
+                long min = rs.getLong(1); boolean minNull = rs.wasNull();
+                long max = rs.getLong(2); boolean maxNull = rs.wasNull();
+                if (minNull || maxNull) return null;
+                return new long[]{min, max};
+            }
+        }
+        return null;
+    }
+
+    /**
+     * v3.19 分片范围游标读：在单个数字主键区间 [lo,hi] 内分批读取（复用主键游标语义）。
+     * 首批 lastPk=null 用 `pk >= lo AND pk <= hi`；后续用 `pk > lastPk AND pk <= hi`。
+     * 兼容 Oracle/达梦（ROWNUM 外层截行）与其方言。
+     */
+    public BatchResult readBatchShard(Connection conn, MigrationContext context, Object lastPk, long lo, long hi)
+            throws SQLException {
+        List<String> columns = new ArrayList<>();
+        for (MigrationContext.ColumnMapping m : context.getColumnMappings()) {
+            columns.add(quoteIdentifier(m.getSrcColumnName(), context.getSrcDbType()));
+        }
+        String columnList = String.join(", ", columns);
+        List<String> pkCols = context.getPrimaryKeyColumns();
+        String pk = quoteIdentifier(pkCols.get(0), context.getSrcDbType());
+
+        List<String> conditions = new ArrayList<>();
+        List<Object> params = new ArrayList<>();
+        if (lastPk != null) {
+            conditions.add(pk + " > ?");
+            params.add(lastPk);
+        } else {
+            conditions.add(pk + " >= ?");
+            params.add(lo);
+        }
+        conditions.add(pk + " <= ?");
+        params.add(hi);
+        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
+            conditions.add("(" + context.getWhereCondition() + ")");
+        }
+        String timeCond = buildTimeCondition(context);
+        if (!timeCond.isEmpty()) conditions.add(timeCond);
+
+        StringBuilder inner = new StringBuilder("SELECT ").append(columnList)
+                .append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        if (!conditions.isEmpty()) inner.append(" WHERE ").append(String.join(" AND ", conditions));
+        inner.append(" ORDER BY ").append(pk);
+
+        String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
+        boolean isOracleFamily = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
+        String sql;
+        if (isOracleFamily && context.effectiveReadBatchSize() > 0) {
+            sql = "SELECT " + columnList + " FROM (" + inner + ") WHERE ROWNUM <= " + context.effectiveReadBatchSize();
+        } else {
+            sql = inner + SqlDialectUtil.buildLimitClause(context.getSrcDbType(), context.effectiveReadBatchSize());
+        }
+
+        List<Object[]> rows = new ArrayList<>();
+        Object newLastPk = lastPk;
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (int i = 0; i < params.size(); i++) ps.setObject(i + 1, params.get(i));
+            ps.setFetchSize(context.effectiveReadBatchSize());
+            try (ResultSet rs = ps.executeQuery()) {
+                int columnCount = context.getColumnMappings().size();
+                while (rs.next()) {
+                    Object[] row = new Object[columnCount];
+                    for (int i = 0; i < columnCount; i++) row[i] = rs.getObject(i + 1);
+                    rows.add(row);
+                    newLastPk = rs.getObject(pkCols.get(0));
+                }
+            }
+        }
+        boolean hasMore = rows.size() >= context.effectiveReadBatchSize();
+        // v3.19：BatchResult 生成构造为 (rows, lastPk, hasMore)
+        return new BatchResult(rows, rows.isEmpty() ? lastPk : newLastPk, hasMore);
+    }
+
+    /**
+     * v3.19 构建时间范围过滤条件（结构化、安全）：时间列名须为合法标识符（仅字母/数字/下划线/$，防注入），
+     * timeStart/timeEnd 转义单引号后作为字面值内联（与现有 whereCondition 的内联策略一致）。
+     * 返回 "(timeField >= 'start' AND timeField <= 'end')"；无时间窗口或列名非法时返回空串。
+     * 兼容 DATE/TIMESTAMP/排序字符串等类型列；与主键游标/ROWID 游标/OFFSET 的 WHERE 以 AND 叠加，不改变游标语义。
+     */
+    private String buildTimeCondition(MigrationContext context) {
+        // v3.23：委托统一方言工具（与行数预统计共用同一时间条件构建，避免口径漂移）
+        return SqlDialectUtil.buildTimeRangeCondition(
+                context.getTimeField(), context.getTimeStart(), context.getTimeEnd(), context.getSrcDbType());
     }
 
     /**

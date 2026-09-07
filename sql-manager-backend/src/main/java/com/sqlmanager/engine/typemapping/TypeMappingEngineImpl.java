@@ -259,6 +259,15 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "HIGHGO", "BINARY_DOUBLE", "DOUBLE PRECISION", 200);
         addRule("ORACLE", "HIGHGO", "LONG", "TEXT", 200);
         addRule("ORACLE", "HIGHGO", "XMLTYPE", "XML", 200);
+        // v3.8：UROWID/ROWID 映射——Oracle 内部逻辑行标识（IOT 溢出段/表函数临时表列），
+        // PG/瀚高无等价类型，按文本保留（UROWID 最长 3950 字节、ROWID 最长 18 字符）；
+        // 常规业务表极少使用该类型（多为 Oracle 内部对象，已被 v3.8 采集过滤排除），此规则为防御性映射
+        addRule("ORACLE", "HIGHGO", "UROWID", "VARCHAR(3950)", 200);
+        addRule("ORACLE", "HIGHGO", "ROWID", "VARCHAR(18)", 200);
+        // v3.10：SDO_GEOMETRY 映射——Oracle Spatial 空间类型，PG/瀚高无内置等价类型（PostGIS 未启用），
+        // 降级为 TEXT：DataConverter 将 Struct 的 attributes 数组文本序列化写入，保证空间数据不丢；
+        // 若目标库启用 PostGIS 可后续升级为 GEOMETRY 精确映射
+        addRule("ORACLE", "HIGHGO", "SDO_GEOMETRY", "TEXT", 200);
 
         // ===== 瀚高/PostgreSQL → Oracle =====
         addRule("HIGHGO", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
@@ -270,6 +279,18 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("HIGHGO", "ORACLE", "JSONB", "CLOB", 300);
         addRule("HIGHGO", "ORACLE", "SERIAL", "NUMBER(10)", 300);
 
+        // ===== Oracle → PostgreSQL（同瀚高，v3.8 补充 UROWID/ROWID）=====
+        addRule("ORACLE", "POSTGRESQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
+        addRule("ORACLE", "POSTGRESQL", "NUMBER", "NUMERIC", 100);
+        addRule("ORACLE", "POSTGRESQL", "UROWID", "VARCHAR(3950)", 200);
+        addRule("ORACLE", "POSTGRESQL", "ROWID", "VARCHAR(18)", 200);
+        addRule("ORACLE", "POSTGRESQL", "SDO_GEOMETRY", "TEXT", 200);
+
+        // ===== Oracle → MySQL（v3.8 补充 UROWID/ROWID）=====
+        addRule("ORACLE", "MYSQL", "UROWID", "VARCHAR(3950)", 200);
+        addRule("ORACLE", "MYSQL", "ROWID", "VARCHAR(18)", 200);
+        addRule("ORACLE", "MYSQL", "SDO_GEOMETRY", "LONGTEXT", 200);
+
         // ===== PostgreSQL → Oracle（同瀚高）=====
         addRule("POSTGRESQL", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
         addRule("POSTGRESQL", "ORACLE", "TEXT", "CLOB", 300);
@@ -279,6 +300,277 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("POSTGRESQL", "ORACLE", "UUID", "VARCHAR(36)", 300);
         addRule("POSTGRESQL", "ORACLE", "JSONB", "CLOB", 300);
         addRule("POSTGRESQL", "ORACLE", "SERIAL", "NUMBER(10)", 300);
+
+        // ===== MySQL → HighGo (PostgreSQL 内核，同 PG 规则) =====
+        addRule("MYSQL", "HIGHGO", "TINYINT(1)", "BOOLEAN", 300);
+        addRule("MYSQL", "HIGHGO", "TINYINT", "SMALLINT", 200);
+        addRule("MYSQL", "HIGHGO", "SMALLINT", "SMALLINT", 200);
+        addRule("MYSQL", "HIGHGO", "MEDIUMINT", "INTEGER", 200);
+        addRule("MYSQL", "HIGHGO", "INT", "INTEGER", 100);
+        addRule("MYSQL", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("MYSQL", "HIGHGO", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "HIGHGO", "DOUBLE", "DOUBLE PRECISION", 200);
+        addRule("MYSQL", "HIGHGO", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("MYSQL", "HIGHGO", "DATETIME", "TIMESTAMP", 300);
+        addRule("MYSQL", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("MYSQL", "HIGHGO", "DATE", "DATE", 200);
+        addRule("MYSQL", "HIGHGO", "TIME", "TIME", 200);
+        addRule("MYSQL", "HIGHGO", "YEAR", "SMALLINT", 200);
+        addRule("MYSQL", "HIGHGO", "CHAR(n)", "CHAR(n)", 200);
+        addRule("MYSQL", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("MYSQL", "HIGHGO", "TINYTEXT", "TEXT", 200);
+        addRule("MYSQL", "HIGHGO", "TEXT", "TEXT", 200);
+        addRule("MYSQL", "HIGHGO", "MEDIUMTEXT", "TEXT", 200);
+        addRule("MYSQL", "HIGHGO", "LONGTEXT", "TEXT", 200);
+        addRule("MYSQL", "HIGHGO", "TINYBLOB", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "BLOB", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "MEDIUMBLOB", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "LONGBLOB", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "JSON", "JSONB", 300);
+        addRule("MYSQL", "HIGHGO", "ENUM", "VARCHAR(255)", 300);
+        addRule("MYSQL", "HIGHGO", "SET", "VARCHAR(255)", 300);
+        addRule("MYSQL", "HIGHGO", "BINARY(n)", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "VARBINARY(n)", "BYTEA", 200);
+
+        // ===== PostgreSQL → MySQL =====
+        addRule("POSTGRESQL", "MYSQL", "INTEGER", "INT", 100);
+        addRule("POSTGRESQL", "MYSQL", "BIGINT", "BIGINT", 100);
+        addRule("POSTGRESQL", "MYSQL", "SMALLINT", "SMALLINT", 100);
+        addRule("POSTGRESQL", "MYSQL", "BOOLEAN", "TINYINT(1)", 300);
+        addRule("POSTGRESQL", "MYSQL", "REAL", "FLOAT", 200);
+        addRule("POSTGRESQL", "MYSQL", "DOUBLE PRECISION", "DOUBLE", 200);
+        addRule("POSTGRESQL", "MYSQL", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("POSTGRESQL", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("POSTGRESQL", "MYSQL", "CHAR(n)", "CHAR(n)", 200);
+        addRule("POSTGRESQL", "MYSQL", "TEXT", "LONGTEXT", 200);
+        addRule("POSTGRESQL", "MYSQL", "BYTEA", "BLOB", 200);
+        addRule("POSTGRESQL", "MYSQL", "TIMESTAMP", "DATETIME", 300);
+        addRule("POSTGRESQL", "MYSQL", "DATE", "DATE", 200);
+        addRule("POSTGRESQL", "MYSQL", "TIME", "TIME", 200);
+        addRule("POSTGRESQL", "MYSQL", "JSONB", "JSON", 300);
+        addRule("POSTGRESQL", "MYSQL", "UUID", "VARCHAR(36)", 300);
+        addRule("POSTGRESQL", "MYSQL", "SERIAL", "INT AUTO_INCREMENT", 300);
+        addRule("POSTGRESQL", "MYSQL", "BIGSERIAL", "BIGINT AUTO_INCREMENT", 300);
+        addRule("POSTGRESQL", "MYSQL", "MONEY", "DECIMAL(19,4)", 300);
+
+        // ===== PostgreSQL → HighGo（内核一致，类型完全兼容）=====
+        addRule("POSTGRESQL", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("POSTGRESQL", "HIGHGO", "TEXT", "TEXT", 200);
+        addRule("POSTGRESQL", "HIGHGO", "INTEGER", "INTEGER", 100);
+        addRule("POSTGRESQL", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("POSTGRESQL", "HIGHGO", "BOOLEAN", "BOOLEAN", 100);
+        addRule("POSTGRESQL", "HIGHGO", "BYTEA", "BYTEA", 100);
+        addRule("POSTGRESQL", "HIGHGO", "NUMERIC(p,s)", "NUMERIC(p,s)", 100);
+        addRule("POSTGRESQL", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 100);
+        addRule("POSTGRESQL", "HIGHGO", "JSONB", "JSONB", 100);
+        addRule("POSTGRESQL", "HIGHGO", "UUID", "UUID", 100);
+        addRule("POSTGRESQL", "HIGHGO", "SERIAL", "SERIAL", 100);
+        addRule("POSTGRESQL", "HIGHGO", "BIGSERIAL", "BIGSERIAL", 100);
+
+        // ===== SQL Server → PostgreSQL/HighGo =====
+        addRule("SQLSERVER", "POSTGRESQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "NVARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "CHAR(n)", "CHAR(n)", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "NCHAR(n)", "CHAR(n)", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "TEXT", "TEXT", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "NTEXT", "TEXT", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "INT", "INTEGER", 100);
+        addRule("SQLSERVER", "POSTGRESQL", "BIGINT", "BIGINT", 100);
+        addRule("SQLSERVER", "POSTGRESQL", "SMALLINT", "SMALLINT", 100);
+        addRule("SQLSERVER", "POSTGRESQL", "TINYINT", "SMALLINT", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "BIT", "BOOLEAN", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "FLOAT", "DOUBLE PRECISION", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "REAL", "REAL", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "MONEY", "NUMERIC(19,4)", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "SMALLMONEY", "NUMERIC(10,4)", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "DATETIME", "TIMESTAMP", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "DATETIME2", "TIMESTAMP", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "DATE", "DATE", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "TIME", "TIME", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "SMALLDATETIME", "TIMESTAMP", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "UNIQUEIDENTIFIER", "UUID", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "IMAGE", "BYTEA", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "VARBINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "BINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "XML", "XML", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "GEOMETRY", "TEXT", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "GEOGRAPHY", "TEXT", 200);
+        // SQL Server → HighGo（同 PostgreSQL）
+        addRule("SQLSERVER", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "HIGHGO", "NVARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "HIGHGO", "INT", "INTEGER", 100);
+        addRule("SQLSERVER", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("SQLSERVER", "HIGHGO", "BIT", "BOOLEAN", 300);
+        addRule("SQLSERVER", "HIGHGO", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("SQLSERVER", "HIGHGO", "DATETIME", "TIMESTAMP", 300);
+        addRule("SQLSERVER", "HIGHGO", "UNIQUEIDENTIFIER", "UUID", 300);
+        addRule("SQLSERVER", "HIGHGO", "IMAGE", "BYTEA", 200);
+        addRule("SQLSERVER", "HIGHGO", "TEXT", "TEXT", 200);
+        // SQL Server → Oracle
+        addRule("SQLSERVER", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
+        addRule("SQLSERVER", "ORACLE", "NVARCHAR(n)", "NVARCHAR2(n)", 200);
+        addRule("SQLSERVER", "ORACLE", "INT", "NUMBER(10)", 200);
+        addRule("SQLSERVER", "ORACLE", "BIGINT", "NUMBER(19)", 200);
+        addRule("SQLSERVER", "ORACLE", "BIT", "NUMBER(1)", 300);
+        addRule("SQLSERVER", "ORACLE", "DECIMAL(p,s)", "NUMBER(p,s)", 200);
+        addRule("SQLSERVER", "ORACLE", "FLOAT", "FLOAT", 200);
+        addRule("SQLSERVER", "ORACLE", "DATETIME", "DATE", 300);
+        addRule("SQLSERVER", "ORACLE", "DATETIME2", "TIMESTAMP", 200);
+        addRule("SQLSERVER", "ORACLE", "TEXT", "CLOB", 200);
+        addRule("SQLSERVER", "ORACLE", "IMAGE", "BLOB", 200);
+        addRule("SQLSERVER", "ORACLE", "UNIQUEIDENTIFIER", "VARCHAR(36)", 300);
+        addRule("SQLSERVER", "ORACLE", "MONEY", "NUMBER(19,4)", 300);
+        addRule("SQLSERVER", "ORACLE", "XML", "XMLTYPE", 200);
+        // SQL Server → MySQL
+        addRule("SQLSERVER", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "MYSQL", "NVARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "MYSQL", "INT", "INT", 100);
+        addRule("SQLSERVER", "MYSQL", "BIGINT", "BIGINT", 100);
+        addRule("SQLSERVER", "MYSQL", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
+        addRule("SQLSERVER", "MYSQL", "DATETIME", "DATETIME", 200);
+        addRule("SQLSERVER", "MYSQL", "TEXT", "LONGTEXT", 200);
+        addRule("SQLSERVER", "MYSQL", "IMAGE", "LONGBLOB", 200);
+        addRule("SQLSERVER", "MYSQL", "UNIQUEIDENTIFIER", "VARCHAR(36)", 300);
+        addRule("SQLSERVER", "MYSQL", "MONEY", "DECIMAL(19,4)", 300);
+        addRule("SQLSERVER", "MYSQL", "XML", "LONGTEXT", 200);
+
+        // ===== 达梦 → PostgreSQL/HighGo =====
+        addRule("DAMENG", "POSTGRESQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
+        addRule("DAMENG", "POSTGRESQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("DAMENG", "POSTGRESQL", "CHAR(n)", "CHAR(n)", 200);
+        addRule("DAMENG", "POSTGRESQL", "NUMBER(p,s)", "NUMERIC(p,s)", 200);
+        addRule("DAMENG", "POSTGRESQL", "NUMBER(p)", "NUMERIC(p)", 200);
+        addRule("DAMENG", "POSTGRESQL", "NUMBER", "NUMERIC", 100);
+        addRule("DAMENG", "POSTGRESQL", "NUMBER(1)", "BOOLEAN", 300);
+        addRule("DAMENG", "POSTGRESQL", "DATE", "TIMESTAMP", 300);
+        addRule("DAMENG", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 300);
+        addRule("DAMENG", "POSTGRESQL", "CLOB", "TEXT", 300);
+        addRule("DAMENG", "POSTGRESQL", "BLOB", "BYTEA", 300);
+        addRule("DAMENG", "POSTGRESQL", "TEXT", "TEXT", 200);
+        addRule("DAMENG", "POSTGRESQL", "IMAGE", "BYTEA", 200);
+        addRule("DAMENG", "POSTGRESQL", "BINARY", "BYTEA", 200);
+        addRule("DAMENG", "POSTGRESQL", "VARBINARY", "BYTEA", 200);
+        addRule("DAMENG", "POSTGRESQL", "BIT", "BOOLEAN", 300);
+        addRule("DAMENG", "POSTGRESQL", "INT", "INTEGER", 100);
+        addRule("DAMENG", "POSTGRESQL", "BIGINT", "BIGINT", 100);
+        addRule("DAMENG", "POSTGRESQL", "SMALLINT", "SMALLINT", 100);
+        addRule("DAMENG", "POSTGRESQL", "TINYINT", "SMALLINT", 200);
+        addRule("DAMENG", "POSTGRESQL", "FLOAT", "DOUBLE PRECISION", 200);
+        addRule("DAMENG", "POSTGRESQL", "DOUBLE", "DOUBLE PRECISION", 200);
+        addRule("DAMENG", "POSTGRESQL", "REAL", "REAL", 200);
+        addRule("DAMENG", "POSTGRESQL", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("DAMENG", "POSTGRESQL", "XMLTYPE", "XML", 200);
+        // 达梦 → HighGo（同 PostgreSQL）
+        addRule("DAMENG", "HIGHGO", "VARCHAR2(n)", "VARCHAR(n)", 200);
+        addRule("DAMENG", "HIGHGO", "NUMBER(p,s)", "NUMERIC(p,s)", 200);
+        addRule("DAMENG", "HIGHGO", "NUMBER", "NUMERIC", 100);
+        addRule("DAMENG", "HIGHGO", "DATE", "TIMESTAMP", 300);
+        addRule("DAMENG", "HIGHGO", "CLOB", "TEXT", 300);
+        addRule("DAMENG", "HIGHGO", "BLOB", "BYTEA", 300);
+        addRule("DAMENG", "HIGHGO", "INT", "INTEGER", 100);
+        addRule("DAMENG", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("DAMENG", "HIGHGO", "BIT", "BOOLEAN", 300);
+        // 达梦 → MySQL
+        addRule("DAMENG", "MYSQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
+        addRule("DAMENG", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 200);
+        addRule("DAMENG", "MYSQL", "NUMBER", "DECIMAL(38,0)", 100);
+        addRule("DAMENG", "MYSQL", "NUMBER(1)", "TINYINT(1)", 300);
+        addRule("DAMENG", "MYSQL", "DATE", "DATETIME", 300);
+        addRule("DAMENG", "MYSQL", "TIMESTAMP", "DATETIME(3)", 200);
+        addRule("DAMENG", "MYSQL", "CLOB", "LONGTEXT", 100);
+        addRule("DAMENG", "MYSQL", "BLOB", "LONGBLOB", 100);
+        addRule("DAMENG", "MYSQL", "INT", "INT", 100);
+        addRule("DAMENG", "MYSQL", "BIGINT", "BIGINT", 100);
+        addRule("DAMENG", "MYSQL", "BIT", "TINYINT(1)", 300);
+        // 达梦 → Oracle（内核相近，直接映射）
+        addRule("DAMENG", "ORACLE", "VARCHAR2(n)", "VARCHAR2(n)", 200);
+        addRule("DAMENG", "ORACLE", "NUMBER(p,s)", "NUMBER(p,s)", 200);
+        addRule("DAMENG", "ORACLE", "NUMBER", "NUMBER", 100);
+        addRule("DAMENG", "ORACLE", "DATE", "DATE", 200);
+        addRule("DAMENG", "ORACLE", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("DAMENG", "ORACLE", "CLOB", "CLOB", 100);
+        addRule("DAMENG", "ORACLE", "BLOB", "BLOB", 100);
+        addRule("DAMENG", "ORACLE", "INT", "NUMBER(10)", 200);
+        addRule("DAMENG", "ORACLE", "BIGINT", "NUMBER(19)", 200);
+        addRule("DAMENG", "ORACLE", "BIT", "NUMBER(1)", 300);
+        addRule("DAMENG", "ORACLE", "TEXT", "CLOB", 200);
+        addRule("DAMENG", "ORACLE", "IMAGE", "BLOB", 200);
+
+        // ===== MySQL → Oracle =====
+        addRule("MYSQL", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
+        addRule("MYSQL", "ORACLE", "TINYINT(1)", "NUMBER(1)", 300);
+        addRule("MYSQL", "ORACLE", "TINYINT", "NUMBER(3)", 200);
+        addRule("MYSQL", "ORACLE", "SMALLINT", "NUMBER(5)", 200);
+        addRule("MYSQL", "ORACLE", "MEDIUMINT", "NUMBER(7)", 200);
+        addRule("MYSQL", "ORACLE", "INT", "NUMBER(10)", 200);
+        addRule("MYSQL", "ORACLE", "BIGINT", "NUMBER(19)", 200);
+        addRule("MYSQL", "ORACLE", "FLOAT", "FLOAT", 200);
+        addRule("MYSQL", "ORACLE", "DOUBLE", "FLOAT", 200);
+        addRule("MYSQL", "ORACLE", "DECIMAL(p,s)", "NUMBER(p,s)", 200);
+        addRule("MYSQL", "ORACLE", "DATETIME", "DATE", 300);
+        addRule("MYSQL", "ORACLE", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("MYSQL", "ORACLE", "DATE", "DATE", 200);
+        addRule("MYSQL", "ORACLE", "TIME", "INTERVAL DAY(2) TO SECOND(6)", 200);
+        addRule("MYSQL", "ORACLE", "YEAR", "NUMBER(4)", 200);
+        addRule("MYSQL", "ORACLE", "CHAR(n)", "CHAR(n)", 200);
+        addRule("MYSQL", "ORACLE", "TINYTEXT", "CLOB", 200);
+        addRule("MYSQL", "ORACLE", "TEXT", "CLOB", 200);
+        addRule("MYSQL", "ORACLE", "MEDIUMTEXT", "CLOB", 200);
+        addRule("MYSQL", "ORACLE", "LONGTEXT", "CLOB", 200);
+        addRule("MYSQL", "ORACLE", "TINYBLOB", "BLOB", 200);
+        addRule("MYSQL", "ORACLE", "BLOB", "BLOB", 200);
+        addRule("MYSQL", "ORACLE", "MEDIUMBLOB", "BLOB", 200);
+        addRule("MYSQL", "ORACLE", "LONGBLOB", "BLOB", 200);
+        addRule("MYSQL", "ORACLE", "JSON", "CLOB", 200);
+        addRule("MYSQL", "ORACLE", "ENUM", "VARCHAR(255)", 300);
+        addRule("MYSQL", "ORACLE", "SET", "VARCHAR(255)", 300);
+
+        // ===== HighGo → MySQL =====
+        addRule("HIGHGO", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("HIGHGO", "MYSQL", "INTEGER", "INT", 100);
+        addRule("HIGHGO", "MYSQL", "BIGINT", "BIGINT", 100);
+        addRule("HIGHGO", "MYSQL", "BOOLEAN", "TINYINT(1)", 300);
+        addRule("HIGHGO", "MYSQL", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("HIGHGO", "MYSQL", "TEXT", "LONGTEXT", 200);
+        addRule("HIGHGO", "MYSQL", "BYTEA", "BLOB", 200);
+        addRule("HIGHGO", "MYSQL", "TIMESTAMP", "DATETIME", 300);
+        addRule("HIGHGO", "MYSQL", "DATE", "DATE", 200);
+        addRule("HIGHGO", "MYSQL", "JSONB", "JSON", 300);
+        addRule("HIGHGO", "MYSQL", "UUID", "VARCHAR(36)", 300);
+        addRule("HIGHGO", "MYSQL", "SERIAL", "INT AUTO_INCREMENT", 300);
+        addRule("HIGHGO", "MYSQL", "BIGSERIAL", "BIGINT AUTO_INCREMENT", 300);
+        // HighGo → Oracle
+        addRule("HIGHGO", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
+        addRule("HIGHGO", "ORACLE", "INTEGER", "NUMBER(10)", 200);
+        addRule("HIGHGO", "ORACLE", "BIGINT", "NUMBER(19)", 200);
+        addRule("HIGHGO", "ORACLE", "BOOLEAN", "NUMBER(1)", 300);
+        addRule("HIGHGO", "ORACLE", "NUMERIC(p,s)", "NUMBER(p,s)", 200);
+        addRule("HIGHGO", "ORACLE", "TEXT", "CLOB", 300);
+        addRule("HIGHGO", "ORACLE", "BYTEA", "BLOB", 300);
+        addRule("HIGHGO", "ORACLE", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("HIGHGO", "ORACLE", "DATE", "DATE", 200);
+        addRule("HIGHGO", "ORACLE", "JSONB", "CLOB", 300);
+        addRule("HIGHGO", "ORACLE", "UUID", "VARCHAR(36)", 300);
+        addRule("HIGHGO", "ORACLE", "SERIAL", "NUMBER(10)", 300);
+        addRule("HIGHGO", "ORACLE", "BIGSERIAL", "NUMBER(19)", 300);
+
+        // ===== PostgreSQL → SQL Server =====
+        addRule("POSTGRESQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "INTEGER", "INT", 100);
+        addRule("POSTGRESQL", "SQLSERVER", "BIGINT", "BIGINT", 100);
+        addRule("POSTGRESQL", "SQLSERVER", "BOOLEAN", "BIT", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "TIMESTAMP", "DATETIME2", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "DATE", "DATE", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "BYTEA", "VARBINARY(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "UUID", "UNIQUEIDENTIFIER", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "JSONB", "NVARCHAR(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "XML", "XML", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "MONEY", "MONEY", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "REAL", "REAL", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "DOUBLE PRECISION", "FLOAT(53)", 200);
     }
 
     private void addRule(String srcDbType, String destDbType, String srcType, String destType, int priority) {

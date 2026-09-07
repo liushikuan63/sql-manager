@@ -95,18 +95,25 @@
         </el-table-column>
         <el-table-column label="状态" width="120" align="center">
           <template #default="{ row }">
+            <!-- 失败任务：悬浮展示「分类+修复建议+原始报错」三段式诊断信息（对标 DTS 失败诊断） -->
             <el-tooltip
               v-if="row.status === 4 && row.lastError"
-              :content="row.lastError"
+              :content="failedDiagnosisHtml(row)"
               placement="top"
               :show-after="300"
               raw-content
               popper-class="error-tooltip"
             >
-              <el-tag :type="statusTagType(row.status)" size="small" style="cursor: pointer">
-                {{ statusLabel(row.status) }}
-                <el-icon style="margin-left: 2px"><WarningFilled /></el-icon>
-              </el-tag>
+              <div style="display: flex; flex-direction: column; align-items: center; gap: 4px; cursor: pointer">
+                <el-tag :type="statusTagType(row.status)" size="small">
+                  {{ statusLabel(row.status) }}
+                  <el-icon style="margin-left: 2px"><WarningFilled /></el-icon>
+                </el-tag>
+                <!-- 分类标签：无需悬浮即可看出失败归因，颜色与失败标签呼应 -->
+                <el-tag v-if="diag(row).category" size="small" type="danger" effect="plain">
+                  {{ diag(row).category }}
+                </el-tag>
+              </div>
             </el-tooltip>
             <el-tag v-else :type="statusTagType(row.status)" size="small" :class="{ 'status-running': row.status === 2 }">{{ statusLabel(row.status) }}</el-tag>
           </template>
@@ -221,7 +228,7 @@
  * 项目详情与任务监控
  * 支持实时进度轮询、速率/ETA 展示、断点续传状态显示
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
@@ -233,6 +240,7 @@ import { taskStatusLabel, taskStatusTagType, migrateModeLabel as constMigrateMod
 import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 import { usePolling } from '@/composables/usePolling'
+import { subscribeRealtime } from '@/utils/realtime'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const route = useRoute()
@@ -298,6 +306,30 @@ const createTableStrategyLabel = computed(() => {
 const statusTagType = taskStatusTagType
 const statusLabel = taskStatusLabel
 const migrateModeLabel = constMigrateModeLabel
+
+// ========== 失败诊断（对标 DTS 失败分类提示） ==========
+
+/** 对失败任务的 last_error 自动归类（规则口径见 constants.classifyMigrationError） */
+function diag(row) {
+  return classifyMigrationError(row.lastError)
+}
+
+/** HTML 转义，防止 last_error 中的特殊字符破坏 tooltip 的 raw-content 结构 */
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
+/** 失败任务悬浮内容：已分类时展示「分类 + 修复建议 + 原始报错」三段式 */
+function failedDiagnosisHtml(row) {
+  const d = diag(row)
+  const rawHtml = escapeHtml(row.lastError)
+  if (!d.category) return rawHtml
+  return `<b>失败分类：${d.category}</b><br/><span style="color:var(--el-color-primary)">建议：${d.advice}</span><br/><br/>原始信息：<span style="opacity:.8">${rawHtml}</span>`
+}
 
 /** 任务是否已有可展示的进度：运行中(2)始终展示（实时进度），已完成(3)始终展示（含 0 行空表）；
  * 其他状态仅在总行数已统计(totalRows>0)时展示，避免未开始任务显示 xxx/0 行 */
@@ -501,8 +533,51 @@ onMounted(async () => {
   startPolling()
 })
 
+// ========== v3.21：WebSocket 事件联动 ==========
+/**
+ * 收到本项目的任务状态事件：
+ * - 当前页可见该任务时就地更新行数据（status/行数/错误），无需等下一轮轮询；
+ * - 状态跃迁（进入或离开运行中/排队中）时节流刷新整表（保排序/筛选准确）
+ *   并自适应调整轮询节奏；
+ * - 批量启动会成批到达事件，pendingRefresh + 800ms 窗口合并为一次刷新。
+ * WS 故障时此联动静默失效，退化为纯轮询，功能不受损。
+ */
+let unsubscribeRealtime = null
+let refreshTimer = null
+
+function handleRealtimeEvent(event) {
+  if (event.type !== 'TASK_STATUS') return
+  // projectId 类型对齐（事件为 number，路由参数为 string）
+  if (Number(event.projectId) !== Number(projectId)) return
+
+  const row = tasks.value.find(t => t.id === event.taskId)
+  if (row) {
+    row.status = event.status
+    if (event.migratedRows != null) row.migratedRows = event.migratedRows
+    if (event.totalRows != null) row.totalRows = event.totalRows
+    if (event.lastError != null) row.lastError = event.lastError
+  }
+  // 状态跃迁触发节流整表刷新（排序/筛选可能变化）
+  if (refreshTimer) clearTimeout(refreshTimer)
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    loadTasks().then(adjustPollingInterval)
+  }, 800)
+}
+
+onMounted(() => {
+  unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
+})
+
 onUnmounted(() => {
-  // usePolling 已在内部 onUnmounted 清理定时器与可见性监听，此处无需重复清理
+  if (unsubscribeRealtime) {
+    unsubscribeRealtime()
+    unsubscribeRealtime = null
+  }
+  if (refreshTimer) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
 })
 </script>
 
@@ -528,11 +603,11 @@ onUnmounted(() => {
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
-.filter-label { font-size: 13px; color: #606266; }
-.filter-hint { font-size: 12px; color: #999; margin-left: auto; }
-.progress-detail { font-size: 12px; color: #999; margin-top: 4px; display: flex; gap: 12px; align-items: center; }
-.speed-info { color: #409eff; }
-.eta-info { color: #e6a23c; }
+.filter-label { font-size: 13px; color: var(--el-text-color-regular); }
+.filter-hint { font-size: 12px; color: var(--el-text-color-secondary); margin-left: auto; }
+.progress-detail { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; display: flex; gap: 12px; align-items: center; }
+.speed-info { color: var(--el-color-primary); }
+.eta-info { color: var(--el-color-warning); }
 :deep(.error-tooltip) {
   max-width: 400px;
   line-height: 1.5;

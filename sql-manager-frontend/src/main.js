@@ -20,11 +20,14 @@ import router from './router'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/message-box/style/css'
 
+// 暗色主题变量（html 根元素挂 .dark 类时激活，见 App.vue 主题切换逻辑）
+import 'element-plus/theme-chalk/dark/css-vars.css'
+
 // 项目实际使用到的 Element Plus 图标清单（按需注册）
 import {
-  ArrowDown, Coin, Connection, Document, Expand, Fold,
-  FolderOpened, Lock, Plus, Position, Refresh, Right,
-  Search, Setting, Switch, User, WarningFilled
+  ArrowDown, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Document,
+  Expand, Fold, FolderOpened, Lock, Moon, Odometer, Plus, Position, Refresh,
+  Right, Search, Setting, Sunny, Switch, User, VideoPlay, WarningFilled
 } from '@element-plus/icons-vue'
 
 // 创建 Vue 应用实例
@@ -32,9 +35,9 @@ const app = createApp(App)
 
 // 注册使用到的图标为全局组件（模板中以 <User /> 形式引用）
 const icons = [
-  ArrowDown, Coin, Connection, Document, Expand, Fold,
-  FolderOpened, Lock, Plus, Position, Refresh, Right,
-  Search, Setting, Switch, User, WarningFilled
+  ArrowDown, CircleCheckFilled, CircleCloseFilled, Coin, Connection, Document,
+  Expand, Fold, FolderOpened, Lock, Moon, Odometer, Plus, Position, Refresh,
+  Right, Search, Setting, Sunny, Switch, User, VideoPlay, WarningFilled
 ]
 icons.forEach((icon) => {
   app.component(icon.name, icon)

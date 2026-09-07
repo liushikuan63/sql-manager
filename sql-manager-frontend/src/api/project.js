@@ -64,3 +64,19 @@ export function batchCreateTasks(projectId, taskList) {
     data: taskList
   })
 }
+
+/** 补齐缺失任务（v3.24：按源库表全集比对已存在任务，为缺失表自动创建） */
+export function fillMissingTasks(projectId) {
+  return request({
+    url: `/projects/${projectId}/fill-tasks`,
+    method: 'post'
+  })
+}
+
+/** 批量修复时间列（v3.24：逐表校验 timeField 是否真实存在，自动纠正为真实时间列） */
+export function fixTimeFields(projectId) {
+  return request({
+    url: `/projects/${projectId}/fix-time-fields`,
+    method: 'post'
+  })
+}

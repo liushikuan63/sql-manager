@@ -124,3 +124,18 @@ export function getSourceTables(sourceId, schema) {
     params: schema ? { schema } : {}
   })
 }
+
+/**
+ * 获取指定表的时间类型字段列表（v3.23：按时间迁移配置的下拉候选）
+ * @param {number} sourceId 数据源 ID
+ * @param {string} schema Schema 名称
+ * @param {string} table 表名
+ * @returns {Promise<string[]>} 时间类型字段名列表（失败降级为空数组，前端可手输）
+ */
+export function getSourceTimeFields(sourceId, schema, table) {
+  return request({
+    url: `/sources/${sourceId}/time-fields`,
+    method: 'get',
+    params: { schema, table }
+  })
+}

@@ -22,7 +22,9 @@ import { useUserStore } from '@/stores/user'
 
 // 创建 Axios 实例
 const service = axios.create({
-  baseURL: '/api',           // 所有请求以 /api 开头，由 Vite 代理转发到后端
+  // v3.18：API 基址与后端前缀对齐（context-path=/sql-manager + mvc.path=/api = /sql-manager/api），
+  // dev 由 Vite 代理转发；生产由 Nginx `location /sql-manager/api` 反代到后端
+  baseURL: '/sql-manager/api',
   timeout: 30000,            // 请求超时 30 秒（迁移操作可能耗时较长）
   headers: {
     'Content-Type': 'application/json'

@@ -1,5 +1,9 @@
 package com.sqlmanager.common.util;
 
+import lombok.extern.slf4j.Slf4j;
+
+import java.util.Locale;
+
 /**
  * SQL 方言工具类 —— 统一标识符引用（Quoted Identifier）处理
  *
@@ -26,6 +30,7 @@ package com.sqlmanager.common.util;
  * @see <a href="https://learn.microsoft.com/en-us/sql/relational-databases/databases/database-identifiers">SQL Server Identifiers</a>
  * @see <a href="https://dev.mysql.com/doc/refman/8.0/en/identifiers.html">MySQL Identifiers</a>
  */
+@Slf4j
 public final class SqlDialectUtil {
 
     private SqlDialectUtil() {
@@ -53,10 +58,12 @@ public final class SqlDialectUtil {
             case "SQLSERVER":
                 return quoteSQLServer(identifier);
             case "ORACLE":
-            case "POSTGRESQL":
-            case "HIGHGO":
             case "DAMENG":
                 return quoteStandard(identifier);
+            case "POSTGRESQL":
+            case "HIGHGO":
+                // v3.22：PG 内核（PG/瀚高）额外做大小写折叠——纯大写标识符转小写
+                return quotePostgreSQL(identifier);
             default:
                 // 未知数据库类型，默认使用 ANSI SQL 标准双引号
                 return quoteStandard(identifier);
@@ -79,7 +86,98 @@ public final class SqlDialectUtil {
         return quotedTable;
     }
 
+    /**
+     * v3.23：构建时间范围过滤条件（结构化、安全），迁移读取（BatchReader）与行数预统计共用，
+     * 保证两处 COUNT/读批口径一致，避免窗口过滤场景进度分母虚高。
+     *
+     * 规则：
+     * - 时间列名须为合法标识符（仅字母/数字/下划线/$，防注入），非法时告警并忽略窗口；
+     * - start/end 转义单引号后按源库方言生成字面量（Oracle/达梦 TO_DATE、PG/瀚高 TIMESTAMP、
+     *   其余引号字符串），不依赖会话 NLS/隐式转换；
+     * - 返回 "(field >= ... AND field <= ...)"（闭区间）；无窗口或字段非法返回空串。
+     */
+    public static String buildTimeRangeCondition(String field, String start, String end, String dbType) {
+        if (field == null || field.trim().isEmpty()) {
+            return "";
+        }
+        String f = field.trim();
+        if (!f.matches("[A-Za-z0-9_$]+")) {
+            log.warn("时间字段名非合法标识符，忽略时间范围: {}", field);
+            return "";
+        }
+        boolean hasStart = start != null && !start.trim().isEmpty();
+        boolean hasEnd = end != null && !end.trim().isEmpty();
+        if (!hasStart && !hasEnd) {
+            return "";
+        }
+        String type = dbType != null ? dbType.toUpperCase(Locale.ROOT) : "";
+        boolean isOracleFamily = "ORACLE".equals(type) || "DAMENG".equals(type);
+        boolean isPgFamily = "POSTGRESQL".equals(type) || "HIGHGO".equals(type);
+        StringBuilder sb = new StringBuilder("(").append(f);
+        if (hasStart) {
+            sb.append(" >= ").append(timeRangeLiteral(start.trim(), isOracleFamily, isPgFamily));
+        }
+        if (hasStart && hasEnd) {
+            sb.append(" AND ");
+        }
+        if (hasEnd) {
+            sb.append(f).append(" <= ").append(timeRangeLiteral(end.trim(), isOracleFamily, isPgFamily));
+        }
+        sb.append(")");
+        return sb.toString();
+    }
+
+    /** 时间值字面量：方言化 + 单引号转义（防注入），Oracle/PG 均按标准格式解析 */
+    private static String timeRangeLiteral(String value, boolean isOracleFamily, boolean isPgFamily) {
+        String escaped = value.replace("'", "''");
+        if (isOracleFamily) {
+            return "TO_DATE('" + escaped + "','YYYY-MM-DD HH24:MI:SS')";
+        }
+        if (isPgFamily) {
+            return "TIMESTAMP '" + escaped + "'";
+        }
+        return "'" + escaped + "'";
+    }
+
     // ==================== 各数据库引号实现 ====================
+
+    /**
+     * PostgreSQL/瀚高 引号 + 大小写折叠（v3.22）
+     *
+     * 背景：Oracle 数据字典以大写存储未加引号的标识符（如 USERS / USER_ID），
+     * 而 PostgreSQL/瀚高（PG 内核）以小写存储，且双引号标识符大小写敏感。
+     * 若将 Oracle 大写名原样加双引号建表，目标库会生成大小写敏感表，
+     * 业务侧不带引号访问 users 将报 relation does not exist。
+     * 业内工具均默认折叠：ora2pg 默认转小写，AWS SCT/DMS 官方建议强制小写。
+     *
+     * 折叠规则（与 ora2pg 语义一致）：
+     * - 纯大写（不含小写字母）：视为 Oracle 未加引号的默认名 → 折叠小写；
+     * - 含小写字母（混合/全小写）：视为 Oracle 中加引号有意创建的敏感名 → 原样保留。
+     */
+    private static String quotePostgreSQL(String identifier) {
+        return quoteStandard(foldPgCase(identifier));
+    }
+
+    /**
+     * PG 内核标识符名折叠：纯大写 → 小写，其余原样。
+     * public 供目标表存在性检查等场景生成与 DDL/写入一致的候选名。
+     */
+    public static String foldPgCase(String identifier) {
+        if (identifier == null || identifier.isEmpty() || !isAllUpperCase(identifier)) {
+            return identifier;
+        }
+        return identifier.toLowerCase(Locale.ROOT);
+    }
+
+    /** 是否不含小写字母（纯大写或无字母均视为 true） */
+    private static boolean isAllUpperCase(String identifier) {
+        for (int i = 0; i < identifier.length(); i++) {
+            if (Character.isLowerCase(identifier.charAt(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /**
      * MySQL 引号：反引号 {@code `identifier`}
@@ -105,7 +203,7 @@ public final class SqlDialectUtil {
 
     /**
      * ANSI SQL 标准引号：双引号 {@code "identifier"}
-     * 适用于 Oracle / PostgreSQL / 瀚高 / 达梦
+     * 适用于 Oracle / 达梦（PG 内核请走 {@link #quotePostgreSQL}，含大小写折叠）
      * 如果标识符中已包含双引号，先去除再重新包裹
      */
     private static String quoteStandard(String identifier) {

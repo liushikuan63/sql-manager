@@ -74,10 +74,32 @@ public class OracleMetadataExtractor implements MetadataExtractor {
     @Override
     public List<TableMeta> extractTables(Connection conn, String schema) {
         List<TableMeta> tables = new ArrayList<>();
+        // ===== v3.8 过滤策略：仅采集用户真实业务表（按数据字典属性过滤，非名称匹配）=====
+        // 背景：ALL_TABLES 不仅包含用户表，还包含以下非用户对象，曾被误采集进入迁移流程：
+        //   1. 数据泵外部表（ALL_EXTERNAL_TABLES，如 ET$004F33150001，TYPE_NAME=ORACLE_DATAPUMP，
+        //      属性 SECONDARY=N/DROPPED=NO，仅能靠字典视图排除，且其数据仅能从数据泵作业访问）
+        //   2. Oracle 内部全局临时表（TEMPORARY='Y'，如表函数内部表 SYS_TEMP_FBT，含 UROWID 列，
+        //      会话级数据无迁移价值，其 UROWID 类型在 PG/瀚高无等价类型会导致 DDL 失败）
+        //   3. IOT 溢出段 / 嵌套表存储表 / Spatial 内部表（SECONDARY='Y'，如 MDRT_*、SYS_IOT_OVER_*）
+        //   4. 回收站对象（DROPPED='YES'，名称 BIN$...）
+        //   5. 数据泵作业残留表（v3.13 新增：SYS_EXPORT_TABLE_%/SYS_IMPORT_TABLE_% 是
+        //      expdp/impdp 作业在目标 schema 创建的工具表，属性上与普通表无异无法属性区分，
+        //      作业异常中断后残留；内容为作业元数据（含 NUL 等控制字符），非业务数据）
+        // 取舍说明：全局临时表(GTT)若需迁移结构可后续通过配置放开，当前一期只迁业务数据；
+        // 用户自建含 $ 的合法表名（如 FIN$2024）不受影响——过滤依据是字典属性，
+        // 数据泵前缀为 Oracle 保留命名空间（非业务表命名空间），仅此一类按名称排除。
         String sql = "SELECT t.TABLE_NAME, c.COMMENTS, t.NUM_ROWS " +
                 "FROM ALL_TABLES t " +
                 "LEFT JOIN ALL_TAB_COMMENTS c ON t.OWNER = c.OWNER AND t.TABLE_NAME = c.TABLE_NAME " +
                 "WHERE t.OWNER = ? " +
+                "AND t.SECONDARY = 'N' " +           // 排除 IOT 溢出段/嵌套表存储表/Spatial 内部表
+                "AND t.NESTED = 'NO' " +             // 双保险：排除嵌套表存储表（SECONDARY 恒为 Y，冗余防御）
+                "AND t.DROPPED = 'NO' " +            // 排除回收站对象（BIN$...，DROPPED 列 10g+ 可用）
+                "AND t.TEMPORARY = 'N' " +           // 排除全局临时表（会话级数据，迁移无意义）
+                "AND t.TABLE_NAME NOT LIKE 'SYS\\_EXPORT\\_%' ESCAPE '\\' " +  // v3.13 数据泵导出作业残留表
+                "AND t.TABLE_NAME NOT LIKE 'SYS\\_IMPORT\\_%' ESCAPE '\\' " +  // v3.13 数据泵导入作业残留表
+                "AND NOT EXISTS (SELECT 1 FROM ALL_EXTERNAL_TABLES e " +
+                "               WHERE e.OWNER = t.OWNER AND e.TABLE_NAME = t.TABLE_NAME) " +
                 "ORDER BY t.TABLE_NAME";
 
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -96,7 +118,7 @@ public class OracleMetadataExtractor implements MetadataExtractor {
             log.error("Oracle 表列表采集失败: schema={}", schema, e);
         }
 
-        log.info("Oracle 采集到 {} 张表 (schema={})", tables.size(), schema);
+        log.info("Oracle 采集到 {} 张业务表 (schema={}, 已排除外部表/全局临时表/次级对象/回收站对象)", tables.size(), schema);
         return tables;
     }
 
@@ -165,11 +187,10 @@ public class OracleMetadataExtractor implements MetadataExtractor {
                             .scale(getIntOrNull(rs, "DATA_SCALE"))
                             .charMaxLength(getIntOrNull(rs, "CHAR_LENGTH"))
                             .nullable("Y".equals(rs.getString("NULLABLE")))
-                            .defaultValue(trimOrNull(rs.getString("DATA_DEFAULT")))
                             .primaryKey(pkColumns.contains(columnName))
                             // 注：Oracle 12c 起支持 IDENTITY 自增列，11g 使用 SEQUENCE + TRIGGER，此处暂统一为 false
                             .autoIncrement(false)
-                            .ordinalPosition(rs.getInt("COLUMN_ID"));
+                            .ordinalPosition(getIntOrNull(rs, "COLUMN_ID"));
 
                     // 字符集/排序规则：仅当查询中包含对应列时读取（Oracle 12.1+ / 12.2+）
                     if (withCharset) {
@@ -177,6 +198,20 @@ public class OracleMetadataExtractor implements MetadataExtractor {
                     }
                     if (withCollation) {
                         builder.collation(rs.getString("COLLATION_NAME"));
+                    }
+
+                    // v3.13：DATA_DEFAULT 必须作为该行最后一个读取的列。11g 字典视图
+                    // ALL_TAB_COLUMNS.DATA_DEFAULT 是 LONG 类型，OJDBC 要求读 LONG 后
+                    // 不得再读该行其他列，否则报"流已被关闭"SQLException，整表列定义采集
+                    // 失败（此前在其后读 COLUMN_ID 触发此问题，表现为"源表不存在或无列定义"）
+                    try {
+                        builder.defaultValue(trimOrNull(rs.getString("DATA_DEFAULT")));
+                    } catch (SQLException de) {
+                        // 防御降级：默认值读取失败不阻断迁移（默认值非数据正确性关键要素），
+                        // 降级为 NULL 并告警，目标表 DDL 中该列 DEFAULT 子句缺失
+                        log.warn("列默认值(DATA_DEFAULT/LONG)读取失败，降级为 NULL: {}.{}.{} - {}",
+                                schema, tableName, columnName, de.getMessage());
+                        builder.defaultValue(null);
                     }
 
                     columns.add(builder.build());
@@ -282,6 +317,10 @@ public class OracleMetadataExtractor implements MetadataExtractor {
                 "FROM ALL_CONSTRAINTS c " +
                 "JOIN ALL_CONS_COLUMNS cc ON c.OWNER = cc.OWNER AND c.CONSTRAINT_NAME = cc.CONSTRAINT_NAME " +
                 "WHERE c.OWNER = ? AND c.TABLE_NAME = ? AND c.CONSTRAINT_TYPE = 'P' " +
+                // v3.13：仅采集 ENABLED 主键。DISABLED 主键不保证数据唯一性（源表可存在
+                // 重复键值），若照搬建唯一约束会导致写入时唯一键冲突失败；
+                // DISABLED 主键视为无主键，目标表不建唯一约束
+                "AND c.STATUS = 'ENABLED' " +
                 "ORDER BY cc.POSITION";
 
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
@@ -343,6 +382,9 @@ public class OracleMetadataExtractor implements MetadataExtractor {
             case "BINARY_DOUBLE": return Types.DOUBLE;
             case "LONG": return Types.LONGVARCHAR;
             case "XMLTYPE": return Types.SQLXML;
+            // v3.8：UROWID/ROWID 为 Oracle 内部逻辑行标识（IOT 溢出段/表函数临时表使用），
+            // 在目标库无等价类型，按文本处理（UROWID 最长 3950 字节，ROWID 最长 18 字符）
+            case "UROWID": case "ROWID": return Types.VARCHAR;
             default: return Types.OTHER;
         }
     }
@@ -355,6 +397,8 @@ public class OracleMetadataExtractor implements MetadataExtractor {
             case "CLOB": case "NCLOB": case "LONG": return "CLOB";
             case "BLOB": case "RAW": return "BLOB";
             case "FLOAT": case "BINARY_FLOAT": case "BINARY_DOUBLE": return "DECIMAL";
+            // v3.8：UROWID/ROWID 桥接为 VARCHAR（目标库无等价类型，见 mapOracleTypeToJdbc 注释）
+            case "UROWID": case "ROWID": return "VARCHAR";
             default: return "OTHER";
         }
     }

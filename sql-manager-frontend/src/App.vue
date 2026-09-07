@@ -38,6 +38,11 @@
         active-text-color="#409eff"
         class="sidebar-menu"
       >
+        <el-menu-item index="/dashboard">
+          <el-icon><Odometer /></el-icon>
+          <template #title>工作台</template>
+        </el-menu-item>
+
         <el-menu-item index="/datasource">
           <el-icon><Connection /></el-icon>
           <template #title>数据源管理</template>
@@ -152,12 +157,80 @@ const activeMenu = computed(() => {
 /** 当前页面标题（用于面包屑显示） */
 const currentTitle = computed(() => route.meta?.title || '')
 
+// ========== 主题切换 ==========
+/**
+ * 亮/暗主题：Element Plus 暗色方案以 html 根元素 .dark 类激活（main.js 已引入 dark/css-vars.css），
+ * 用户选择持久化到 localStorage，刷新后恢复。
+ */
+const isDark = ref(localStorage.getItem('theme') === 'dark')
+
+/** 应用当前主题到文档根元素 */
+function applyTheme() {
+  document.documentElement.classList.toggle('dark', isDark.value)
+}
+
+/** 切换主题并持久化 */
+function toggleTheme() {
+  isDark.value = !isDark.value
+  localStorage.setItem('theme', isDark.value ? 'dark' : 'light')
+  applyTheme()
+}
+applyTheme()
+
 /** 退出登录：清空登录态后跳转登录页（路由守卫会拦截未登录状态） */
 function handleLogout() {
+  closeRealtime()
   userStore.logout()
   router.push('/login')
   ElMessage.success('已退出登录')
 }
+
+// ========== v3.21：WebSocket 实时事件通道 ==========
+/**
+ * 任务失败全局通知：
+ * - 订阅 TASK_STATUS 事件，status=4（失败）时弹出桌面级通知（右上角），
+ *   无论用户当前在哪个页面都能第一时间感知失败；
+ * - 事件同时驱动本组件内的失败计数徽标刷新（菜单可见）；
+ * - 仅业务页面（已登录）订阅，登录页自动跳过（realtime 内部无 token 不连接）。
+ */
+let unsubscribeRealtime = null
+
+function handleRealtimeEvent(event) {
+  if (event.type === 'TASK_STATUS' && event.status === 4) {
+    ElNotification({
+      title: '迁移任务失败',
+      message: `表 ${event.srcTable || event.taskId} 迁移失败：${event.lastError || '未知原因'}`,
+      type: 'error',
+      duration: 8000
+    })
+  }
+}
+
+onMounted(() => {
+  if (!isPublicPage.value) {
+    unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
+  }
+})
+
+// 登录页 <-> 业务页切换时重新挂载订阅（登录成功进入业务页、退出回到登录页）
+watch(isPublicPage, (pub) => {
+  if (pub) {
+    if (unsubscribeRealtime) {
+      unsubscribeRealtime()
+      unsubscribeRealtime = null
+    }
+    closeRealtime()
+  } else {
+    unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
+  }
+})
+
+onUnmounted(() => {
+  if (unsubscribeRealtime) {
+    unsubscribeRealtime()
+    unsubscribeRealtime = null
+  }
+})
 </script>
 
 <style>
@@ -262,7 +335,7 @@ html, body, #app {
 
 /* ========== 主内容区 ========== */
 .main-container {
-  background-color: #f0f2f5;
+  background-color: var(--el-bg-color-page);
 }
 
 .app-main {

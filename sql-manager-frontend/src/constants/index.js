@@ -131,3 +131,52 @@ export const CONFLICT_STRATEGY_OPTIONS = [
   { label: '覆盖', value: 2 },
   { label: '报错', value: 3 }
 ]
+
+// ==================== 失败原因智能诊断（对标阿里云 DTS 失败分类） ====================
+
+/**
+ * 迁移失败原因自动分类与修复建议
+ * 分类口径与需求文档 v3.7「失败任务自动重试闭环」的四类划分一致：
+ * 断点异常(40006/40007) / 连接超时 / 数据类型转换 / 表结构 DDL。
+ *
+ * @param {string} lastError 任务 last_error 原始文本（可为空）
+ * @returns {{ category: string, advice: string }} 分类名与修复建议；无法归类时两个字段均为空串
+ */
+export function classifyMigrationError(lastError) {
+  const text = String(lastError || '')
+  const has = (...kws) => kws.some(k => text.includes(k))
+
+  // ① 断点异常：错误码 40006(断点异常)/40007(迁移数据不完整) 或断点关键词（最先判定，避免被"目标表已存在数据"等词误归入 DDL 类）
+  if (text.includes('40006') || text.includes('40007') || has('断点', '不兼容', '续传位点')) {
+    return {
+      category: '断点异常',
+      advice: '将项目建表策略改为「覆盖建表」，对该任务先重试再启动：DDL 阶段会 DROP 重建目标表并同步清除断点，从零完整迁移。'
+    }
+  }
+  // ② 连接/超时类：网络不可达、监听未启动、会话超时等
+  if (has('连接', '超时', 'timed out', 'timedout', 'timeout', 'Timeout',
+    'Communications link', 'connection refused', 'Connection refused',
+    '拒绝连接', 'ORA-12170', 'ORA-12541', 'ORA-03113', 'ORA-03114', 'socket', '未知主机')) {
+    return {
+      category: '连接/超时',
+      advice: '检查源/目标库的网络连通性、监听状态与账号锁定情况；恢复后直接重试即可，任务支持断点续传，无需清空已迁数据。'
+    }
+  }
+  // ③ 数据/类型转换类：脏数据、精度溢出、字符集、日期格式等行级转换错误
+  if (has('类型', '转换', '无效的', '无效 UTF8', '字符集', 'ORA-01861', 'ORA-01722',
+    'ORA-01401', 'ORA-12899', '数值溢出', 'BLOB', 'CLOB', 'precision', '超出范围', 'beyond')) {
+    return {
+      category: '数据/类型',
+      advice: '多为源端脏数据或映射偏差：按日志定位失败行核对数据，必要时在「类型映射」页调整对应规则后重试。'
+    }
+  }
+  // ④ 表结构/DDL 类：对象已存在/不存在、语法、权限、约束冲突
+  if (has('已存在', '不存在', 'not exists', 'does not exist', 'ORA-00942', 'ORA-01031',
+    'duplicate', '重复表', 'DDL', 'syntax', '语法', '权限不足', 'constraint', '约束', '唯一键')) {
+    return {
+      category: '表结构/DDL',
+      advice: '检查目标表是否被手工变更或有历史残留；确认后可改用覆盖建表策略重建目标表结构再执行迁移。'
+    }
+  }
+  return { category: '', advice: '' }
+}

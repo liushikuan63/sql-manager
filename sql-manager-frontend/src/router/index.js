@@ -24,7 +24,13 @@ const routes = [
   },
   {
     path: '/',
-    redirect: '/datasource'
+    redirect: '/dashboard'
+  },
+  {
+    path: '/dashboard',
+    name: 'Dashboard',
+    component: () => import('@/views/dashboard/Dashboard.vue'),
+    meta: { title: '工作台', icon: 'Odometer' }
   },
   {
     path: '/datasource',
@@ -77,7 +83,8 @@ const routes = [
 ]
 
 const router = createRouter({
-  history: createWebHistory(),
+  // v3.18：路由基址与后端 context-path（/sql-manager）对齐，前端页面部署在 /sql-manager/ 下
+  history: createWebHistory('/sql-manager/'),
   routes
 })
 

@@ -1,12 +1,17 @@
 package com.sqlmanager.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.util.JdbcUtil;
+import com.sqlmanager.common.util.TimeFieldResolver;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.engine.metadata.MetadataExtractor;
+import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
+import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
@@ -14,6 +19,7 @@ import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 
 import java.sql.Connection;
@@ -38,6 +44,13 @@ public class ProjectController {
 
     @Autowired
     private DataSourceMapper dataSourceMapper;
+
+    @Autowired
+    private MetadataExtractorFactory metadataExtractorFactory;
+
+    /** 任务未显式指定 batchSize 时的默认批次大小（行），application.yml migration.default-batch-size 可配 */
+    @Value("${migration.default-batch-size:10000}")
+    private int defaultBatchSize;
 
     @ApiOperation("分页查询项目列表（含任务统计）")
     @GetMapping
@@ -146,19 +159,45 @@ public class ProjectController {
         if (project == null) {
             return Result.fail(404, "项目不存在");
         }
+        // v3.24 列存在性校验/自动纠正：打开一次源连接，逐表按时间列探测（TimeFieldResolver）纠正 timeField，
+        // 避免「批量把不存在的时间字段（如 DRUNSTART）套到所有表」→ ORA-00904 全量失败；单表元数据失败则降级保留原始配置不阻断
+        Connection srcConn = null;
+        MetadataExtractor extractor = null;
+        try {
+            DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
+            if (srcDs != null) {
+                srcConn = JdbcUtil.getConnection(srcDs);
+                extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
+            }
+        } catch (Exception ex) {
+            log.warn("打开源连接失败，跳过时间列校验（保留原始配置）: projectId={}, {}", projectId, ex.getMessage());
+        }
+
         List<MigrationTask> created = new ArrayList<>();
-        for (Map<String, Object> taskMap : taskList) {
-            MigrationTask task = new MigrationTask();
-            task.setProjectId(projectId);
-            task.setSrcSchema(taskMap.getOrDefault("srcSchema", "").toString());
-            task.setSrcTable(taskMap.get("srcTable").toString());
-            task.setDestSchema(taskMap.getOrDefault("destSchema", "").toString());
-            task.setDestTable(taskMap.getOrDefault("destTable", task.getSrcTable()).toString());
-            task.setMigrateMode(Integer.parseInt(taskMap.getOrDefault("migrateMode", "3").toString()));
-            task.setBatchSize(Integer.parseInt(taskMap.getOrDefault("batchSize", "10000").toString()));
-            task.setStatus(1); // 待执行
-            taskMapper.insert(task);
-            created.add(task);
+        try {
+            for (Map<String, Object> taskMap : taskList) {
+                MigrationTask task = new MigrationTask();
+                task.setProjectId(projectId);
+                String srcSchema = taskMap.getOrDefault("srcSchema", "").toString();
+                String srcTable = taskMap.get("srcTable").toString();
+                task.setSrcSchema(srcSchema);
+                task.setSrcTable(srcTable);
+                task.setDestSchema(taskMap.getOrDefault("destSchema", "").toString());
+                task.setDestTable(taskMap.getOrDefault("destTable", task.getSrcTable()).toString());
+                task.setMigrateMode(Integer.parseInt(taskMap.getOrDefault("migrateMode", "3").toString()));
+                task.setBatchSize(Integer.parseInt(taskMap.getOrDefault("batchSize", String.valueOf(defaultBatchSize)).toString()));
+                task.setTimeStart((String) taskMap.getOrDefault("timeStart", null));
+                task.setTimeEnd((String) taskMap.getOrDefault("timeEnd", null));
+                // v3.19 按时间范围迁移：timeField/timeStart/timeEnd 均可空=整表迁移；
+                // v3.24 时间列名合法性 + 源表列存在性校验（自动纠正为真实时间列首列，无则清空回整表）
+                String preferred = (String) taskMap.getOrDefault("timeField", null);
+                task.setTimeField(resolveTimeField(srcConn, extractor, srcSchema, srcTable, preferred, srcTable));
+                task.setStatus(1); // 待执行
+                taskMapper.insert(task);
+                created.add(task);
+            }
+        } finally {
+            try { if (srcConn != null) srcConn.close(); } catch (Exception ignore) { }
         }
         return Result.success(created);
     }
@@ -299,5 +338,227 @@ public class ProjectController {
             default:
                 return srcType;
         }
+    }
+
+    // ==================== v3.24 补齐/修复能力 ====================
+
+    private static final Set<String> ORACLE_SYSTEM_SCHEMAS = new HashSet<>(Arrays.asList(
+            "SYS", "SYSTEM", "SYSMAN", "DBSNMP", "OUTLN", "MDSYS", "ORDSYS", "CTXSYS", "XDB", "WMSYS",
+            "APPQOSSYS", "OJVMSYS", "DVSYS", "AUDSYS", "GSMADMIN_INTERNAL", "DIP", "LBACSYS", "OLAPSYS",
+            "SI_INFORMTN_SCHEMA", "MGMT_VIEW", "ORACLE_OCM", "SYSBACKUP", "SYSDG", "SYSKM", "ANONYMOUS", "XS$NULL"));
+
+    @ApiOperation("补齐缺失任务（v3.24：按源库表全集比对已存在任务，为缺失表自动创建任务，并逐表探测真实时间列）")
+    @PostMapping("/{projectId}/fill-tasks")
+    public Result<?> fillMissingTasks(@PathVariable Long projectId) {
+        MigrationProject project = projectMapper.selectById(projectId);
+        if (project == null) {
+            return Result.fail(404, "项目不存在");
+        }
+        DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
+        if (srcDs == null) {
+            return Result.fail(404, "源数据源不存在");
+        }
+
+        // 已存在任务：以 srcSchema.srcTable 为键比对
+        Set<String> existing = new HashSet<>();
+        for (MigrationTask t : taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                .eq(MigrationTask::getProjectId, projectId))) {
+            existing.add(taskKey(t.getSrcSchema(), t.getSrcTable()));
+        }
+
+        // 源库表全集（口径与 /sources/{id}/tables 一致）
+        List<TableMeta> allTables;
+        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
+            allTables = loadSourceTables(project, conn, extractor, srcDs);
+        } catch (Exception e) {
+            log.error("补齐任务：获取源库表集失败: projectId={}", projectId, e);
+            return Result.fail(500, "获取源库表集失败: " + e.getMessage());
+        }
+
+        int migrateMode = 3; // 结构+数据（与向导默认一致）
+        String destSchemaFirst = firstSchema(project.getDestSchema());
+        List<MigrationTask> created = new ArrayList<>();
+        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
+            for (TableMeta tm : allTables) {
+                String schema = tm.getSchemaName() != null ? tm.getSchemaName() : "";
+                String table = tm.getTableName();
+                if (existing.contains(taskKey(schema, table))) {
+                    continue;
+                }
+                MigrationTask task = new MigrationTask();
+                task.setProjectId(projectId);
+                task.setSrcSchema(schema);
+                task.setSrcTable(table);
+                task.setDestSchema(destSchemaFirst);
+                task.setDestTable(table);
+                task.setMigrateMode(migrateMode);
+                task.setBatchSize(defaultBatchSize);
+                // 自动探测真实时间列首列（范围留空=相当于整表，列名正确避免 ORA-00904）
+                task.setTimeField(TimeFieldResolver.resolveTimeField(conn, extractor, schema, table, null));
+                task.setStatus(1);
+                taskMapper.insert(task);
+                created.add(task);
+            }
+        } catch (Exception e) {
+            log.error("补齐任务：创建缺失任务失败: projectId={}", projectId, e);
+            return Result.fail(500, "创建缺失任务失败: " + e.getMessage());
+        }
+
+        Map<String, Object> result = new HashMap<>();
+        result.put("sourceTableCount", allTables.size());
+        result.put("existingTaskCount", existing.size());
+        result.put("createdCount", created.size());
+        result.put("created", created);
+        return Result.success(result);
+    }
+
+    @ApiOperation("批量修复时间列（v3.24：逐表校验任务 timeField 是否真实存在，自动纠正为真实时间列首列，无则清空回整表）")
+    @PostMapping("/{projectId}/fix-time-fields")
+    public Result<?> fixTimeFields(@PathVariable Long projectId) {
+        MigrationProject project = projectMapper.selectById(projectId);
+        if (project == null) {
+            return Result.fail(404, "项目不存在");
+        }
+        DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
+        if (srcDs == null) {
+            return Result.fail(404, "源数据源不存在");
+        }
+        List<MigrationTask> tasks = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                .eq(MigrationTask::getProjectId, projectId));
+        List<Map<String, Object>> changed = new ArrayList<>();
+        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
+            for (MigrationTask t : tasks) {
+                String preferred = t.getTimeField();
+                // 未配置时间字段=整表迁移，无需修复
+                if (preferred == null || preferred.trim().isEmpty()) {
+                    continue;
+                }
+                String resolved;
+                try {
+                    resolved = TimeFieldResolver.resolveTimeField(conn, extractor,
+                            t.getSrcSchema(), t.getSrcTable(), preferred);
+                } catch (Exception e) {
+                    log.warn("修复时间列校验失败，保留原值: {}.{} - {}",
+                            t.getSrcSchema(), t.getSrcTable(), e.getMessage());
+                    continue;
+                }
+                if (Objects.equals(resolved, preferred)) {
+                    continue;
+                }
+                if (resolved == null) {
+                    // 源表无时间列：清空字段与时间范围（回整表迁移），避免界面残留无效时间范围
+                    taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                            .eq(MigrationTask::getId, t.getId())
+                            .set(MigrationTask::getTimeField, null)
+                            .set(MigrationTask::getTimeStart, null)
+                            .set(MigrationTask::getTimeEnd, null));
+                } else {
+                    MigrationTask upd = new MigrationTask();
+                    upd.setId(t.getId());
+                    upd.setTimeField(resolved);
+                    taskMapper.updateById(upd);
+                }
+                Map<String, Object> m = new HashMap<>();
+                m.put("taskId", t.getId());
+                m.put("srcTable", t.getSrcTable());
+                m.put("srcSchema", t.getSrcSchema());
+                m.put("oldTimeField", preferred);
+                m.put("newTimeField", resolved);
+                changed.add(m);
+            }
+        } catch (Exception e) {
+            log.error("批量修复时间列失败: projectId={}", projectId, e);
+            return Result.fail(500, "修复时间列失败: " + e.getMessage());
+        }
+        Map<String, Object> result = new HashMap<>();
+        result.put("checked", tasks.size());
+        result.put("changedCount", changed.size());
+        result.put("changed", changed);
+        return Result.success(result);
+    }
+
+    /** 源表时间列校验 + 自动纠正：字段非法/源表不存在 → 清空；合法但非真实 → 纠正为首个真实时间列；无法校验 → 保留原值 */
+    private String resolveTimeField(Connection srcConn, MetadataExtractor extractor,
+                                    String schema, String table, String preferred, String hintTable) {
+        if (preferred == null || preferred.trim().isEmpty()) {
+            return null;
+        }
+        String p = preferred.trim();
+        if (!p.matches("[A-Za-z0-9_$]+")) {
+            log.warn("时间字段名非法，清除: {}.{}.{}", schema, table, p);
+            return null;
+        }
+        if (srcConn == null || extractor == null) {
+            return p; // 无法连接源库，保留原配置
+        }
+        try {
+            return TimeFieldResolver.resolveTimeField(srcConn, extractor, schema, table, p);
+        } catch (Exception e) {
+            log.warn("时间列校验失败，保留原值: {}.{} - {}", schema, table, e.getMessage());
+            return p;
+        }
+    }
+
+    /** 按项目配置确定源库待迁移 schema 集，并采集其全部业务表（与 /sources/{id}/tables 口径一致） */
+    private List<TableMeta> loadSourceTables(MigrationProject project, Connection conn,
+                                             MetadataExtractor extractor, DataSource srcDs) throws Exception {
+        Set<String> schemas = new LinkedHashSet<>();
+        if (project.getSrcSchema() != null && !project.getSrcSchema().trim().isEmpty()) {
+            for (String s : project.getSrcSchema().split(",")) {
+                String t = s.trim();
+                if (!t.isEmpty()) {
+                    schemas.add(t);
+                }
+            }
+        } else if ("ORACLE".equalsIgnoreCase(srcDs.getDbType())) {
+            try (ResultSet rs = conn.getMetaData().getSchemas()) {
+                while (rs.next()) {
+                    String sn = rs.getString("TABLE_SCHEM");
+                    if (sn != null && !sn.trim().isEmpty() && !isSystemSchema(sn)
+                            && !ORACLE_SYSTEM_SCHEMAS.contains(sn.toUpperCase())) {
+                        schemas.add(sn);
+                    }
+                }
+            }
+        } else {
+            try (ResultSet rs = conn.getMetaData().getSchemas()) {
+                while (rs.next()) {
+                    String sn = rs.getString("TABLE_SCHEM");
+                    if (sn != null && !sn.trim().isEmpty() && !isSystemSchema(sn)) {
+                        schemas.add(sn);
+                    }
+                }
+            }
+        }
+        List<TableMeta> tables = new ArrayList<>();
+        for (String s : schemas) {
+            tables.addAll(extractor.extractTables(conn, s));
+        }
+        return tables;
+    }
+
+    private boolean isSystemSchema(String schema) {
+        if (schema == null) return false;
+        String lower = schema.toLowerCase();
+        return lower.equals("pg_catalog") || lower.equals("information_schema")
+                || lower.startsWith("pg_toast") || lower.startsWith("pg_temp")
+                || lower.equals("sys") || lower.equals("sys_catalog")
+                || lower.equals("performance_schema");
+    }
+
+    private String taskKey(String schema, String table) {
+        return (schema == null ? "" : schema) + "." + (table == null ? "" : table);
+    }
+
+    private String firstSchema(String schemas) {
+        if (schemas == null || schemas.trim().isEmpty()) return "";
+        for (String s : schemas.split(",")) {
+            String t = s.trim();
+            if (!t.isEmpty()) return t;
+        }
+        return "";
     }
 }

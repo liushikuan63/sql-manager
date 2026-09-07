@@ -68,21 +68,51 @@
 
       <!-- 步骤2: 选择表 -->
       <div v-show="currentStep === 1" class="step-content">
-        <el-alert title="请勾选需要迁移的表，支持多选" type="info" :closable="false" style="margin-bottom: 16px" />
+        <el-alert title="请勾选需要迁移的表，支持多选；搜索筛选不会丢失已勾选的记录" type="info" :closable="false" style="margin-bottom: 16px" />
         <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 12px">
-          <span style="font-size: 13px; color: #606266">源 Schema：</span>
+          <span style="font-size: 13px; color: var(--el-text-color-regular)">源 Schema：</span>
           <template v-if="form.srcSchema.length">
             <el-tag v-for="s in form.srcSchema" :key="s" size="small" type="info" style="margin-right: 4px">{{ s }}</el-tag>
           </template>
           <el-tag v-else size="small" type="info">全部</el-tag>
-          <el-input v-model="tableSearch" placeholder="搜索表名" clearable style="width: 220px" size="small" />
-          <span style="margin-left: auto; font-size: 13px; color: #909399">共 {{ filteredTableList.length }} 张表</span>
+          <el-input v-model="tableSearch" placeholder="按表名搜索（模糊匹配）" clearable style="width: 240px" size="small" />
+          <template v-if="selectedTables.length > 0">
+            <el-badge :value="selectedTables.length" type="primary">
+              <el-button size="small" @click="clearTableSelection">清空已选</el-button>
+            </el-badge>
+          </template>
+          <el-button v-if="isRenderLimited" size="small" type="warning" plain @click="selectAllTables">
+            全选全部 {{ filteredTableList.length }} 张
+          </el-button>
+          <el-button size="small" type="primary" plain :disabled="selectedTables.length === 0" @click="openBatchTimeDialog">
+            批量设置时间窗口
+          </el-button>
+          <span style="font-size: 13px; color: var(--el-text-color-secondary)">
+            已配时间窗口 {{ timeConfiguredCount }} 张
+          </span>
+          <span style="margin-left: auto; font-size: 13px; color: var(--el-text-color-secondary)">
+            共 {{ filteredTableList.length }} 张表<template v-if="isRenderLimited">，当前界面仅勾选展示前 {{ TABLE_RENDER_LIMIT }} 张，「全选全部」可将 {{ filteredTableList.length }} 张全部纳入</template>
+          </span>
         </div>
-        <el-table :data="filteredTableList" v-loading="tableLoading" @selection-change="onTableSelect" style="width: 100%" max-height="480">
-          <el-table-column type="selection" width="55" />
+        <el-table ref="tableSelRef" :data="displayTableList" v-loading="tableLoading" @selection-change="onTableSelect" style="width: 100%" max-height="480" :row-key="tableRowKey">
+          <el-table-column type="selection" width="55" reserve-selection />
           <el-table-column prop="tableName" label="表名" min-width="150" />
           <el-table-column prop="schema" label="Schema" width="120" />
           <el-table-column prop="remarks" label="备注" min-width="200" show-overflow-tooltip />
+          <el-table-column label="时间迁移" width="200">
+            <template #default="{ row }">
+              <template v-if="getTimeConfig(row)">
+                <el-tooltip placement="top" :content="timeConfigTooltip(row)">
+                  <el-tag size="small" type="warning" style="cursor: pointer" @click="openTimeDialog(row)">{{ timeConfigSummary(row) }}</el-tag>
+                </el-tooltip>
+                <el-button link type="danger" size="small" @click="clearTimeConfig(row)">清除</el-button>
+              </template>
+              <template v-else>
+                <el-tag size="small" type="info">整表</el-tag>
+                <el-button link type="primary" size="small" @click="openTimeDialog(row)">设置</el-button>
+              </template>
+            </template>
+          </el-table-column>
         </el-table>
         <el-empty v-if="!tableLoading && filteredTableList.length === 0" description="当前 Schema 下无表，请检查数据源配置或切换 Schema" />
       </div>
@@ -112,12 +142,111 @@
         </el-descriptions>
         <div style="margin-top: 16px">
           <h4>迁移表清单：</h4>
-          <el-table :data="selectedTables" stripe size="small" style="margin-top: 8px">
+          <el-alert v-if="selectedTables.length" :title="timeWindowSummary" type="info" :closable="false"
+            style="margin-bottom: 8px" />
+          <el-table :data="selectedTables" stripe size="small" style="margin-top: 8px" max-height="320">
             <el-table-column prop="tableName" label="表名" />
             <el-table-column prop="schema" label="Schema" />
+            <el-table-column label="时间迁移" width="260">
+              <template #default="{ row }">
+                <el-tag v-if="getTimeConfig(row)" size="small" type="warning">{{ timeConfigSummary(row) }}</el-tag>
+                <el-tag v-else size="small" type="info">整表</el-tag>
+              </template>
+            </el-table-column>
           </el-table>
         </div>
       </div>
+
+      <!-- v3.23：时间窗口配置对话框（单表/批量共用） -->
+      <el-dialog
+        v-model="timeDialog.visible"
+        :title="timeDialog.mode === 'batch' ? `批量设置时间窗口（${selectedTables.length} 张表）` : `设置时间窗口 - ${timeDialog.table}`"
+        width="520px"
+        append-to-body
+      >
+        <el-form label-width="90px">
+          <el-form-item label="时间字段">
+            <el-select
+              v-model="timeDialog.timeField"
+              placeholder="选择或输入时间字段列名（留空=整表迁移）"
+              style="width: 100%"
+              filterable
+              allow-create
+              default-first-option
+              clearable
+              :loading="timeDialog.fieldLoading"
+            >
+              <el-option v-for="f in timeDialog.fieldOptions" :key="f" :label="f" :value="f" />
+            </el-select>
+            <div class="strategy-hint">候选字段读取自源表的时间/日期类型列；字段名须为合法标识符</div>
+          </el-form-item>
+          <el-form-item label="开始时间">
+            <el-date-picker v-model="timeDialog.timeStart" type="datetime" placeholder="开始时间（含，可只设结束）"
+              style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
+          </el-form-item>
+          <el-form-item label="结束时间">
+            <el-date-picker v-model="timeDialog.timeEnd" type="datetime" placeholder="结束时间（含，可只设开始）"
+              style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
+          </el-form-item>
+        </el-form>
+        <div class="strategy-hint" style="margin-left: 90px">
+          仅迁移「时间字段」在 [开始, 结束] 区间内的数据；清空字段则整表迁移。
+          <template v-if="timeDialog.mode === 'batch'">确认后将覆盖全部选中表的既有配置。</template>
+        </div>
+        <div class="strategy-hint" style="margin-left: 90px; color: var(--el-color-warning)">
+          性能提示：Oracle/达梦大表建议「时间字段」为源库索引首列，系统将自动启用时间游标走索引范围扫描（提速可达千倍）。
+          若未建索引将退化为 ROWID 全表扫描，速度明显下降。可先在源库执行
+          <code>CREATE INDEX idx_xxx ON 表名(时间字段)</code> 后重新启动任务加速。
+        </div>
+        <template #footer>
+          <el-button @click="timeDialog.visible = false">取消</el-button>
+          <el-button type="primary" @click="applyTimeDialog">确定</el-button>
+        </template>
+      </el-dialog>
+
+      <!-- v3.24：批量设置时间窗口（逐表列出默认真实时间列，可逐表修改） -->
+      <el-dialog
+        v-model="batchDialog.visible"
+        :title="`批量设置时间窗口（${batchDialog.rows.length} 张表）`"
+        width="880px"
+        append-to-body
+      >
+        <div class="strategy-hint" style="margin-bottom: 12px">
+          已按每张表探测源库真实时间列并设为默认「时间字段」（留空=该表整表迁移）；时间范围统一按行填写（可留空）。
+          提交时将以本列表为准逐表写入配置，杜绝把不存在的列批量套到所有表。
+        </div>
+        <div class="strategy-hint" style="margin-bottom: 12px; color: var(--el-color-warning)">
+          性能提示：大表时间迁移依赖「时间字段」上的源库索引，未建索引将退化为 ROWID 全表扫描（明显变慢）。
+          建议在源库为所选时间列创建索引（如 <code>CREATE INDEX idx_t ON 表(时间列)</code>）后迁移。
+        </div>
+        <el-table :data="batchDialog.rows" size="small" max-height="420" style="width: 100%" :row-key="tableRowKey">
+          <el-table-column prop="tableName" label="表名" min-width="200" show-overflow-tooltip />
+          <el-table-column label="时间字段（默认真实时间列，可修改）" min-width="230">
+            <template #default="{ row }">
+              <el-select v-model="row.timeField" size="small" filterable allow-create default-first-option clearable
+                :loading="row.loading" placeholder="整表 / 选择或输入" style="width: 100%">
+                <el-option v-for="f in row.fieldOptions" :key="f" :label="f" :value="f" />
+              </el-select>
+            </template>
+          </el-table-column>
+          <el-table-column label="开始时间" width="165">
+            <template #default="{ row }">
+              <el-date-picker v-model="row.timeStart" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
+                placeholder="开始（含）" style="width: 100%" />
+            </template>
+          </el-table-column>
+          <el-table-column label="结束时间" width="165">
+            <template #default="{ row }">
+              <el-date-picker v-model="row.timeEnd" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
+                placeholder="结束（含）" style="width: 100%" />
+            </template>
+          </el-table-column>
+        </el-table>
+        <template #footer>
+          <el-button @click="batchDialog.visible = false">取消</el-button>
+          <el-button type="primary" @click="applyBatchTimeDialog">确定</el-button>
+        </template>
+      </el-dialog>
 
       <!-- 底部按钮（固定在可视区域） -->
       <div class="wizard-footer">
@@ -138,15 +267,18 @@
  * 3. 预览目标 DDL
  * 4. 确认并提交（创建项目 + 批量创建任务）
  */
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
-import { getSourceList, getSourceTables, getSourceSchemas } from '@/api/datasource'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { getSourceList, getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
 import { createProject, previewDDL, batchCreateTasks } from '@/api/project'
 import { MIGRATE_MODE_OPTIONS, CREATE_TABLE_STRATEGY_OPTIONS, migrateModeLabel, createTableStrategyLabel } from '@/constants'
 
 /** 批量建任务的默认批次大小（行/批） */
 const DEFAULT_BATCH_SIZE = 10000
+
+/** 表格渲染上限：源库表过多时截断展示，避免一次性挂载大量 DOM 卡顿（可搜索缩小范围） */
+const TABLE_RENDER_LIMIT = 500
 
 const router = useRouter()
 const currentStep = ref(0)
@@ -163,6 +295,7 @@ const destSchemaList = ref([])
 const srcSchemaLoading = ref(false)
 const destSchemaLoading = ref(false)
 const tableSearch = ref('')
+const tableSelRef = ref(null)
 
 const form = reactive({
   name: '',
@@ -176,12 +309,255 @@ const form = reactive({
   description: ''
 })
 
+// ========== v3.23：每表独立时间窗口配置 ==========
+/**
+ * 每张表可独立配置按时间范围迁移（timeField ∈ [timeStart, timeEnd] 闭区间，留空=整表）。
+ * 配置以 tableRowKey（schema.tableName）为键存储，提交任务时逐表带入；
+ * 支持「批量设置时间窗口」把同一配置一次性应用到全部选中表（同构表场景）。
+ */
+const tableTimeConfigs = reactive(new Map())
+
+/** 时间窗口配置对话框状态（单表/批量共用） */
+const timeDialog = reactive({
+  visible: false,
+  mode: 'single',      // single=单表 | batch=批量应用到选中表
+  targetKey: '',       // single 时的行键
+  schema: '',
+  table: '',
+  timeField: '',
+  timeStart: '',
+  timeEnd: '',
+  fieldOptions: [],    // 时间字段下拉候选（读取自源表时间/日期类型列）
+  fieldLoading: false
+})
+
+/** v3.24：批量设置时间窗口——逐表列出默认真实时间列（可逐表修改），行结构见 openBatchTimeDialog */
+const batchDialog = reactive({
+  visible: false,
+  rows: []   // [{ key, schema, tableName, timeField, timeStart, timeEnd, fieldOptions, loading }]
+})
+
+/** 已配置时间窗口的表数量（工具栏提示） */
+const timeConfiguredCount = computed(() => selectedTables.value.filter(t => getTimeConfig(t)).length)
+
+/**
+ * v3.31.3：确认页时间窗口摘要——统计已配置时间窗口 / 整表迁移数量，
+ * 并提示闭区间边界与大表索引性能注意事项，帮助用户提交前自查。
+ */
+const timeWindowSummary = computed(() => {
+  const total = selectedTables.value.length
+  const withTime = selectedTables.value.filter(t => getTimeConfig(t)).length
+  const full = total - withTime
+  const parts = [`已配置时间窗口 ${withTime} 张，整表迁移 ${full} 张`]
+  if (withTime) {
+    parts.push('时间范围均为闭区间 [开始, 结束]')
+    parts.push('大表请确保时间字段已建源库索引，否则将退化为全表扫描变慢')
+  }
+  return parts.join('；')
+})
+
+/** 读取某表的时间窗口配置（未配置返回 null） */
+function getTimeConfig(row) {
+  return tableTimeConfigs.get(tableRowKey(row)) || null
+}
+
+/** 表格/确认页的配置摘要（紧凑展示） */
+function timeConfigSummary(row) {
+  const c = getTimeConfig(row)
+  if (!c) return '整表'
+  const range = c.timeStart || c.timeEnd ? `${c.timeStart || '…'} ~ ${c.timeEnd || '…'}` : '不限时间'
+  return `${c.timeField} ${range}`
+}
+
+/** 配置完整提示（tooltip） */
+function timeConfigTooltip(row) {
+  const c = getTimeConfig(row)
+  if (!c) return ''
+  return `仅迁移 ${c.timeField} 在 [${c.timeStart || '-∞'}, ${c.timeEnd || '+∞'}] 内的数据`
+}
+
+/** 加载源表的时间字段候选（后端按 JDBC 类型 + 源类型名识别时间/日期列，失败降级为空可手输） */
+async function loadTimeFieldOptions(schema, table) {
+  timeDialog.fieldOptions = []
+  timeDialog.fieldLoading = true
+  try {
+    const res = await getSourceTimeFields(form.srcSourceId, schema, table)
+    timeDialog.fieldOptions = res || []
+  } catch (err) {
+    console.error('获取时间字段失败：', err)
+  } finally {
+    timeDialog.fieldLoading = false
+  }
+}
+
+/** 单表打开配置对话框（带入既有配置） */
+function openTimeDialog(row) {
+  const existing = getTimeConfig(row) || { timeField: '', timeStart: '', timeEnd: '' }
+  timeDialog.mode = 'single'
+  timeDialog.targetKey = tableRowKey(row)
+  timeDialog.schema = row.schema || ''
+  timeDialog.table = row.tableName
+  timeDialog.timeField = existing.timeField
+  timeDialog.timeStart = existing.timeStart
+  timeDialog.timeEnd = existing.timeEnd
+  timeDialog.visible = true
+  loadTimeFieldOptions(timeDialog.schema, timeDialog.table)
+}
+
+/** v3.24：批量打开配置对话框——逐表探测源库真实时间列作为默认字段（可逐表修改），杜绝把不存在的列套到所有表 */
+async function openBatchTimeDialog() {
+  if (selectedTables.value.length === 0) {
+    ElMessage.warning('请先勾选要应用的表')
+    return
+  }
+  const selected = selectedTables.value
+  batchDialog.rows = selected.map(t => {
+    const existing = getTimeConfig(t)
+    return {
+      key: tableRowKey(t),
+      schema: t.schema || '',
+      tableName: t.tableName,
+      timeField: existing?.timeField || '',   // 已有配置沿用，否则待探测默认
+      timeStart: existing?.timeStart || '',
+      timeEnd: existing?.timeEnd || '',
+      fieldOptions: [],
+      loading: true
+    }
+  })
+  batchDialog.visible = true
+  // 并行预取每张表的时间列候选，默认取首列（真实时间列）
+  await Promise.all(batchDialog.rows.map(async row => {
+    try {
+      const opts = (await getSourceTimeFields(form.srcSourceId, row.schema, row.tableName)) || []
+      row.fieldOptions = opts
+      if (!row.timeField && opts.length) {
+        row.timeField = opts[0]
+      }
+    } catch (err) {
+      console.error('获取时间字段失败：', err)
+    } finally {
+      row.loading = false
+    }
+  }))
+}
+
+/** v3.24：确认应用批量配置——逐表写入 tableTimeConfigs（该项全空=清除回整表） */
+function applyBatchTimeDialog() {
+  for (const row of batchDialog.rows) {
+    const field = (row.timeField || '').trim()
+    if (field && !/^[A-Za-z0-9_$]+$/.test(field)) {
+      ElMessage.warning(`表 ${row.tableName} 的时间字段名非法（仅字母/数字/下划线/$）`)
+      return
+    }
+    if (!field && (row.timeStart || row.timeEnd)) {
+      ElMessage.warning(`表 ${row.tableName} 已填时间范围但未指定时间字段，请填写字段或清空时间`)
+      return
+    }
+    // v3.31.3：校验时间范围合法性（开始 > 结束 时后端条件恒假，任务会被误判为空表跳过）
+    if (field && row.timeStart && row.timeEnd && row.timeStart > row.timeEnd) {
+      ElMessage.warning(`表 ${row.tableName} 的开始时间不能晚于结束时间`)
+      return
+    }
+    const config = field
+      ? { timeField: field, timeStart: row.timeStart || '', timeEnd: row.timeEnd || '' }
+      : null
+    if (config) {
+      tableTimeConfigs.set(row.key, config)
+    } else {
+      tableTimeConfigs.delete(row.key)
+    }
+  }
+  batchDialog.visible = false
+  ElMessage.success(`已应用到 ${batchDialog.rows.length} 张表`)
+}
+
+/** 确认应用：单表写入该表配置；批量覆盖全部选中表配置（三项全空=清除回整表） */
+function applyTimeDialog() {
+  const field = (timeDialog.timeField || '').trim()
+  const start = timeDialog.timeStart || ''
+  const end = timeDialog.timeEnd || ''
+  if (field && !/^[A-Za-z0-9_$]+$/.test(field)) {
+    ElMessage.warning('时间字段名须为合法标识符（字母/数字/下划线/$）')
+    return
+  }
+  if (!field && (start || end)) {
+    ElMessage.warning('已填时间范围但未指定时间字段，请填写字段或清空时间')
+    return
+  }
+  // v3.31.3：校验时间范围合法性（开始 > 结束 时后端条件恒假，任务会被误判为空表跳过）
+  if (field && start && end && start > end) {
+    ElMessage.warning('开始时间不能晚于结束时间')
+    return
+  }
+  const config = field ? { timeField: field, timeStart: start, timeEnd: end } : null
+  if (timeDialog.mode === 'single') {
+    if (config) {
+      tableTimeConfigs.set(timeDialog.targetKey, config)
+    } else {
+      tableTimeConfigs.delete(timeDialog.targetKey)
+    }
+  } else {
+    selectedTables.value.forEach(t => {
+      const key = tableRowKey(t)
+      if (config) {
+        tableTimeConfigs.set(key, { ...config })
+      } else {
+        tableTimeConfigs.delete(key)
+      }
+    })
+  }
+  timeDialog.visible = false
+  ElMessage.success(timeDialog.mode === 'batch'
+    ? `已将时间窗口应用到 ${selectedTables.value.length} 张表`
+    : `已设置 ${timeDialog.table} 的时间窗口`)
+}
+
+/** 清除某表的时间窗口配置（回整表迁移） */
+function clearTimeConfig(row) {
+  tableTimeConfigs.delete(tableRowKey(row))
+}
+
 /** 根据搜索关键字过滤表列表 */
 const filteredTableList = computed(() => {
   if (!tableSearch.value) return tableList.value
   const kw = tableSearch.value.toLowerCase()
   return tableList.value.filter(t => t.tableName.toLowerCase().includes(kw))
 })
+
+/** 实际渲染的表清单：超过渲染上限时截断，避免一次性挂载大量 DOM 造成卡顿 */
+const displayTableList = computed(() => filteredTableList.value.slice(0, TABLE_RENDER_LIMIT))
+
+/** 是否因超出渲染上限而截断展示 */
+const isRenderLimited = computed(() => filteredTableList.value.length > TABLE_RENDER_LIMIT)
+
+/** 表行唯一键：schema.tableName（配合 reserve-selection 保证搜索/翻页不丢勾选） */
+function tableRowKey(row) {
+  return `${row.schema || ''}.${row.tableName}`
+}
+
+/** 一键清空全部已选（含因搜索被隐藏但被 reserve-selection 保留的勾选） */
+async function clearTableSelection() {
+  await nextTick()
+  tableSelRef.value?.clearSelection()
+  selectedTables.value = []
+}
+
+/** v3.24：全选全部 N 张表——表清单超出渲染上限（TABLE_RENDER_LIMIT）时表头全选仅选中展示的前 N 张，
+ *  直接按过滤后的全表集纳入选中，避免「只漏迁前 N 张之外的表」的静默丢表 */
+function selectAllTables() {
+  if (!isRenderLimited.value) {
+    tableSelRef.value?.toggleAllSelection()
+    return
+  }
+  ElMessageBox.confirm(
+    `确认全选全部 ${filteredTableList.value.length} 张表？界面仅展示前 ${TABLE_RENDER_LIMIT} 张，全选将把完整清单全部纳入迁移。`,
+    '全选全部表',
+    { confirmButtonText: '确认全选', cancelButtonText: '取消', type: 'warning' }
+  ).then(() => {
+    selectedTables.value = [...filteredTableList.value]
+    ElMessage.success(`已全选全部 ${selectedTables.value.length} 张表`)
+  }).catch(() => {})
+}
 
 /** 步骤1 表单校验规则 */
 const step0Rules = {
@@ -269,6 +645,8 @@ async function onSrcSourceChange() {
 async function onSrcSchemaChange() {
   tableList.value = []
   selectedTables.value = []
+  await nextTick()
+  tableSelRef.value?.clearSelection()
   if (form.srcSourceId) {
     await loadTables()
   }
@@ -325,16 +703,17 @@ async function nextStep() {
       ElMessage.warning('源数据源和目标数据源不能相同')
       return
     }
-    // 进入步骤2时自动加载表（如果还没加载过）
+    // 先切到步骤2：立即展示表格加载中（v-loading），再异步拉取表清单，
+    // 避免表多/库慢时长时间卡在步骤1没有任何反馈
+    currentStep.value++
     if (tableList.value.length === 0 && form.srcSourceId) {
       await loadTables()
     }
+    return
   }
-  if (currentStep.value === 1) {
-    if (selectedTables.value.length === 0) {
-      ElMessage.warning('请至少选择一张表')
-      return
-    }
+  if (currentStep.value === 1 && selectedTables.value.length === 0) {
+    ElMessage.warning('请至少选择一张表')
+    return
   }
   currentStep.value++
 }
@@ -380,16 +759,23 @@ async function submitProject() {
       description: form.description
     })
 
-    // 2. 为每张选中的表创建迁移任务，每张表保留其所属 schema
+    // 2. 为每张选中的表创建迁移任务，每张表保留其所属 schema；
+    //    v3.23：时间窗口按每表独立配置带入（批量应用过的表配置相同，未配置的整表迁移）
     const destSchemaFirst = form.destSchema.length > 0 ? form.destSchema[0] : ''
-    const taskList = selectedTables.value.map(table => ({
-      srcSchema: table.schema || srcSchemaStr,
-      srcTable: table.tableName,
-      destSchema: destSchemaFirst,
-      destTable: table.tableName,
-      migrateMode: form.migrateMode,
-      batchSize: DEFAULT_BATCH_SIZE
-    }))
+    const taskList = selectedTables.value.map(table => {
+      const tc = getTimeConfig(table)
+      return {
+        srcSchema: table.schema || srcSchemaStr,
+        srcTable: table.tableName,
+        destSchema: destSchemaFirst,
+        destTable: table.tableName,
+        migrateMode: form.migrateMode,
+        batchSize: DEFAULT_BATCH_SIZE,
+        timeField: tc?.timeField || undefined,
+        timeStart: tc?.timeStart || undefined,
+        timeEnd: tc?.timeEnd || undefined
+      }
+    })
     await batchCreateTasks(project.id, taskList)
 
     ElMessage.success('项目创建成功，已生成 ' + taskList.length + ' 个迁移任务')
@@ -414,10 +800,10 @@ async function submitProject() {
   left: 0;
   right: 0;
   z-index: 100;
-  background: #fff;
+  background: var(--el-bg-color);
   padding: 16px 0;
   text-align: center;
-  border-top: 2px solid #e4e7ed;
+  border-top: 1px solid var(--el-border-color-lighter);
   box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.06);
 }
 </style>

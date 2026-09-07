@@ -1,21 +1,33 @@
+# ===== 构建产物 =====
 **/target/
-/.idea/
-/.qoder/
-/docs/
-**.log
-**/node_modules/
 **/dist/
-**/coverage/
+**/node_modules/
 **/build/
 **/out/
-**/temp/
-**/logs/
-**/tmp/
-**/cache/
-**/data/
-**/vendor/
-**/plugins/
-**/packages-lock.json
-**/yarn.lock
-**/pnpm-lock.yaml
+**/coverage/
+**/*.class
+**/*.jar
 
+# ===== IDE / 工具 =====
+/.idea/
+/.qoder/
+/.vscode/
+*.iml
+
+# ===== 日志 / 临时 =====
+**/logs/
+**/*.log
+**/tmp/
+**/temp/
+**/cache/
+*.log.*
+*.txt
+
+# ===== 部署敏感 =====
+/deploy-package/
+/config/
+/*.conf
+/*.pem
+/*.key
+/.monitor-token
+/token-remote.txt

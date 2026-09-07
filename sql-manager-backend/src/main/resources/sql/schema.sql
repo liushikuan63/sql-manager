@@ -50,6 +50,10 @@ CREATE TABLE IF NOT EXISTS t_migration_task (
     dest_table VARCHAR(128) NOT NULL,
     migrate_mode INT NOT NULL DEFAULT 3,
     where_condition VARCHAR(1024) DEFAULT NULL,
+    time_field VARCHAR(128) DEFAULT NULL,  -- v3.19：按时间范围迁移——源表时间列名
+    time_start VARCHAR(64) DEFAULT NULL,   -- v3.19：时间范围起始（含）
+    time_end VARCHAR(64) DEFAULT NULL,     -- v3.19：时间范围结束（含）
+    ignore_dup BOOLEAN NOT NULL DEFAULT false,  -- v3.25：写入目标忽略重复主键（源表窗口内重复主键时 ON CONFLICT DO NOTHING）
     batch_size INT NOT NULL DEFAULT 10000,
     batch_interval_ms INT NOT NULL DEFAULT 0,
     status INT NOT NULL DEFAULT 1,
@@ -64,6 +68,26 @@ CREATE TABLE IF NOT EXISTS t_migration_task (
     update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted SMALLINT NOT NULL DEFAULT 0,
     PRIMARY KEY (id)
+);
+
+-- v3.19：为已有 t_migration_task 幂等补齐时间范围列（CREATE TABLE IF NOT EXISTS 不会改旧表）
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS time_field VARCHAR(128) DEFAULT NULL;
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS time_start VARCHAR(64) DEFAULT NULL;
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS time_end VARCHAR(64) DEFAULT NULL;
+-- v3.25：幂等补齐忽略重复主键列
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS ignore_dup BOOLEAN NOT NULL DEFAULT false;
+
+-- 分片级断点表（v3.19 单大表表内分片并行读；每分片独立断点保证续传正确）
+CREATE TABLE IF NOT EXISTS t_migration_shard_ckpt (
+    task_id BIGINT NOT NULL,
+    shard_no INT NOT NULL,
+    lo_key VARCHAR(128) DEFAULT NULL,
+    hi_key VARCHAR(128) DEFAULT NULL,
+    last_pk_value VARCHAR(256) DEFAULT NULL,
+    migrated_rows BIGINT DEFAULT 0,
+    status INT DEFAULT 1,
+    update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (task_id, shard_no)
 );
 
 -- 类型映射规则表

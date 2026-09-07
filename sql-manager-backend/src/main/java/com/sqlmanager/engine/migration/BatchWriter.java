@@ -43,6 +43,13 @@ public class BatchWriter {
         this.queryTimeoutSeconds = Math.max(queryTimeoutSeconds, 1);
     }
 
+    /** v3.19 是否启用目标库 COPY 协议装载（仅 PG/HIGHGO + 非 LOB 表时生效），由 MigrationExecutor 注入 */
+    private boolean copyLoadEnabled = false;
+
+    public void setCopyLoadEnabled(boolean copyLoadEnabled) {
+        this.copyLoadEnabled = copyLoadEnabled;
+    }
+
     /**
      * 为语句设置查询超时（阿里手册：数据库操作必须设置超时）；
      * 部分驱动不支持 setQueryTimeout，静默忽略不阻断主流程
@@ -68,6 +75,20 @@ public class BatchWriter {
             return;
         }
 
+        // v3.19 目标库 COPY 协议装载：开启且为 PG/HIGHGO 且非 LOB 表时提速（COPY 约 5-20× 于 addBatch）。
+        // 默认关闭；仅支持无 LOB 列的表（COPY 文本格式对 byte[]/CLOB/BLOB 序列化不友好，规避数据损坏）。
+        // v3.25 忽略重复主键时跳过 COPY：COPY 不支持 ON CONFLICT，忽略重复行必须走 addBatch
+        if (copyLoadEnabled && isPgFamily(context.getDestDbType()) && !context.isLobTable()
+                && !context.isIgnoreDup()) {
+            try {
+                copyWrite(conn, context, rows);
+                return;
+            } catch (SQLException ce) {
+                // 驱动不支持 COPY（如部分高瀚/达梦内核）或写入失败：回退 addBatch 保证兼容性
+                log.warn("COPY 装载不受支持或失败，回退 addBatch: {}", ce.getMessage());
+            }
+        }
+
         String insertSQL = buildInsertSQL(context);
         int columnCount = context.getColumnMappings().size();
 
@@ -75,6 +96,8 @@ public class BatchWriter {
             applyQueryTimeout(ps);
             for (Object[] row : rows) {
                 for (int i = 0; i < columnCount; i++) {
+                    // v3.18：DataConverter 已在读取阶段将 LOB 物料化为 byte[]/String，
+                    // 此处统一 setObject 写入，避免流式写（getBinaryStream）耦合源库慢速 LOB 读取导致写批阻塞
                     ps.setObject(i + 1, row[i]);
                 }
                 ps.addBatch();
@@ -132,6 +155,101 @@ public class BatchWriter {
      * @param context 迁移上下文（目标表名、schema、列映射、目标方言）
      * @return INSERT INTO ... VALUES (?, ...) 语句
      */
+    /** v3.19：是否为 PG/HIGHGO 目标（支持 COPY 协议） */
+    private boolean isPgFamily(String dbType) {
+        return "POSTGRESQL".equalsIgnoreCase(dbType) || "HIGHGO".equalsIgnoreCase(dbType);
+    }
+
+    /**
+     * v3.19 目标库 COPY 协议装载（PG/HIGHGO，非 LOB 表，文本格式）。
+     * 使用 pgjdbc CopyManager.copyIn("COPY table (cols) FROM STDIN")，将整批行序列化为 COPY 文本后流式写入；
+     * 列以 TAB 分隔、行以 \n 结束、null 为 \\N，并对 \t \n \\ 做转义；写入即一个事务，commit 由上层控制。
+     */
+    private void copyWrite(Connection conn, MigrationContext context, List<Object[]> rows) throws SQLException {
+        String table = quoteTable(context.getDestSchema(), context.getDestTable(), context.getDestDbType());
+        StringBuilder colList = new StringBuilder();
+        for (MigrationContext.ColumnMapping m : context.getColumnMappings()) {
+            if (colList.length() > 0) colList.append(", ");
+            colList.append(quoteIdentifier(m.getDestColumnName(), context.getDestDbType()));
+        }
+        String copySql = "COPY " + table + " (" + colList + ") FROM STDIN";
+
+        StringBuilder sb = new StringBuilder();
+        for (Object[] row : rows) {
+            for (int i = 0; i < row.length; i++) {
+                if (i > 0) sb.append('\t');
+                sb.append(copyField(row[i]));
+            }
+            sb.append('\n');
+        }
+
+        // 反射调用 COPY（postgresql 为 runtime 依赖，编译期不可直接引用；运行时通过 unwrap 取 PGConnection）
+        try (java.io.StringReader r = new java.io.StringReader(sb.toString())) {
+            java.lang.reflect.Method copyIn = findCopyInMethod(conn);
+            if (copyIn == null) {
+                throw new java.sql.SQLException("目标驱动不支持 COPY（未找到 PGConnection/CopyManager）");
+            }
+            copyIn.invoke(copyManager(conn), copySql, r);
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof java.sql.SQLException) throw (java.sql.SQLException) cause;
+            throw new java.sql.SQLException("COPY 装载失败: " + cause.getMessage(), cause);
+        } catch (Exception e) {
+            throw new java.sql.SQLException("COPY 装载反射异常: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 反射获取 CopyManager 实例：兼容 pgjdbc(org.postgresql.PGConnection) 与 HighGo/瀚高(com.highgo.jdbc.PGConnection)
+     * 两者驱动都将 PG 连接重打包到不同包名，需逐个尝试 unwrap(PGConnection).getCopyAPI()。
+     */
+    private static final String[] PG_CONN_CLASSES = {
+            "org.postgresql.PGConnection",
+            "com.highgo.jdbc.PGConnection"
+    };
+
+    private Object copyManager(Connection conn) throws Exception {
+        Exception last = null;
+        for (String clsName : PG_CONN_CLASSES) {
+            try {
+                Class<?> pgConnClass = Class.forName(clsName);
+                Object pg = conn.unwrap(pgConnClass);
+                return pgConnClass.getMethod("getCopyAPI").invoke(pg);
+            } catch (Exception e) {
+                last = e;
+            }
+        }
+        throw new java.sql.SQLException("目标驱动不支持 COPY（未找到 PGConnection/CopyManager）: "
+                + (last == null ? "" : last.getMessage()));
+    }
+
+    /** 反射获取 CopyManager.copyIn(String, Reader) 方法 */
+    private java.lang.reflect.Method findCopyInMethod(Connection conn) throws Exception {
+        Object cm = copyManager(conn);
+        return cm.getClass().getMethod("copyIn", String.class, java.io.Reader.class);
+    }
+
+    /** v3.19 序列化单个字段为 COPY 文本：null=oarchar(\\N)，byte[]=\\x 十六进制，其余转义后 toString */
+    private String copyField(Object v) {
+        if (v == null) {
+            return "\\N";
+        }
+        if (v instanceof byte[]) {
+            StringBuilder hex = new StringBuilder("\\\\x");
+            for (byte b : (byte[]) v) hex.append(String.format("%02x", b));
+            return hex.toString();
+        }
+        return escapeCopy(v.toString());
+    }
+
+    /** v3.19 转义 COPY 文本：\\ -> \\\\，\t -> \\t，\n -> \\n，\r -> \\r */
+    private String escapeCopy(String s) {
+        return s.replace("\\\\", "\\\\\\\\")
+                .replace("\t", "\\\\t")
+                .replace("\n", "\\\\n")
+                .replace("\r", "\\\\r");
+    }
+
     private String buildInsertSQL(MigrationContext context) {
         StringBuilder sql = new StringBuilder("INSERT INTO ");
 
@@ -153,6 +271,12 @@ public class BatchWriter {
             sql.append("?");
         }
         sql.append(")");
+
+        // v3.25 忽略重复主键：PG/HIGHGO 追加 ON CONFLICT DO NOTHING（重复键行跳过保留首条），
+        // 其余方言不支持则维持普通 INSERT（错误仍会上抛，由上层决定是否启用该标志）
+        if (context.isIgnoreDup() && isPgFamily(context.getDestDbType())) {
+            sql.append(" ON CONFLICT DO NOTHING");
+        }
 
         log.debug("生成写入SQL: {}", sql);
         return sql.toString();

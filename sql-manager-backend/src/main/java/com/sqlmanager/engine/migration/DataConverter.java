@@ -194,6 +194,52 @@ public class DataConverter {
                 return value.toString();
             }
 
+            // 大对象列在「读取阶段」物料化为 byte[]/String（v3.18 暂不采用流式写）：
+            // 早期流式写保留源库 LOB locator，BatchWriter 在其 getBinaryStream()/getCharacterStream()
+            // 时从源库 socket 边读边写，导致「目标写入耦合到源库慢速 LOB 读取」而被阻塞（如 task1233
+            // 卡在写入批次）。改为读取阶段整段物料化，写入阶段仅用内存值 setObject，写入不再依赖源库 socket。
+            // 内存峰仍由 MigrationExecutor 对 LOB 表「逐读批 flush」（阈值=读批次 300）控制在单读批规模。
+            if (className.equals("oracle.sql.BLOB")) {
+                try {
+                    java.lang.reflect.Method lenM = value.getClass().getMethod("length");
+                    long len = (Long) lenM.invoke(value);
+                    if (len <= 0) {
+                        return new byte[0];
+                    }
+                    java.lang.reflect.Method m = value.getClass().getMethod("getBytes", long.class, int.class);
+                    return m.invoke(value, 1L, (int) len);
+                } catch (Exception e) {
+                    warnThrottled("oracle.sql.BLOB getBytes 失败，降级二进制流读取: " + e.getMessage());
+                    try {
+                        java.lang.reflect.Method m = value.getClass().getMethod("getBinaryStream");
+                        java.io.InputStream is = (java.io.InputStream) m.invoke(value);
+                        byte[] buf = new byte[8192];
+                        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                        int n;
+                        while ((n = is.read(buf)) > 0) {
+                            bos.write(buf, 0, n);
+                        }
+                        is.close();
+                        return bos.toByteArray();
+                    } catch (Exception e2) {
+                        warnThrottled("oracle.sql.BLOB 二进制流读取失败: " + e2.getMessage());
+                    }
+                }
+            }
+            if (className.equals("oracle.sql.CLOB") || className.equals("oracle.sql.NCLOB")) {
+                try {
+                    java.lang.reflect.Method lenM = value.getClass().getMethod("length");
+                    long len = (Long) lenM.invoke(value);
+                    if (len <= 0) {
+                        return "";
+                    }
+                    java.lang.reflect.Method m = value.getClass().getMethod("getSubString", long.class, int.class);
+                    return m.invoke(value, 1L, (int) len);
+                } catch (Exception e) {
+                    warnThrottled("oracle.sql.CLOB getSubString 失败，降级 toString: " + e.getMessage());
+                }
+            }
+
             // 其他 oracle.sql 类型：尝试 toString()
             log.debug("Oracle 厂商类型 {} 使用 toString() 转换", className);
             return value.toString();
@@ -309,10 +355,27 @@ public class DataConverter {
 
     private Object convertToString(Object value) {
         if (value instanceof String) {
+            // v3.13：剔除嵌入的 NUL 字符（\u0000）。Oracle 允许字符串内嵌 NUL 字节，
+            // 而瀚高/PG 的 UTF8 编码拒绝 0x00 字节，含 NUL 的字符串写入会报
+            // "无效的 UTF8 编码字节序列"（SQLState=22021）导致整批失败；
+            // NUL 无业务语义（多为历史脏数据残留），直接剔除保数据完整写入
+            String s = (String) value;
+            if (s.indexOf('\u0000') >= 0) {
+                return s.replace("\u0000", "");
+            }
             return value;
         }
         if (value instanceof Date) {
             return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format((Date) value);
+        }
+        // v3.10：Oracle 自定义类型（如 SDO_GEOMETRY 空间类型）经 JDBC 读取为 java.sql.Struct，
+        // 其 toString 仅为对象引用无业务含义；改为 attributes 数组文本序列化，保证数据不丢
+        if (value instanceof java.sql.Struct) {
+            try {
+                return java.util.Arrays.toString(((java.sql.Struct) value).getAttributes());
+            } catch (Exception e) {
+                warnThrottled("Struct attributes 读取失败，降级 toString: " + e.getMessage());
+            }
         }
         if (value instanceof byte[]) {
             return java.util.Base64.getEncoder().encodeToString((byte[]) value);

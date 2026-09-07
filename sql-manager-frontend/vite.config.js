@@ -7,10 +7,12 @@ import path from 'path'
 
 /**
  * Vite 配置
- * - 配置 /api 代理到后端 http://localhost:8080
+ * - base 与后端 context-path 保持一致（默认 /sql-manager），生产构建产物出现在 /sql-manager/ 下
+ * - dev 下将 /sql-manager/api 代理到后端（后端 context-path=/sql-manager + mvc.path=/api，无需 rewrite）
  * - Element Plus 按需自动导入（组件 + API）
  */
 export default defineConfig({
+  base: '/sql-manager/',
   plugins: [
     vue(),
     // Element Plus 组件按需自动导入，无需手动 import
@@ -34,13 +36,34 @@ export default defineConfig({
   },
   server: {
     port: 3010,
-    // 将 /api 请求代理到后端服务
+    // dev：将 /sql-manager/api 代理到后端（后端 context-path=/sql-manager + mvc.path=/api，路径保留，无需 rewrite）
+    // v3.21：ws=true 同时代理 WebSocket 升级请求（实时事件通道 /sql-manager/api/ws）
     proxy: {
-      '/api': {
+      '/sql-manager/api': {
         target: 'http://localhost:9080',
-        changeOrigin: true
-        // 后端接口统一以 /api 开头，无需 rewrite
+        changeOrigin: true,
+        ws: true
       }
     }
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        /**
+         * 手动分包（提升浏览器缓存命中率与首屏加载速度）：
+         * - element-plus 单独 chunk：组件库体积大且低频变动，业务迭代不会使其缓存失效；
+         * - vue 全家桶单独 chunk；
+         * - 业务代码独立 chunk，随迭代细粒度更新。
+         */
+        manualChunks: {
+          'element-plus': ['element-plus', '@element-plus/icons-vue'],
+          'vue-vendor': ['vue', 'vue-router', 'pinia', 'axios']
+        }
+      }
+    }
+  },
+  esbuild: {
+    // 生产构建移除 console/debugger，避免调试日志泄露内部细节到浏览器控制台
+    drop: ['console', 'debugger']
   }
 })

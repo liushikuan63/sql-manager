@@ -1,5 +1,6 @@
 package com.sqlmanager.engine.ddl;
 
+import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.IndexMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
@@ -14,6 +15,8 @@ import java.util.stream.Collectors;
  * 
  * PostgreSQL DDL 特点：
  * - 双引号包裹标识符
+ * - v3.22：纯大写标识符折叠为小写（Oracle 大写名 → PG 小写名，摆脱
+ *   双引号大小写敏感；混合大小写名原样保留），与 BatchWriter/校验器读写标识符一致
  * - SERIAL / BIGSERIAL 自增（或 GENERATED ALWAYS AS IDENTITY）
  * - COMMENT ON TABLE / COMMENT ON COLUMN 独立语句
  * - 无 ENGINE/CHARSET 声明（数据库级设置）
@@ -106,9 +109,18 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
         switch (strategy) {
             case 1: // 跳过
                 return generateCreateTable(tableMeta).replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS");
-            case 2: // 覆盖
-                String dropSql = "DROP TABLE IF EXISTS " + quoteIdentifier(tableMeta.getTableName()) + " CASCADE;";
-                return dropSql + "\n" + generateCreateTable(tableMeta);
+            case 2: { // 覆盖
+                // v3.22：目标名折叠小写后（如 "USERS" → "users"），覆盖建表需清理历史残留变体：
+                // v3.9~v3.21 以双引号保留大写建表，旧表 "USERS" 会与新表 "users" 并存造成数据分裂，
+                // 故追加大写变体 DROP（仅在实际发生折叠时存在该变体）。DROP 均幂等（IF EXISTS），
+                // 不存在的变体静默跳过，不会误删其他表
+                String name = tableMeta.getTableName();
+                String dropSql = "DROP TABLE IF EXISTS " + quoteIdentifier(name) + " CASCADE;\n";
+                if (!name.equals(SqlDialectUtil.foldPgCase(name))) {
+                    dropSql += "DROP TABLE IF EXISTS \"" + name.toUpperCase().replace("\"", "") + "\" CASCADE;\n";
+                }
+                return dropSql + generateCreateTable(tableMeta);
+            }
             case 3: // 报错
                 return generateCreateTable(tableMeta);
             default:
@@ -118,9 +130,9 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
 
     @Override
     public String quoteIdentifier(String identifier) {
-        if (identifier == null) return "";
-        String clean = identifier.replace("\"", "");
-        return "\"" + clean + "\"";
+        // v3.22：委托统一方言工具（PG 内核分支含纯大写→小写折叠），
+        // 保证 DDL 标识符与 BatchWriter/校验器/修复器的目标端读写标识符完全一致
+        return SqlDialectUtil.quoteIdentifier(identifier, getDbType());
     }
 
     private String buildColumnDef(ColumnMeta col) {

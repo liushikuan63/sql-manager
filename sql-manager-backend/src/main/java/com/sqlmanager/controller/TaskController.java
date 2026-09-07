@@ -1,8 +1,10 @@
 package com.sqlmanager.controller;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.util.JdbcUtil;
+import com.sqlmanager.config.WsEventEndpoint;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
@@ -27,9 +29,12 @@ import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 
+import javax.annotation.PostConstruct;
 import java.sql.Connection;
+import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -84,33 +89,164 @@ public class TaskController {
     private com.sqlmanager.service.RowCountPrefetchService rowCountPrefetchService;
 
     /**
-     * 迁移任务线程池
+     * v3.21：WebSocket 事件端点——任务状态机流转点向所有在线客户端广播实时事件。
+     * 推送为尽力而为：任何失败均被吞掉，绝不影响迁移主流程。
+     */
+    @Autowired
+    private WsEventEndpoint wsEventEndpoint;
+
+    /** v3.21：发布任务状态事件（异常全吞，事件通道故障不影响业务） */
+    private void publishStatus(MigrationTask task, int status, String lastError) {
+        publishStatus(task, status,
+                task != null ? task.getMigratedRows() : null,
+                task != null ? task.getTotalRows() : null, lastError);
+    }
+
+    /** v3.21：带精确行数的事件发布（完成/失败收尾点用 context 实时值，比 task 快照新） */
+    private void publishStatus(MigrationTask task, int status, Long migratedRows, Long totalRows, String lastError) {
+        try {
+            if (task == null) {
+                return;
+            }
+            wsEventEndpoint.publishTaskStatus(task.getId(), task.getProjectId(), task.getSrcTable(),
+                    status, migratedRows, totalRows, lastError);
+        } catch (Exception e) {
+            log.warn("WebSocket 状态事件发布失败（忽略）: taskId={}, {}", task.getId(), e.getMessage());
+        }
+    }
+
+    /**
+     * 迁移任务线程池（v3.6 起核心/最大线程数与队列容量改为 application.yml 可配）
      *
      * 设计要点：
      * 1. 迁移任务以 JDBC IO 为主，线程大部分时间阻塞等待网络/磁盘，
-     *    因此核心线程数设置较大（10），最大线程数 20，足以支撑一键执行场景下
-     *    数十个任务并发；同时避免无限制扩张压垮数据库连接资源。
-     * 2. 队列容量扩大至 1000，可承载单项目 100~200 张表的一键执行请求，
-     *    超出部分进入排队状态而非被直接拒绝。
+     *    属于典型的 IO 密集场景：并发上限主要受源库连接数与目标库写入能力约束，
+     *    而非 CPU。v3.6 吞吐调优将核心线程由 10 提升为 16、最大由 20 提升为 32，
+     *    缓解一键执行数百张表时大表段（百万行级任务）排队积压问题；
+     *    若源库（如 Oracle processes 参数受限）告警增多，可回退 10/20。
+     * 2. 队列容量 1000，可承载单项目数百张表的一键执行请求，
+     *    超出部分进入排队状态而非被直接拒绝；队列不宜再调大——
+     *    调大会延迟 CallerRunsPolicy 触发，导致 HTTP 线程被同步执行
+     *    长任务占用的风险升高，且无吞吐收益。
      * 3. 拒绝策略使用 CallerRunsPolicy：当线程与队列均满时，由提交任务的
      *    调用线程（HTTP 工作线程）自己执行该任务，起到自然限流作用，
      *    保证任务不丢失、不抛 RejectedExecutionException。
      * 4. 线程命名采用 migration-worker-N 便于日志排查。
      */
-    private final ThreadPoolExecutor executorService = new ThreadPoolExecutor(
-            10, 20, 60L, TimeUnit.SECONDS,
-            new LinkedBlockingQueue<>(1000),
-            new ThreadFactory() {
-                private final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
-                @Override
-                public Thread newThread(Runnable r) {
-                    Thread t = new Thread(r, "migration-worker-" + seq.getAndIncrement());
-                    t.setDaemon(true);
-                    return t;
-                }
-            },
-            new ThreadPoolExecutor.CallerRunsPolicy()
-    );
+    @Value("${migration.executor-core-pool-size:16}")
+    private int executorCorePoolSize;
+
+    @Value("${migration.executor-max-pool-size:32}")
+    private int executorMaxPoolSize;
+
+    @Value("${migration.executor-queue-capacity:1000}")
+    private int executorQueueCapacity;
+
+    /** 任务未显式指定 batch_size 时的默认批次大小（行），可由 application.yml 的 migration.default-batch-size 覆盖 */
+    @Value("${migration.default-batch-size:10000}")
+    private int defaultBatchSize;
+
+    /**
+     * v3.15：读批次大小（行，默认 1000）：与写批次 batch_size 分离。
+     * 每单次 SELECT 仅薄扫 readBatchSize 行，从源头降低源库瞬时压力，
+     * 避免 Oracle JDBC 驱动因查询过慢主动 cancel 触发 ORA-01013；
+     * 读小批先聚合，攒够 writeBatchSize 再一次性批量写，兼顾目标库吞吐。
+     * 任务级无独立字段，沿用全局默认，由 application.yml 的 migration.read-batch-size 覆盖。
+     */
+    @Value("${migration.read-batch-size:1000}")
+    private int readBatchSize;
+
+    /** v3.18：BLOB/CLOB 大字段表专用读批次（默认 300），lob 表优先生效，非 lob 表回退 read-batch-size */
+    @Value("${migration.lob-read-batch-size:300}")
+    private int lobReadBatchSize;
+
+    /** v3.18：BLOB/CLOB 大字段表专用写批聚合阈值（默认 1500），避免大字段聚合成大批次长事务 */
+    @Value("${migration.lob-write-batch-size:1500}")
+    private int lobWriteBatchSize;
+
+    // ===== v3.27：自适应读批大小 =====
+    @Value("${migration.adaptive-read-batch-enabled:true}")
+    private boolean adaptiveReadBatchEnabled;
+    @Value("${migration.adaptive-read-batch-max:20000}")
+    private int adaptiveReadBatchMax;
+    @Value("${migration.adaptive-read-batch-min:1}")
+    private int adaptiveReadBatchMin;
+    @Value("${migration.adaptive-fast-threshold-ms:500}")
+    private long adaptiveFastThresholdMs;
+    @Value("${migration.adaptive-slow-threshold-ms:5000}")
+    private long adaptiveSlowThresholdMs;
+    @Value("${migration.adaptive-fast-threshold-count:3}")
+    private int adaptiveFastThresholdCount;
+    @Value("${migration.adaptive-slow-threshold-count:2}")
+    private int adaptiveSlowThresholdCount;
+
+    // ===== v3.28：自适应写批大小 =====
+    @Value("${migration.adaptive-write-batch-enabled:true}")
+    private boolean adaptiveWriteBatchEnabled;
+    @Value("${migration.adaptive-write-batch-max:50000}")
+    private int adaptiveWriteBatchMax;
+    @Value("${migration.adaptive-write-batch-min:1000}")
+    private int adaptiveWriteBatchMin;
+    @Value("${migration.adaptive-write-fast-threshold-ms:1000}")
+    private long adaptiveWriteFastThresholdMs;
+    @Value("${migration.adaptive-write-slow-threshold-ms:5000}")
+    private long adaptiveWriteSlowThresholdMs;
+    @Value("${migration.adaptive-write-fast-threshold-count:3}")
+    private int adaptiveWriteFastThresholdCount;
+    @Value("${migration.adaptive-write-slow-threshold-count:2}")
+    private int adaptiveWriteSlowThresholdCount;
+
+    /** v3.19：单大表表内分片并行读分片数（0/1=关，默认 0）——仅对数字单列主键大表生效，需分片级断点 */
+    @Value("${migration.table-shard-parallel:0}")
+    private int tableShardParallel;
+
+    /**
+     * v3.17：是否迁移目标表二级索引（true=迁移，false=不迁移，保持现状）。
+     * 索引迁移与建表解耦为独立 DDL（二级索引由 generateCreateIndexes 单独生成，
+     * 主键已含于 CREATE TABLE），此前未调用该生成器导致目标库二级索引从未被迁移。
+     */
+    @Value("${migration.migrate-secondary-indexes:true}")
+    private boolean migrateSecondaryIndexes;
+
+    /**
+     * v3.17：目标表二级索引创建时机：
+     * BEFORE_DATA=随建表（数据迁移前）创建；AFTER_DATA=数据迁移完成后创建（先导数据后建索引，
+     * 提升大表数据装载速度）；NONE=不创建。与 migrate-secondary-indexes 配合生效。
+     */
+    @Value("${migration.index-create-timing:AFTER_DATA}")
+    private String indexCreateTiming;
+
+    /**
+     * v3.25：排序前有限等待预统计回填的时长（毫秒），application.yml migration.sort-key-prefetch-timeout-ms 可配。
+     * 原默认 15s：批量 971 任务场景下 4 并发 COUNT 仅能回填几十个表，其余落 null/0 兜底组
+     * 退化为按任务 id 排序，导致「大表先占 worker、小表排队」——小表优先语义失效。
+     * 调大至 60s：多数小表 COUNT 秒级即可回填参与排序（配合 prefetch-pool-size 提升并发）。
+     */
+    @Value("${migration.sort-key-prefetch-timeout-ms:60000}")
+    private long sortKeyPrefetchTimeoutMs;
+
+    /** 迁移执行线程池（@PostConstruct 中按 application.yml 配置创建） */
+    private ThreadPoolExecutor executorService;
+
+    @PostConstruct
+    public void initExecutor() {
+        executorService = new ThreadPoolExecutor(
+                executorCorePoolSize, executorMaxPoolSize, 60L, TimeUnit.SECONDS,
+                new LinkedBlockingQueue<>(executorQueueCapacity),
+                new ThreadFactory() {
+                    private final java.util.concurrent.atomic.AtomicInteger seq = new java.util.concurrent.atomic.AtomicInteger(1);
+                    @Override
+                    public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "migration-worker-" + seq.getAndIncrement());
+                        t.setDaemon(true);
+                        return t;
+                    }
+                },
+                new ThreadPoolExecutor.CallerRunsPolicy()
+        );
+        log.info("迁移线程池已创建: 核心={}, 最大={}, 队列={}, 拒绝策略=CallerRunsPolicy",
+                executorCorePoolSize, executorMaxPoolSize, executorQueueCapacity);
+    }
 
     /** 运行中的迁移上下文（供进度查询和取消操作使用） */
     private final Map<Long, MigrationContext> runningContexts = new ConcurrentHashMap<>();
@@ -172,6 +308,158 @@ public class TaskController {
     }
 
     /**
+     * v3.18：启动时自动执行尚未完成迁移任务（待执行1/失败4/已暂停5）。
+     * 由 TaskRecoveryService 在 ApplicationReadyEvent 中按 migration.auto-resume-pending-on-startup 开关调用。
+     * 复用 safeSubmit（线程池/CallerRuns 限流）+ 小表优先排序（v3.5 sortTasksSmallFirst）；已完成(3)/已取消(6)
+     * 不在范围，不会被重复启动。仅启动触发一次，任务失败落库为失败(4)，等待人工/下次启动，不无限重试（安全护栏）。
+     */
+    public void autoResumePendingTasks() {
+        try {
+            List<MigrationTask> pending = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                    .in(MigrationTask::getStatus, 1, 4, 5)
+                    .orderByAsc(MigrationTask::getId));
+            if (pending.isEmpty()) {
+                log.info("启动自动执行：无待执行/失败/已暂停任务，跳过");
+                return;
+            }
+            // 小表优先（v3.5）：totalRows 升序，null/0 兜底排后
+            sortTasksSmallFirst(pending);
+            int submitted = 0;
+            for (MigrationTask task : pending) {
+                Long taskId = task.getId();
+                // 状态置为排队中(7)，由 worker CAS 在真正执行时转运行中(2)，不破坏状态机（1→7→2→3/4）
+                task.setStatus(7);
+                task.setLastError(null);
+                taskMapper.updateById(task);
+                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .set(MigrationTask::getLastError, null));
+                safeSubmit(() -> executeMigration(task));
+                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+                publishStatus(task, 7, null);
+                submitted++;
+            }
+            log.warn("启动自动执行：已提交 {} 个未完成任务（状态1/4/5），小表优先排序，仅一次，失败不自动重试", submitted);
+        } catch (Exception e) {
+            log.error("启动自动执行失败（不阻断启动）: {}", e.getMessage(), e);
+        }
+    }
+
+    /**
+     * v3.11：排序前刷新排序键——对 total_rows 缺失的任务做有限等待的同步预统计并重新加载。
+     *
+     * 根因背景：新建任务首次 execute-all/batch-action 时，异步预统计尚未回填，
+     * total_rows 几乎全为 null/0，此时直接排序会让所有任务落入兜底组退化为按
+     * 任务 id 排序，小表优先（v3.5）语义失效。此方法在排序前对缺失任务批量同步
+     * 预统计（有限超时，默认 15s，application.yml migration.sort-key-prefetch-timeout-ms
+     * 可配）：小表 COUNT 秒级完成即可拿到真实行数参与排序；超时未完成的大表仍按
+     * null/0 兜底排后，不影响迁移正确性。
+     */
+    private void refreshSortKeyWithPrefetch(List<MigrationTask> tasks) {
+        refreshSortKeyWithPrefetch(tasks, sortKeyPrefetchTimeoutMs);
+    }
+
+    /** v3.25：带超时参数的预统计回填（分批提权循环内用较短批内超时，见 submitSmallFirstBatched） */
+    private void refreshSortKeyWithPrefetch(List<MigrationTask> tasks, long timeoutMs) {
+        java.util.List<Long> missing = new java.util.ArrayList<>();
+        for (MigrationTask t : tasks) {
+            if (t.getTotalRows() == null || t.getTotalRows() <= 0) {
+                missing.add(t.getId());
+            }
+        }
+        if (missing.isEmpty()) {
+            return;
+        }
+        log.info("排序前发现 {} 个任务 total_rows 缺失，执行有限等待预统计（{}ms 内）",
+                missing.size(), timeoutMs);
+        rowCountPrefetchService.prefetchAndWait(missing, timeoutMs);
+        // 预统计已回写 DB，重新加载这些任务的 total_rows 作为排序键
+        for (MigrationTask t : tasks) {
+            if (t.getTotalRows() == null || t.getTotalRows() <= 0) {
+                MigrationTask fresh = taskMapper.selectById(t.getId());
+                if (fresh != null && fresh.getTotalRows() != null) {
+                    t.setTotalRows(fresh.getTotalRows());
+                }
+            }
+        }
+        long resolved = tasks.stream().filter(t -> t.getTotalRows() != null && t.getTotalRows() > 0).count();
+        log.info("排序键刷新完成: {} 个任务拥有真实 total_rows / 共 {} 个", resolved, tasks.size());
+    }
+
+    /** v3.25：每批提交数量（分批提权循环粒度；基数 = 迁移线程池核心数 16 的 3 倍，兼顾轮数与提权灵敏度） */
+    private static final int SUBMIT_BATCH_SIZE = 48;
+
+    /** v3.25：首批预统计等待时长（ms）。一轮全量提交 COUNT 后，仅首轮短等即可并入多数秒级完成的小表 */
+    private static final long BATCH_PREFETCH_TIMEOUT_MS = 20000;
+
+    /**
+     * v3.25 分批提权提交（替换一次性提交，解决「大表先占 worker、后回填小表无法插队」）：
+     *
+     * 思路：不把全部任务一次性塞进线程池 FIFO 队列（一旦入队顺序即固化），而是循环：
+     *   1. 首轮对全部缺失 total_rows 的任务提交一轮预统计（后台 COUNT 持续回填，仅短等待并入已知小表）；
+     *   2. 后续每轮只从 DB 重载 newly 回填的 total_rows（不重复提交 COUNT），已回填的新小表自然排到本轮前部；
+     *   3. 每次取当前池中 total_rows 最小的 BATCH 个提交（未回填 MAX 垫底顺延）→ 移除 → 循环。
+     *
+     * 效果：正在回填的「新发现小表」在后续批次中不断提前（动态提权），未回填大表持续顺延；
+     * 整体排队顺序持续趋近真实小表优先，且不浪费源库 COUNT（每任务仅一轮）。
+     *
+     * @param pending 待提交任务（保持 status=1 的池）
+     * @return 实际提交数
+     */
+    private int submitSmallFirstBatched(List<MigrationTask> pending) {
+        List<MigrationTask> todo = new ArrayList<>(pending);
+        boolean prefetchFired = false;
+        int submitted = 0;
+        while (!todo.isEmpty()) {
+            if (!prefetchFired) {
+                // 首轮：全量提交预统计（后台 COUNT 持续跑），短等 20s 并入多数小表
+                refreshSortKeyWithPrefetch(todo, BATCH_PREFETCH_TIMEOUT_MS);
+                prefetchFired = true;
+            } else {
+                // 后续轮：不重复提交 COUNT，仅重载已回填行数，让新回填小表在本轮提权
+                for (MigrationTask t : todo) {
+                    if (t.getTotalRows() == null || t.getTotalRows() <= 0) {
+                        MigrationTask fresh = taskMapper.selectById(t.getId());
+                        if (fresh != null && fresh.getTotalRows() != null) {
+                            t.setTotalRows(fresh.getTotalRows());
+                        }
+                    }
+                }
+            }
+            // 按最新 total_rows 升序（未回填 MAX 垫底，id 兜底保持确定性）
+            sortTasksSmallFirst(todo);
+            int batch = Math.min(SUBMIT_BATCH_SIZE, todo.size());
+            List<MigrationTask> head = new ArrayList<>(todo.subList(0, batch));
+            for (MigrationTask task : head) {
+                Long taskId = task.getId();
+                // 提交前复查 DB 状态（防止提交循环期间被并发 pause/cancel 的任务误入队）：
+                // 仅待执行(1)/失败(4)/已暂停(5)可提交，其余跳过
+                MigrationTask current = taskMapper.selectById(taskId);
+                int stNow = current != null && current.getStatus() != null ? current.getStatus() : 1;
+                if (stNow != 1 && stNow != 4 && stNow != 5) {
+                    continue;
+                }
+                task.setStatus(7); // 排队中（worker 真正开始执行时 CAS 转运行中）
+                task.setLastError(null);
+                taskMapper.updateById(task);
+                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
+                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .set(MigrationTask::getLastError, null));
+                SubmitStatus st = safeSubmit(() -> executeMigration(task));
+                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+                publishStatus(task, 7, null);
+                submitted++;
+                if (st == SubmitStatus.CALLER_RUN) {
+                    log.warn("线程池满载（CallerRuns 直跑），提交节奏放缓: taskId={}", taskId);
+                }
+            }
+            todo.removeAll(head.subList(0, batch));
+        }
+        return submitted;
+    }
+
+    /**
      * 获取任务实时进度（含速率、ETA、批次信息、断点位点）
      * 前端每 5 秒轮询一次此接口
      */
@@ -186,16 +474,22 @@ public class TaskController {
         Map<String, Object> data = new HashMap<>();
         data.put("taskId", task.getId());
         data.put("status", task.getStatus());
-        data.put("totalRows", task.getTotalRows());
-        data.put("migratedRows", task.getMigratedRows());
+
+        // v3.18：运行中优先用上下文实时进度（Migrator 逐读批更新，避免大表/慢读表因写批聚合长期显示 0）；
+        // 否则回退 DB task 值（已完成/排队/失败/待执行）
+        MigrationContext ctx = runningContexts.get(taskId);
+        long liveMigrated = (ctx != null) ? ctx.getMigratedRows()
+                : (task.getMigratedRows() != null ? task.getMigratedRows() : 0L);
+        long liveTotal = (ctx != null) ? ctx.getTotalRows()
+                : (task.getTotalRows() != null ? task.getTotalRows() : 0L);
+        data.put("totalRows", liveTotal);
+        data.put("migratedRows", liveMigrated);
 
         // 计算进度百分比
-        double percent = task.getTotalRows() != null && task.getTotalRows() > 0
-                ? (double) task.getMigratedRows() / task.getTotalRows() * 100 : 0;
+        double percent = liveTotal > 0 ? (double) liveMigrated / liveTotal * 100 : 0;
         data.put("progress", Math.round(percent * 100) / 100.0);
 
         // 从运行中的上下文获取实时速率和批次信息
-        MigrationContext ctx = runningContexts.get(taskId);
         if (ctx != null) {
             // 实时速率（行/秒）
             data.put("speed", Math.round(ctx.getSpeed() * 100) / 100.0);
@@ -301,8 +595,18 @@ public class TaskController {
                 if (pauseCtx != null) {
                     pauseCtx.setCancelled(true);
                 }
-                task.setStatus(5); // 已暂停
+                task.setStatus(5); // 已暂停（先落库再中断连接，保证异常退出路径读到暂停态）
                 taskMapper.updateById(task);
+                if (pauseCtx != null) {
+                    // v3.12：主动中断当前 JDBC 操作——仅置 cancelled 标志时，worker 要等
+                    // 当前批次完成才会在下一批次循环检查到标志；大表单批（SELECT/INSERT）
+                    // 可能耗时数十秒到数分钟，暂停期间 worker 仍被占用，导致排队任务无法
+                    // 及时顶上。主动关闭源/目标连接使当前 Statement 立即抛异常退出：
+                    // - 断点已在上一批持久化，恢复时从断点续传，无数据损失；
+                    // - 状态 5 已落库，异常路径由收尾逻辑保留暂停状态，不会误标失败；
+                    // - finally 中的回滚/关闭均有幂等防护，重复关闭无副作用
+                    interruptJdbcQuietly(pauseCtx);
+                }
                 break;
 
             case "resume":
@@ -314,6 +618,7 @@ public class TaskController {
                 // 从断点续传（CheckpointManager.loadCheckpoint 会自动从 DB 恢复位点）
                 safeSubmit(() -> executeMigration(task));
                 rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+                publishStatus(task, 7, null);
                 break;
 
             case "cancel":
@@ -344,6 +649,7 @@ public class TaskController {
                 taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
                         .eq(MigrationTask::getId, taskId)
                         .set(MigrationTask::getLastError, null));
+                publishStatus(task, 1, null);
                 break;
 
             default:
@@ -387,6 +693,8 @@ public class TaskController {
             log.warn("任务在状态转换后被删除，跳过执行: taskId={}", taskId);
             return;
         }
+        // v3.21：已从排队中(7)真正转为运行中(2)，广播实时事件
+        publishStatus(task, 2, null);
 
         Connection srcConn = null;
         Connection destConn = null;
@@ -445,8 +753,26 @@ public class TaskController {
             for (ColumnMeta srcCol : sourceTableMeta.getColumns()) {
                 TypeMatchResult matchResult = typeMappingEngine.mapType(
                         srcDs.getDbType(), destDs.getDbType(), srcCol);
-                String destType = matchResult != null && matchResult.getDestType() != null
-                        ? matchResult.getDestType() : srcCol.getOriginalTypeName();
+                String destType;
+                if (matchResult != null && matchResult.getDestType() != null) {
+                    destType = matchResult.getDestType();
+                } else {
+                    // v3.8 加固：映射规则未命中时，源类型名直接透传到目标库可能不可执行
+                    // （如 Oracle UROWID 在 PG/瀚高不存在，曾导致 DDL 报“类型 urowid 不存在”而整任务失败）。
+                    // 按 JDBC 类型分类降级：字符类统一降级 VARCHAR(4000)（可执行且不丢文本数据），
+                    // 其余类型保留原名透传并输出 WARN，交由 DDL 阶段兜底
+                    Integer jdbcType = srcCol.getJdbcType();
+                    if (jdbcType != null && (jdbcType == Types.VARCHAR || jdbcType == Types.CHAR
+                            || jdbcType == Types.LONGVARCHAR || jdbcType == Types.NVARCHAR)) {
+                        log.warn("列 {} 类型 {} 未命中映射规则，降级为 VARCHAR(4000)（v3.8 加固）",
+                                srcCol.getColumnName(), srcCol.getOriginalTypeName());
+                        destType = "VARCHAR(4000)";
+                    } else {
+                        log.warn("列 {} 类型 {} 未命中映射规则，保留原始类型透传（可能不被目标库支持）",
+                                srcCol.getColumnName(), srcCol.getOriginalTypeName());
+                        destType = srcCol.getOriginalTypeName();
+                    }
+                }
 
                 columnMappings.add(MigrationContext.ColumnMapping.builder()
                         .srcColumnName(srcCol.getColumnName())
@@ -488,7 +814,7 @@ public class TaskController {
             if (migrateMode == 1 || migrateMode == 3) {
                 try {
                     DDLGenerator ddlGenerator = ddlGeneratorFactory.getGenerator(destDs.getDbType());
-                    boolean tableExists = targetTableExists(destConn, task.getDestSchema(), task.getDestTable());
+                    boolean tableExists = targetTableExists(destConn, task.getDestSchema(), task.getDestTable(), destDs.getDbType());
                     String ddl = null;
                     switch (createTableStrategy) {
                         case 2: // 覆盖建表：无论是否存在均先 DROP 再 CREATE，目标表数据将被清空
@@ -530,6 +856,13 @@ public class TaskController {
                         checkpointManager.clearCheckpoint(taskId);
                         log.info("覆盖建表已完成，同步清除断点位点: taskId={}", taskId);
                     }
+                    // v3.17 索引迁移：BEFORE_DATA 时随结构迁移创建二级索引；结构-only(migrateMode=1)
+                    // 时即使配置 AFTER_DATA 也须在此创建（无数据阶段可等待）。索引为独立 DDL 单元，
+                    // 与建表解耦，便于按需选择创建时机；失败仅记 WARN 不阻断迁移（数据不受影响）。
+                    if (migrateSecondaryIndexes
+                            && ("BEFORE_DATA".equalsIgnoreCase(indexCreateTiming) || migrateMode == 1)) {
+                        executeIndexDdl(destConn, ddlGenerator, targetTableMeta);
+                    }
                     log.info("结构迁移完成: 目标表 {}.{}", task.getDestSchema(), task.getDestTable());
                 } catch (RuntimeException e) {
                     throw e;
@@ -547,6 +880,7 @@ public class TaskController {
                 task.setMigratedRows(0L);
                 taskMapper.updateById(task);
                 log.info("仅结构迁移完成: taskId={}", taskId);
+                publishStatus(task, 3, null);
                 return;
             }
 
@@ -566,9 +900,42 @@ public class TaskController {
                     .targetTableMeta(targetTableMeta)
                     .primaryKeyColumns(pkColumns)
                     .columnMappings(columnMappings)
-                    .batchSize(task.getBatchSize() != null ? task.getBatchSize() : 10000)
+                    .batchSize(task.getBatchSize() != null ? task.getBatchSize() : defaultBatchSize)
+                    .readBatchSize(readBatchSize)
+                    .lobReadBatchSize(lobReadBatchSize)
+                    .lobWriteBatchSize(lobWriteBatchSize)
+                    // v3.27 自适应读批大小：读批快的表自动加大到 20000，慢/超时降到 1
+                    .adaptiveReadBatchEnabled(adaptiveReadBatchEnabled)
+                    .currentReadBatchSize(0) // 0 表示使用 effectiveReadBatchSize() 的初始值
+                    .maxAdaptiveReadBatchSize(adaptiveReadBatchMax)
+                    .minAdaptiveReadBatchSize(adaptiveReadBatchMin)
+                    .adaptiveFastThresholdMs(adaptiveFastThresholdMs)
+                    .adaptiveSlowThresholdMs(adaptiveSlowThresholdMs)
+                    .adaptiveFastThresholdCount(adaptiveFastThresholdCount)
+                    .adaptiveSlowThresholdCount(adaptiveSlowThresholdCount)
+                    // v3.28 自适应写批大小：写批快的表自动加大到 50000，慢/超时降到 1000
+                    .adaptiveWriteBatchEnabled(adaptiveWriteBatchEnabled)
+                    .currentWriteBatchSize(0) // 0 表示使用 effectiveWriteBatchSize() 的初始值
+                    .maxAdaptiveWriteBatchSize(adaptiveWriteBatchMax)
+                    .minAdaptiveWriteBatchSize(adaptiveWriteBatchMin)
+                    .adaptiveWriteFastThresholdMs(adaptiveWriteFastThresholdMs)
+                    .adaptiveWriteSlowThresholdMs(adaptiveWriteSlowThresholdMs)
+                    .adaptiveWriteFastThresholdCount(adaptiveWriteFastThresholdCount)
+                    .adaptiveWriteSlowThresholdCount(adaptiveWriteSlowThresholdCount)
+                    // v3.18：源表含 BLOB/CLOB 等大对象列则为 LOB 表（走独立更小读写批次 + 无主键 ROWID 游标）
+                    .lobTable(MigrationContext.hasLobColumn(sourceTableMeta))
                     .batchIntervalMs(task.getBatchIntervalMs() != null ? task.getBatchIntervalMs() : 0)
                     .whereCondition(task.getWhereCondition())
+                    // v3.19 按时间范围迁移：透传时间窗口，BatchReader 在 WHERE 附加 (time_field >= 'start' AND time_field <= 'end')
+                    .timeField(task.getTimeField())
+                    .timeStart(task.getTimeStart())
+                    .timeEnd(task.getTimeEnd())
+                    // v3.25 忽略重复主键：源表窗口内存在重复主键时目标写入用 ON CONFLICT DO NOTHING 跳过
+                    .ignoreDup(task.getIgnoreDup() != null && task.getIgnoreDup())
+                    // v3.19 分片并行读：透传分片数 + 连接工厂（分片各自独有连接，避免共享游标/连接跨线程不安全）
+                    .tableShardParallel(tableShardParallel)
+                    .srcConnSupplier(() -> { try { return JdbcUtil.getConnection(srcDs); } catch (Exception e) { throw new RuntimeException("分片打开源连接失败: " + e.getMessage(), e); } })
+                    .destConnSupplier(() -> { try { return JdbcUtil.getConnection(destDs); } catch (Exception e) { throw new RuntimeException("分片打开目标连接失败: " + e.getMessage(), e); } })
                     .conflictStrategy(project.getConflictStrategy() != null ? project.getConflictStrategy() : 1)
                     .createTableStrategy(createTableStrategy)
                     .migrateMode(migrateMode)
@@ -604,7 +971,61 @@ public class TaskController {
                         .set(MigrationTask::getTotalRows, totalRowCount)
                         .set(MigrationTask::getLastError, "迁移数据不完整：已迁移 " + migratedRowCount
                                 + " 行，源表总行数 " + totalRowCount + " 行"));
+                publishStatus(task, 4, migratedRowCount, totalRowCount,
+                        "迁移数据不完整：已迁移 " + migratedRowCount + " 行，源表总行数 " + totalRowCount + " 行");
                 return;
+            }
+
+            // v3.9：已迁移行数超过预统计快照（migrated > total）的核对——total_rows 是任务提交
+            // 时刻的 COUNT 快照，活跃业务表在迁移期间持续增长会使 migrated 超过快照值（正常现象）；
+            // 但若目标表残留历史数据或写入异常，migrated 也会虚高。用目标表实际行数与 migrated_rows
+            // 核对：相等说明数据写入完整（源表增长导致），同步更新 total_rows 供前端展示；
+            // 不等说明目标表与迁移记录不一致，标记失败避免假完成。
+            // v3.13 放宽：不再要求 totalRowCount > 0（total=0 且 migrated>0 同样需要核对并回填分母，
+            // 消除「x / 0 行」的收尾盲区）
+            if (migratedRowCount > totalRowCount) {
+                try {
+                    long destRowCount = countTargetRows(destConn, task.getDestSchema(), task.getDestTable(), destDs.getDbType());
+                    if (destRowCount == migratedRowCount) {
+                        log.info("已迁移行数超过预统计快照（源表迁移期间增长，目标表{}行与迁移行数一致）: " +
+                                "taskId={}, 快照{}行 -> 实际{}行", taskId, totalRowCount, migratedRowCount);
+                        taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                                .eq(MigrationTask::getId, taskId)
+                                .eq(MigrationTask::getStatus, 2)
+                                .set(MigrationTask::getTotalRows, migratedRowCount));
+                    } else {
+                        log.warn("目标表行数与迁移行数不一致: taskId={}, 目标表{}行, 已迁移{}行, 快照{}行，标记失败",
+                                taskId, destRowCount, migratedRowCount, totalRowCount);
+                        taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                                .eq(MigrationTask::getId, taskId)
+                                .eq(MigrationTask::getStatus, 2)
+                                .set(MigrationTask::getStatus, 4)
+                                .set(MigrationTask::getEndTime, LocalDateTime.now())
+                                .set(MigrationTask::getMigratedRows, migratedRowCount)
+                                .set(MigrationTask::getLastError, "目标表行数(" + destRowCount + ")与迁移行数("
+                                        + migratedRowCount + ")不一致，疑似重复写入或写入异常"));
+                        publishStatus(task, 4, migratedRowCount, null,
+                                "目标表行数(" + destRowCount + ")与迁移行数(" + migratedRowCount + ")不一致，疑似重复写入或写入异常");
+                        return;
+                    }
+                } catch (Exception e) {
+                    // 目标库连接已进入收尾阶段，核对失败不阻断完成（历史行为兼容）
+                    log.warn("目标表行数核对失败（不阻断完成，请人工关注）: taskId={}, {}", taskId, e.getMessage());
+                }
+            }
+
+            // v3.17 索引迁移：AFTER_DATA 时在数据迁移完成后创建二级索引（先导数据、后建索引，
+            // 避免大表数据装载期间逐行维护索引开销，显著提升装载速度）。失败仅记 WARN，
+            // 数据已迁移完成，索引缺失可由运维人工补建（不阻断完成标记）。
+            if (migrateSecondaryIndexes
+                    && "AFTER_DATA".equalsIgnoreCase(indexCreateTiming) && migrateMode != 1) {
+                try {
+                    DDLGenerator idxGen = ddlGeneratorFactory.getGenerator(destDs.getDbType());
+                    executeIndexDdl(destConn, idxGen, context.getTargetTableMeta());
+                } catch (Exception e) {
+                    log.warn("数据迁移完成后创建索引失败（数据已迁移，请人工关注）: taskId={}, 表={}, 原因={}",
+                            taskId, tableFullName, e.getMessage());
+                }
             }
 
             // 更新任务状态为已完成：条件更新，仅允许仍处于"运行中"的任务转为已完成，
@@ -626,6 +1047,7 @@ public class TaskController {
                     .set(MigrationTask::getLastError, null));
 
             log.info("迁移任务完成: taskId={}, 迁移{}行", taskId, context.getMigratedRows());
+            publishStatus(task, 3, context.getMigratedRows(), context.getTotalRows(), null);
 
         } catch (Exception e) {
             log.error("迁移任务失败: taskId={}, 源表={}", taskId, tableFullName, e);
@@ -640,6 +1062,7 @@ public class TaskController {
                 task.setEndTime(LocalDateTime.now());
                 task.setLastError(errorMsg);
                 taskMapper.updateById(task);
+                publishStatus(task, 4, errorMsg);
             }
         } finally {
             runningContexts.remove(taskId);
@@ -652,16 +1075,59 @@ public class TaskController {
     }
 
     /**
-     * 检查目标表是否已存在（用于建表策略分支判断）
-     * 兼容大小写敏感的方言：原名与大写名各探测一次
+     * v3.12：暂停时主动关闭任务的 JDBC 连接，使当前批次立即中断、worker 快速释放。
+     * 幂等：连接可能已被 executor 收尾关闭，重复 close 安全（异常静默吞掉）；
+     * 关闭连接会隐式回滚当前未提交批次，断点仍停留在上一批，恢复时续传无损。
      */
-    private boolean targetTableExists(Connection conn, String schema, String table) {
+    private void interruptJdbcQuietly(MigrationContext ctx) {
+        try {
+            if (ctx.getSourceConnection() != null && !ctx.getSourceConnection().isClosed()) {
+                ctx.getSourceConnection().close();
+            }
+        } catch (Exception e) {
+            log.warn("暂停时关闭源连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
+        }
+        try {
+            if (ctx.getTargetConnection() != null && !ctx.getTargetConnection().isClosed()) {
+                ctx.getTargetConnection().close();
+            }
+        } catch (Exception e) {
+            log.warn("暂停时关闭目标连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
+        }
+    }
+
+    /**
+     * 查询目标表实际行数（v3.9 完成校验核对用）
+     * v3.22：委托统一方言工具引用标识符（PG 内核折叠小写），与 DDL 生成器/写入路径一致；
+     * MySQL 走反引号（原双引号手工拼接在 MySQL 下可能失败，由调用方 catch 降级为 WARN 不阻断完成）
+     */
+    private long countTargetRows(Connection conn, String schema, String table, String dbType) throws Exception {
+        String full = com.sqlmanager.common.util.SqlDialectUtil.quoteTableName(schema, table, dbType);
+        try (java.sql.Statement st = conn.createStatement();
+             java.sql.ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + full)) {
+            return rs.next() ? rs.getLong(1) : -1L;
+        }
+    }
+
+    /**
+     * 检查目标表是否已存在（用于建表策略分支判断）
+     * v3.22：PG 内核按存储字面量精确匹配标识符，且各版本迁移产生的大小写形态不同
+     * （v3.9~v3.21 双引号大写 "USERS"、v3.22 起折叠小写 "users"），
+     * 故枚举原始名/大写/小写候选；PG 系 schema 同样按折叠规则归一，与 DDL 引用一致
+     */
+    private boolean targetTableExists(Connection conn, String schema, String table, String dbType) {
         try {
             java.sql.DatabaseMetaData meta = conn.getMetaData();
-            String[] candidates = { table, table != null ? table.toUpperCase() : null };
+            java.util.Set<String> candidates = new java.util.LinkedHashSet<>();
+            if (table != null) {
+                candidates.add(table);
+                candidates.add(table.toUpperCase());
+                candidates.add(table.toLowerCase());
+            }
+            boolean pgFamily = "POSTGRESQL".equalsIgnoreCase(dbType) || "HIGHGO".equalsIgnoreCase(dbType);
+            String schemaPattern = pgFamily ? com.sqlmanager.common.util.SqlDialectUtil.foldPgCase(schema) : schema;
             for (String name : candidates) {
-                if (name == null) continue;
-                try (java.sql.ResultSet rs = meta.getTables(null, schema, name, new String[]{"TABLE"})) {
+                try (java.sql.ResultSet rs = meta.getTables(null, schemaPattern, name, new String[]{"TABLE"})) {
                     if (rs.next()) {
                         return true;
                     }
@@ -671,6 +1137,36 @@ public class TaskController {
             log.warn("目标表存在性检查失败 (schema={}, table={}): {}", schema, table, e.getMessage());
         }
         return false;
+    }
+
+    /**
+     * v3.17：执行目标表二级索引迁移（生成并逐条执行 CREATE INDEX）。
+     * 索引迁移与建表解耦为独立 DDL：generateCreateIndexes 仅产出非主键二级索引（主键已含于
+     * CREATE TABLE）。单条索引创建失败按 WARN 记录并继续，避免索引 DDL 问题阻断整个迁移；
+     * 数据完整性不受影响，索引缺失可由运维在目标库补建。
+     */
+    private void executeIndexDdl(Connection conn, DDLGenerator generator, TableMeta tableMeta) {
+        java.util.List<String> idxSqls;
+        try {
+            idxSqls = generator.generateCreateIndexes(tableMeta);
+        } catch (Exception e) {
+            log.warn("生成索引 DDL 失败: 表={}, 原因={}",
+                    tableMeta != null ? tableMeta.getTableName() : null, e.getMessage());
+            return;
+        }
+        if (idxSqls == null || idxSqls.isEmpty()) {
+            log.info("目标表 {} 无二级索引需迁移", tableMeta != null ? tableMeta.getTableName() : null);
+            return;
+        }
+        for (String sql : idxSqls) {
+            try (java.sql.Statement st = conn.createStatement()) {
+                st.execute(sql);
+                log.info("创建索引成功: 表={}, SQL={}", tableMeta.getTableName(), sql);
+            } catch (java.sql.SQLException e) {
+                log.warn("创建索引失败（继续）: 表={}, SQL={}, 原因={}",
+                        tableMeta.getTableName(), sql, e.getMessage());
+            }
+        }
     }
 
     /**
@@ -731,24 +1227,13 @@ public class TaskController {
                 }
             }
 
-            // 小表优先排序（见 sortTasksSmallFirst 的方案取舍与 null/0 兜底策略）
-            sortTasksSmallFirst(startTasks);
-
-            for (MigrationTask task : startTasks) {
-                Long taskId = task.getId();
-                task.setStatus(7); // 排队中（worker 真正开始执行时再转为运行中）
-                task.setLastError(null);
-                taskMapper.updateById(task);
-                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getLastError, null));
-                SubmitStatus st = safeSubmit(() -> executeMigration(task));
-                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
-                if (st == SubmitStatus.CALLER_RUN) {
-                    queuedCount++;
-                }
-                successCount++;
+            // v3.25：分批提权提交（内部循环：预统计回填→ 最新 total_rows 排序→ 每批取小者提交），
+            // 解决一次性提交时「后回填小表无法插队、未回填大表占 worker」的问题；
+            // 期间任务状态已被置 1（重置），预统计前置（v3.11）由分批循环首轮统一承担
+            int started = submitSmallFirstBatched(startTasks);
+            successCount += started;
+            if (started < startTasks.size()) {
+                skipCount += (startTasks.size() - started);
             }
         } else {
             for (Number num : taskIdNums) {
@@ -812,26 +1297,11 @@ public class TaskController {
 
         // 小表优先：按预统计 total_rows 升序排序后再逐个提交，
         // 让数据量小的表先进入线程池执行、大表自动排在队列后面
-        // （排序键与 null/0 兜底策略见 sortTasksSmallFirst）
-        sortTasksSmallFirst(pendingTasks);
-
-        int started = 0;
+        // v3.11：排序前有限等待预统计回填（见 refreshSortKeyWithPrefetch），
+        // 避免新建任务首次提交时 total_rows 全空退化为按任务 id 排序
+        // v3.25：分批提权提交（小表优先 + 后回填小表动态插队），代替一次性 FIFO 提交
+        int started = submitSmallFirstBatched(pendingTasks);
         int queued = 0;
-        for (MigrationTask task : pendingTasks) {
-            task.setStatus(7); // 排队中（worker 真正开始执行时再转为运行中）
-            task.setLastError(null);
-            taskMapper.updateById(task);
-            // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-            taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                    .eq(MigrationTask::getId, task.getId())
-                    .set(MigrationTask::getLastError, null));
-            SubmitStatus st = safeSubmit(() -> executeMigration(task));
-            rowCountPrefetchService.ensureTotalRowsAsync(task.getId());
-            if (st == SubmitStatus.CALLER_RUN) {
-                queued++;
-            }
-            started++;
-        }
 
         Map<String, Object> data = new HashMap<>();
         data.put("startedCount", started);

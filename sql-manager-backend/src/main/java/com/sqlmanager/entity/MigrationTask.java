@@ -27,6 +27,17 @@ public class MigrationTask {
 
     private String whereCondition;
 
+    /** v3.19：按时间范围迁移——源表时间列名（如 CREATE_TIME/create_time），空=整表迁移 */
+    private String timeField;
+    /** v3.19：时间范围起始（含），字面值内联并转义单引号 */
+    private String timeStart;
+    /** v3.19：时间范围结束（含），字面值内联并转义单引号 */
+    private String timeEnd;
+
+    /** v3.25：写入目标时忽略重复主键（PG/HighGo 用 ON CONFLICT DO NOTHING，跳过重复行保留首条）。
+     *  用于源表在迁移窗口内存在重复主键、目标主键约束导致批次写入失败的场景；默认 false */
+    private Boolean ignoreDup;
+
     /** 每批拉取行数（默认 10000） */
     private Integer batchSize;
 

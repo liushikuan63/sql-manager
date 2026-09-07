@@ -69,8 +69,11 @@ public class JdbcUtil {
                 return String.format("jdbc:oracle:thin:@%s:%d:%s", host, port, dbName);
             case "POSTGRESQL":
             case "HIGHGO":
-                // PG 系参数单位为秒；socketTimeout=600s，connectTimeout=10s
-                return String.format("jdbc:%s://%s:%d/%s?connectTimeout=%d&socketTimeout=%d",
+                // PG 系参数单位为秒；socketTimeout=600s，connectTimeout=10s；
+                // reWriteBatchedInserts=true：将 addBatch/executeBatch 合并为多行 VALUES 语句，
+                // 否则 PG JDBC 驱动默认把批量拆成逐条 INSERT 往返，批量写入性能损失数倍
+                // （v3.6 吞吐调优：与 MySQL rewriteBatchedStatements 等价的关键加速项）
+                return String.format("jdbc:%s://%s:%d/%s?connectTimeout=%d&socketTimeout=%d&reWriteBatchedInserts=true",
                         dbType.toLowerCase(), host, port, dbName,
                         DEFAULT_LOGIN_TIMEOUT_SECONDS, DEFAULT_SOCKET_TIMEOUT_MS / 1000);
             case "SQLSERVER":

@@ -2,10 +2,13 @@ package com.sqlmanager.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
+import com.sqlmanager.controller.TaskController;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.config.WsEventEndpoint;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
@@ -34,6 +37,21 @@ public class TaskRecoveryService {
     @Autowired
     private RowCountPrefetchService rowCountPrefetchService;
 
+    @Autowired
+    private TaskController taskController;
+
+    /**
+     * v3.21：WebSocket 事件端点——启动恢复/审计的状态变更同步广播。
+     * 启动时刻通常无在线客户端（WS 尚未连入），此处事件主要服务滚动重启后
+     * 快速重连的用户与其已打开页面的一致性；推送失败不影响恢复流程。
+     */
+    @Autowired
+    private WsEventEndpoint wsEventEndpoint;
+
+    /** v3.18：启动后是否自动执行尚未完成迁移任务（待执行1/失败4/已暂停5）；默认 false 更安全，需显式开启 */
+    @Value("${migration.auto-resume-pending-on-startup:false}")
+    private boolean autoResumePendingOnStartup;
+
     @EventListener(ApplicationReadyEvent.class)
     public void recoverOrphanTasks() {
         try {
@@ -44,6 +62,18 @@ public class TaskRecoveryService {
             int count = taskMapper.update(null, wrapper);
             if (count > 0) {
                 log.warn("启动恢复：检测到 {} 个上一进程中断的孤儿任务（运行中/排队中），已全部重置为待执行(1)，可重新启动", count);
+                // v3.21：向可能在线的客户端广播重置事件（尽力而为）
+                try {
+                    List<MigrationTask> reset = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                            .eq(MigrationTask::getStatus, 1)
+                            .eq(MigrationTask::getLastError, "系统重启导致任务中断，已重置为待执行（断点保留，重新启动可续传）"));
+                    for (MigrationTask t : reset) {
+                        wsEventEndpoint.publishTaskStatus(t.getId(), t.getProjectId(), t.getSrcTable(),
+                                1, t.getMigratedRows(), t.getTotalRows(), null);
+                    }
+                } catch (Exception ex) {
+                    log.warn("启动恢复事件广播失败（忽略）: {}", ex.getMessage());
+                }
             } else {
                 log.info("启动恢复：未发现需要处理的孤儿任务");
             }
@@ -63,6 +93,15 @@ public class TaskRecoveryService {
                     rowCountPrefetchService.ensureTotalRowsAsync(t.getId());
                 }
                 log.info("启动补偿：已提交 {} 个待执行任务的源表行数预统计", needCount.size());
+            }
+
+            // v3.18：启动自动执行未完成任务（可选开关）——复用 TaskController 的 safeSubmit/小表优先/executeMigration。
+            // 仅对待执行(1)/失败(4)/已暂停(5)生效；已完成(3)/已取消(6)不会被重复启动；仅启动触发一次，失败不自动重试。
+            if (autoResumePendingOnStartup) {
+                log.warn("启动自动执行未完成任务：开关已开启（migration.auto-resume-pending-on-startup=true）");
+                taskController.autoResumePendingTasks();
+            } else {
+                log.info("启动自动执行未完成任务：开关关闭（migration.auto-resume-pending-on-startup=false），如需自动续跑请开启");
             }
         } catch (Exception e) {
             // 恢复失败不应阻断应用启动，仅记录错误
@@ -84,13 +123,21 @@ public class TaskRecoveryService {
             }
             for (MigrationTask t : fakeCompleted) {
                 long migrated = t.getMigratedRows() != null ? t.getMigratedRows() : 0L;
+                String reason = "启动自检发现迁移数据不完整（历史假完成）：已迁移 "
+                        + migrated + " 行，源表总行数 " + t.getTotalRows()
+                        + " 行。请重试任务（目标表已有部分数据时建议先改用覆盖建表策略）";
                 taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                         .eq(MigrationTask::getId, t.getId())
                         .eq(MigrationTask::getStatus, 3)
                         .set(MigrationTask::getStatus, 4)
-                        .set(MigrationTask::getLastError, "启动自检发现迁移数据不完整（历史假完成）：已迁移 "
-                                + migrated + " 行，源表总行数 " + t.getTotalRows()
-                                + " 行。请重试任务（目标表已有部分数据时建议先改用覆盖建表策略）"));
+                        .set(MigrationTask::getLastError, reason));
+                // v3.21：广播假完成降级事件（尽力而为）
+                try {
+                    wsEventEndpoint.publishTaskStatus(t.getId(), t.getProjectId(), t.getSrcTable(),
+                            4, t.getMigratedRows(), t.getTotalRows(), reason);
+                } catch (Exception ex) {
+                    log.warn("启动审计事件广播失败（忽略）: taskId={}, {}", t.getId(), ex.getMessage());
+                }
             }
             log.warn("启动审计：发现 {} 个假完成任务（已迁移行数 < 源表总行数），已全部降级为失败(4)，可重试", fakeCompleted.size());
         } catch (Exception e) {
