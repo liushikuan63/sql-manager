@@ -251,4 +251,3 @@ COMMENT ON COLUMN "t_sys_user"."create_time" IS '创建时间';
 COMMENT ON COLUMN "t_sys_user"."update_time" IS '更新时间';
 COMMENT ON COLUMN "t_sys_user"."deleted" IS '逻辑删除';
 COMMENT ON TABLE "t_sys_user" IS '系统用户表';
-
