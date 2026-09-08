@@ -541,15 +541,20 @@ public class BatchReader {
      * @throws SQLException 参数绑定失败
      */
     private void bindCursorParams(PreparedStatement ps, Object lastPkValue, MigrationContext context) throws SQLException {
+        int pkColCount = context.getPrimaryKeyColumns() != null ? context.getPrimaryKeyColumns().size() : 0;
         Object[] values;
         if (lastPkValue instanceof Object[]) {
             values = (Object[]) lastPkValue;
         } else if (lastPkValue instanceof String) {
-            // 断点恢复场景：复合主键序列化为 '|' 分隔字符串。
+            // 断点恢复场景：复合主键序列化为 '|' 分隔字符串（v3.32 起值内 \ | 已转义，
+            // 见 CheckpointManager.splitPkValues；旧断点不含转义时行为与 split("\\|") 一致）。
             // 必须按各主键列的 JDBC 类型还原，不能一概按“纯数字→Long”处理：
             // 日期型主键列还原为字符串会导致 Oracle 将 VARCHAR 与 DATE 比较触发
             // ORA-01861（文字与格式字符串不匹配），数字列还原为字符串则触发隐式转换失效索引
-            String[] parts = ((String) lastPkValue).split("\\|", -1);
+            // 单列字符串主键本身可以包含 | 或 \，不能被当作复合键位点拆分。
+            String[] parts = pkColCount <= 1
+                    ? new String[] {(String) lastPkValue}
+                    : com.sqlmanager.engine.migration.CheckpointManager.splitPkValues((String) lastPkValue);
             values = new Object[parts.length];
             for (int i = 0; i < parts.length; i++) {
                 values[i] = restoreTypedValue(parts[i], lookupPkJdbcType(context, i));
@@ -561,7 +566,6 @@ public class BatchReader {
         // Oracle/达梦复合主键：与 buildReadSQL 的 OR 级联展开保持同序
         String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
         boolean isOracleFamily = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
-        int pkColCount = context.getPrimaryKeyColumns() != null ? context.getPrimaryKeyColumns().size() : 0;
         if (isOracleFamily && values.length > 1 && values.length == pkColCount) {
             int idx = 1;
             for (int i = 0; i < values.length; i++) {

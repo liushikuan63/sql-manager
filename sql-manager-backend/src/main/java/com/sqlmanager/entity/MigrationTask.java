@@ -44,7 +44,7 @@ public class MigrationTask {
     /** 批次间隔毫秒数（默认 0，避免对源/目标库造成过大压力） */
     private Integer batchIntervalMs;
 
-    /** 任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消,7=排队中(已提交线程池但尚未开始执行) */
+    /** 任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消,7=排队中,8=取消中(等待worker关闭连接) */
     private Integer status;
 
     private Long totalRows;

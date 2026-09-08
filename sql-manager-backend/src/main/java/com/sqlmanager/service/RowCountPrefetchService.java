@@ -1,7 +1,7 @@
 package com.sqlmanager.service;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
-import com.sqlmanager.common.util.JdbcUtil;
+import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
@@ -55,6 +55,9 @@ public class RowCountPrefetchService {
 
     @Autowired
     private DataSourceMapper dataSourceMapper;
+
+    @Autowired
+    private JdbcConnectionFactory jdbcConnectionFactory;
 
     /**
      * 预统计并发度（COUNT 线程数），application.yml migration.prefetch-pool-size 可配，默认 8。
@@ -157,7 +160,7 @@ public class RowCountPrefetchService {
         if (srcDs == null) return;
 
         String fullTable = (t.getSrcSchema() != null ? t.getSrcSchema() + "." : "") + t.getSrcTable();
-        try (Connection conn = JdbcUtil.getConnection(srcDs);
+        try (Connection conn = jdbcConnectionFactory.getConnection(srcDs);
              Statement stmt = conn.createStatement()) {
             // 预统计仅服务于进度展示：限制单次 COUNT 最长 60 秒，避免 Oracle 超大表
             // 的分钟级统计占住仅有的 2 个统计线程、阻塞后续大量任务的预统计

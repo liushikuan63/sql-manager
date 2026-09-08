@@ -1310,7 +1310,8 @@ public class MigrationExecutor {
                             malformedTimeCkpt ? "损坏的时间游标" : "旧 ROWID", restoredPk, taskId);
                     checkpointManager.clearCheckpoint(taskId);
                 } else if (!oracleCursor && compositePk && restoredPk instanceof String
-                        && ((String) restoredPk).split("\\|", -1).length != context.getPrimaryKeyColumns().size()) {
+                        && com.sqlmanager.engine.migration.CheckpointManager.splitPkValues((String) restoredPk).length
+                        != context.getPrimaryKeyColumns().size()) {
                     // 旧断点无法用于新元组游标；若目标表已有数据，从头重迁必然主键冲突，
                     // 直接报明确错误而非静默失败
                     long destRows = countDestRows(context);

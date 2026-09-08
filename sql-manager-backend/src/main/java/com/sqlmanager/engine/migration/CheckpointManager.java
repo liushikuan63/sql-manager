@@ -75,7 +75,10 @@ public class CheckpointManager {
     }
 
     /**
-     * 序列化主键位点：复合主键用 | 拼接各列值，供断点恢复时拆回各列参数
+     * 序列化主键位点：复合主键用 | 拼接各列值，供断点恢复时拆回各列参数。
+     * v3.32：对值内的 \ 与 | 做转义（\ → \\，| → \|），避免字符串主键包含分隔符时
+     * 恢复拆分段数错位（旧格式未转义，值含 | 会误判为旧断点或绑定错位参数）。
+     * 时间游标断点（TS|ts|rowid）不含复合主键，不受影响。
      */
     private String serializePk(Object lastPkValue) {
         if (lastPkValue == null) {
@@ -86,11 +89,47 @@ public class CheckpointManager {
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < arr.length; i++) {
                 if (i > 0) sb.append('|');
-                sb.append(arr[i] != null ? arr[i].toString() : "");
+                sb.append(escapePkValue(arr[i]));
             }
             return sb.toString();
         }
         return lastPkValue.toString();
+    }
+
+    /** v3.32：转义单个主键值中的 \ 与 |（先转义 \ 再转义 |，保证可逆） */
+    static String escapePkValue(Object v) {
+        String s = v != null ? v.toString() : "";
+        return s.replace("\\", "\\\\").replace("|", "\\|");
+    }
+
+    /**
+     * v3.32：按未转义 | 分割复合主键断点，并还原 \| → |、\\ → \。
+     * 兼容旧格式：旧断点值不含 \ 与 | 时，行为与 split("\\|", -1) 完全一致。
+     * 供 BatchReader/MigrationExecutor 恢复复合主键断点复用，避免各处理点口径漂移。
+     */
+    public static String[] splitPkValues(String s) {
+        java.util.List<String> parts = new java.util.ArrayList<>();
+        StringBuilder cur = new StringBuilder();
+        int i = 0;
+        while (i < s.length()) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length() && s.charAt(i + 1) == '|') {
+                cur.append('|');
+                i += 2;
+            } else if (c == '\\' && i + 1 < s.length() && s.charAt(i + 1) == '\\') {
+                cur.append('\\');
+                i += 2;
+            } else if (c == '|') {
+                parts.add(cur.toString());
+                cur.setLength(0);
+                i++;
+            } else {
+                cur.append(c);
+                i++;
+            }
+        }
+        parts.add(cur.toString());
+        return parts.toArray(new String[0]);
     }
 
     /**

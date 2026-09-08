@@ -4,7 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
-import com.sqlmanager.common.util.JdbcUtil;
+import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.common.util.TimeFieldResolver;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
@@ -14,6 +14,7 @@ import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
+import com.sqlmanager.mapper.MigrationShardCkptMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
@@ -21,6 +22,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -47,6 +49,12 @@ public class ProjectController {
 
     @Autowired
     private MetadataExtractorFactory metadataExtractorFactory;
+
+    @Autowired
+    private JdbcConnectionFactory jdbcConnectionFactory;
+
+    @Autowired
+    private MigrationShardCkptMapper shardCkptMapper;
 
     /** 任务未显式指定 batchSize 时的默认批次大小（行），application.yml migration.default-batch-size 可配 */
     @Value("${migration.default-batch-size:10000}")
@@ -94,12 +102,14 @@ public class ProjectController {
             int completedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 3).count();
             int pendingCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 1).count();
             int queuedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 7).count();
+            int cancellingCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 8).count();
             record.put("taskTotal", total);
             record.put("taskFailed", failedCount);
             record.put("taskRunning", runningCount);
             record.put("taskCompleted", completedCount);
             record.put("taskPending", pendingCount);
             record.put("taskQueued", queuedCount);
+            record.put("taskCancelling", cancellingCount);
             records.add(record);
         }
 
@@ -119,8 +129,24 @@ public class ProjectController {
 
     @ApiOperation("创建迁移项目")
     @PostMapping
+    @Transactional
     public Result<?> create(@RequestBody MigrationProject project,
                             @RequestAttribute("userId") Long userId) {
+        if (project.getSrcSourceId() == null || project.getDestSourceId() == null) {
+            return Result.fail(400, "必须指定源数据源和目标数据源");
+        }
+        if (project.getSrcSourceId().equals(project.getDestSourceId())) {
+            return Result.fail(400, "源数据源和目标数据源不能相同");
+        }
+        // Lock in a stable order. Data-source deletion uses the same source row lock,
+        // so it cannot pass its reference check while this project is being inserted.
+        Long firstId = Math.min(project.getSrcSourceId(), project.getDestSourceId());
+        Long secondId = Math.max(project.getSrcSourceId(), project.getDestSourceId());
+        DataSource first = dataSourceMapper.selectActiveByIdForUpdate(firstId);
+        DataSource second = dataSourceMapper.selectActiveByIdForUpdate(secondId);
+        if (first == null || second == null) {
+            return Result.fail(404, "源数据源或目标数据源不存在");
+        }
         project.setCreateBy(userId);
         project.setStatus(1);
         projectMapper.insert(project);
@@ -153,9 +179,10 @@ public class ProjectController {
 
     @ApiOperation("批量创建任务（项目创建后为每张表生成任务）")
     @PostMapping("/{projectId}/tasks")
+    @Transactional
     public Result<?> batchCreateTasks(@PathVariable Long projectId,
                                       @RequestBody List<Map<String, Object>> taskList) {
-        MigrationProject project = projectMapper.selectById(projectId);
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
         if (project == null) {
             return Result.fail(404, "项目不存在");
         }
@@ -166,7 +193,7 @@ public class ProjectController {
         try {
             DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
             if (srcDs != null) {
-                srcConn = JdbcUtil.getConnection(srcDs);
+                srcConn = jdbcConnectionFactory.getConnection(srcDs);
                 extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
             }
         } catch (Exception ex) {
@@ -204,9 +231,34 @@ public class ProjectController {
 
     @ApiOperation("删除迁移项目")
     @DeleteMapping("/{id}")
+    @Transactional
     public Result<?> delete(@PathVariable Long id) {
+        // Task scheduling locks this row before moving a task to queued, which makes
+        // the active-task check below authoritative for the whole deletion operation.
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(id);
+        if (project == null) {
+            return Result.fail(404, "项目不存在");
+        }
+        List<MigrationTask> tasks = taskMapper.selectList(
+                new LambdaQueryWrapper<MigrationTask>().eq(MigrationTask::getProjectId, id));
+        boolean hasActiveTask = tasks.stream().anyMatch(task -> task.getStatus() != null
+                && (task.getStatus() == 2 || task.getStatus() == 5 || task.getStatus() == 7 || task.getStatus() == 8));
+        if (hasActiveTask) {
+            return Result.fail(409, "项目存在运行中、暂停中、排队中或取消收尾中的任务，请先取消并等待收尾完成后再删除");
+        }
+
+        if (!tasks.isEmpty()) {
+            List<Long> taskIds = new ArrayList<>();
+            for (MigrationTask task : tasks) {
+                taskIds.add(task.getId());
+            }
+            shardCkptMapper.delete(new LambdaQueryWrapper<com.sqlmanager.entity.MigrationShardCkpt>()
+                    .in(com.sqlmanager.entity.MigrationShardCkpt::getTaskId, taskIds));
+            taskMapper.delete(new LambdaQueryWrapper<MigrationTask>()
+                    .eq(MigrationTask::getProjectId, id));
+        }
         projectMapper.deleteById(id);
-        return Result.success("删除成功");
+        return Result.success("删除成功，已同时移除 " + tasks.size() + " 个非活动任务及其断点");
     }
 
     @ApiOperation("查询项目下的任务列表（支持分页与状态筛选）")
@@ -219,11 +271,11 @@ public class ProjectController {
         LambdaQueryWrapper<MigrationTask> wrapper = new LambdaQueryWrapper<MigrationTask>()
                 .eq(MigrationTask::getProjectId, projectId);
 
-        // 状态筛选：all=全部 / unfinished=未完成(待执行/排队中/运行中/失败/已暂停/已取消) / completed=已完成
+        // 状态筛选：all=全部 / unfinished=未完成(待执行/排队中/运行中/失败/已暂停/取消中/已取消) / completed=已完成
         // 也兼容直接传具体状态码（如 statusGroup=4 仅看失败任务）
         switch (statusGroup) {
             case "unfinished":
-                wrapper.in(MigrationTask::getStatus, 1, 2, 4, 5, 6, 7);
+                wrapper.in(MigrationTask::getStatus, 1, 2, 4, 5, 6, 7, 8);
                 break;
             case "completed":
                 wrapper.eq(MigrationTask::getStatus, 3);
@@ -238,11 +290,11 @@ public class ProjectController {
         }
 
         // 按状态优先级排序（在 SQL 层实现，保证分页数据绝对准确）：
-        // 运行中(2) > 排队中(7) > 失败(4) > 待执行(1) > 已暂停(5) > 已取消(6) > 已完成(3)，
+        // 运行中(2) > 取消中(8) > 排队中(7) > 失败(4) > 待执行(1) > 已暂停(5) > 已取消(6) > 已完成(3)，
         // 同状态任务按 ID 正序
         wrapper.last("ORDER BY CASE status "
-                + "WHEN 2 THEN 0 WHEN 7 THEN 1 WHEN 4 THEN 2 WHEN 1 THEN 3 "
-                + "WHEN 5 THEN 4 WHEN 6 THEN 5 WHEN 3 THEN 6 ELSE 7 END ASC, id ASC");
+                + "WHEN 2 THEN 0 WHEN 8 THEN 1 WHEN 7 THEN 2 WHEN 4 THEN 3 WHEN 1 THEN 4 "
+                + "WHEN 5 THEN 5 WHEN 6 THEN 6 WHEN 3 THEN 7 ELSE 8 END ASC, id ASC");
 
         Page<MigrationTask> result = taskMapper.selectPage(pageParam, wrapper);
         return Result.success(result);
@@ -261,8 +313,7 @@ public class ProjectController {
             return Result.fail(404, "数据源不存在");
         }
 
-        try {
-            Connection conn = JdbcUtil.getConnection(ds);
+        try (Connection conn = jdbcConnectionFactory.getConnection(ds)) {
             DatabaseMetaData metaData = conn.getMetaData();
 
             // 提取表结构
@@ -301,11 +352,10 @@ public class ProjectController {
             }
             ddl.append("\n);");
 
-            conn.close();
             return Result.success(ddl.toString());
         } catch (Exception e) {
             log.error("DDL预览失败", e);
-            return Result.fail(500, "DDL预览失败: " + e.getMessage());
+            return Result.fail(500, "DDL预览失败，请检查数据源连接与表信息");
         }
     }
 
@@ -349,8 +399,9 @@ public class ProjectController {
 
     @ApiOperation("补齐缺失任务（v3.24：按源库表全集比对已存在任务，为缺失表自动创建任务，并逐表探测真实时间列）")
     @PostMapping("/{projectId}/fill-tasks")
+    @Transactional
     public Result<?> fillMissingTasks(@PathVariable Long projectId) {
-        MigrationProject project = projectMapper.selectById(projectId);
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
         if (project == null) {
             return Result.fail(404, "项目不存在");
         }
@@ -368,18 +419,18 @@ public class ProjectController {
 
         // 源库表全集（口径与 /sources/{id}/tables 一致）
         List<TableMeta> allTables;
-        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+        try (Connection conn = jdbcConnectionFactory.getConnection(srcDs)) {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
             allTables = loadSourceTables(project, conn, extractor, srcDs);
         } catch (Exception e) {
             log.error("补齐任务：获取源库表集失败: projectId={}", projectId, e);
-            return Result.fail(500, "获取源库表集失败: " + e.getMessage());
+            return Result.fail(500, "获取源库表集失败，请检查数据源连接");
         }
 
         int migrateMode = 3; // 结构+数据（与向导默认一致）
         String destSchemaFirst = firstSchema(project.getDestSchema());
         List<MigrationTask> created = new ArrayList<>();
-        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+        try (Connection conn = jdbcConnectionFactory.getConnection(srcDs)) {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
             for (TableMeta tm : allTables) {
                 String schema = tm.getSchemaName() != null ? tm.getSchemaName() : "";
@@ -403,7 +454,7 @@ public class ProjectController {
             }
         } catch (Exception e) {
             log.error("补齐任务：创建缺失任务失败: projectId={}", projectId, e);
-            return Result.fail(500, "创建缺失任务失败: " + e.getMessage());
+            return Result.fail(500, "创建缺失任务失败，请检查项目配置与源库连接");
         }
 
         Map<String, Object> result = new HashMap<>();
@@ -416,8 +467,9 @@ public class ProjectController {
 
     @ApiOperation("批量修复时间列（v3.24：逐表校验任务 timeField 是否真实存在，自动纠正为真实时间列首列，无则清空回整表）")
     @PostMapping("/{projectId}/fix-time-fields")
+    @Transactional
     public Result<?> fixTimeFields(@PathVariable Long projectId) {
-        MigrationProject project = projectMapper.selectById(projectId);
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
         if (project == null) {
             return Result.fail(404, "项目不存在");
         }
@@ -428,7 +480,7 @@ public class ProjectController {
         List<MigrationTask> tasks = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
                 .eq(MigrationTask::getProjectId, projectId));
         List<Map<String, Object>> changed = new ArrayList<>();
-        try (Connection conn = JdbcUtil.getConnection(srcDs)) {
+        try (Connection conn = jdbcConnectionFactory.getConnection(srcDs)) {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
             for (MigrationTask t : tasks) {
                 String preferred = t.getTimeField();
@@ -448,18 +500,24 @@ public class ProjectController {
                 if (Objects.equals(resolved, preferred)) {
                     continue;
                 }
+                int updated;
                 if (resolved == null) {
                     // 源表无时间列：清空字段与时间范围（回整表迁移），避免界面残留无效时间范围
-                    taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                    updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                             .eq(MigrationTask::getId, t.getId())
+                            .in(MigrationTask::getStatus, 1, 4, 5)
                             .set(MigrationTask::getTimeField, null)
                             .set(MigrationTask::getTimeStart, null)
                             .set(MigrationTask::getTimeEnd, null));
                 } else {
-                    MigrationTask upd = new MigrationTask();
-                    upd.setId(t.getId());
-                    upd.setTimeField(resolved);
-                    taskMapper.updateById(upd);
+                    updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                            .eq(MigrationTask::getId, t.getId())
+                            .in(MigrationTask::getStatus, 1, 4, 5)
+                            .set(MigrationTask::getTimeField, resolved));
+                }
+                if (updated != 1) {
+                    log.info("跳过状态已变化的任务时间列修复: taskId={}", t.getId());
+                    continue;
                 }
                 Map<String, Object> m = new HashMap<>();
                 m.put("taskId", t.getId());
@@ -471,7 +529,7 @@ public class ProjectController {
             }
         } catch (Exception e) {
             log.error("批量修复时间列失败: projectId={}", projectId, e);
-            return Result.fail(500, "修复时间列失败: " + e.getMessage());
+            return Result.fail(500, "修复时间列失败，请检查数据源连接");
         }
         Map<String, Object> result = new HashMap<>();
         result.put("checked", tasks.size());

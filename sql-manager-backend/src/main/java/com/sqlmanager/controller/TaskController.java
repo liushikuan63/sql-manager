@@ -3,7 +3,7 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.common.result.Result;
-import com.sqlmanager.common.util.JdbcUtil;
+import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.config.WsEventEndpoint;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
@@ -25,6 +25,7 @@ import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import com.sqlmanager.mapper.ValidationReportMapper;
+import com.sqlmanager.service.TaskSchedulingService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
@@ -33,6 +34,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 
 import javax.annotation.PostConstruct;
+import javax.annotation.PreDestroy;
 import java.sql.Connection;
 import java.sql.Types;
 import java.time.LocalDateTime;
@@ -68,6 +70,9 @@ public class TaskController {
     private DataSourceMapper dataSourceMapper;
 
     @Autowired
+    private JdbcConnectionFactory jdbcConnectionFactory;
+
+    @Autowired
     private MigrationProjectMapper projectMapper;
 
     @Autowired
@@ -87,6 +92,9 @@ public class TaskController {
 
     @Autowired
     private com.sqlmanager.service.RowCountPrefetchService rowCountPrefetchService;
+
+    @Autowired
+    private TaskSchedulingService taskSchedulingService;
 
     /**
      * v3.21：WebSocket 事件端点——任务状态机流转点向所有在线客户端广播实时事件。
@@ -125,12 +133,10 @@ public class TaskController {
      *    缓解一键执行数百张表时大表段（百万行级任务）排队积压问题；
      *    若源库（如 Oracle processes 参数受限）告警增多，可回退 10/20。
      * 2. 队列容量 1000，可承载单项目数百张表的一键执行请求，
-     *    超出部分进入排队状态而非被直接拒绝；队列不宜再调大——
-     *    调大会延迟 CallerRunsPolicy 触发，导致 HTTP 线程被同步执行
-     *    长任务占用的风险升高，且无吞吐收益。
-     * 3. 拒绝策略使用 CallerRunsPolicy：当线程与队列均满时，由提交任务的
-     *    调用线程（HTTP 工作线程）自己执行该任务，起到自然限流作用，
-     *    保证任务不丢失、不抛 RejectedExecutionException。
+     *    超出部分会被显式拒绝并保留原任务状态；队列不宜再调大，避免长时间
+     *    排队掩盖系统已满的事实。
+     * 3. 拒绝策略使用 AbortPolicy：绝不允许迁移任务回退到 HTTP 请求线程同步执行，
+     *    由调用方原子恢复任务状态并明确通知调用者稍后重试。
      * 4. 线程命名采用 migration-worker-N 便于日志排查。
      */
     @Value("${migration.executor-core-pool-size:16}")
@@ -242,10 +248,17 @@ public class TaskController {
                         return t;
                     }
                 },
-                new ThreadPoolExecutor.CallerRunsPolicy()
+                new ThreadPoolExecutor.AbortPolicy()
         );
-        log.info("迁移线程池已创建: 核心={}, 最大={}, 队列={}, 拒绝策略=CallerRunsPolicy",
+        log.info("迁移线程池已创建: 核心={}, 最大={}, 队列={}, 拒绝策略=AbortPolicy",
                 executorCorePoolSize, executorMaxPoolSize, executorQueueCapacity);
+    }
+
+    @PreDestroy
+    public void shutdownExecutor() {
+        if (executorService != null) {
+            executorService.shutdown();
+        }
     }
 
     /** 运行中的迁移上下文（供进度查询和取消操作使用） */
@@ -256,21 +269,149 @@ public class TaskController {
      *
      * 提交结果枚举：
      * - SUBMITTED : 已提交到线程池（立即或排队执行）
-     * - CALLER_RUN: 线程池已满，由调用线程同步执行（CallerRunsPolicy 触发）
-     * - REJECTED  : 提交被拒绝（理论上不会发生，因已配置 CallerRunsPolicy）
+     * - REJECTED  : 线程池已满或正在关闭，调用方必须恢复任务原状态
      */
-    public enum SubmitStatus { SUBMITTED, CALLER_RUN, REJECTED }
+    public enum SubmitStatus { SUBMITTED, REJECTED }
 
     private SubmitStatus safeSubmit(Runnable task) {
         try {
+            if (executorService.isShutdown()) {
+                return SubmitStatus.REJECTED;
+            }
             executorService.execute(task);
             return SubmitStatus.SUBMITTED;
         } catch (RejectedExecutionException e) {
-            // CallerRunsPolicy 触发时，任务由调用线程执行；此处记录 WARN
-            log.warn("线程池已满，任务将由调用线程同步执行 (poolSize={}, active={}, queue={})",
+            log.warn("迁移任务提交被拒绝 (poolSize={}, active={}, queue={})",
                     executorService.getPoolSize(), executorService.getActiveCount(),
                     executorService.getQueue().size());
-            return SubmitStatus.CALLER_RUN;
+            return SubmitStatus.REJECTED;
+        }
+    }
+
+    /**
+     * Performs the state transition to QUEUED before submission, then rolls it
+     * back when the bounded executor rejects the work. The worker always sees a
+     * persisted status of 7 before it can enter {@link #executeMigration}.
+     */
+    private boolean enqueueMigration(MigrationTask task, int expectedStatus) {
+        Long taskId = task.getId();
+        // A paused worker can still be rolling back an interrupted JDBC batch.
+        // Do not queue a second worker for the same task until that first worker
+        // removes its context in finally.
+        if (expectedStatus == 5 && runningContexts.containsKey(taskId)) {
+            return false;
+        }
+        String previousError = task.getLastError();
+        // This commits under the owning project's row lock before safeSubmit can
+        // start a worker. A project delete therefore cannot race an enqueue.
+        if (!taskSchedulingService.markQueued(taskId, task.getProjectId(), expectedStatus)) {
+            return false;
+        }
+        task.setStatus(7);
+        task.setLastError(null);
+        if (safeSubmit(() -> executeMigration(task)) == SubmitStatus.SUBMITTED) {
+            rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+            publishStatus(task, 7, null);
+            return true;
+        }
+
+        taskSchedulingService.restoreRejectedQueue(taskId, expectedStatus, previousError);
+        task.setStatus(expectedStatus);
+        task.setLastError(previousError);
+        publishStatus(task, expectedStatus, previousError);
+        return false;
+    }
+
+    /** Raised when a pause, cancellation, deletion, or state race stops a worker. */
+    private static final class TaskStoppedException extends RuntimeException {
+        private TaskStoppedException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * Checks durable task state at boundaries that can trigger external DDL or JDBC work.
+     * The in-memory context makes a current JDBC operation interruptible; the durable
+     * check also closes the narrow window before that context has been fully constructed.
+     */
+    private void assertTaskStillRunnable(Long taskId, MigrationContext context) {
+        if (context != null && context.isCancelled()) {
+            throw new TaskStoppedException("任务已被暂停或取消");
+        }
+        MigrationTask current = taskMapper.selectById(taskId);
+        if (current == null || current.getStatus() == null || current.getStatus() != 2) {
+            throw new TaskStoppedException("任务状态已变化，停止执行");
+        }
+    }
+
+    private boolean pauseTask(MigrationTask task) {
+        if (task == null || task.getStatus() == null || (task.getStatus() != 2 && task.getStatus() != 7)) {
+            return false;
+        }
+        int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                .eq(MigrationTask::getId, task.getId())
+                .eq(MigrationTask::getStatus, task.getStatus())
+                .set(MigrationTask::getStatus, 5));
+        if (updated != 1) {
+            return false;
+        }
+        task.setStatus(5);
+        MigrationContext context = runningContexts.get(task.getId());
+        if (context != null) {
+            context.setCancelled(true);
+            interruptJdbcQuietly(context);
+        }
+        publishStatus(task, 5, null);
+        return true;
+    }
+
+    private boolean cancelTask(MigrationTask task) {
+        if (task == null || task.getStatus() == null
+                || (task.getStatus() != 2 && task.getStatus() != 5 && task.getStatus() != 7)) {
+            return false;
+        }
+        LocalDateTime endTime = LocalDateTime.now();
+        // A queued task has no worker and a fully stopped paused task has no live
+        // context, so both can become cancelled immediately. A live worker instead
+        // enters CANCELLING(8) and remains an active task until its JDBC resources
+        // have been rolled back and closed in executeMigration's finally block.
+        MigrationContext context = runningContexts.get(task.getId());
+        int targetStatus = (task.getStatus() == 2 || context != null) ? 8 : 6;
+        int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                .eq(MigrationTask::getId, task.getId())
+                .eq(MigrationTask::getStatus, task.getStatus())
+                .set(MigrationTask::getStatus, targetStatus)
+                .set(targetStatus == 6, MigrationTask::getEndTime, endTime));
+        if (updated != 1) {
+            return false;
+        }
+        task.setStatus(targetStatus);
+        if (targetStatus == 6) {
+            task.setEndTime(endTime);
+        }
+        if (context != null) {
+            context.setCancelled(true);
+            interruptJdbcQuietly(context);
+        }
+        publishStatus(task, targetStatus, null);
+        return true;
+    }
+
+    /** Marks a worker-owned cancelling task as cancelled after JDBC cleanup completes. */
+    private void finishCancellationAfterCleanup(Long taskId) {
+        LocalDateTime endTime = LocalDateTime.now();
+        int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                .eq(MigrationTask::getId, taskId)
+                .eq(MigrationTask::getStatus, 8)
+                .set(MigrationTask::getStatus, 6)
+                .set(MigrationTask::getEndTime, endTime));
+        if (updated == 1) {
+            MigrationTask task = taskMapper.selectById(taskId);
+            if (task != null) {
+                task.setStatus(6);
+                task.setEndTime(endTime);
+                publishStatus(task, 6, null);
+            }
         }
     }
 
@@ -284,8 +425,8 @@ public class TaskController {
      * 方案取舍：
      * - 方案 A：线程池队列换成 PriorityBlockingQueue + 自定义 Comparator。
      *   缺点：PriorityBlockingQueue 无容量上限，会破坏现有
-     *   「队列 1000 + CallerRunsPolicy」的自然限流设计（队列永不充满，
-     *   CallerRunsPolicy 永不触发，任务不再由调用线程同步兜底执行）；
+     *   「有界队列 + 显式拒绝」的过载保护设计（队列永不充满，
+     *   调用方无法得到明确的拒绝结果）；
      *   且优先级队列在元素入队时定序，与方案 B 提交时定序效果等价。
      * - 方案 B（采用）：提交前对任务列表排序，再逐个 safeSubmit 进入既有
      *   FIFO 队列。改动最小、不动线程池结构与拒绝策略；优先级调度只影响
@@ -310,7 +451,7 @@ public class TaskController {
     /**
      * v3.18：启动时自动执行尚未完成迁移任务（待执行1/失败4/已暂停5）。
      * 由 TaskRecoveryService 在 ApplicationReadyEvent 中按 migration.auto-resume-pending-on-startup 开关调用。
-     * 复用 safeSubmit（线程池/CallerRuns 限流）+ 小表优先排序（v3.5 sortTasksSmallFirst）；已完成(3)/已取消(6)
+     * 复用 safeSubmit（线程池有界拒绝）+ 小表优先排序（v3.5 sortTasksSmallFirst）；已完成(3)/已取消(6)
      * 不在范围，不会被重复启动。仅启动触发一次，任务失败落库为失败(4)，等待人工/下次启动，不无限重试（安全护栏）。
      */
     public void autoResumePendingTasks() {
@@ -326,18 +467,10 @@ public class TaskController {
             sortTasksSmallFirst(pending);
             int submitted = 0;
             for (MigrationTask task : pending) {
-                Long taskId = task.getId();
-                // 状态置为排队中(7)，由 worker CAS 在真正执行时转运行中(2)，不破坏状态机（1→7→2→3/4）
-                task.setStatus(7);
-                task.setLastError(null);
-                taskMapper.updateById(task);
-                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getLastError, null));
-                safeSubmit(() -> executeMigration(task));
-                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
-                publishStatus(task, 7, null);
-                submitted++;
+                Integer previousStatus = task.getStatus();
+                if (previousStatus != null && enqueueMigration(task, previousStatus)) {
+                    submitted++;
+                }
             }
             log.warn("启动自动执行：已提交 {} 个未完成任务（状态1/4/5），小表优先排序，仅一次，失败不自动重试", submitted);
         } catch (Exception e) {
@@ -439,19 +572,8 @@ public class TaskController {
                 if (stNow != 1 && stNow != 4 && stNow != 5) {
                     continue;
                 }
-                task.setStatus(7); // 排队中（worker 真正开始执行时 CAS 转运行中）
-                task.setLastError(null);
-                taskMapper.updateById(task);
-                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getLastError, null));
-                SubmitStatus st = safeSubmit(() -> executeMigration(task));
-                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
-                publishStatus(task, 7, null);
-                submitted++;
-                if (st == SubmitStatus.CALLER_RUN) {
-                    log.warn("线程池满载（CallerRuns 直跑），提交节奏放缓: taskId={}", taskId);
+                if (enqueueMigration(current, stNow)) {
+                    submitted++;
                 }
             }
             todo.removeAll(head.subList(0, batch));
@@ -556,7 +678,7 @@ public class TaskController {
      *   待执行(1)/失败(4)/已暂停(5) → start → 排队中(7) → 运行中(2)
      *   排队中(7)/运行中(2) → pause → 已暂停(5)
      *   已暂停(5) → resume → 排队中(7) → 运行中(2)（从断点续传）
-     *   排队中(7)/运行中(2)/已暂停(5) → cancel → 已取消(6)
+     *   排队中(7) → cancel → 已取消(6)；运行中(2)/收尾中的已暂停(5) → 取消中(8) → 已取消(6)
      *   失败(4) → retry → 待执行(1) → 可再次 start
      */
     @ApiOperation("任务操作（启动/暂停/继续/取消/重试）")
@@ -572,40 +694,14 @@ public class TaskController {
                 if (task.getStatus() != 1 && task.getStatus() != 4 && task.getStatus() != 5) {
                     return Result.fail(400, "当前状态不允许启动");
                 }
-                task.setStatus(7); // 排队中（提交线程池后先标记为排队，worker 真正开始执行时再转为运行中）
-                taskMapper.updateById(task);
-                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getLastError, null));
-                // 异步执行迁移（单任务启动无需排序：小表优先仅在 execute-all/
-                // batch-action 集中提交场景生效，排序逻辑见 sortTasksSmallFirst）
-                safeSubmit(() -> executeMigration(task));
-                // 异步预统计源表行数（不阻塞提交流程），让排队期间即可显示真实进度分母
-                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
+                if (!enqueueMigration(task, task.getStatus())) {
+                    return Result.fail(429, "迁移执行队列已满，请稍后重试");
+                }
                 break;
 
             case "pause":
-                if (task.getStatus() != 2 && task.getStatus() != 7) {
+                if (!pauseTask(task)) {
                     return Result.fail(400, "当前状态不允许暂停");
-                }
-                // 设置取消标志（MigrationExecutor 循环中检查此标志；排队中任务无上下文，
-                // worker 开始执行时会检查状态并跳过）
-                MigrationContext pauseCtx = runningContexts.get(taskId);
-                if (pauseCtx != null) {
-                    pauseCtx.setCancelled(true);
-                }
-                task.setStatus(5); // 已暂停（先落库再中断连接，保证异常退出路径读到暂停态）
-                taskMapper.updateById(task);
-                if (pauseCtx != null) {
-                    // v3.12：主动中断当前 JDBC 操作——仅置 cancelled 标志时，worker 要等
-                    // 当前批次完成才会在下一批次循环检查到标志；大表单批（SELECT/INSERT）
-                    // 可能耗时数十秒到数分钟，暂停期间 worker 仍被占用，导致排队任务无法
-                    // 及时顶上。主动关闭源/目标连接使当前 Statement 立即抛异常退出：
-                    // - 断点已在上一批持久化，恢复时从断点续传，无数据损失；
-                    // - 状态 5 已落库，异常路径由收尾逻辑保留暂停状态，不会误标失败；
-                    // - finally 中的回滚/关闭均有幂等防护，重复关闭无副作用
-                    interruptJdbcQuietly(pauseCtx);
                 }
                 break;
 
@@ -613,42 +709,37 @@ public class TaskController {
                 if (task.getStatus() != 5) {
                     return Result.fail(400, "当前状态不允许继续");
                 }
-                task.setStatus(7); // 排队中（worker 开始执行时转为运行中）
-                taskMapper.updateById(task);
-                // 从断点续传（CheckpointManager.loadCheckpoint 会自动从 DB 恢复位点）
-                safeSubmit(() -> executeMigration(task));
-                rowCountPrefetchService.ensureTotalRowsAsync(taskId);
-                publishStatus(task, 7, null);
+                if (runningContexts.containsKey(taskId)) {
+                    return Result.fail(409, "暂停任务正在关闭数据库连接，请稍后再继续");
+                }
+                if (!enqueueMigration(task, task.getStatus())) {
+                    return Result.fail(429, "迁移执行队列已满，请稍后重试");
+                }
                 break;
 
             case "cancel":
-                // 仅排队中(7)/运行中(2)/已暂停(5)可取消；已完成/失败/待执行等状态不允许，
-                // 防止误操作把终态任务改回已取消、破坏状态机一致性（并发竞态由 worker 侧 CAS 兜底）
-                if (task.getStatus() != 2 && task.getStatus() != 5 && task.getStatus() != 7) {
+                if (!cancelTask(task)) {
                     return Result.fail(400, "当前状态不允许取消");
                 }
-                MigrationContext cancelCtx = runningContexts.get(taskId);
-                if (cancelCtx != null) {
-                    cancelCtx.setCancelled(true);
-                }
-                task.setStatus(6); // 已取消
-                task.setEndTime(LocalDateTime.now());
-                taskMapper.updateById(task);
                 break;
 
             case "retry":
-                if (task.getStatus() != 4) {
+                int reset = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .eq(MigrationTask::getStatus, 4)
+                        .set(MigrationTask::getStatus, 1)
+                        .set(MigrationTask::getMigratedRows, 0L)
+                        .set(MigrationTask::getLastPkValue, null)
+                        .set(MigrationTask::getCheckpointTime, null)
+                        .set(MigrationTask::getLastError, null));
+                if (reset != 1) {
                     return Result.fail(400, "当前状态不允许重试");
                 }
                 task.setStatus(1); // 待执行
                 task.setMigratedRows(0L);
                 task.setLastPkValue(null);
                 task.setCheckpointTime(null);
-                taskMapper.updateById(task);
-                // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段）
-                taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getLastError, null));
+                task.setLastError(null);
                 publishStatus(task, 1, null);
                 break;
 
@@ -693,6 +784,24 @@ public class TaskController {
             log.warn("任务在状态转换后被删除，跳过执行: taskId={}", taskId);
             return;
         }
+        // A cancellation can win immediately after the queue-to-running CAS. In
+        // that case no external work has begun, so finalize it without publishing a
+        // misleading running event.
+        if (task.getStatus() == null || task.getStatus() != 2) {
+            if (task.getStatus() != null && task.getStatus() == 8) {
+                finishCancellationAfterCleanup(taskId);
+            }
+            log.info("任务在 worker 初始化前已被状态操作拦截: taskId={}, status={}",
+                    taskId, task.getStatus());
+            return;
+        }
+        MigrationContext context = MigrationContext.builder()
+                .taskId(taskId)
+                .projectId(task.getProjectId())
+                .build();
+        // Register the minimal context before opening connections. Pause/cancel can
+        // therefore interrupt even the setup phases rather than waiting for data IO.
+        runningContexts.put(taskId, context);
         // v3.21：已从排队中(7)真正转为运行中(2)，广播实时事件
         publishStatus(task, 2, null);
 
@@ -700,6 +809,7 @@ public class TaskController {
         Connection destConn = null;
 
         try {
+            assertTaskStillRunnable(taskId, context);
             // ===== 阶段 1: 获取项目和数据源信息 =====
             MigrationProject project = projectMapper.selectById(task.getProjectId());
             if (project == null) {
@@ -717,14 +827,24 @@ public class TaskController {
 
             // ===== 阶段 2: 建立 JDBC 连接 =====
             try {
-                srcConn = JdbcUtil.getConnection(srcDs);
+                srcConn = jdbcConnectionFactory.getConnection(srcDs);
+                context.setSourceConnection(srcConn);
+                assertTaskStillRunnable(taskId, context);
             } catch (Exception e) {
+                if (e instanceof TaskStoppedException) {
+                    throw (TaskStoppedException) e;
+                }
                 throw new RuntimeException("源数据库连接失败 [" + srcDs.getDbType() + "@" + srcDs.getHost() + ":" + srcDs.getPort() + "/" + srcDs.getDbName() + "]: " + e.getMessage(), e);
             }
             try {
-                destConn = JdbcUtil.getConnection(destDs);
+                destConn = jdbcConnectionFactory.getConnection(destDs);
                 destConn.setAutoCommit(false);
+                context.setTargetConnection(destConn);
+                assertTaskStillRunnable(taskId, context);
             } catch (Exception e) {
+                if (e instanceof TaskStoppedException) {
+                    throw (TaskStoppedException) e;
+                }
                 throw new RuntimeException("目标数据库连接失败 [" + destDs.getDbType() + "@" + destDs.getHost() + ":" + destDs.getPort() + "/" + destDs.getDbName() + "]: " + e.getMessage(), e);
             }
 
@@ -739,6 +859,7 @@ public class TaskController {
             if (sourceTableMeta == null || sourceTableMeta.getColumns() == null || sourceTableMeta.getColumns().isEmpty()) {
                 throw new RuntimeException("源表不存在或无列定义: " + tableFullName);
             }
+            assertTaskStillRunnable(taskId, context);
 
             // 提取主键列列表
             java.util.List<String> pkColumns = new java.util.ArrayList<>();
@@ -813,6 +934,7 @@ public class TaskController {
             int createTableStrategy = project.getCreateTableStrategy() != null ? project.getCreateTableStrategy() : 1;
             if (migrateMode == 1 || migrateMode == 3) {
                 try {
+                    assertTaskStillRunnable(taskId, context);
                     DDLGenerator ddlGenerator = ddlGeneratorFactory.getGenerator(destDs.getDbType());
                     boolean tableExists = targetTableExists(destConn, task.getDestSchema(), task.getDestTable(), destDs.getDbType());
                     String ddl = null;
@@ -845,10 +967,12 @@ public class TaskController {
                             break;
                     }
                     if (ddl != null) {
+                        assertTaskStillRunnable(taskId, context);
                         log.info("执行目标 DDL (建表策略={}): {}", createTableStrategy, ddl);
                         executeDdlScript(destConn, ddl);
                     }
                     destConn.commit();
+                    assertTaskStillRunnable(taskId, context);
                     // 覆盖建表（DROP+CREATE）后目标表数据已清空，历史断点位点随之失效：
                     // 必须同步清除，否则执行阶段会误判"断点与目标表数据不一致"而拒绝续传。
                     // 清除后任务从头迁移，与"重建表"语义一致（正常续传场景断点仍保留）
@@ -873,19 +997,30 @@ public class TaskController {
 
             // 如果仅结构迁移（mode=1），直接完成
             if (migrateMode == 1) {
-                task = taskMapper.selectById(taskId);
+                assertTaskStillRunnable(taskId, context);
+                int completed = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .eq(MigrationTask::getStatus, 2)
+                        .set(MigrationTask::getStatus, 3)
+                        .set(MigrationTask::getEndTime, LocalDateTime.now())
+                        .set(MigrationTask::getTotalRows, 0L)
+                        .set(MigrationTask::getMigratedRows, 0L)
+                        .set(MigrationTask::getLastError, null));
+                if (completed != 1) {
+                    log.info("仅结构迁移完成前任务状态已变化，保留当前状态: taskId={}", taskId);
+                    return;
+                }
                 task.setStatus(3);
-                task.setEndTime(LocalDateTime.now());
                 task.setTotalRows(0L);
                 task.setMigratedRows(0L);
-                taskMapper.updateById(task);
+                task.setEndTime(LocalDateTime.now());
                 log.info("仅结构迁移完成: taskId={}", taskId);
                 publishStatus(task, 3, null);
                 return;
             }
 
             // ===== 阶段 6: 构建迁移上下文并执行数据迁移 =====
-            MigrationContext context = MigrationContext.builder()
+            MigrationContext fullContext = MigrationContext.builder()
                     .taskId(taskId)
                     .projectId(task.getProjectId())
                     .sourceConnection(srcConn)
@@ -934,23 +1069,26 @@ public class TaskController {
                     .ignoreDup(task.getIgnoreDup() != null && task.getIgnoreDup())
                     // v3.19 分片并行读：透传分片数 + 连接工厂（分片各自独有连接，避免共享游标/连接跨线程不安全）
                     .tableShardParallel(tableShardParallel)
-                    .srcConnSupplier(() -> { try { return JdbcUtil.getConnection(srcDs); } catch (Exception e) { throw new RuntimeException("分片打开源连接失败: " + e.getMessage(), e); } })
-                    .destConnSupplier(() -> { try { return JdbcUtil.getConnection(destDs); } catch (Exception e) { throw new RuntimeException("分片打开目标连接失败: " + e.getMessage(), e); } })
+                    .srcConnSupplier(() -> { try { return jdbcConnectionFactory.getConnection(srcDs); } catch (Exception e) { throw new RuntimeException("分片打开源连接失败: " + e.getMessage(), e); } })
+                    .destConnSupplier(() -> { try { return jdbcConnectionFactory.getConnection(destDs); } catch (Exception e) { throw new RuntimeException("分片打开目标连接失败: " + e.getMessage(), e); } })
                     .conflictStrategy(project.getConflictStrategy() != null ? project.getConflictStrategy() : 1)
                     .createTableStrategy(createTableStrategy)
                     .migrateMode(migrateMode)
                     // 预统计行数透传：执行器优先复用预统计值，避免对大表重复 COUNT(*)
                     .totalRows(task.getTotalRows() != null ? task.getTotalRows() : 0L)
+                    .cancelled(context.isCancelled())
                     .build();
 
-            runningContexts.put(taskId, context);
+            runningContexts.replace(taskId, context, fullContext);
+            context = fullContext;
+            assertTaskStillRunnable(taskId, context);
             migrationExecutor.execute(context);
 
             // 重读任务最新状态：执行期间被暂停/取消的任务（executor 检测到 cancelled 提前退出，
             // 数据未迁移完属预期行为），保留其状态，不得覆盖为已完成或失败
             task = taskMapper.selectById(taskId);
             if (task != null && task.getStatus() != null
-                    && (task.getStatus() == 5 || task.getStatus() == 6)) {
+                    && (task.getStatus() == 5 || task.getStatus() == 6 || task.getStatus() == 8)) {
                 log.info("任务执行期间已被暂停/取消，保留当前状态不标记完成或失败: taskId={}, status={}",
                         taskId, task.getStatus());
                 return;
@@ -1020,6 +1158,7 @@ public class TaskController {
             if (migrateSecondaryIndexes
                     && "AFTER_DATA".equalsIgnoreCase(indexCreateTiming) && migrateMode != 1) {
                 try {
+                    assertTaskStillRunnable(taskId, context);
                     DDLGenerator idxGen = ddlGeneratorFactory.getGenerator(destDs.getDbType());
                     executeIndexDdl(destConn, idxGen, context.getTargetTableMeta());
                 } catch (Exception e) {
@@ -1030,6 +1169,7 @@ public class TaskController {
 
             // 更新任务状态为已完成：条件更新，仅允许仍处于"运行中"的任务转为已完成，
             // 防止与并发的暂停/取消操作互相覆盖
+            assertTaskStillRunnable(taskId, context);
             int completedUpdated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                     .eq(MigrationTask::getId, taskId)
                     .eq(MigrationTask::getStatus, 2)
@@ -1049,6 +1189,8 @@ public class TaskController {
             log.info("迁移任务完成: taskId={}, 迁移{}行", taskId, context.getMigratedRows());
             publishStatus(task, 3, context.getMigratedRows(), context.getTotalRows(), null);
 
+        } catch (TaskStoppedException e) {
+            log.info("任务按暂停/取消状态停止: taskId={}, 原因={}", taskId, e.getMessage());
         } catch (Exception e) {
             log.error("迁移任务失败: taskId={}, 源表={}", taskId, tableFullName, e);
             String errorMsg = e.getMessage();
@@ -1056,21 +1198,39 @@ public class TaskController {
                 errorMsg = errorMsg.substring(0, 500) + "...";
             }
             task = taskMapper.selectById(taskId);
-            // 任务可能已被并发删除，空防护；暂停/取消状态保留不覆盖为失败
-            if (task != null && task.getStatus() != 5 && task.getStatus() != 6) {
-                task.setStatus(4); // 失败
+            // A pause/cancel can close a driver connection and surface as a JDBC
+            // exception. Preserve its durable state instead of converting it to a
+            // failure. Other failures use a 2 -> 4 CAS so a concurrent state change
+            // cannot be overwritten.
+            if (task != null && task.getStatus() != null
+                    && (task.getStatus() == 5 || task.getStatus() == 6 || task.getStatus() == 8)) {
+                log.info("任务异常发生时已被暂停/取消，保留当前状态: taskId={}, status={}",
+                        taskId, task.getStatus());
+            } else if (taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                    .eq(MigrationTask::getId, taskId)
+                    .eq(MigrationTask::getStatus, 2)
+                    .set(MigrationTask::getStatus, 4)
+                    .set(MigrationTask::getEndTime, LocalDateTime.now())
+                    .set(MigrationTask::getLastError, errorMsg)) == 1) {
+                if (task == null) {
+                    task = new MigrationTask();
+                    task.setId(taskId);
+                }
+                task.setStatus(4);
                 task.setEndTime(LocalDateTime.now());
                 task.setLastError(errorMsg);
-                taskMapper.updateById(task);
                 publishStatus(task, 4, errorMsg);
             }
         } finally {
-            runningContexts.remove(taskId);
             // 关闭前显式回滚：部分驱动在 Connection.close() 时隐式提交未决事务，
             // 显式回滚保证失败批次不落库（阿里手册：事务需明确提交/回滚）
             try { if (destConn != null && !destConn.isClosed()) destConn.rollback(); } catch (Exception ex) { log.warn("关闭前回滚失败: taskId={}", taskId, ex); }
             try { if (srcConn != null) srcConn.close(); } catch (Exception ex) { log.warn("关闭源连接失败", ex); }
             try { if (destConn != null) destConn.close(); } catch (Exception ex) { log.warn("关闭目标连接失败", ex); }
+            // Do this last: project deletion treats CANCELLING(8) as active until
+            // rollback and both JDBC connections have completed their cleanup.
+            finishCancellationAfterCleanup(taskId);
+            runningContexts.remove(taskId);
         }
     }
 
@@ -1247,23 +1407,10 @@ public class TaskController {
                 boolean ok = false;
                 switch (action) {
                     case "pause":
-                        if (task.getStatus() == 2 || task.getStatus() == 7) {
-                            MigrationContext ctx = runningContexts.get(taskId);
-                            if (ctx != null) ctx.setCancelled(true);
-                            task.setStatus(5);
-                            taskMapper.updateById(task);
-                            ok = true;
-                        }
+                        ok = pauseTask(task);
                         break;
                     case "cancel":
-                        if (task.getStatus() == 2 || task.getStatus() == 5 || task.getStatus() == 7) {
-                            MigrationContext ctx = runningContexts.get(taskId);
-                            if (ctx != null) ctx.setCancelled(true);
-                            task.setStatus(6);
-                            task.setEndTime(LocalDateTime.now());
-                            taskMapper.updateById(task);
-                            ok = true;
-                        }
+                        ok = cancelTask(task);
                         break;
                 }
                 if (ok) successCount++; else skipCount++;
@@ -1301,13 +1448,13 @@ public class TaskController {
         // 避免新建任务首次提交时 total_rows 全空退化为按任务 id 排序
         // v3.25：分批提权提交（小表优先 + 后回填小表动态插队），代替一次性 FIFO 提交
         int started = submitSmallFirstBatched(pendingTasks);
-        int queued = 0;
+        int rejected = pendingTasks.size() - started;
 
         Map<String, Object> data = new HashMap<>();
         data.put("startedCount", started);
-        data.put("queuedCount", queued);
-        if (queued > 0) {
-            data.put("message", "当前并发任务已满，部分任务排队中，系统将自动执行");
+        data.put("rejectedCount", rejected);
+        if (rejected > 0) {
+            data.put("message", "迁移执行队列已满，未提交的任务保持待执行状态，请稍后重试");
         }
         return Result.success(data);
     }
@@ -1330,8 +1477,8 @@ public class TaskController {
             DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
             DataSource destDs = dataSourceMapper.selectById(project.getDestSourceId());
 
-            srcConn = JdbcUtil.getConnection(srcDs);
-            destConn = JdbcUtil.getConnection(destDs);
+            srcConn = jdbcConnectionFactory.getConnection(srcDs);
+            destConn = jdbcConnectionFactory.getConnection(destDs);
 
             ValidationExecutor.ValidationContext context = ValidationExecutor.ValidationContext.builder()
                     .taskId(taskId)

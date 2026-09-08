@@ -23,7 +23,8 @@ import java.util.List;
  * 数据库中仍停留在"运行中/排队中"，但实际已无线程在执行，形成"僵尸任务"，
  * 前端会持续显示为运行中。
  *
- * 恢复策略：应用启动完成后，将所有 status IN (2,7) 的任务重置为"待执行(1)"，
+ * 恢复策略：应用启动完成后，将所有 status IN (2,7) 的任务重置为"待执行(1)"；
+ * 处于取消中(8)的任务保留取消意图并直接收尾为已取消(6)。
  * 并在 lastError 中记录重置原因。断点位点（lastPkValue/checkpointTime）予以保留，
  * 用户重新启动任务时可从断点续传，不会重复迁移已写入的数据批次之外的部分。
  */
@@ -55,6 +56,13 @@ public class TaskRecoveryService {
     @EventListener(ApplicationReadyEvent.class)
     public void recoverOrphanTasks() {
         try {
+            // CANCELLING(8) is only an in-process cleanup marker. A restarted
+            // process has already released JDBC resources, so preserve the user's
+            // cancellation intent and finalize it instead of resuming the task.
+            taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                    .eq(MigrationTask::getStatus, 8)
+                    .set(MigrationTask::getStatus, 6)
+                    .set(MigrationTask::getEndTime, java.time.LocalDateTime.now()));
             LambdaUpdateWrapper<MigrationTask> wrapper = new LambdaUpdateWrapper<MigrationTask>()
                     .in(MigrationTask::getStatus, 2, 7)
                     .set(MigrationTask::getStatus, 1)
@@ -105,7 +113,7 @@ public class TaskRecoveryService {
             }
         } catch (Exception e) {
             // 恢复失败不应阻断应用启动，仅记录错误
-            log.error("启动恢复：孤儿任务重置失败，请人工检查 status=2/7 的任务", e);
+            log.error("启动恢复：孤儿任务收尾失败，请人工检查 status=2/7/8 的任务", e);
         }
     }
 
