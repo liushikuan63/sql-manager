@@ -195,17 +195,9 @@ SQL> STARTINIT seed-dameng.sql
 
 ---
 
-## 5. 默认账户
+## 5. 管理员初始化
 
-所有数据库初始化后，系统创建以下默认用户：
-
-| 用户名 | 密码 | 角色 | 说明 |
-|:---|:---|:---|:---|
-| `admin` | `CHANGE_ME_ADMIN_PASSWORD` | ADMIN | 系统管理员，拥有全部权限 |
-| `dba` | `CHANGE_ME_ADMIN_PASSWORD` | DBA | 数据库管理员，可管理数据源和迁移任务 |
-| `viewer` | `CHANGE_ME_ADMIN_PASSWORD` | VIEWER | 只读用户，仅可查看 |
-
-> **安全提醒**：首次部署后请立即修改默认密码！密码使用 BCrypt 加密存储。
+初始化和种子脚本不会创建默认账号、默认密码或固定管理员凭据。生产部署必须通过受控流程显式创建首个管理员；应用运行时可通过 `APP_BOOTSTRAP_ENABLED=true` 配合 `INITIAL_ADMIN_USERNAME` 和 `INITIAL_ADMIN_PASSWORD` 一次性创建不存在的管理员。创建完成后应关闭 bootstrap 开关，并将凭据保存在受控秘密存储中。
 
 ---
 

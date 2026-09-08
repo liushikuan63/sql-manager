@@ -50,8 +50,4 @@ INSERT IGNORE INTO `t_migration_config` (`config_key`, `config_value`, `config_l
 ('number_integer_optimize','true','NUMBER整数优化','[{"true":"开启"},{"false":"关闭"}]','NUMBER(p,0)降级INT/BIGINT'),
 ('highgo_compat_mode','oracle_compat','瀚高映射路线','[{"oracle_compat":"Oracle兼容"},{"pg_native":"PG原生"}]','瀚高类型映射策略');
 
--- 默认用户（密码: CHANGE_ME_ADMIN_PASSWORD）
-INSERT IGNORE INTO `t_sys_user` (`username`, `password`, `real_name`, `role`, `status`) VALUES
-('admin', '__REPLACED_DEFAULT_PASSWORD_HASH__', '系统管理员', 'ADMIN', 1),
-('dba', '__REPLACED_DEFAULT_PASSWORD_HASH__', 'DBA用户', 'DBA', 1),
-('viewer', '__REPLACED_DEFAULT_PASSWORD_HASH__', '只读用户', 'VIEWER', 1);
+-- 安全说明：种子脚本不创建任何默认系统用户。请由受控部署流程显式创建管理员。

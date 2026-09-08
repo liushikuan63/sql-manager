@@ -56,11 +56,4 @@ EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;
 END;
 /
 
--- 默认用户（密码: CHANGE_ME_ADMIN_PASSWORD）
-BEGIN
-    INSERT INTO "T_SYS_USER" ("username","password","real_name","role","status") VALUES ('admin','__REPLACED_DEFAULT_PASSWORD_HASH__','系统管理员','ADMIN',1);
-    INSERT INTO "T_SYS_USER" ("username","password","real_name","role","status") VALUES ('dba','__REPLACED_DEFAULT_PASSWORD_HASH__','DBA用户','DBA',1);
-    INSERT INTO "T_SYS_USER" ("username","password","real_name","role","status") VALUES ('viewer','__REPLACED_DEFAULT_PASSWORD_HASH__','只读用户','VIEWER',1);
-EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;
-END;
-/
+-- 安全说明：种子脚本不创建任何默认系统用户。请由受控部署流程显式创建管理员。

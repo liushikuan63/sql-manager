@@ -87,12 +87,4 @@ INSERT INTO [t_migration_config] ([config_key],[config_value],[config_label],[op
 END;
 GO
 
--- 默认用户（密码: CHANGE_ME_ADMIN_PASSWORD）
-IF NOT EXISTS (SELECT 1 FROM [t_sys_user] WHERE [username] = 'admin')
-BEGIN
-INSERT INTO [t_sys_user] ([username],[password],[real_name],[role],[status]) VALUES
-('admin', '__REPLACED_DEFAULT_PASSWORD_HASH__', N'系统管理员', 'ADMIN', 1),
-('dba', '__REPLACED_DEFAULT_PASSWORD_HASH__', N'DBA用户', 'DBA', 1),
-('viewer', '__REPLACED_DEFAULT_PASSWORD_HASH__', N'只读用户', 'VIEWER', 1);
-END;
-GO
+-- 安全说明：种子脚本不创建任何默认系统用户。请由受控部署流程显式创建管理员。

@@ -111,7 +111,7 @@ COMMENT ON COLUMN "t_migration_task"."dest_table" IS '目标表名';
 COMMENT ON COLUMN "t_migration_task"."migrate_mode" IS '迁移模式: 1=仅结构,2=仅数据,3=结构+数据';
 COMMENT ON COLUMN "t_migration_task"."where_condition" IS '数据过滤SQL';
 COMMENT ON COLUMN "t_migration_task"."batch_size" IS '每批拉取行数';
-COMMENT ON COLUMN "t_migration_task"."status" IS '任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消';
+COMMENT ON COLUMN "t_migration_task"."status" IS '任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消,7=排队中,8=取消中';
 COMMENT ON COLUMN "t_migration_task"."total_rows" IS '源表总行数';
 COMMENT ON COLUMN "t_migration_task"."migrated_rows" IS '已迁移行数(断点位点)';
 COMMENT ON COLUMN "t_migration_task"."last_error" IS '最近错误信息';

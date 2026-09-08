@@ -1,5 +1,5 @@
 -- ============================================================
--- PostgreSQL 种子数据（类型映射规则 + 系统配置 + 默认用户）
+-- PostgreSQL 种子数据（类型映射规则 + 系统配置；不创建默认用户）
 -- 使用 ON CONFLICT DO NOTHING 保证重复执行幂等
 -- ============================================================
 
@@ -51,9 +51,5 @@ INSERT INTO t_migration_config (config_key, config_value, config_label, options,
 ('highgo_compat_mode','oracle_compat','瀚高映射路线','[{"oracle_compat":"Oracle兼容"},{"pg_native":"PG原生"}]','瀚高类型映射策略')
 ON CONFLICT (config_key) DO NOTHING;
 
--- 默认用户（username+deleted 唯一约束保证幂等，密码由 DataInitializer 重置为 CHANGE_ME_ADMIN_PASSWORD）
-INSERT INTO t_sys_user (username, password, real_name, role, status) VALUES
-('admin', '__REPLACED_DEFAULT_PASSWORD_HASH__', '系统管理员', 'ADMIN', 1),
-('dba', '__REPLACED_DEFAULT_PASSWORD_HASH__', 'DBA用户', 'DBA', 1),
-('viewer', '__REPLACED_DEFAULT_PASSWORD_HASH__', '只读用户', 'VIEWER', 1)
-ON CONFLICT (username, deleted) DO NOTHING;
+-- 不提供默认账号。首次部署请使用 APP_BOOTSTRAP_ENABLED 与 INITIAL_ADMIN_* 环境变量
+-- 创建一次性管理员，避免公开默认口令或在每次启动时重置现有密码。

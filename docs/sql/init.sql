@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS `t_migration_task` (
     `migrate_mode` INT NOT NULL DEFAULT 3 COMMENT '迁移模式: 1=仅结构,2=仅数据,3=结构+数据',
     `where_condition` VARCHAR(1024) DEFAULT NULL COMMENT '数据过滤SQL',
     `batch_size` INT NOT NULL DEFAULT 10000 COMMENT '每批拉取行数',
-    `status` INT NOT NULL DEFAULT 1 COMMENT '任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消',
+    `status` INT NOT NULL DEFAULT 1 COMMENT '任务状态: 1=待执行,2=运行中,3=已完成,4=失败,5=已暂停,6=已取消,7=排队中,8=取消中',
     `total_rows` BIGINT DEFAULT NULL COMMENT '源表总行数',
     `migrated_rows` BIGINT DEFAULT 0 COMMENT '已迁移行数(断点位点)',
     `last_error` VARCHAR(1024) DEFAULT NULL COMMENT '最近错误信息',

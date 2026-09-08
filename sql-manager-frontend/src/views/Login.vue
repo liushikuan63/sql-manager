@@ -20,7 +20,6 @@
           </el-button>
         </el-form-item>
       </el-form>
-      <div class="login-hint">默认账号：admin / CHANGE_ME_ADMIN_PASSWORD</div>
     </div>
   </div>
 </template>
@@ -48,8 +47,8 @@ const formRef = ref(null)
 const loading = ref(false)
 
 const form = reactive({
-  username: 'admin',
-  password: 'CHANGE_ME_ADMIN_PASSWORD'
+  username: '',
+  password: ''
 })
 
 const rules = {

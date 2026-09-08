@@ -1,5 +1,13 @@
 server:
-  port: 9080            # 可被环境变量 APP_PORT 或外部 config/application.yml 覆盖
+  port: ${SERVER_PORT:9080}
+  # RemoteIpValve 只在 TCP 对端匹配精确受信代理正则时处理 X-Forwarded-For。
+  # 默认仅信任本机 IPv4 Nginx；直连公网请求的转发头不会生效。
+  forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      remote-ip-header: X-Forwarded-For
+      protocol-header: X-Forwarded-Proto
+      internal-proxies: '${APP_TRUSTED_PROXY_IP_REGEX:127[.]0[.]0[.]1}'
   servlet:
     # v3.18 前端/API 应用前缀（可被环境变量 APP_CONTEXT_PATH 或外部 config/application.yml 覆盖）。
     # 默认 /sql-manager；配合 spring.mvc.servlet.path=/api，完整 API 前缀为 /sql-manager/api
@@ -17,23 +25,23 @@ spring:
 
   # ===== 数据源配置 =====
   datasource:
-    url: jdbc:postgresql://10.16.3.61:5432/supersql?useUnicode=true&characterEncoding=utf8&currentSchema=supersql
-    username: hicon
-    password: hicon
-    driver-class-name: org.postgresql.Driver
+    url: ${APP_DB_URL:}
+    username: ${APP_DB_USERNAME:}
+    password: ${APP_DB_PASSWORD:}
     hikari:
       maximum-pool-size: 20
       minimum-idle: 5
       idle-timeout: 300000
       max-lifetime: 1800000
 
-  # 初始化 SQL（PostgreSQL）
+  # 初始化 SQL（生产默认使用 PostgreSQL 种子；本地 H2 冒烟可通过
+  # SQL_DATA_LOCATIONS=classpath:sql/empty-data.sql 跳过 PostgreSQL 专用种子）。
   sql:
     init:
-      mode: always
+      mode: ${SQL_INIT_MODE:never}
       encoding: UTF-8
       schema-locations: classpath:sql/schema.sql
-      data-locations: classpath:sql/data.sql
+      data-locations: ${SQL_DATA_LOCATIONS:classpath:sql/data.sql}
 
   # Jackson 配置
   jackson:
@@ -55,14 +63,35 @@ mybatis-plus:
 
 # JWT 配置
 jwt:
-  secret: SqlManagerJwtSecretKey2024!@#$
+  secret: ${JWT_SECRET:}
   expiration: 86400000  # 24小时
 
 # Knife4j 配置
 knife4j:
-  enable: true
+  enable: ${KNIFE4J_ENABLED:false}
   setting:
     language: zh-CN
+
+# 公开发布安全默认值：所有密钥与部署差异均由环境变量或外部配置提供，禁止提交真实值。
+app:
+  security:
+    allowed-origins: ${APP_ALLOWED_ORIGINS:http://localhost:3010}
+    data-source-encryption-key: ${DATA_SOURCE_ENCRYPTION_KEY:}
+    login-rate-limit-max-attempts: ${LOGIN_RATE_LIMIT_MAX_ATTEMPTS:10}
+    login-rate-limit-window-seconds: ${LOGIN_RATE_LIMIT_WINDOW_SECONDS:60}
+    login-rate-limit-max-keys: ${LOGIN_RATE_LIMIT_MAX_KEYS:10000}
+    websocket-ticket-ttl-seconds: ${WEBSOCKET_TICKET_TTL_SECONDS:60}
+    websocket-ticket-max-pending: ${WEBSOCKET_TICKET_MAX_PENDING:1024}
+    websocket-max-sessions: ${WEBSOCKET_MAX_SESSIONS:200}
+    websocket-max-sessions-per-user: ${WEBSOCKET_MAX_SESSIONS_PER_USER:3}
+    websocket-session-reaper-interval-millis: ${WEBSOCKET_SESSION_REAPER_INTERVAL_MILLIS:30000}
+  bootstrap:
+    enabled: ${APP_BOOTSTRAP_ENABLED:false}
+    admin-username: ${INITIAL_ADMIN_USERNAME:}
+    admin-password: ${INITIAL_ADMIN_PASSWORD:}
+    admin-real-name: ${INITIAL_ADMIN_REAL_NAME:系统管理员}
+  schema-migration:
+    enabled: ${APP_SCHEMA_MIGRATION_ENABLED:false}
 
 # 迁移引擎配置
 migration:
@@ -90,7 +119,7 @@ migration:
   # ===== v3.6 吞吐调优：迁移执行线程池（IO 密集，上限受源库连接数与目标库写入能力约束）=====
   executor-core-pool-size: 16        # 核心线程数（v3.6 由 10 提升为 16，缓解大表段排队积压）
   executor-max-pool-size: 32         # 最大线程数（v3.6 由 20 提升为 32；源库告警增多可回退）
-  executor-queue-capacity: 1000      # 队列容量（不宜再调大：会延迟 CallerRunsPolicy 自然限流）
+  executor-queue-capacity: 1000      # 队列容量（不宜再调大：过长排队会掩盖系统已满的事实）
   prefetch-pool-size: 4              # 预统计 COUNT 并发（v3.6 由 2 提升为 4；单次 60s 超时保护）
   sort-key-prefetch-timeout-ms: 15000  # v3.11：集中提交排序前有限等待预统计回填的时长（毫秒），避免新建任务首次提交时 total_rows 全空退化为按 id 排序
   # ===== 企业化升级：外部数据库交互超时（秒）=====
@@ -149,5 +178,5 @@ migration:
 # 日志配置
 logging:
   level:
-    com.sqlmanager: DEBUG
+    com.sqlmanager: INFO
     com.sqlmanager.engine: INFO
