@@ -1,4 +1,6 @@
 server:
+  # 默认只接受本机反向代理或本地开发流量；跨主机/容器部署必须显式覆盖并由网络策略限制入口。
+  address: ${SERVER_ADDRESS:127.0.0.1}
   port: ${SERVER_PORT:9080}
   # RemoteIpValve 只在 TCP 对端匹配精确受信代理正则时处理 X-Forwarded-For。
   # 默认仅信任本机 IPv4 Nginx；直连公网请求的转发头不会生效。

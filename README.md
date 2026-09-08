@@ -80,7 +80,7 @@ INITIAL_ADMIN_PASSWORD=<至少 12 位的随机强密码>
 mvn -f sql-manager-backend/pom.xml spring-boot:run
 ```
 
-后端默认监听 `http://localhost:9080/sql-manager/api/health`。健康检查可用于本地和反向代理探活，但不替代数据库迁移验收。
+后端默认只监听 `http://localhost:9080/sql-manager/api/health`，使同机 Nginx 成为唯一入口。跨主机或容器部署必须显式设置 `SERVER_ADDRESS`，并用网络策略或防火墙拒绝绕过反向代理的直连访问；详见[反向代理、API 与 WebSocket](docs/wiki/反向代理-API-WebSocket.md)。健康检查可用于本地和反向代理探活，但不替代数据库迁移验收。
 
 ### 3. 启动前端
 
