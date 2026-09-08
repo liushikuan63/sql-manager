@@ -85,6 +85,13 @@ public class GlobalExceptionHandler {
         return Result.fail(ErrorCode.PARAM_ERROR.getCode(), "参数类型不匹配: " + e.getName());
     }
 
+    /** Explicit client-side value errors raised by controller validation helpers. */
+    @ExceptionHandler(IllegalArgumentException.class)
+    public Result<?> handleIllegalArgument(IllegalArgumentException e) {
+        log.warn("请求参数非法: {}", e.getMessage());
+        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), e.getMessage());
+    }
+
     /** 请求方法不支持（GET 调 POST 接口等） */
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
     public Result<?> handleMethodNotSupported(HttpRequestMethodNotSupportedException e) {

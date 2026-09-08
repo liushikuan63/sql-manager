@@ -1,10 +1,10 @@
 package com.sqlmanager.config;
 
-import com.sqlmanager.common.util.JwtUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketHandler;
 import org.springframework.web.socket.server.HandshakeInterceptor;
@@ -14,23 +14,22 @@ import java.util.Map;
 /**
  * WebSocket 握手鉴权拦截器（v3.21）
  *
- * 鉴权方式：与 REST 一致的 JWT Bearer Token，握手阶段从 query 参数中提取校验。
- * - 合法：将 userId/username/role 写入 session attributes，供 WsEventEndpoint 读取；
+ * 鉴权方式：前端先经 REST JWT 鉴权换取一次性短期票据，再将票据放到握手 query 参数。
+ * - 合法：将 userId/username/role/JWT 到期时间写入 session attributes，供 WsEventEndpoint 读取；
  * - 非法：返回 false 拒绝握手（HTTP 401），不建立连接。
  *
  * 安全设计：
- * - 不走 Cookie/自定义 Header（前端 fetch 可配 Header，但 WebSocket API 无法自定义 Header，
- *   浏览器原生 WebSocket 只能携带 URL 与子协议，故用 query 传 token——与 REST 的
- *   Authorization Header 属同一签发体系，有效期与密钥一致）；
- * - 连接建立后不校验（长连接期间 token 过期由心跳 PING 轮询闭环：前端重连时带新 token，
- *   后端对已过期的会话不做主动踢除，避免误杀正在执行的迁移进度推送）。
+ * - 浏览器原生 WebSocket 无法携带 Authorization 头；URL 中只出现随机一次性票据，
+ *   不是可重放的 JWT，即使被代理日志记录也会在成功握手后立即失效；
+ * - 已建立连接不会超过签发票据所对应 JWT 的到期时间；端点定期关闭过期会话，
+ *   使失效凭据不能继续接收任务事件。
  */
 @Slf4j
 @Component
 public class WsAuthHandshakeInterceptor implements HandshakeInterceptor {
 
-    /** query 参数名：携带 JWT */
-    public static final String TOKEN_PARAM = "token";
+    /** query 参数名：携带一次性握手票据 */
+    public static final String TICKET_PARAM = "ticket";
 
     /** session attribute：userId */
     public static final String ATTR_USER_ID = "wsUserId";
@@ -41,36 +40,37 @@ public class WsAuthHandshakeInterceptor implements HandshakeInterceptor {
     /** session attribute：role */
     public static final String ATTR_ROLE = "wsRole";
 
+    /** session attribute：JWT 到期时间戳（毫秒） */
+    public static final String ATTR_TOKEN_EXPIRES_AT = "wsTokenExpiresAt";
+
     @Autowired
-    private JwtUtil jwtUtil;
+    private WebSocketTicketService webSocketTicketService;
 
     @Override
     public boolean beforeHandshake(ServerHttpRequest request, ServerHttpResponse response,
                                    WebSocketHandler wsHandler, Map<String, Object> attributes) {
         String query = request.getURI().getQuery();
-        String token = null;
+        String ticketValue = null;
         if (query != null) {
             for (String pair : query.split("&")) {
                 int idx = pair.indexOf('=');
-                if (idx > 0 && pair.substring(0, idx).equals(TOKEN_PARAM)) {
-                    token = pair.substring(idx + 1);
+                if (idx > 0 && pair.substring(0, idx).equals(TICKET_PARAM)) {
+                    ticketValue = pair.substring(idx + 1);
                     break;
                 }
             }
         }
-        if (token == null || token.isEmpty() || !jwtUtil.validateToken(token)) {
-            log.warn("WebSocket 握手拒绝：缺少或非法 JWT token");
+        WebSocketTicketService.Ticket ticket = webSocketTicketService.consume(ticketValue);
+        if (ticket == null) {
+            log.warn("WebSocket 握手拒绝：缺少、过期或已使用的握手票据");
+            response.setStatusCode(HttpStatus.UNAUTHORIZED);
             return false;
         }
-        try {
-            attributes.put(ATTR_USER_ID, jwtUtil.getUserIdFromToken(token));
-            attributes.put(ATTR_USERNAME, jwtUtil.getUsernameFromToken(token));
-            attributes.put(ATTR_ROLE, jwtUtil.getRoleFromToken(token));
-            return true;
-        } catch (Exception e) {
-            log.warn("WebSocket 握手解析 token 失败: {}", e.getMessage());
-            return false;
-        }
+        attributes.put(ATTR_USER_ID, ticket.getUserId());
+        attributes.put(ATTR_USERNAME, ticket.getUsername());
+        attributes.put(ATTR_ROLE, ticket.getRole());
+        attributes.put(ATTR_TOKEN_EXPIRES_AT, ticket.getSessionExpiresAtMillis());
+        return true;
     }
 
     @Override

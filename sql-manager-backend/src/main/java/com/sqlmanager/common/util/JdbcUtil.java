@@ -31,7 +31,7 @@ public class JdbcUtil {
      * @return 已建立并可用的 JDBC 连接
      * @throws Exception 驱动加载失败、连接超时或认证失败
      */
-    public static Connection getConnection(DataSource ds) throws Exception {
+    public static Connection getConnection(DataSource ds, String password) throws Exception {
         String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
         Class.forName(getDriverClass(ds.getDbType()));
         // 登录超时是 JVM 全局设置，每次取连接前刷新；多线程并发下相同取值，幂等无害
@@ -41,7 +41,7 @@ public class JdbcUtil {
         // 必须走 Properties 通道（oracle.net.CONNECT_TIMEOUT 单位：毫秒）
         java.util.Properties props = new java.util.Properties();
         props.setProperty("user", ds.getUsername());
-        props.setProperty("password", ds.getPassword());
+        props.setProperty("password", password != null ? password : "");
         if ("ORACLE".equalsIgnoreCase(ds.getDbType())) {
             props.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000));
         }

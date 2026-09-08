@@ -1,6 +1,7 @@
 package com.sqlmanager.controller;
 
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.entity.MigrationConfig;
 import com.sqlmanager.mapper.MigrationConfigMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
@@ -35,6 +36,7 @@ public class ConfigController {
 
     @ApiOperation("更新配置项")
     @PutMapping("/{configKey}")
+    @RequireRoles("ADMIN")
     public Result<?> update(@PathVariable String configKey, @RequestBody Map<String, String> body) {
         String configValue = body.get("configValue");
         MigrationConfig config = configMapper.selectOne(

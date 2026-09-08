@@ -1,10 +1,13 @@
 package com.sqlmanager.config;
 
 import com.sqlmanager.common.util.JwtUtil;
+import io.jsonwebtoken.Claims;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.web.servlet.HandlerInterceptor;
+
+import java.io.IOException;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpServletResponse;
@@ -28,36 +31,40 @@ public class JwtInterceptor implements HandlerInterceptor {
             return true;
         }
 
-        String uri = request.getRequestURI();
-        // 白名单：登录、文档、H2、健康检查（v3.18 新增 /health，供部署探活，免鉴权）
-        if (uri.contains("/auth/login") || uri.contains("/doc.html")
-                || uri.contains("/swagger") || uri.contains("/v2/api-docs")
-                || uri.contains("/webjars") || uri.contains("/h2-console")
-                || uri.contains("/health")
-                || uri.equals("/api/") || uri.equals("/")) {
+        if (PublicEndpointPaths.isPublic(request)) {
             return true;
         }
 
         String authHeader = request.getHeader("Authorization");
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            response.setStatus(401);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":401,\"message\":\"未登录或Token已过期\",\"data\":null}");
-            return false;
+            return reject(response, "未登录或Token已过期");
         }
 
         String token = authHeader.substring(7);
         if (!jwtUtil.validateToken(token)) {
-            response.setStatus(401);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":401,\"message\":\"Token无效或已过期\",\"data\":null}");
-            return false;
+            return reject(response, "Token无效或已过期");
         }
 
-        // 将用户信息存入 request attribute，供后续使用
-        request.setAttribute("userId", jwtUtil.getUserIdFromToken(token));
-        request.setAttribute("username", jwtUtil.getUsernameFromToken(token));
-        request.setAttribute("role", jwtUtil.getRoleFromToken(token));
-        return true;
+        try {
+            Claims claims = jwtUtil.parseToken(token);
+            Object rawUserId = claims.get("userId");
+            if (!(rawUserId instanceof Number) || claims.getExpiration() == null) {
+                return reject(response, "Token无效或已过期");
+            }
+            request.setAttribute("userId", ((Number) rawUserId).longValue());
+            request.setAttribute("username", claims.getSubject());
+            request.setAttribute("role", claims.get("role", String.class));
+            request.setAttribute("tokenExpiresAt", claims.getExpiration().getTime());
+            return true;
+        } catch (Exception e) {
+            return reject(response, "Token无效或已过期");
+        }
+    }
+
+    private boolean reject(HttpServletResponse response, String message) throws IOException {
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setContentType("application/json;charset=UTF-8");
+        response.getWriter().write("{\"code\":401,\"message\":\"" + message + "\",\"data\":null}");
+        return false;
     }
 }

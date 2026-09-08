@@ -3,16 +3,22 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
+import com.sqlmanager.common.security.DataSourceInputValidator;
+import com.sqlmanager.common.security.DataSourcePasswordCipher;
+import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
+import com.sqlmanager.mapper.MigrationProjectMapper;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.*;
@@ -24,6 +30,7 @@ import java.util.*;
 @RestController
 @RequestMapping("/sources")
 @Api(tags = "数据源管理")
+@RequireRoles({"ADMIN", "DBA"})
 public class DataSourceController {
 
     @Autowired
@@ -31,6 +38,15 @@ public class DataSourceController {
 
     @Autowired
     private MetadataExtractorFactory metadataExtractorFactory;
+
+    @Autowired
+    private JdbcConnectionFactory jdbcConnectionFactory;
+
+    @Autowired
+    private DataSourcePasswordCipher passwordCipher;
+
+    @Autowired
+    private MigrationProjectMapper projectMapper;
 
     /** Oracle 系统 schema 名单（v3.8：未指定 schema 时全库枚举需过滤，避免把 SYS/SYSTEM 等系统表纳入候选） */
     private static final Set<String> ORACLE_SYSTEM_SCHEMAS = new HashSet<>(Arrays.asList(
@@ -73,7 +89,9 @@ public class DataSourceController {
     @PostMapping
     public Result<?> create(@RequestBody DataSource dataSource,
                             @RequestAttribute("userId") Long userId) {
+        DataSourceInputValidator.validate(dataSource, true);
         dataSource.setCreateBy(userId);
+        dataSource.setPassword(passwordCipher.encrypt(dataSource.getPassword()));
         dataSourceMapper.insert(dataSource);
         return Result.success("创建成功");
     }
@@ -81,22 +99,51 @@ public class DataSourceController {
     @ApiOperation("更新数据源")
     @PutMapping("/{id}")
     public Result<?> update(@PathVariable Long id, @RequestBody DataSource dataSource) {
-        dataSource.setId(id);
-        // 如果密码为空或脱敏值 "******"，则保留原密码不更新
+        DataSource existing = dataSourceMapper.selectById(id);
+        if (existing == null) {
+            return Result.fail(404, "数据源不存在");
+        }
+        // 在密码仍为明文或脱敏占位时校验输入；加密后的密文长度不能按明文规则校验。
+        DataSourceInputValidator.validate(dataSource, false);
+        // 如果密码为空或脱敏值 "******"，则保留现有凭据；历史安装中无 v1: 前缀
+        // 的明文凭据在此次安全更新中立即升级为 AES-GCM 密文，不再无限期保留。
         String pwd = dataSource.getPassword();
         if (pwd == null || pwd.isEmpty() || "******".equals(pwd)) {
-            DataSource existing = dataSourceMapper.selectById(id);
-            if (existing != null) {
-                dataSource.setPassword(existing.getPassword());
+            String storedPassword = existing.getPassword();
+            if (!passwordCipher.isEncrypted(storedPassword)) {
+                DataSourceInputValidator.validatePassword(storedPassword, true);
+                dataSource.setPassword(passwordCipher.encrypt(storedPassword));
+                log.info("已在数据源更新时升级历史明文密码: sourceId={}", id);
+            } else {
+                dataSource.setPassword(storedPassword);
             }
+        } else {
+            dataSource.setPassword(passwordCipher.encrypt(pwd));
         }
+        dataSource.setId(id);
+        dataSource.setCreateBy(existing.getCreateBy());
         dataSourceMapper.updateById(dataSource);
         return Result.success("更新成功");
     }
 
     @ApiOperation("删除数据源")
     @DeleteMapping("/{id}")
+    @Transactional
     public Result<?> delete(@PathVariable Long id) {
+        // Project creation obtains this same row lock before it records a reference.
+        // This keeps the reference check and logical deletion atomic with respect to
+        // concurrent project creation.
+        DataSource existing = dataSourceMapper.selectActiveByIdForUpdate(id);
+        if (existing == null) {
+            return Result.fail(404, "数据源不存在");
+        }
+        long references = projectMapper.selectCount(new LambdaQueryWrapper<com.sqlmanager.entity.MigrationProject>()
+                .eq(com.sqlmanager.entity.MigrationProject::getSrcSourceId, id)
+                .or()
+                .eq(com.sqlmanager.entity.MigrationProject::getDestSourceId, id));
+        if (references > 0) {
+            return Result.fail(409, "该数据源仍被 " + references + " 个迁移项目引用，不能删除");
+        }
         dataSourceMapper.deleteById(id);
         return Result.success("删除成功");
     }
@@ -113,9 +160,7 @@ public class DataSourceController {
         List<String> timeFields = new ArrayList<>();
         java.sql.Connection conn = null;
         try {
-            String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
-            Class.forName(getDriverClass(ds.getDbType()));
-            conn = java.sql.DriverManager.getConnection(url, ds.getUsername(), ds.getPassword());
+            conn = jdbcConnectionFactory.getConnection(ds);
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
             for (ColumnMeta col : extractor.extractColumns(conn, schema, table)) {
                 if (isTimeLikeColumn(col)) {
@@ -153,24 +198,29 @@ public class DataSourceController {
     public Result<?> testConnection(@RequestBody DataSource dataSource) {
         try {
             String password = dataSource.getPassword();
-            // 编辑模式下密码为空或脱敏值时，从 DB 读取真实密码
+            // 编辑模式下密码为空或脱敏值时，必须使用存储记录的完整连接信息。
+            // 不能将某条已存凭据与请求体提供的 host/dbType/username 混用，否则具有
+            // 管理权限的调用者可将凭据发送到任意主机。
             if ((password == null || password.isEmpty() || "******".equals(password))
                     && dataSource.getId() != null) {
                 DataSource existing = dataSourceMapper.selectById(dataSource.getId());
-                if (existing != null) {
-                    password = existing.getPassword();
+                if (existing == null) {
+                    return Result.fail(404, "数据源不存在");
                 }
+                try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(existing)) {
+                    // 创建连接即完成认证；连接工厂负责解密存储的凭据。
+                }
+                return Result.success("连接成功");
             }
-            String url = buildJdbcUrl(dataSource.getDbType(), dataSource.getHost(),
-                    dataSource.getPort(), dataSource.getDbName());
-            Class.forName(getDriverClass(dataSource.getDbType()));
-            java.sql.Connection conn = java.sql.DriverManager.getConnection(
-                    url, dataSource.getUsername(), password);
-            conn.close();
+            dataSource.setPassword(password);
+            DataSourceInputValidator.validate(dataSource, true);
+            try (java.sql.Connection conn = jdbcConnectionFactory.getConnectionWithPlainPassword(dataSource, password)) {
+                // 创建连接即完成认证；try-with-resources 保证异常路径也会关闭。
+            }
             return Result.success("连接成功");
         } catch (Exception e) {
-            log.error("连接测试失败", e);
-            return Result.fail(500, "连接失败: " + e.getMessage());
+            log.warn("连接测试失败: {}", e.getMessage());
+            return Result.fail(500, "连接失败，请检查网络地址和凭据");
         }
     }
 
@@ -187,21 +237,19 @@ public class DataSourceController {
             return Result.fail(404, "数据源不存在");
         }
         try {
-            String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
-            Class.forName(getDriverClass(ds.getDbType()));
-            java.sql.Connection conn = java.sql.DriverManager.getConnection(
-                    url, ds.getUsername(), ds.getPassword());
-            conn.close();
+            try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
+                // 创建连接即完成认证。
+            }
             return Result.success("连接成功");
         } catch (Exception e) {
-            log.error("连接测试失败: sourceId={}", id, e);
-            return Result.fail(500, "连接失败: " + e.getMessage());
+            log.warn("连接测试失败: sourceId={}, {}", id, e.getMessage());
+            return Result.fail(500, "连接失败，请检查网络地址和凭据");
         }
     }
 
     @ApiOperation("复制数据源（后端读取真实密码，自动生成不重复名称）")
     @PostMapping("/{id}/copy")
-    public Result<?> copySource(@PathVariable Long id) {
+    public Result<?> copySource(@PathVariable Long id, @RequestAttribute("userId") Long userId) {
         DataSource src = dataSourceMapper.selectById(id);
         if (src == null) {
             return Result.fail(404, "数据源不存在");
@@ -223,9 +271,11 @@ public class DataSourceController {
         copy.setPort(src.getPort());
         copy.setDbName(src.getDbName());
         copy.setUsername(src.getUsername());
-        copy.setPassword(src.getPassword()); // 使用 DB 中的真实密码
+        String copyPassword = passwordCipher.decrypt(src.getPassword());
+        DataSourceInputValidator.validatePassword(copyPassword, true);
+        copy.setPassword(passwordCipher.encrypt(copyPassword));
         copy.setCharset(src.getCharset());
-        copy.setCreateBy(src.getCreateBy());
+        copy.setCreateBy(userId);
         dataSourceMapper.insert(copy);
         copy.setPassword("******");
         return Result.success(copy);
@@ -248,23 +298,21 @@ public class DataSourceController {
             return Result.fail(404, "数据源不存在");
         }
         try {
-            String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
-            Class.forName(getDriverClass(ds.getDbType()));
-            java.sql.Connection conn = java.sql.DriverManager.getConnection(url, ds.getUsername(), ds.getPassword());
-            List<String> schemas = new java.util.ArrayList<>();
-            try (java.sql.ResultSet rs = conn.getMetaData().getSchemas()) {
-                while (rs.next()) {
-                    String schemaName = rs.getString("TABLE_SCHEM");
-                    if (schemaName != null && !schemaName.trim().isEmpty()) {
-                        schemas.add(schemaName);
+            try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
+                List<String> schemas = new java.util.ArrayList<>();
+                try (java.sql.ResultSet rs = conn.getMetaData().getSchemas()) {
+                    while (rs.next()) {
+                        String schemaName = rs.getString("TABLE_SCHEM");
+                        if (schemaName != null && !schemaName.trim().isEmpty()) {
+                            schemas.add(schemaName);
+                        }
                     }
                 }
+                return Result.success(schemas);
             }
-            conn.close();
-            return Result.success(schemas);
         } catch (Exception e) {
-            log.error("获取Schema列表失败", e);
-            return Result.fail(500, "获取Schema列表失败: " + e.getMessage());
+            log.warn("获取 Schema 列表失败: sourceId={}, {}", sourceId, e.getMessage());
+            return Result.fail(500, "获取 Schema 列表失败，请检查数据源连接");
         }
     }
 
@@ -277,11 +325,9 @@ public class DataSourceController {
             return Result.fail(404, "数据源不存在");
         }
         try {
-            String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
-            Class.forName(getDriverClass(ds.getDbType()));
-            java.sql.Connection conn = java.sql.DriverManager.getConnection(url, ds.getUsername(), ds.getPassword());
-            java.sql.DatabaseMetaData metaData = conn.getMetaData();
-            List<Map<String, Object>> tables = new java.util.ArrayList<>();
+            try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
+                java.sql.DatabaseMetaData metaData = conn.getMetaData();
+                List<Map<String, Object>> tables = new java.util.ArrayList<>();
 
             // 支持逗号分隔的多个 Schema
             java.util.Set<String> schemaSet = new java.util.LinkedHashSet<>();
@@ -326,7 +372,6 @@ public class DataSourceController {
                         tables.add(table);
                     }
                 }
-                conn.close();
                 return Result.success(tables);
             }
 
@@ -360,11 +405,11 @@ public class DataSourceController {
                 }
             }
 
-            conn.close();
-            return Result.success(tables);
+                return Result.success(tables);
+            }
         } catch (Exception e) {
-            log.error("获取表清单失败", e);
-            return Result.fail(500, "获取表清单失败: " + e.getMessage());
+            log.warn("获取表清单失败: sourceId={}, {}", sourceId, e.getMessage());
+            return Result.fail(500, "获取表清单失败，请检查数据源连接");
         }
     }
 
@@ -381,27 +426,4 @@ public class DataSourceController {
                 || lower.equals("performance_schema");
     }
 
-    private String buildJdbcUrl(String dbType, String host, int port, String dbName) {
-        switch (dbType.toUpperCase()) {
-            case "MYSQL": return String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai", host, port, dbName);
-            case "ORACLE": return String.format("jdbc:oracle:thin:@%s:%d:%s", host, port, dbName);
-            case "POSTGRESQL": return String.format("jdbc:postgresql://%s:%d/%s", host, port, dbName);
-            case "HIGHGO": return String.format("jdbc:highgo://%s:%d/%s", host, port, dbName);
-            case "SQLSERVER": return String.format("jdbc:sqlserver://%s:%d;databaseName=%s", host, port, dbName);
-            case "DAMENG": return String.format("jdbc:dm://%s:%d/%s", host, port, dbName);
-            default: throw new IllegalArgumentException("不支持的数据库类型: " + dbType);
-        }
-    }
-
-    private String getDriverClass(String dbType) {
-        switch (dbType.toUpperCase()) {
-            case "MYSQL": return "com.mysql.cj.jdbc.Driver";
-            case "ORACLE": return "oracle.jdbc.OracleDriver";
-            case "POSTGRESQL": return "org.postgresql.Driver";
-            case "HIGHGO": return "com.highgo.jdbc.Driver";
-            case "SQLSERVER": return "com.microsoft.sqlserver.jdbc.SQLServerDriver";
-            case "DAMENG": return "dm.jdbc.driver.DmDriver";
-            default: throw new IllegalArgumentException("不支持的数据库类型: " + dbType);
-        }
-    }
 }

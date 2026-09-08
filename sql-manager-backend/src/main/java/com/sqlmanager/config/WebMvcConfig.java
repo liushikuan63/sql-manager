@@ -17,16 +17,22 @@ public class WebMvcConfig implements WebMvcConfigurer {
     @Autowired
     private JwtInterceptor jwtInterceptor;
 
+    @Autowired
+    private RoleAuthorizationInterceptor roleAuthorizationInterceptor;
+
+    @Autowired
+    private AllowedOrigins allowedOrigins;
+
     /**
      * 跨域配置
      */
     @Override
     public void addCorsMappings(CorsRegistry registry) {
         registry.addMapping("/**")
-                .allowedOriginPatterns("*")
+                .allowedOrigins(allowedOrigins.values())
                 .allowedMethods("GET", "POST", "PUT", "DELETE", "OPTIONS")
                 .allowedHeaders("*")
-                .allowCredentials(true)
+                .allowCredentials(false)
                 .maxAge(3600);
     }
 
@@ -37,13 +43,9 @@ public class WebMvcConfig implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(jwtInterceptor)
                 .addPathPatterns("/**")
-                .excludePathPatterns(
-                        "/auth/login",
-                        "/doc.html",
-                        "/swagger-resources/**",
-                        "/v2/api-docs/**",
-                        "/webjars/**",
-                        "/h2-console/**"
-                );
+                .excludePathPatterns(PublicEndpointPaths.mvcExclusionPatterns());
+        registry.addInterceptor(roleAuthorizationInterceptor)
+                .addPathPatterns("/**")
+                .excludePathPatterns(PublicEndpointPaths.mvcExclusionPatterns());
     }
 }

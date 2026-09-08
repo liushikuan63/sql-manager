@@ -15,8 +15,7 @@ import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry
  * 说明：
  * - spring.mvc.servlet.path 会将 WebSocket 的 HTTP 握手请求一并纳入 DispatcherServlet
  *   前缀，前端/Nginx 连接地址须带 /api 段（与 REST 同 location，Nginx 已有 Upgrade 头可直接复用）；
- * - setAllowedOrigins("*")：鉴权完全依赖握手阶段的 JWT（WsAuthHandshakeInterceptor），
- *   token 不合法直接拒绝握手，故无需再按 Origin 白名单收紧；
+ * - 来源白名单与 HTTP CORS 共用 APP_ALLOWED_ORIGINS，握手票据鉴权与来源校验缺一不可；
  * - 开发环境前端走 Vite 代理（vite.config.js server.proxy['/sql-manager'] ws:true）。
  */
 @Configuration
@@ -29,10 +28,13 @@ public class WebSocketConfig implements WebSocketConfigurer {
     @Autowired
     private WsAuthHandshakeInterceptor wsAuthHandshakeInterceptor;
 
+    @Autowired
+    private AllowedOrigins allowedOrigins;
+
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
         registry.addHandler(wsEventEndpoint, "/ws")
                 .addInterceptors(wsAuthHandshakeInterceptor)
-                .setAllowedOrigins("*");
+                .setAllowedOrigins(allowedOrigins.values());
     }
 }

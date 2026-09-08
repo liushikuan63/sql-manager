@@ -157,7 +157,8 @@ CREATE TABLE IF NOT EXISTS t_sys_user (
     update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     deleted SMALLINT NOT NULL DEFAULT 0,
     PRIMARY KEY (id),
-    CONSTRAINT uk_username UNIQUE (username, deleted)
+    CONSTRAINT uk_username UNIQUE (username, deleted),
+    CONSTRAINT ck_sys_user_role CHECK (role IN ('ADMIN', 'DBA', 'VIEWER'))
 );
 
 -- ============================================================

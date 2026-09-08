@@ -3,6 +3,7 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.entity.OperationLog;
 import com.sqlmanager.mapper.OperationLogMapper;
 import io.swagger.annotations.Api;
@@ -18,6 +19,7 @@ import org.springframework.web.bind.annotation.*;
 @RestController
 @RequestMapping("/audit-logs")
 @Api(tags = "审计日志")
+@RequireRoles("ADMIN")
 public class AuditLogController {
 
     @Autowired
