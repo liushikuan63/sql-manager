@@ -7,14 +7,14 @@ import java.util.regex.Pattern;
 
 /**
  * 类型表达式解析器
- * 
+ *
  * 负责将 SQL 类型字符串解析为结构化的 TypeExpression 对象。
  * 支持的模式：
  * - 无参类型：VARCHAR → {baseType: "VARCHAR", param1: null, param2: null}
  * - 单参类型：VARCHAR(255) → {baseType: "VARCHAR", param1: 255, param2: null}
  * - 双参类型：NUMBER(10,2) → {baseType: "NUMBER", param1: 10, param2: 2}
  * - 带空格：VARCHAR( 255 ) → 自动去除空格
- * 
+ *
  * 模式匹配规则（用于规则表匹配）：
  * - "NUMBER" 匹配 "NUMBER"（无参精确匹配）
  * - "NUMBER(p,s)" 匹配 "NUMBER(10,2)"（参数通配匹配，p/s 代表任意整数）
@@ -35,7 +35,7 @@ public class TypeExpressionParser {
 
     /**
      * 解析具体的类型表达式
-     * 
+     *
      * @param typeExpr 类型表达式，如 "NUMBER(10,2)"
      * @return 解析结果
      */
@@ -74,12 +74,12 @@ public class TypeExpressionParser {
 
     /**
      * 判断规则模板是否匹配实际的类型表达式
-     * 
+     *
      * 匹配逻辑：
      * 1. 基础类型名必须完全相同（忽略大小写）
      * 2. 参数个数必须一致
      * 3. 模板中的字母参数（n/p/s）匹配任意整数
-     * 
+     *
      * @param pattern 规则模板，如 "NUMBER(p,s)" 或 "VARCHAR2(n)"
      * @param actual  实际类型，如 "NUMBER(10,2)" 或 "VARCHAR2(100)"
      * @return 是否匹配

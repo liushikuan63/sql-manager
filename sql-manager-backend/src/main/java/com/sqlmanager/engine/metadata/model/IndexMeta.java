@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * 统一索引元数据模型
- * 
+ *
  * 抽象各数据库索引定义的差异：
  * - MySQL: INDEX / UNIQUE / FULLTEXT / SPATIAL
  * - Oracle: NORMAL / BITMAP / FUNCTION-BASED

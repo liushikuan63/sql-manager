@@ -11,7 +11,7 @@ import java.util.Map;
 
 /**
  * 元数据采集器工厂（SPI 注册中心）
- * 
+ *
  * 设计决策：
  * 采用 Spring 自动注入 + Map 注册的方式，替代 Java SPI 的 ServiceLoader 机制。
  * 优势：
@@ -36,7 +36,7 @@ public class MetadataExtractorFactory {
 
     /**
      * 根据数据库类型获取对应的元数据采集器
-     * 
+     *
      * @param dbType 数据库类型（如 "MYSQL"、"ORACLE"）
      * @return 对应的采集器实例
      * @throws BusinessException 不支持的数据库类型时抛出

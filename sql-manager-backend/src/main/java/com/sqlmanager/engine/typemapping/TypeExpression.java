@@ -7,10 +7,10 @@ import lombok.NoArgsConstructor;
 
 /**
  * 类型表达式解析结果
- * 
+ *
  * 将 "NUMBER(10,2)"、"VARCHAR(255)"、"TINYINT(1)" 等类型表达式
  * 解析为结构化的对象，便于规则匹配和 DDL 生成。
- * 
+ *
  * 设计参考：SQL 类型系统的 BNF 文法
  * type_expr := base_type ['(' param [',' param] ')']
  */

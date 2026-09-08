@@ -7,13 +7,13 @@ import lombok.NoArgsConstructor;
 
 /**
  * 类型映射规则模型
- * 
+ *
  * 对应数据库表 t_type_mapping 的一行记录。
  * 规则匹配采用三级优先级机制（参考腾讯云 DTS + 金仓 KDT）：
  * - priority=300：语义级匹配（如 NUMBER(1) → TINYINT(1)，识别布尔语义）
  * - priority=200：精确级匹配（如 VARCHAR2(n) → VARCHAR(n)，参数透传）
  * - priority=100：兜底级匹配（如 NUMBER → DECIMAL(38,0)，无参兜底）
- * 
+ *
  * 匹配时从高优先级到低优先级遍历，取第一个命中的规则。
  */
 @Data

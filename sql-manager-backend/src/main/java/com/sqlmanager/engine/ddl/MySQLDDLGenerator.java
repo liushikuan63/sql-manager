@@ -11,14 +11,14 @@ import java.util.stream.Collectors;
 
 /**
  * MySQL DDL 生成器
- * 
+ *
  * MySQL DDL 特点：
  * - 反引号包裹标识符
  * - AUTO_INCREMENT 自增
  * - 内联 COMMENT 语法
  * - ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
  * - 支持 IF NOT EXISTS
- * 
+ *
  * 版本兼容策略（适配 MySQL 5.7 / 8.0 及 MariaDB 主流版本）：
  * - 排序规则固定使用 utf8mb4_general_ci（5.5.3+ 通用），
  *   刻意不使用 8.0 新增的 utf8mb4_0900_ai_ci（5.7 会报 unknown collation）

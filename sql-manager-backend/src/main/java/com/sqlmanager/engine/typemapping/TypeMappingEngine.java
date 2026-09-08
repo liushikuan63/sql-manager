@@ -4,14 +4,14 @@ import com.sqlmanager.engine.metadata.model.ColumnMeta;
 
 /**
  * 类型映射引擎接口
- * 
+ *
  * 核心职责：将源数据库的字段类型映射为目标数据库的字段类型。
- * 
+ *
  * 设计参考：
  * - 腾讯云 DTS 类型映射规则引擎
  * - 金仓 KDT 三级优先级匹配机制
  * - AWS DMS 数据类型转换策略
- * 
+ *
  * 匹配策略（按优先级从高到低）：
  * 1. priority=300 语义级：识别字段的业务语义进行映射
  *    如 Oracle NUMBER(1) → MySQL TINYINT(1)（布尔语义）
@@ -25,7 +25,7 @@ public interface TypeMappingEngine {
 
     /**
      * 将源字段类型映射为目标字段类型
-     * 
+     *
      * @param srcDbType  源数据库类型（如 "ORACLE"）
      * @param destDbType 目标数据库类型（如 "MYSQL"）
      * @param srcColumn  源列元数据（包含原始类型名、精度、长度等信息）

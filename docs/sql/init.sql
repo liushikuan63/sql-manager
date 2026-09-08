@@ -157,4 +157,3 @@ CREATE TABLE IF NOT EXISTS `t_sys_user` (
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_username` (`username`, `deleted`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='系统用户表';
-

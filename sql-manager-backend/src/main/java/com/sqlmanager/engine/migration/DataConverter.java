@@ -11,19 +11,19 @@ import java.util.Date;
 
 /**
  * 内存数据转换器
- * 
+ *
  * 职责：将源端 JDBC ResultSet 读取的 Java 对象，转换为目标端兼容的类型。
- * 
+ *
  * 设计决策：
  * 类型转换在内存中逐行完成（而非在数据库端通过 CAST），
  * 因为异构数据库之间的类型差异无法用简单的 SQL CAST 覆盖。
- * 
+ *
  * 典型转换场景：
  * - Oracle DATE (java.sql.Timestamp) → MySQL DATETIME (保持时间戳)
  * - Oracle NUMBER (BigDecimal) → MySQL TINYINT (Boolean 语义的 NUMBER(1))
  * - SQL Server UNIQUEIDENTIFIER (String) → MySQL VARCHAR(36)
  * - PostgreSQL JSONB (PGobject) → MySQL JSON (String)
- * 
+ *
  * 参考：AWS DMS 数据类型转换策略
  */
 @Slf4j
@@ -70,7 +70,7 @@ public class DataConverter {
 
     /**
      * 转换单行单列的数据
-     * 
+     *
      * @param value        源端读取的 Java 对象
      * @param srcJdbcType  源列 JDBC 类型码
      * @param destTypeName 目标类型名称（映射后的）
@@ -144,7 +144,7 @@ public class DataConverter {
      * 将数据库厂商特有类型（如 oracle.sql.TIMESTAMP、oracle.sql.DATE）
      * 转换为标准 Java 类型（java.sql.Timestamp、java.sql.Date 等），
      * 避免目标数据库 JDBC 驱动无法识别源端厂商类型。
-     * 
+     *
      * 典型场景：
      * - oracle.sql.TIMESTAMP → java.sql.Timestamp（Oracle → PostgreSQL/HighGo）
      * - oracle.sql.DATE → java.sql.Timestamp（Oracle DATE 含时分秒）

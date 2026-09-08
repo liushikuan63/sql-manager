@@ -5,10 +5,10 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * v3.27：可动态调整许可数的信号量。
- * 
+ *
  * 继承 Semaphore 以访问 protected 的 reducePermits 方法，
  * 支持运行时动态增减并发许可数，用于自适应源库读并发控制。
- * 
+ *
  * 参考：Java Semaphore 的 permit 数在构造后无法直接修改，
  * 通过 release() 增加许可，reducePermits() 减少许可。
  */

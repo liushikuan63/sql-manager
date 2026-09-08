@@ -7,7 +7,7 @@ import lombok.NoArgsConstructor;
 
 /**
  * 类型映射匹配结果
- * 
+ *
  * 包含映射后的目标类型信息，以及匹配过程的元数据（用于调试和日志）。
  */
 @Data

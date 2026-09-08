@@ -12,7 +12,7 @@ import java.util.stream.Collectors;
 
 /**
  * PostgreSQL DDL 生成器
- * 
+ *
  * PostgreSQL DDL 特点：
  * - 双引号包裹标识符
  * - v3.22：纯大写标识符折叠为小写（Oracle 大写名 → PG 小写名，摆脱
@@ -21,7 +21,7 @@ import java.util.stream.Collectors;
  * - COMMENT ON TABLE / COMMENT ON COLUMN 独立语句
  * - 无 ENGINE/CHARSET 声明（数据库级设置）
  * - 支持 IF NOT EXISTS
- * 
+ *
  * 版本兼容策略（适配 PostgreSQL 10 / 12 / 14 / 16）：
  * - 自增列统一使用 SERIAL/BIGSERIAL（7.2+ 通用），
  *   刻意不使用 GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY（10+ 才支持），

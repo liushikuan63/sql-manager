@@ -10,14 +10,14 @@ import java.util.List;
 
 /**
  * 差异修复执行器
- * 
+ *
  * 当数据校验发现不一致时，从源端重新抽取差异数据并写入目标端。
- * 
+ *
  * 修复策略：
  * 1. 根据差异明细中的主键值，从源端 SELECT 对应记录
  * 2. 在目标端执行 DELETE + INSERT（幂等写入）
  * 3. 修复后重新校验确认
- * 
+ *
  * 参考：腾讯云 DTS 数据校验 + 差异修复功能
  */
 @Slf4j
@@ -26,7 +26,7 @@ public class DiffRepairExecutor {
 
     /**
      * 修复差异数据
-     * 
+     *
      * @param context     校验上下文
      * @param diffPks     差异记录的主键值列表
      * @return 修复的行数

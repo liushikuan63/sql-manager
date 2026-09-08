@@ -12,13 +12,13 @@ import java.util.List;
 
 /**
  * 瀚高（HighGo）元数据采集器
- * 
+ *
  * 瀚高数据库基于 PostgreSQL 内核，元数据采集使用 PostgreSQL 系统视图：
  * - 表列表：information_schema.tables + pg_catalog.obj_description
  * - 列定义：information_schema.columns
  * - 主键：information_schema.table_constraints + information_schema.key_column_usage
  * - 索引：pg_catalog.pg_index + pg_catalog.pg_class
- * 
+ *
  * 版本兼容策略（适配 PostgreSQL 10/12/14/16 及瀚高各版本）：
  * - 优先使用 information_schema 标准视图（各版本通用）
  * - collation_name 列自 PostgreSQL 8.3 起可用；若个别定制内核不支持，

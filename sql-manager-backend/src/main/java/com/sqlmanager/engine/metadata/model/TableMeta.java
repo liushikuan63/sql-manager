@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * 统一表元数据模型（中间表示层 IR）
- * 
+ *
  * 包含一张表的完整结构信息：列定义、主键、索引、约束等。
  * 迁移流程中，MetadataExtractor 将源库表结构填充到此模型，
  * 再由 DDLGenerator 根据目标库方言生成对应的 DDL 语句。

@@ -15,19 +15,19 @@ import java.util.WeakHashMap;
 
 /**
  * Oracle 元数据采集器
- * 
+ *
  * 通过 Oracle 数据字典视图采集表结构：
  * - 表列表：ALL_TABLES + ALL_TAB_COMMENTS
  * - 列定义：ALL_TAB_COLUMNS（含 DATA_TYPE、DATA_LENGTH、DATA_PRECISION、DATA_SCALE 等）
  * - 主键：ALL_CONSTRAINTS + ALL_CONS_COLUMNS
  * - 索引：ALL_INDEXES + ALL_IND_COLUMNS
- * 
+ *
  * 版本兼容策略（支持 Oracle 11g / 12c / 19c 等）：
  * - 基础查询仅使用各版本通用的列（COLUMN_ID 自 9i 起可用）
  * - CHARACTER_SET_NAME 列仅 Oracle 12.1+ 存在，COLLATION_NAME 列仅 Oracle 12.2+ 存在，
  *   通过 DatabaseMetaData 运行时探测版本，满足则启用增强查询，否则降级为基础查询并输出 WARN 日志
  * - 若版本探测结果与实际不符（执行时报 ORA-00904），自动降级重试基础查询兜底
- * 
+ *
  * Oracle 特殊处理：
  * - Oracle 的 schema 对应 username
  * - NUMBER 类型：DATA_PRECISION 和 DATA_SCALE 决定具体含义

@@ -12,17 +12,17 @@ import java.util.stream.Collectors;
 
 /**
  * 类型映射引擎实现
- * 
+ *
  * 核心算法：
  * 1. 启动时从数据库加载所有映射规则，按 (srcDbType, destDbType) 分组缓存
  * 2. 每组规则按 priority DESC 排序（高优先级在前）
  * 3. 匹配时遍历规则列表，使用 TypeExpressionParser 判断是否命中
  * 4. 命中后执行参数替换（如将模板 "VARCHAR(n)" 中的 n 替换为实际值 255）
- * 
+ *
  * 性能优化：
  * - 规则缓存在内存中（ConcurrentHashMap），避免每次映射都查库
  * - 规则变更时通过 reloadRules() 刷新缓存
- * 
+ *
  * 参考最佳实践：
  * - 金仓 KDT：三级优先级匹配 + 参数透传
  * - 腾讯云 DTS：规则表驱动 + 用户自定义规则覆盖系统内置
@@ -36,7 +36,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
     /**
      * 规则缓存：key = "SRC_DB_TYPE->DEST_DB_TYPE"，value = 按优先级降序排列的规则列表
-     * 
+     *
      * 注意：第一期使用内存缓存 + 内置规则，
      * 阶段二接入数据库后改为从 t_type_mapping 表加载。
      */
@@ -50,7 +50,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
     /**
      * 核心映射方法
-     * 
+     *
      * 匹配流程：
      * 1. 构造源类型的完整表达式（如 "NUMBER(10,2)"）
      * 2. 获取 (srcDbType, destDbType) 对应的规则列表
@@ -132,7 +132,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
     /**
      * 解析目标类型表达式（参数替换）
-     * 
+     *
      * 将规则中的目标类型模板中的通配符参数替换为源列的实际参数值。
      * 例如：
      * - 规则目标 "VARCHAR(n)"，源列长度 255 → "VARCHAR(255)"
@@ -199,7 +199,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
     /**
      * 加载内置映射规则（种子数据）
-     * 
+     *
      * 第一期使用硬编码内置规则，阶段二改为从 t_type_mapping 表加载。
      * 规则来源于需求文档第 7 节的 6 条主流路径种子数据。
      *

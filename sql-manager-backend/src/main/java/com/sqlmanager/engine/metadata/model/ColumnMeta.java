@@ -9,11 +9,11 @@ import java.util.List;
 
 /**
  * 统一列元数据模型（中间表示层 IR - Intermediate Representation）
- * 
+ *
  * 设计决策：参考跨库迁移最佳实践，将所有数据库的列信息抽象为统一模型，
  * 解耦"源端采集"与"目标端生成"，使得 N 种数据库互转只需 N 个适配器，
  * 而非 N*(N-1) 个两两转换器（开闭原则）。
- * 
+ *
  * 字段设计参考：
  * - JDBC DatabaseMetaData.getColumns() 返回的标准字段
  * - 腾讯云 DTS 列映射模型

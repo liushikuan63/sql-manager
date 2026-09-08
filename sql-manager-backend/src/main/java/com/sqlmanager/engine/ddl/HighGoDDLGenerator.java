@@ -12,7 +12,7 @@ import java.util.stream.Collectors;
 
 /**
  * 瀚高（HighGo）DDL 生成器
- * 
+ *
  * 瀚高数据库基于 PostgreSQL 内核，DDL 语法与 PostgreSQL 基本一致：
  * - 双引号包裹标识符
  * - v3.22：纯大写标识符折叠为小写（Oracle 大写名 → HighGo 小写名，摆脱
@@ -20,7 +20,7 @@ import java.util.stream.Collectors;
  * - SERIAL / BIGSERIAL 自增
  * - COMMENT ON TABLE / COMMENT ON COLUMN 独立语句
  * - 支持 IF NOT EXISTS
- * 
+ *
  * 版本兼容策略（适配瀚高 4.x/5.x 及 PostgreSQL 10~16 内核）：
  * - 自增列统一使用 SERIAL/BIGSERIAL（各版本通用），
  *   刻意不使用 GENERATED AS IDENTITY（PG 10+ / 部分瀚高定制内核不支持）

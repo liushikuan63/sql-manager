@@ -9,7 +9,7 @@ import java.util.List;
 
 /**
  * 元数据采集器接口（SPI 适配器模式）
- * 
+ *
  * 设计决策：
  * 参考金仓 KDT "查询器-映射器-生成器" 三层架构，
  * 每种数据库提供一个 MetadataExtractor 实现，负责：
@@ -17,11 +17,11 @@ import java.util.List;
  * 2. 将采集结果填充为统一的 TableMeta/ColumnMeta/IndexMeta 模型
  * 3. 处理各数据库特有的元数据组织方式（如 Oracle 的 USER_TAB_COLUMNS、
  *    MySQL 的 INFORMATION_SCHEMA、PostgreSQL 的 pg_catalog）
- * 
+ *
  * 扩展方式：
  * 新增数据库支持时，只需实现此接口并在 MetadataExtractorFactory 中注册，
  * 无需修改核心引擎逻辑（开闭原则）。
- * 
+ *
  * 版本兼容约定（各实现必须遵守）：
  * 1. 禁止因当前测试环境使用老版本而删除新版本才有的列/视图，
  *    不得以“当前库报列不存在”为由直接移除增强查询
@@ -42,7 +42,7 @@ public interface MetadataExtractor {
 
     /**
      * 采集指定 schema 下的所有用户表列表
-     * 
+     *
      * @param conn    JDBC 连接（由调用方管理生命周期）
      * @param schema  schema 名称（MySQL 对应 database，Oracle 对应 username/schema）
      * @return 表元数据列表（仅包含基本信息：表名、注释、预估行数）
@@ -51,7 +51,7 @@ public interface MetadataExtractor {
 
     /**
      * 采集指定表的列定义信息
-     * 
+     *
      * @param conn      JDBC 连接
      * @param schema    schema 名称
      * @param tableName 表名
@@ -61,7 +61,7 @@ public interface MetadataExtractor {
 
     /**
      * 采集指定表的索引信息（不含主键索引）
-     * 
+     *
      * @param conn      JDBC 连接
      * @param schema    schema 名称
      * @param tableName 表名
@@ -72,7 +72,7 @@ public interface MetadataExtractor {
     /**
      * 采集指定表的完整元数据（表 + 列 + 主键 + 索引）
      * 默认实现：依次调用 extractTables、extractColumns、extractIndexes 并组装
-     * 
+     *
      * @param conn      JDBC 连接
      * @param schema    schema 名称
      * @param tableName 表名

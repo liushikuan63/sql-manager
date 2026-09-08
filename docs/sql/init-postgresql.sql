@@ -208,4 +208,3 @@ COMMENT ON COLUMN "t_sys_user"."role" IS '角色: ADMIN/DBA/VIEWER';
 
 CREATE TRIGGER "trg_su_update" BEFORE UPDATE ON "t_sys_user"
     FOR EACH ROW EXECUTE FUNCTION update_timestamp_trigger();
-

@@ -751,7 +751,7 @@ public class TaskController {
 
     /**
      * 异步执行迁移任务（在 worker 线程中运行）
-     * 
+     *
      * 完整流程：
      * 1. 建立源/目标 JDBC 连接
      * 2. 采集源表元数据（列定义、主键、索引）

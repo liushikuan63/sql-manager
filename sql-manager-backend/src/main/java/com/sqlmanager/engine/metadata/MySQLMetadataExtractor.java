@@ -13,20 +13,20 @@ import java.util.List;
 
 /**
  * MySQL 元数据采集器
- * 
+ *
  * 通过 JDBC DatabaseMetaData 和 INFORMATION_SCHEMA 采集 MySQL 表结构。
- * 
+ *
  * 采集内容：
  * - 表列表：INFORMATION_SCHEMA.TABLES
  * - 列定义：INFORMATION_SCHEMA.COLUMNS（含类型、精度、可空、默认值、注释、额外信息如 AUTO_INCREMENT）
  * - 主键：INFORMATION_SCHEMA.KEY_COLUMN_USAGE
  * - 索引：INFORMATION_SCHEMA.STATISTICS
- * 
+ *
  * 注意事项：
  * - MySQL 的 schema 对应 database name
  * - ENUM/SET 类型需要从 COLUMN_TYPE 中提取枚举值列表
  * - UNSIGNED 属性需要从 COLUMN_TYPE 中识别
- * 
+ *
  * 版本兼容策略（适配 MySQL 5.7 / 8.0）：
  * - INFORMATION_SCHEMA 及各查询列（CHARACTER_SET_NAME、COLLATION_NAME、EXTRA 等）
  *   自 MySQL 5.0 起可用，5.7/8.0 均兼容，无需版本分支

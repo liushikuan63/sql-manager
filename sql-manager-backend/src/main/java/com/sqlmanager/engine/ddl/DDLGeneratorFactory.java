@@ -11,7 +11,7 @@ import java.util.Map;
 
 /**
  * DDL 生成器工厂
- * 
+ *
  * 与 MetadataExtractorFactory 同理，采用 Spring 自动注入 + Map 注册。
  * 根据目标数据库类型获取对应的 DDL 生成器。
  */

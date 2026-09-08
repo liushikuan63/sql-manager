@@ -814,11 +814,11 @@ public class MigrationExecutor {
     /** 判断是否为 I/O/SSL 连接重置类异常（可安全重开连接重试） */
     /**
      * v3.27：自适应读批大小调整
-     * 
+     *
      * 根据实际读批耗时动态调整当前任务的读批大小：
      * - 连续 N 次快速（< fastThresholdMs）→ 升档（×1.5，上限 maxAdaptiveReadBatchSize）
      * - 连续 M 次慢速（> slowThresholdMs）→ 降档（÷2，下限 minAdaptiveReadBatchSize）
-     * 
+     *
      * 设计目的：读批快的表自动加大批大小（如到 20000），读批慢/超时的表自动降级
      * （最低到 1 行/批），避免大表连续 ORA-01013 超时导致任务反复失败。
      * 调整仅在读批非空且实际行数达到请求批大小时触发（排除源快读尽的场景）。
@@ -913,7 +913,7 @@ public class MigrationExecutor {
 
     /**
      * v3.27：自适应并发跟踪器——跟踪读批耗时，动态调整信号量许可数。
-     * 
+     *
      * 当慢读比例超过阈值时自动降低并发许可数，减少源库压力；
      * 当慢读比例低于阈值时自动提升并发许可数，提升迁移速度。
      * 范围：[minPermits, maxPermits]。

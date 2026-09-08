@@ -4,17 +4,17 @@ import com.sqlmanager.engine.metadata.model.TableMeta;
 
 /**
  * DDL 生成器接口（策略模式）
- * 
+ *
  * 设计决策：
  * 参考中间表示层（IR）模式，每种目标数据库提供一个 DDLGenerator 实现。
  * 统一的 TableMeta 模型 → 目标数据库方言 DDL。
- * 
+ *
  * 各数据库 DDL 差异点：
  * - 自增主键：MySQL AUTO_INCREMENT / PG SERIAL / Oracle SEQUENCE+TRIGGER / SQL Server IDENTITY
  * - 注释语法：MySQL 内联 COMMENT / PG 独立 COMMENT ON 语句 / Oracle COMMENT ON
  * - 引号风格：MySQL 反引号 `` / PG+Oracle 双引号 "" / SQL Server 方括号 []
  * - 字符集声明：MySQL 在表级 CHARACTER SET / PG 在数据库级 / Oracle 在实例级
- * 
+ *
  * 参考最佳实践：
  * - JVS 低代码数据模型引擎的 DDL 生成逻辑
  * - EA (Enterprise Architect) 的 DDL Transformation
@@ -28,7 +28,7 @@ public interface DDLGenerator {
 
     /**
      * 生成 CREATE TABLE DDL 语句
-     * 
+     *
      * @param tableMeta 统一的表元数据模型（已经过类型映射转换）
      * @return 完整的 CREATE TABLE DDL 语句
      */
@@ -36,7 +36,7 @@ public interface DDLGenerator {
 
     /**
      * 生成索引创建语句
-     * 
+     *
      * @param tableMeta 表元数据（包含索引定义）
      * @return 索引创建 DDL 列表（每条一个 CREATE INDEX 语句）
      */

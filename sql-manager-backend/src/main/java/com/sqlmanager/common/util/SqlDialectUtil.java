@@ -213,7 +213,7 @@ public final class SqlDialectUtil {
 
     /**
      * 生成数据库方言特定的 LIMIT 子句
-     * 
+     *
      * @param dbType   数据库类型
      * @param limit    限制行数
      * @return LIMIT 子句字符串（如 "LIMIT 100" 或 "FETCH FIRST 100 ROWS ONLY"）
@@ -238,7 +238,7 @@ public final class SqlDialectUtil {
 
     /**
      * 为 Oracle/达梦生成 ROWNUM 限制条件
-     * 
+     *
      * @param limit 限制行数
      * @return ROWNUM 条件字符串（如 " AND ROWNUM <= 100"）
      */

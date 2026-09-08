@@ -9,23 +9,23 @@ import java.util.List;
 
 /**
  * JDBC 分批读取器
- * 
+ *
  * 核心设计（参考 DataX RdbmsReader + 腾讯云 DTS 全量抽取策略）：
- * 
+ *
  * 基于主键游标的分批查询：
  * - 首次查询：SELECT cols FROM srcTable [WHERE condition] ORDER BY pk LIMIT batchSize
  * - 后续查询：SELECT cols FROM srcTable WHERE pk > lastPk [AND condition] ORDER BY pk LIMIT batchSize
- * 
+ *
  * 性能优化策略：
  * 1. 使用 PreparedStatement 复用执行计划
  * 2. 通过 setFetchSize(batchSize) 减少网络往返次数
  * 3. 主键游标利用索引定位，避免 OFFSET 的全表扫描开销
  * 4. 仅 SELECT 需要的列（而非 SELECT *），减少网络传输量
- * 
+ *
  * Oracle/达梦方言注意：ROWNUM 在 ORDER BY 之前生效，若直接在同一层
  * WHERE 中混用 ROWNUM 与 ORDER BY，会先截取任意子集再排序，导致主键游标
  * 跳行（丢数据），必须用子查询先排序再截行。
- * 
+ *
  * 无主键降级策略：
  * 当表没有主键时，退化为 OFFSET 偏移分页（Oracle/达梦用 ROWNUM 包裹），
  * 游标位点复用 lastPkValue 字段存放已读偏移量，保证不重复、不遗漏。
@@ -83,7 +83,7 @@ public class BatchReader {
 
     /**
      * 读取一批数据
-     * 
+     *
      * @param conn           源数据库连接
      * @param context        迁移上下文
      * @param lastPkValue    上一批最后一条记录的主键值（null 表示从头开始；无主键时为已读偏移量）
@@ -103,7 +103,7 @@ public class BatchReader {
         String sql = buildReadSQL(context, lastPkValue, timeCursor);
         List<Object[]> rows = new ArrayList<>();
         Object newLastPk = null;
-        
+
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             // v3.31：时间游标绑 (lastTs, lastTs, lastRowid)；ROWID 游标绑 rowid；主键游标绑主键
             if (timeCursor && lastPkValue != null) {
@@ -127,7 +127,7 @@ public class BatchReader {
             }
             applyQueryTimeout(ps, queryTimeoutSeconds);
             ps.setFetchSize(context.effectiveReadBatchSize());
-        
+
             try (ResultSet rs = ps.executeQuery()) {
                 int columnCount = context.getColumnMappings().size();
                 long offset = parseOffset(lastPkValue);
@@ -135,14 +135,14 @@ public class BatchReader {
                 // v3.31 时间游标：多两列 time_val__（columnCount+1）与 row_id__（columnCount+2）
                 int ridCol = timeCursor ? columnCount + 2 : columnCount + 1;
                 int timeCol = columnCount + 1;
-        
+
                 while (rs.next()) {
                     Object[] row = new Object[columnCount];
                     for (int i = 0; i < columnCount; i++) {
                         row[i] = rs.getObject(i + 1);
                     }
                     rows.add(row);
-        
+
                     if (timeCursor) {
                         // v3.31：时间游标位点 = (末行时间值, 末行rowid)，合并为 "TS|ts|rowid"
                         java.sql.Timestamp lastTs = rs.getTimestamp(timeCol);
@@ -169,7 +169,7 @@ public class BatchReader {
                 }
             }
         }
-        
+
         return new BatchResult(rows, newLastPk, rows.size() >= context.effectiveReadBatchSize());
     }
 
