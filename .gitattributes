@@ -1,0 +1,29 @@
+# Keep source, documentation, configuration, and SQL stable across Windows and CI.
+* text=auto
+.gitignore text eol=lf
+.gitattributes text eol=lf
+*.java text eol=lf
+*.js text eol=lf
+*.vue text eol=lf
+*.d.ts text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.xml text eol=lf
+*.sql text eol=lf
+*.md text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.jar binary
+*.zip binary
