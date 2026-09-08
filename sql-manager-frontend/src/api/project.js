@@ -5,11 +5,12 @@
 import request from '@/utils/request'
 
 /** 分页查询项目列表 */
-export function getProjectList(params) {
+export function getProjectList(params, { silent = false } = {}) {
   return request({
     url: '/projects',
     method: 'get',
-    params
+    params,
+    silent
   })
 }
 
@@ -22,20 +23,22 @@ export function getProjectDetail(id) {
 }
 
 /** 预览目标 DDL */
-export function previewDDL(data) {
+export function previewDDL(data, { silent = false } = {}) {
   return request({
     url: '/projects/preview-ddl',
     method: 'post',
-    data
+    data,
+    silent
   })
 }
 
 /** 创建迁移项目 */
-export function createProject(data) {
+export function createProject(data, { silent = false } = {}) {
   return request({
     url: '/projects',
     method: 'post',
-    data
+    data,
+    silent
   })
 }
 
@@ -48,20 +51,26 @@ export function updateProject(id, data) {
   })
 }
 
-/** 删除迁移项目 */
-export function deleteProject(id) {
+/**
+ * 删除迁移项目
+ * @param {number} id 项目 ID
+ * @param {{ silent?: boolean }} [options] 是否由调用方自行呈现错误
+ */
+export function deleteProject(id, { silent = false } = {}) {
   return request({
     url: `/projects/${id}`,
-    method: 'delete'
+    method: 'delete',
+    silent
   })
 }
 
 /** 批量创建任务（为项目中的每张表生成任务） */
-export function batchCreateTasks(projectId, taskList) {
+export function batchCreateTasks(projectId, taskList, { silent = false } = {}) {
   return request({
     url: `/projects/${projectId}/tasks`,
     method: 'post',
-    data: taskList
+    data: taskList,
+    silent
   })
 }
 

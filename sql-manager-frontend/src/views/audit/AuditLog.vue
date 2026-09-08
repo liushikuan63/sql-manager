@@ -13,7 +13,7 @@
           <el-input v-model="searchParams.userId" placeholder="用户ID（数字）" clearable @clear="loadData" @input="onUserIdInput" />
         </el-col>
         <el-col :span="4">
-          <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> 查询</el-button>
+          <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> 查询</el-button>
         </el-col>
       </el-row>
     </el-card>
@@ -38,7 +38,20 @@
         @size-change="loadData"
         @current-change="loadData"
       />
-      <el-empty v-if="!loading && tableData.length === 0" description="暂无审计日志" />
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="审计日志加载失败"
+        :description="loadError"
+        style="margin-bottom: 12px"
+      >
+        <template #default>
+          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+        </template>
+      </el-alert>
+      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无审计日志" />
     </el-card>
   </div>
 </template>
@@ -53,6 +66,7 @@ import { ref, reactive, onMounted } from 'vue'
 import { getAuditLogList } from '@/api/auditLog'
 
 const loading = ref(false)
+const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const tableData = ref([])
 const total = ref(0)
 const searchParams = reactive({ action: '', userId: '', page: 1, size: 10 })
@@ -65,19 +79,29 @@ function onUserIdInput() {
   searchParams.userId = String(searchParams.userId).replace(/\D/g, '')
 }
 
-/** 加载审计日志：userId 转数字后作为查询参数，错误提示由 request.js 统一弹出 */
+/** 查询：筛选变化时重置到第一页 */
+function handleSearch() {
+  searchParams.page = 1
+  loadData()
+}
+
+/** 加载审计日志：userId 转数字后作为查询参数 */
 async function loadData() {
   loading.value = true
+  loadError.value = ''
   try {
     const params = { ...searchParams }
     // userId 需要转为数字传给后端，空串则不传该参数
     if (params.userId) params.userId = Number(params.userId)
     else delete params.userId
-    const res = await getAuditLogList(params)
+    const res = await getAuditLogList(params, { silent: true })
     tableData.value = res.records || []
     total.value = res.total || 0
   } catch (err) {
     console.error('加载审计日志失败：', err)
+    tableData.value = []
+    total.value = 0
+    loadError.value = err?.message || '未知错误'
   } finally {
     loading.value = false
   }

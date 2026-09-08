@@ -8,11 +8,12 @@ import request from '@/utils/request'
  * 分页查询数据源列表
  * @param {Object} params - { name, dbType, page, size }
  */
-export function getSourceList(params) {
+export function getSourceList(params, { silent = false } = {}) {
   return request({
     url: '/sources',
     method: 'get',
-    params
+    params,
+    silent
   })
 }
 

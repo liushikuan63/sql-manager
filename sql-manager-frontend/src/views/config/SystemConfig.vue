@@ -21,6 +21,20 @@
           </template>
         </el-table-column>
       </el-table>
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="系统配置加载失败"
+        :description="loadError"
+        style="margin-bottom: 12px"
+      >
+        <template #default>
+          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+        </template>
+      </el-alert>
+      <el-empty v-else-if="!loading && configList.length === 0" description="暂无系统配置" />
     </el-card>
 
     <el-dialog v-model="dialogVisible" title="编辑配置" width="400px">
@@ -53,6 +67,7 @@ import { ElMessage } from 'element-plus'
 import { getConfigList, updateConfig } from '@/api/config'
 
 const loading = ref(false)
+const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
 const configList = ref([])
 const dialogVisible = ref(false)
@@ -76,11 +91,19 @@ const parsedOptions = computed(() => {
   } catch { return [] }
 })
 
-/** 加载配置列表，错误提示由 request.js 统一弹出 */
+/** 加载配置列表 */
 async function loadData() {
   loading.value = true
-  try { configList.value = await getConfigList() }
-  catch (err) { console.error('加载系统配置失败：', err) } finally { loading.value = false }
+  loadError.value = ''
+  try {
+    configList.value = await getConfigList({ silent: true })
+  } catch (err) {
+    console.error('加载系统配置失败：', err)
+    configList.value = []
+    loadError.value = err?.message || '未知错误'
+  } finally {
+    loading.value = false
+  }
 }
 
 /** 打开编辑弹窗：整行回填，含 options 原始 JSON（供 parsedOptions 解析） */

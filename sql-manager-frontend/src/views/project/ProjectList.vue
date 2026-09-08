@@ -21,7 +21,7 @@
           />
         </el-col>
         <el-col :span="6">
-          <el-button type="primary" @click="loadData">
+          <el-button type="primary" @click="handleSearch">
             <el-icon><Search /></el-icon> 查询
           </el-button>
         </el-col>
@@ -103,7 +103,20 @@
         @current-change="loadData"
       />
 
-      <el-empty v-if="!loading && tableData.length === 0" description="暂无迁移项目，点击右上角创建">
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="项目列表加载失败"
+        :description="loadError"
+        style="margin-bottom: 12px"
+      >
+        <template #default>
+          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+        </template>
+      </el-alert>
+      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无迁移项目，点击右上角创建">
         <el-button type="primary" @click="router.push('/project/create')">创建项目</el-button>
       </el-empty>
     </el-card>
@@ -133,6 +146,7 @@ const router = useRouter()
 
 // ========== 状态 ==========
 const loading = ref(false)
+const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const tableData = ref([])
 const total = ref(0)
 const sourceMap = ref({}) // id → DataSource 映射
@@ -157,15 +171,25 @@ const searchParams = reactive({
 
 // ========== 方法 ==========
 
+/** 搜索：筛选条件变化时重置到第一页 */
+function handleSearch() {
+  searchParams.page = 1
+  loadData()
+}
+
 /** 加载项目列表 */
 async function loadData() {
   loading.value = true
+  loadError.value = ''
   try {
-    const res = await getProjectList(searchParams)
+    const res = await getProjectList(searchParams, { silent: true })
     tableData.value = res.records || []
     total.value = res.total || 0
   } catch (err) {
     console.error('加载项目列表失败：', err)
+    tableData.value = []
+    total.value = 0
+    loadError.value = getErrorMessage(err, '未知错误')
   } finally {
     loading.value = false
   }
@@ -221,7 +245,7 @@ async function handleExecuteAll(row) {
     ElMessage.success(`已启动 ${res.startedCount} 个任务`)
     loadData()
   } catch (err) {
-    ElMessage.error(getErrorMessage(err, '执行失败'))
+    // request.js 已展示执行失败原因。
   } finally {
     executingId.value = null
   }

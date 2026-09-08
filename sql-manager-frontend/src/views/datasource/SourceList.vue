@@ -10,12 +10,12 @@
           <el-input v-model="searchParams.name" placeholder="数据源名称" clearable @clear="loadData" />
         </el-col>
         <el-col :span="5">
-          <el-select v-model="searchParams.dbType" placeholder="数据库类型" clearable @change="loadData">
+          <el-select v-model="searchParams.dbType" placeholder="数据库类型" clearable @change="handleSearch">
             <el-option v-for="opt in DB_TYPE_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </el-col>
         <el-col :span="4">
-          <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> 查询</el-button>
+          <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> 查询</el-button>
         </el-col>
         <el-col :span="10" style="text-align: right">
           <el-button type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> 新增数据源</el-button>
@@ -58,7 +58,20 @@
         @size-change="loadData"
         @current-change="loadData"
       />
-      <el-empty v-if="!loading && tableData.length === 0" description="暂无数据源，点击右上角新增" />
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="数据源列表加载失败"
+        :description="loadError"
+        style="margin-bottom: 12px"
+      >
+        <template #default>
+          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+        </template>
+      </el-alert>
+      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无数据源，点击右上角新增" />
     </el-card>
 
     <!-- 新增/编辑对话框 -->
@@ -110,6 +123,7 @@ import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 
 const loading = ref(false)
+const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
 const testingId = ref(null)
 const copyingId = ref(null)
@@ -144,14 +158,24 @@ function onDbTypeChange(dbType) {
   }
 }
 
+/** 查询/筛选变化：重置到第一页 */
+function handleSearch() {
+  searchParams.page = 1
+  loadData()
+}
+
 async function loadData() {
   loading.value = true
+  loadError.value = ''
   try {
-    const res = await getSourceList(searchParams)
+    const res = await getSourceList(searchParams, { silent: true })
     tableData.value = res.records || []
     total.value = res.total || 0
   } catch (err) {
     console.error('加载数据源失败：', err)
+    tableData.value = []
+    total.value = 0
+    loadError.value = getErrorMessage(err, '未知错误')
   } finally {
     loading.value = false
   }
@@ -229,8 +253,7 @@ async function handleTestConnection() {
     await testConnection(params)
     ElMessage.success('连接成功')
   } catch (err) {
-    // request.js 已弹后端错误文案，此处仅补充连接参数提示，避免双重弹窗
-    ElMessage.error(getErrorMessage(err, '连接失败，请检查网络及连接参数'))
+    // request.js 已展示连接失败原因。
   } finally {
     dialogTesting.value = false
   }
@@ -246,7 +269,7 @@ async function handleCopy(row) {
     ElMessage.success('数据源复制成功')
     loadData()
   } catch (err) {
-    ElMessage.error('复制失败: ' + getErrorMessage(err, '未知错误'))
+    // request.js 已展示复制失败原因。
   } finally {
     copyingId.value = null
   }
@@ -262,7 +285,7 @@ async function testConn(row) {
     await testConnectionById(row.id)
     ElMessage.success('连接成功')
   } catch (err) {
-    ElMessage.error(getErrorMessage(err, '连接失败，请检查网络及连接参数'))
+    // request.js 已展示连接失败原因。
   } finally {
     testingId.value = null
   }

@@ -13,14 +13,13 @@
   └────────┴─────────────────────────────────┘
 -->
 <template>
-  <!-- 全局中文语言包（Element Plus 按需引入后不再在 main.js 配置 locale，改由此处提供） -->
   <el-config-provider :locale="zhCn">
     <!-- 登录页：不显示布局框架 -->
     <router-view v-if="isPublicPage" />
     <!-- 业务页：经典后台管理布局 -->
     <el-container v-else class="app-container">
-    <!-- 左侧菜单栏 -->
-    <el-aside :width="isCollapse ? '64px' : '220px'" class="app-aside">
+    <!-- 桌面端左侧菜单栏 -->
+    <el-aside v-if="!isMobile" :width="isCollapse ? '64px' : '220px'" class="app-aside">
       <!-- 系统 Logo -->
       <div class="logo-area">
         <el-icon :size="24" color="#409eff"><Coin /></el-icon>
@@ -70,20 +69,76 @@
       </el-menu>
     </el-aside>
 
+    <!-- 移动端导航：Drawer 保留焦点管理、Esc/遮罩关闭与可访问标题 -->
+    <el-drawer
+      v-model="mobileNavVisible"
+      title="导航菜单"
+      direction="ltr"
+      size="220px"
+      append-to-body
+      class="mobile-nav-drawer"
+    >
+      <nav aria-label="主导航">
+        <div class="logo-area">
+          <el-icon :size="24" color="#409eff"><Coin /></el-icon>
+          <span class="logo-text">SQL 管理系统</span>
+        </div>
+        <el-menu
+          :default-active="activeMenu"
+          router
+          background-color="#304156"
+          text-color="#bfcbd9"
+          active-text-color="#409eff"
+          class="sidebar-menu mobile-sidebar-menu"
+          @select="closeMobileNavigation"
+        >
+          <el-menu-item index="/dashboard">
+            <el-icon><Odometer /></el-icon>
+            <template #title>工作台</template>
+          </el-menu-item>
+          <el-menu-item index="/datasource">
+            <el-icon><Connection /></el-icon>
+            <template #title>数据源管理</template>
+          </el-menu-item>
+          <el-menu-item index="/project">
+            <el-icon><FolderOpened /></el-icon>
+            <template #title>迁移项目</template>
+          </el-menu-item>
+          <el-menu-item index="/typemapping">
+            <el-icon><Switch /></el-icon>
+            <template #title>类型映射</template>
+          </el-menu-item>
+          <el-menu-item index="/config">
+            <el-icon><Setting /></el-icon>
+            <template #title>系统配置</template>
+          </el-menu-item>
+          <el-menu-item index="/audit">
+            <el-icon><Document /></el-icon>
+            <template #title>审计日志</template>
+          </el-menu-item>
+        </el-menu>
+      </nav>
+    </el-drawer>
+
     <!-- 右侧内容区 -->
     <el-container class="main-container">
       <!-- 顶部导航栏 -->
       <el-header class="app-header">
         <div class="header-left">
           <!-- 菜单折叠/展开按钮 -->
-          <el-icon
+          <el-button
             class="collapse-btn"
-            :size="20"
-            @click="isCollapse = !isCollapse"
+            text
+            :aria-label="navigationToggleLabel"
+            :aria-expanded="isMobile ? mobileNavVisible : !isCollapse"
+            :title="navigationToggleLabel"
+            @click="toggleNavigation"
           >
-            <Fold v-if="!isCollapse" />
-            <Expand v-else />
-          </el-icon>
+            <el-icon :size="20">
+              <Fold v-if="!isCollapse" />
+              <Expand v-else />
+            </el-icon>
+          </el-button>
 
           <!-- 面包屑导航 -->
           <el-breadcrumb separator="/">
@@ -95,9 +150,18 @@
         </div>
 
         <div class="header-right">
+          <el-button
+            class="theme-btn"
+            text
+            :aria-label="isDark ? '切换浅色主题' : '切换深色主题'"
+            :title="isDark ? '切换浅色主题' : '切换深色主题'"
+            @click="toggleTheme"
+          >
+            <el-icon><Sunny v-if="isDark" /><Moon v-else /></el-icon>
+          </el-button>
           <!-- 用户信息 -->
           <el-dropdown trigger="click">
-            <span class="user-info">
+            <span class="user-info" role="button" tabindex="0" aria-label="打开用户菜单">
               <el-icon><User /></el-icon>
               <span class="username">{{ userStore.userInfo.username || '管理员' }}</span>
               <el-icon class="el-icon--right"><ArrowDown /></el-icon>
@@ -130,10 +194,11 @@
  * 根组件 - 经典后台管理布局
  * 包含：左侧菜单栏 + 顶部导航栏 + 主内容区
  */
-import { ref, computed } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
-import { ElMessage } from 'element-plus'
+import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
+import { ElMessage, ElNotification } from 'element-plus'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 
 const route = useRoute()
@@ -143,8 +208,36 @@ const userStore = useUserStore()
 /** 是否为公开页面（登录页等，不显示布局框架） */
 const isPublicPage = computed(() => route.meta?.public === true)
 
-/** 菜单是否折叠 */
+/** 是否为移动端布局 */
+const isMobile = ref(window.matchMedia('(max-width: 767px)').matches)
+/** 桌面端菜单是否折叠 */
 const isCollapse = ref(false)
+/** 移动端 Drawer 是否打开 */
+const mobileNavVisible = ref(false)
+const mobileMedia = window.matchMedia('(max-width: 767px)')
+function updateMobile() {
+  isMobile.value = mobileMedia.matches
+  if (!isMobile.value) mobileNavVisible.value = false
+}
+
+/** 根据当前设备切换桌面侧栏或移动端导航 Drawer */
+function toggleNavigation() {
+  if (isMobile.value) {
+    mobileNavVisible.value = !mobileNavVisible.value
+  } else {
+    isCollapse.value = !isCollapse.value
+  }
+}
+
+/** 菜单项选择或路由跳转后关闭移动端 Drawer */
+function closeMobileNavigation() {
+  mobileNavVisible.value = false
+}
+
+const navigationToggleLabel = computed(() => {
+  if (isMobile.value) return mobileNavVisible.value ? '关闭导航菜单' : '打开导航菜单'
+  return isCollapse.value ? '展开侧边栏' : '折叠侧边栏'
+})
 
 /** 当前激活的菜单项（根据路由 path 自动高亮） */
 const activeMenu = computed(() => {
@@ -205,16 +298,24 @@ function handleRealtimeEvent(event) {
     })
   }
 }
-
 onMounted(() => {
+  window.addEventListener('resize', updateMobile)
+  mobileMedia.addEventListener?.('change', updateMobile)
+  updateMobile()
   if (!isPublicPage.value) {
     unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
   }
 })
 
+// 路由变更后关闭移动端 Drawer，避免跳转后遮挡新页面。
+watch(() => route.fullPath, () => {
+  closeMobileNavigation()
+})
+
 // 登录页 <-> 业务页切换时重新挂载订阅（登录成功进入业务页、退出回到登录页）
 watch(isPublicPage, (pub) => {
   if (pub) {
+    closeMobileNavigation()
     if (unsubscribeRealtime) {
       unsubscribeRealtime()
       unsubscribeRealtime = null
@@ -226,6 +327,8 @@ watch(isPublicPage, (pub) => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('resize', updateMobile)
+  mobileMedia.removeEventListener?.('change', updateMobile)
   if (unsubscribeRealtime) {
     unsubscribeRealtime()
     unsubscribeRealtime = null
@@ -281,6 +384,15 @@ html, body, #app {
   border-right: none;
 }
 
+.mobile-nav-drawer .el-drawer__body {
+  padding: 0;
+  background-color: #304156;
+}
+
+.mobile-sidebar-menu {
+  min-height: 100%;
+}
+
 /* ========== 顶部导航栏 ========== */
 .app-header {
   height: 60px;
@@ -299,14 +411,24 @@ html, body, #app {
   gap: 16px;
 }
 
-.collapse-btn {
-  cursor: pointer;
+.collapse-btn,
+.theme-btn {
+  flex-shrink: 0;
   color: #606266;
   transition: color 0.2s;
 }
 
-.collapse-btn:hover {
+.collapse-btn:hover,
+.theme-btn:hover,
+.collapse-btn:focus-visible,
+.theme-btn:focus-visible {
   color: #409eff;
+}
+
+.user-info:focus-visible {
+  outline: 2px solid #409eff;
+  outline-offset: 4px;
+  border-radius: 4px;
 }
 
 .header-right {
@@ -341,5 +463,42 @@ html, body, #app {
 .app-main {
   padding: 20px;
   overflow-y: auto;
+}
+
+@media (max-width: 767px) {
+  .app-header {
+    padding: 0 12px;
+  }
+
+  .header-left {
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .el-breadcrumb {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .username {
+    display: none;
+  }
+
+  .app-main {
+    padding: 12px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 </style>

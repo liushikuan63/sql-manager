@@ -19,3 +19,17 @@ export function login(username, password) {
     silent: true
   })
 }
+
+/**
+ * 获取一次性 WebSocket 握手票据。
+ * 请求层会在 Authorization 头中携带 JWT；票据接口失败由实时通道静默退避重试，
+ * 避免网络波动时反复打断用户操作。
+ * @returns {Promise<{ ticket: string }>}
+ */
+export function getWsTicket() {
+  return request({
+    url: '/auth/ws-ticket',
+    method: 'post',
+    silent: true
+  })
+}

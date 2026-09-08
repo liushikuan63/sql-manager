@@ -5,10 +5,11 @@
 import request from '@/utils/request'
 
 /** 获取所有系统配置项 */
-export function getConfigList() {
+export function getConfigList({ silent = false } = {}) {
   return request({
     url: '/configs',
-    method: 'get'
+    method: 'get',
+    silent
   })
 }
 

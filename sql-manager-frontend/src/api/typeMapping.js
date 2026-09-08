@@ -5,11 +5,12 @@
 import request from '@/utils/request'
 
 /** 分页查询映射规则列表 */
-export function getTypeMappingList(params) {
+export function getTypeMappingList(params, { silent = false } = {}) {
   return request({
     url: '/type-mappings',
     method: 'get',
-    params
+    params,
+    silent
   })
 }
 

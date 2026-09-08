@@ -46,6 +46,7 @@
           <el-radio-button label="all">全部</el-radio-button>
           <el-radio-button label="unfinished">未完成</el-radio-button>
           <el-radio-button label="completed">已完成</el-radio-button>
+          <el-radio-button label="8">取消中</el-radio-button>
           <el-radio-button label="7">排队中</el-radio-button>
           <el-radio-button label="2">运行中</el-radio-button>
           <el-radio-button label="1">待执行</el-radio-button>
@@ -53,19 +54,19 @@
           <el-radio-button label="5">已暂停</el-radio-button>
           <el-radio-button label="6">已取消</el-radio-button>
         </el-radio-group>
-        <span class="filter-hint">按状态优先级排序：运行中 &gt; 排队中 &gt; 失败 &gt; 待执行 &gt; 已暂停 &gt; 已取消 &gt; 已完成</span>
+        <span class="filter-hint">按状态优先级排序：运行中 &gt; 取消中 &gt; 排队中 &gt; 失败 &gt; 待执行 &gt; 已暂停 &gt; 已取消 &gt; 已完成</span>
       </div>
 
       <!-- 批量操作栏 -->
       <div class="batch-bar">
         <span class="batch-info">已选 <b>{{ selectedTasks.length }}</b> 项</span>
-        <el-button type="success" size="small" :disabled="selectedTasks.length === 0" @click="handleBatchAction('start')">
+        <el-button type="success" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('start')">
           批量启动
         </el-button>
-        <el-button type="warning" size="small" :disabled="selectedTasks.length === 0" @click="handleBatchAction('pause')">
+        <el-button type="warning" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('pause')">
           批量暂停
         </el-button>
-        <el-button type="danger" size="small" :disabled="selectedTasks.length === 0" @click="handleBatchAction('cancel')">
+        <el-button type="danger" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('cancel')">
           批量取消
         </el-button>
       </div>
@@ -142,7 +143,7 @@
         </el-table-column>
         <el-table-column label="断点" width="160">
           <template #default="{ row }">
-            <div v-if="row.status === 2 || row.status === 7 || row.lastPkValue">
+            <div v-if="row.status === 2 || row.status === 7 || row.status === 8 || row.lastPkValue">
               <div v-if="row.currentBatch">第 {{ row.currentBatch }} 批</div>
               <el-tooltip v-if="row.lastPkValue" :content="'断点主键: ' + row.lastPkValue" placement="top">
                 <el-tag type="info" size="small" effect="plain" class="pk-tag">
@@ -158,18 +159,18 @@
         <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <template v-if="row.status === 1 || row.status === 4">
-              <el-button link type="success" size="small" @click="taskAction(row.id, 'start')">启动</el-button>
+              <el-button link type="success" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'start')">启动</el-button>
             </template>
             <template v-else-if="row.status === 2 || row.status === 7">
-              <el-button link type="warning" size="small" @click="taskAction(row.id, 'pause')">暂停</el-button>
+              <el-button link type="warning" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'pause')">暂停</el-button>
             </template>
             <template v-else-if="row.status === 5">
-              <el-button link type="primary" size="small" @click="taskAction(row.id, 'resume')">继续</el-button>
+              <el-button link type="primary" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'resume')">继续</el-button>
             </template>
             <template v-else-if="row.status === 3">
-              <el-button link type="primary" size="small" @click="handleValidation(row.id)">校验</el-button>
+              <el-button link type="primary" size="small" :loading="validatingId === row.id" :disabled="!!validatingId || !!actioningTaskId || batchActioning" @click="handleValidation(row.id)">校验</el-button>
             </template>
-            <template v-else-if="row.status === 6">
+            <template v-else-if="row.status === 6 || row.status === 8">
               <span style="color: #999; font-size: 12px">-</span>
             </template>
             <el-dropdown trigger="click" size="small" style="margin-left: 4px">
@@ -180,18 +181,21 @@
                 <el-dropdown-menu>
                   <el-dropdown-item
                     v-if="row.status === 2 || row.status === 5 || row.status === 7"
+                    :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'cancel')"
                   >
                     取消任务
                   </el-dropdown-item>
                   <el-dropdown-item
                     v-if="row.status === 4"
+                    :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'retry')"
                   >
                     重试任务
                   </el-dropdown-item>
                   <el-dropdown-item
                     v-if="row.status === 1 || row.status === 4 || row.status === 5"
+                    :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'start')"
                   >
                     启动任务
@@ -265,8 +269,8 @@ const taskSize = ref(20)
 const taskTotal = ref(0)
 
 // ========== 状态筛选 ==========
-// all=全部 / unfinished=未完成(待执行/排队中/运行中/失败/已暂停/已取消) / completed=已完成
-// 也支持具体状态码（'1'~'7'）独立筛选，后端 taskList 的 statusGroup 参数直接兼容数字
+// all=全部 / unfinished=未完成(待执行/排队中/运行中/失败/已暂停/取消中/已取消) / completed=已完成
+// 也支持具体状态码（'1'~'8'）独立筛选，后端 taskList 的 statusGroup 参数直接兼容数字
 const statusGroup = ref('all')
 
 /** 切换筛选条件时重置到第一页并重新加载 */
@@ -279,6 +283,10 @@ function onFilterChange() {
 const selectedTasks = ref([])
 // 校验按钮 loading（防重复点击）
 const validatingId = ref(null)
+// v3.32：单任务操作 loading（防重复点击/并发操作同一任务）
+const actioningTaskId = ref(null)
+// v3.32：批量操作 loading（防重复点击）
+const batchActioning = ref(false)
 
 function onSelectionChange(selection) {
   selectedTasks.value = selection
@@ -302,7 +310,7 @@ const createTableStrategyLabel = computed(() => {
   return constCreateTableStrategyLabel(project.value.createTableStrategy)
 })
 
-// 状态映射统一从 constants 取（与后端 1~7 状态字典一致，避免多页重复定义）
+// 状态映射统一从 constants 取（与后端 1~8 状态字典一致，避免多页重复定义）
 const statusTagType = taskStatusTagType
 const statusLabel = taskStatusLabel
 const migrateModeLabel = constMigrateModeLabel
@@ -366,7 +374,7 @@ async function loadProject() {
   try {
     project.value = await getProjectDetail(projectId)
   } catch (err) {
-    ElMessage.error('加载项目失败')
+    // request.js 已展示加载失败原因。
   }
 }
 
@@ -393,8 +401,8 @@ async function loadTasks() {
  */
 async function pollProgress() {
   for (const task of tasks.value) {
-    // 运行中(2)轮询实时进度；排队中(7)轮询状态以感知 worker 开始执行后的状态转变
-    if (task.status === 2 || task.status === 7) {
+    // 运行中(2)轮询实时进度；排队中(7)/取消中(8)轮询状态以感知 worker 状态转变
+    if (task.status === 2 || task.status === 7 || task.status === 8) {
       try {
         const progress = await getTaskProgress(task.id)
         const oldStatus = task.status
@@ -430,6 +438,8 @@ async function pollProgress() {
  * @param {string} action start / pause / resume / cancel / retry
  */
 async function taskAction(taskId, action) {
+  // v3.32：防重入——同一任务或批量操作进行中时忽略新点击
+  if (actioningTaskId.value || batchActioning.value) return
   const actionLabel = { start: '启动', pause: '暂停', resume: '继续', cancel: '取消', retry: '重试' }
   // 危险操作确认：取消会中断迁移；重试会清空断点重新迁移
   if (action === 'cancel' || action === 'retry') {
@@ -439,12 +449,15 @@ async function taskAction(taskId, action) {
     })
     if (!confirmed) return
   }
+  actioningTaskId.value = taskId
   try {
     await apiTaskAction(taskId, action)
     ElMessage.success(`${actionLabel[action]}成功`)
     loadTasks()
   } catch (err) {
-    ElMessage.error(`${actionLabel[action]}失败: ` + getErrorMessage(err, '未知错误'))
+    // request.js 已展示操作失败原因。
+  } finally {
+    actioningTaskId.value = null
   }
 }
 
@@ -456,6 +469,8 @@ async function taskAction(taskId, action) {
  * 3. 后端 batch-action 内部按 taskId 去重，防止重复提交。
  */
 async function handleBatchAction(action) {
+  // v3.32：防重入——单任务操作或批量操作进行中时忽略
+  if (actioningTaskId.value || batchActioning.value) return
   if (selectedTasks.value.length === 0) return
   const actionLabel = { start: '启动', pause: '暂停', cancel: '取消' }
   // 前端预过滤：仅保留符合状态机规则的任务，给出准确提示
@@ -478,13 +493,16 @@ async function handleBatchAction(action) {
     type: action === 'cancel' ? 'warning' : 'info'
   })
   if (!confirmed) return
+  batchActioning.value = true
   try {
     const taskIds = validTasks.map(t => t.id)
     const res = await batchTaskAction(taskIds, action)
     ElMessage.success(`成功${actionLabel[action]} ${res.successCount} 个任务` + (res.skipCount > 0 ? `，跳过 ${res.skipCount} 个` : ''))
     loadTasks()
   } catch (err) {
-    ElMessage.error('操作失败: ' + getErrorMessage(err, '未知错误'))
+    // request.js 已展示操作失败原因。
+  } finally {
+    batchActioning.value = false
   }
 }
 
@@ -500,18 +518,19 @@ async function handleValidation(taskId) {
     ElMessage.success('校验完成: ' + res.result)
     loadTasks()
   } catch (err) {
-    ElMessage.error('校验失败: ' + getErrorMessage(err, '未知错误'))
+    // request.js 已展示校验失败原因。
   } finally {
     validatingId.value = null
   }
 }
 
 /**
- * 自适应轮询间隔：存在运行中(2)/排队中(7)任务时高频轮询（5s），
+ * 自适应轮询间隔：存在运行中(2)/排队中(7)/取消中(8)任务时高频轮询（5s），
  * 否则降为低频（30s）。仅在节奏变化时重建定时器，避免频繁 clearInterval 开销
  */
 function adjustPollingInterval() {
-  const hasActive = tasks.value.some(t => t.status === TASK_STATUS.RUNNING || t.status === TASK_STATUS.QUEUED)
+  const hasActive = tasks.value.some(t => t.status === TASK_STATUS.RUNNING
+    || t.status === TASK_STATUS.QUEUED || t.status === TASK_STATUS.CANCELLING)
   setIntervalMs(hasActive ? POLL_ACTIVE_MS : POLL_IDLE_MS)
 }
 
@@ -537,7 +556,7 @@ onMounted(async () => {
 /**
  * 收到本项目的任务状态事件：
  * - 当前页可见该任务时就地更新行数据（status/行数/错误），无需等下一轮轮询；
- * - 状态跃迁（进入或离开运行中/排队中）时节流刷新整表（保排序/筛选准确）
+ * - 状态跃迁（进入或离开运行中/排队中/取消中）时节流刷新整表（保排序/筛选准确）
  *   并自适应调整轮询节奏；
  * - 批量启动会成批到达事件，pendingRefresh + 800ms 窗口合并为一次刷新。
  * WS 故障时此联动静默失效，退化为纯轮询，功能不受损。

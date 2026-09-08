@@ -2,7 +2,7 @@
  * 全局业务常量与字典
  *
  * 设计意图：
- * - 与后端字典一一对应（任务状态 1~7、迁移模式 1~3、建表策略 1~4），
+ * - 与后端字典一一对应（任务状态 1~8、迁移模式 1~3、建表策略 1~4），
  *   所有页面共享同一份映射，杜绝各页面各自硬编码导致的不一致；
  * - 后端修改状态字典时只需改此文件，全局生效。
  */
@@ -33,7 +33,7 @@ export const DB_DEFAULT_PORTS = {
 
 /**
  * 任务状态字典：
- * 1=待执行 2=运行中 3=已完成 4=失败 5=已暂停 6=已取消 7=排队中
+ * 1=待执行 2=运行中 3=已完成 4=失败 5=已暂停 6=已取消 7=排队中 8=取消中
  */
 export const TASK_STATUS = {
   PENDING: 1,
@@ -42,12 +42,13 @@ export const TASK_STATUS = {
   FAILED: 4,
   PAUSED: 5,
   CANCELLED: 6,
-  QUEUED: 7
+  QUEUED: 7,
+  CANCELLING: 8
 }
 
 /**
  * 任务状态 → 展示文案
- * @param {number} status 状态码（1~7）
+ * @param {number} status 状态码（1~8）
  * @returns {string} 中文文案，未知状态返回「未知」
  */
 export function taskStatusLabel(status) {
@@ -58,7 +59,8 @@ export function taskStatusLabel(status) {
     [TASK_STATUS.FAILED]: '失败',
     [TASK_STATUS.PAUSED]: '已暂停',
     [TASK_STATUS.CANCELLED]: '已取消',
-    [TASK_STATUS.QUEUED]: '排队中'
+    [TASK_STATUS.QUEUED]: '排队中',
+    [TASK_STATUS.CANCELLING]: '取消中'
   }
   return map[status] || '未知'
 }
@@ -66,8 +68,8 @@ export function taskStatusLabel(status) {
 /**
  * 任务状态 → Element Plus el-tag 颜色类型
  * 统一约定：运行中 primary(蓝) / 已完成 success(绿) / 失败 danger(红) /
- *          已暂停 warning(橙) / 待执行·排队中·已取消 info(灰)
- * @param {number} status 状态码（1~7）
+ *          已暂停·取消中 warning(橙) / 待执行·排队中·已取消 info(灰)
+ * @param {number} status 状态码（1~8）
  * @returns {string} el-tag type 取值
  */
 export function taskStatusTagType(status) {
@@ -78,7 +80,8 @@ export function taskStatusTagType(status) {
     [TASK_STATUS.FAILED]: 'danger',
     [TASK_STATUS.PAUSED]: 'warning',
     [TASK_STATUS.CANCELLED]: 'info',
-    [TASK_STATUS.QUEUED]: 'info'
+    [TASK_STATUS.QUEUED]: 'info',
+    [TASK_STATUS.CANCELLING]: 'warning'
   }
   return map[status] || 'info'
 }

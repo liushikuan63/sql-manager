@@ -60,6 +60,20 @@
         @size-change="loadData"
         @current-change="loadData"
       />
+      <el-alert
+        v-if="loadError"
+        type="error"
+        show-icon
+        :closable="false"
+        title="类型映射规则加载失败"
+        :description="loadError"
+        style="margin-bottom: 12px"
+      >
+        <template #default>
+          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+        </template>
+      </el-alert>
+      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无映射规则，可新增规则" />
     </el-card>
 
     <!-- 新增/编辑规则弹窗 -->
@@ -107,6 +121,7 @@ import { DB_TYPE_OPTIONS } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 
 const loading = ref(false)
+const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
 const tableData = ref([])
 const total = ref(0)
@@ -126,15 +141,19 @@ const formRules = {
   destType: [{ required: true, message: '请输入目标类型', trigger: 'blur' }]
 }
 
-/** 加载规则列表（分页 + 筛选），错误提示由 request.js 统一弹出 */
+/** 加载规则列表（分页 + 筛选） */
 async function loadData() {
   loading.value = true
+  loadError.value = ''
   try {
-    const res = await getTypeMappingList(searchParams)
+    const res = await getTypeMappingList(searchParams, { silent: true })
     tableData.value = res.records || []
     total.value = res.total || 0
   } catch (err) {
     console.error('加载类型映射失败：', err)
+    tableData.value = []
+    total.value = 0
+    loadError.value = err?.message || '未知错误'
   } finally {
     loading.value = false
   }

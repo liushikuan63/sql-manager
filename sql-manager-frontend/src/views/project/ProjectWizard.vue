@@ -21,28 +21,28 @@
       <div v-show="currentStep === 0" class="step-content">
         <el-form ref="step0FormRef" :model="form" :rules="step0Rules" label-width="120px">
           <el-form-item label="项目名称" prop="name">
-            <el-input v-model="form.name" placeholder="请输入项目名称" style="width: 400px" />
+            <el-input v-model="form.name" placeholder="请输入项目名称" class="wizard-field" />
           </el-form-item>
           <el-form-item label="源数据源" prop="srcSourceId">
-            <el-select v-model="form.srcSourceId" placeholder="请选择源数据源" style="width: 400px" filterable @change="onSrcSourceChange">
+            <el-select v-model="form.srcSourceId" placeholder="请选择源数据源" class="wizard-field" filterable @change="onSrcSourceChange">
               <el-option v-for="ds in sourceList" :key="ds.id" :label="`${ds.name} (${ds.dbType})`" :value="ds.id" />
             </el-select>
           </el-form-item>
           <el-form-item label="源 Schema" prop="srcSchema">
-            <el-select v-model="form.srcSchema" placeholder="请选择源 Schema（可多选）" style="width: 400px" filterable
+            <el-select v-model="form.srcSchema" placeholder="请选择源 Schema（可多选）" class="wizard-field" filterable
               multiple collapse-tags collapse-tags-tooltip
               :disabled="!form.srcSourceId" :loading="srcSchemaLoading" @change="onSrcSchemaChange">
               <el-option v-for="s in srcSchemaList" :key="s" :label="s" :value="s" />
             </el-select>
           </el-form-item>
           <el-form-item label="目标数据源" prop="destSourceId">
-            <el-select v-model="form.destSourceId" placeholder="请选择目标数据源" style="width: 400px" filterable
+            <el-select v-model="form.destSourceId" placeholder="请选择目标数据源" class="wizard-field" filterable
               :disabled="!form.srcSourceId" @change="onDestSourceChange">
               <el-option v-for="ds in sourceList" :key="ds.id" :label="`${ds.name} (${ds.dbType})`" :value="ds.id" :disabled="ds.id === form.srcSourceId" />
             </el-select>
           </el-form-item>
           <el-form-item label="目标 Schema" prop="destSchema">
-            <el-select v-model="form.destSchema" placeholder="请选择目标 Schema（可多选）" style="width: 400px" filterable
+            <el-select v-model="form.destSchema" placeholder="请选择目标 Schema（可多选）" class="wizard-field" filterable
               multiple collapse-tags collapse-tags-tooltip
               :disabled="!form.destSourceId" :loading="destSchemaLoading">
               <el-option v-for="s in destSchemaList" :key="s" :label="s" :value="s" />
@@ -61,7 +61,7 @@
             <div class="strategy-hint">{{ createTableStrategyHint }}</div>
           </el-form-item>
           <el-form-item label="备注">
-            <el-input v-model="form.description" type="textarea" :rows="3" style="width: 400px" placeholder="可选，描述本次迁移的目的" />
+            <el-input v-model="form.description" type="textarea" :rows="3" class="wizard-field" placeholder="可选，描述本次迁移的目的" />
           </el-form-item>
         </el-form>
       </div>
@@ -120,10 +120,15 @@
       <!-- 步骤3: 预览DDL -->
       <div v-show="currentStep === 2" class="step-content">
         <el-alert title="预览目标数据库 DDL，可选择不同表查看" type="info" :closable="false" style="margin-bottom: 16px" />
-        <el-select v-model="previewTable" placeholder="选择要预览的表" style="margin-bottom: 16px; width: 300px" @change="loadDDLPreview">
+        <el-select v-model="previewTable" placeholder="选择要预览的表" class="preview-select" @change="loadDDLPreview">
           <el-option v-for="t in selectedTables" :key="t.tableName" :label="t.tableName" :value="t.tableName" />
         </el-select>
-        <el-input v-model="ddlPreview" type="textarea" :rows="20" readonly style="font-family: 'Courier New', monospace; font-size: 13px" />
+        <el-alert v-if="previewError" title="DDL 预览失败" :description="previewError" type="error" show-icon
+          style="margin-top: 12px" closable @close="previewError = ''">
+          <el-button link type="danger" @click="loadDDLPreview">重新预览</el-button>
+        </el-alert>
+        <el-input v-else v-model="ddlPreview" v-loading="previewLoading" type="textarea" :rows="20" readonly
+          class="ddl-preview" />
         <el-empty v-if="!previewTable" description="请选择一张表预览 DDL" />
       </div>
 
@@ -140,6 +145,16 @@
           <el-descriptions-item label="建表策略">{{ form.migrateMode === 2 ? '不适用（仅数据模式不涉及建表）' : createTableStrategyLabel(form.createTableStrategy) }}</el-descriptions-item>
           <el-descriptions-item label="备注">{{ form.description || '-' }}</el-descriptions-item>
         </el-descriptions>
+        <el-alert
+          v-if="submitError"
+          type="error"
+          show-icon
+          :closable="true"
+          title="项目提交未完成"
+          :description="submitError"
+          style="margin-top: 16px"
+          @close="submitError = ''"
+        />
         <div style="margin-top: 16px">
           <h4>迁移表清单：</h4>
           <el-alert v-if="selectedTables.length" :title="timeWindowSummary" type="info" :closable="false"
@@ -267,12 +282,13 @@
  * 3. 预览目标 DDL
  * 4. 确认并提交（创建项目 + 批量创建任务）
  */
-import { ref, reactive, computed, onMounted, nextTick } from 'vue'
+import { ref, reactive, computed, onMounted, nextTick, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getSourceList, getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
-import { createProject, previewDDL, batchCreateTasks } from '@/api/project'
+import { createProject, previewDDL, batchCreateTasks, deleteProject } from '@/api/project'
 import { MIGRATE_MODE_OPTIONS, CREATE_TABLE_STRATEGY_OPTIONS, migrateModeLabel, createTableStrategyLabel } from '@/constants'
+import { getErrorMessage } from '@/utils/error'
 
 /** 批量建任务的默认批次大小（行/批） */
 const DEFAULT_BATCH_SIZE = 10000
@@ -289,6 +305,9 @@ const tableList = ref([])
 const selectedTables = ref([])
 const previewTable = ref('')
 const ddlPreview = ref('')
+const previewLoading = ref(false)
+const previewError = ref('')
+const submitError = ref('')
 const step0FormRef = ref(null)
 const srcSchemaList = ref([])
 const destSchemaList = ref([])
@@ -296,6 +315,7 @@ const srcSchemaLoading = ref(false)
 const destSchemaLoading = ref(false)
 const tableSearch = ref('')
 const tableSelRef = ref(null)
+let syncingVisibleTableSelection = false
 
 const form = reactive({
   name: '',
@@ -537,13 +557,14 @@ function tableRowKey(row) {
 
 /** 一键清空全部已选（含因搜索被隐藏但被 reserve-selection 保留的勾选） */
 async function clearTableSelection() {
+  selectedTables.value = []
   await nextTick()
   tableSelRef.value?.clearSelection()
-  selectedTables.value = []
 }
 
 /** v3.24：全选全部 N 张表——表清单超出渲染上限（TABLE_RENDER_LIMIT）时表头全选仅选中展示的前 N 张，
- *  直接按过滤后的全表集纳入选中，避免「只漏迁前 N 张之外的表」的静默丢表 */
+ *  直接按过滤后的全表集纳入选中。可见行还需同步给 el-table，否则下一次勾选
+ *  selection-change 会覆盖掉未挂载行的业务选择集，造成静默漏迁。 */
 function selectAllTables() {
   if (!isRenderLimited.value) {
     tableSelRef.value?.toggleAllSelection()
@@ -553,11 +574,33 @@ function selectAllTables() {
     `确认全选全部 ${filteredTableList.value.length} 张表？界面仅展示前 ${TABLE_RENDER_LIMIT} 张，全选将把完整清单全部纳入迁移。`,
     '全选全部表',
     { confirmButtonText: '确认全选', cancelButtonText: '取消', type: 'warning' }
-  ).then(() => {
+  ).then(async () => {
     selectedTables.value = [...filteredTableList.value]
+    await syncVisibleTableSelection()
     ElMessage.success(`已全选全部 ${selectedTables.value.length} 张表`)
   }).catch(() => {})
 }
+
+/** 将业务选择集投射到当前可见表格，搜索/截断切换后仍能正确显示选中状态。 */
+async function syncVisibleTableSelection() {
+  await nextTick()
+  if (!tableSelRef.value) return
+  const selectedKeys = new Set(selectedTables.value.map(tableRowKey))
+  syncingVisibleTableSelection = true
+  try {
+    displayTableList.value.forEach(row => {
+      tableSelRef.value.toggleRowSelection(row, selectedKeys.has(tableRowKey(row)))
+    })
+  } finally {
+    syncingVisibleTableSelection = false
+  }
+}
+
+// reserve-selection 只会记住组件实际处理过的行；用户改变搜索范围时，补齐当前
+// 可见行的选择状态，避免“全选全部”后的已选行看起来未勾选。
+watch(displayTableList, () => {
+  syncVisibleTableSelection()
+})
 
 /** 步骤1 表单校验规则 */
 const step0Rules = {
@@ -691,7 +734,14 @@ async function loadTables() {
 }
 
 function onTableSelect(selection) {
-  selectedTables.value = selection
+  if (syncingVisibleTableSelection) return
+
+  const selectedByKey = new Map(selectedTables.value.map(row => [tableRowKey(row), row]))
+  const visibleKeys = new Set(displayTableList.value.map(tableRowKey))
+  // 当前回调只代表已渲染行；先替换它们的状态，保留被搜索或渲染上限隐藏的已选表。
+  visibleKeys.forEach(key => selectedByKey.delete(key))
+  selection.forEach(row => selectedByKey.set(tableRowKey(row), row))
+  selectedTables.value = tableList.value.filter(row => selectedByKey.has(tableRowKey(row)))
 }
 
 /** 步骤前进校验 */
@@ -721,9 +771,10 @@ async function nextStep() {
 /** 加载 DDL 预览 */
 async function loadDDLPreview() {
   if (!previewTable.value) return
+  previewLoading.value = true
+  previewError.value = ''
   try {
     const destDs = sourceList.value.find(s => s.id === form.destSourceId)
-    // 找到当前预览表所属的 schema，或使用第一个选中的 schema
     const selectedTable = selectedTables.value.find(t => t.tableName === previewTable.value)
     const schema = selectedTable?.schema || (form.srcSchema.length > 0 ? form.srcSchema[0] : '')
     const res = await previewDDL({
@@ -731,24 +782,28 @@ async function loadDDLPreview() {
       tableName: previewTable.value,
       destDbType: destDs?.dbType || 'MYSQL',
       schema
-    })
+    }, { silent: true })
     ddlPreview.value = res
   } catch (err) {
-    // 预览失败：在预览区展示降级文案（接口错误提示已由 request.js 弹出）
-    ddlPreview.value = '-- DDL预览失败（源数据源可能不可达）'
+    previewError.value = err?.message || '源数据源可能不可达，请检查连接配置后重试'
+    ddlPreview.value = ''
+  } finally {
+    previewLoading.value = false
   }
 }
 
 /** 提交创建项目 + 批量创建任务 */
 async function submitProject() {
   submitting.value = true
+  submitError.value = ''
+  let createdProject = null
   try {
     // 将多选 Schema 数组转为逗号分隔字符串存储
     const srcSchemaStr = form.srcSchema.join(',')
     const destSchemaStr = form.destSchema.join(',')
 
     // 1. 创建项目
-    const project = await createProject({
+    createdProject = await createProject({
       name: form.name,
       srcSourceId: form.srcSourceId,
       destSourceId: form.destSourceId,
@@ -757,7 +812,7 @@ async function submitProject() {
       createTableStrategy: form.createTableStrategy,
       conflictStrategy: form.conflictStrategy,
       description: form.description
-    })
+    }, { silent: true })
 
     // 2. 为每张选中的表创建迁移任务，每张表保留其所属 schema；
     //    v3.23：时间窗口按每表独立配置带入（批量应用过的表配置相同，未配置的整表迁移）
@@ -776,12 +831,24 @@ async function submitProject() {
         timeEnd: tc?.timeEnd || undefined
       }
     })
-    await batchCreateTasks(project.id, taskList)
+    await batchCreateTasks(createdProject.id, taskList, { silent: true })
 
     ElMessage.success('项目创建成功，已生成 ' + taskList.length + ' 个迁移任务')
     router.push('/project')
   } catch (err) {
-    // 错误提示已由 request.js 统一弹出（含后端具体原因），避免双重弹窗
+    const originalMessage = getErrorMessage(err, '迁移任务创建失败')
+    if (createdProject?.id) {
+      try {
+        // 两步调用无法共享后端事务；任务创建失败时尽力删除刚创建的项目，避免遗留无任务项目。
+        await deleteProject(createdProject.id, { silent: true })
+        submitError.value = `迁移任务创建失败：${originalMessage}。已自动回滚刚创建的项目，可修正配置后重新提交。`
+      } catch (rollbackErr) {
+        submitError.value = `迁移任务创建失败：${originalMessage}。项目 ID ${createdProject.id} 可能已创建但未生成完整任务，自动回滚失败，请到项目列表人工核查。`
+        console.error('创建项目后的补偿回滚失败：', rollbackErr)
+      }
+    } else {
+      submitError.value = `创建项目失败：${originalMessage}`
+    }
     console.error('创建项目失败：', err)
   } finally {
     submitting.value = false
@@ -790,9 +857,12 @@ async function submitProject() {
 </script>
 
 <style scoped>
-.project-wizard { padding: 0; padding-bottom: 80px; }
+.project-wizard { padding: 0; padding-bottom: 100px; }
 .card-header { display: flex; align-items: center; font-size: 16px; font-weight: 600; gap: 16px; }
 .step-content { padding: 20px 0; min-height: 300px; }
+.wizard-field,
+.preview-select { width: 400px; }
+.ddl-preview { font-family: 'Courier New', monospace; font-size: 13px; margin-top: 12px; }
 .strategy-hint { font-size: 12px; color: #909399; line-height: 1.6; margin-top: 4px; max-width: 560px; }
 .wizard-footer {
   position: fixed;
@@ -801,9 +871,55 @@ async function submitProject() {
   right: 0;
   z-index: 100;
   background: var(--el-bg-color);
-  padding: 16px 0;
+  padding: 16px 0 calc(16px + env(safe-area-inset-bottom));
   text-align: center;
   border-top: 1px solid var(--el-border-color-lighter);
   box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.06);
+}
+
+@media (max-width: 767px) {
+  .card-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .card-header .el-steps {
+    margin-left: 0 !important;
+    width: 100%;
+  }
+
+  .step-content :deep(.el-form-item__label) {
+    width: 100% !important;
+    text-align: left;
+  }
+
+  .step-content :deep(.el-form-item__content) {
+    margin-left: 0 !important;
+  }
+
+  .wizard-field,
+  .preview-select {
+    width: 100%;
+    max-width: 400px;
+  }
+
+  .step-content > div[style*="display: flex"] {
+    flex-wrap: wrap;
+  }
+
+  .step-content > div[style*="display: flex"] > span:last-child {
+    width: 100%;
+    margin-left: 0 !important;
+  }
+
+  .wizard-footer {
+    padding-left: 12px;
+    padding-right: 12px;
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
 }
 </style>

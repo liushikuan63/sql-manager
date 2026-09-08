@@ -5,6 +5,9 @@ import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 import path from 'path'
 
+// 默认与现有部署保持一致；本地隔离测试或容器编排可显式覆盖代理目标。
+const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:9080'
+
 /**
  * Vite 配置
  * - base 与后端 context-path 保持一致（默认 /sql-manager），生产构建产物出现在 /sql-manager/ 下
@@ -40,7 +43,7 @@ export default defineConfig({
     // v3.21：ws=true 同时代理 WebSocket 升级请求（实时事件通道 /sql-manager/api/ws）
     proxy: {
       '/sql-manager/api': {
-        target: 'http://localhost:9080',
+        target: apiProxyTarget,
         changeOrigin: true,
         ws: true
       }
