@@ -8,12 +8,12 @@
     <!-- 顶部欢迎区 -->
     <div class="dash-header">
       <div class="dash-title">
-        <h2>工作台</h2>
-        <span class="dash-subtitle">{{ greeting }}，{{ userStore.userInfo.username || '管理员' }}，这里是你迁移项目的整体运行态势</span>
+        <h2>{{ t('dashboard.title') }}</h2>
+        <span class="dash-subtitle">{{ t('dashboard.greeting', { greeting, username: userStore.userInfo.username || t('common.administrator') }) }}</span>
       </div>
       <div class="dash-actions">
-        <el-button :icon="Refresh" :loading="loading" @click="loadAll">刷新</el-button>
-        <el-button type="primary" :icon="Plus" @click="router.push('/project/create')">创建项目</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t('common.refresh') }}</el-button>
+        <el-button type="primary" :icon="Plus" @click="router.push('/project/create')">{{ t('dashboard.createProject') }}</el-button>
       </div>
     </div>
 
@@ -25,7 +25,7 @@
             <div class="stat-icon stat-icon--blue"><el-icon :size="26"><FolderOpened /></el-icon></div>
             <div class="stat-meta">
               <div class="stat-value">{{ stats.projectCount }}</div>
-              <div class="stat-label">迁移项目</div>
+              <div class="stat-label">{{ t('dashboard.projectCount') }}</div>
             </div>
           </div>
         </el-card>
@@ -37,9 +37,9 @@
             <div class="stat-meta">
               <div class="stat-value">
                 {{ stats.runningCount }}
-                <span v-if="stats.queuedCount > 0" class="stat-extra">+{{ stats.queuedCount }} 排队</span>
+                <span v-if="stats.queuedCount > 0" class="stat-extra">+{{ stats.queuedCount }} {{ t('dashboard.queued') }}</span>
               </div>
-              <div class="stat-label">运行中任务</div>
+              <div class="stat-label">{{ t('dashboard.runningTasks') }}</div>
             </div>
           </div>
         </el-card>
@@ -50,7 +50,7 @@
             <div class="stat-icon stat-icon--danger"><el-icon :size="26"><CircleCloseFilled /></el-icon></div>
             <div class="stat-meta">
               <div class="stat-value">{{ stats.failedCount }}</div>
-              <div class="stat-label">失败任务</div>
+              <div class="stat-label">{{ t('dashboard.failedTasks') }}</div>
             </div>
           </div>
         </el-card>
@@ -61,7 +61,7 @@
             <div class="stat-icon stat-icon--success"><el-icon :size="26"><CircleCheckFilled /></el-icon></div>
             <div class="stat-meta">
               <div class="stat-value">{{ stats.completedCount }}<span class="stat-extra">/{{ stats.taskTotalCount }}</span></div>
-              <div class="stat-label">完成任务数</div>
+              <div class="stat-label">{{ t('dashboard.completedTasks') }}</div>
             </div>
           </div>
         </el-card>
@@ -78,9 +78,9 @@
     >
       <template #title>
         <span>
-          项目「{{ p.name }}」存在 {{ p.taskFailed }} 个失败任务，可能阻塞迁移链路。
+          {{ t('dashboard.projectBlocked', { name: p.name, count: p.taskFailed }) }}
         </span>
-        <el-link type="danger" style="margin-left: 8px" @click="router.push(`/project/${p.id}`)">去处理 →</el-link>
+        <el-link type="danger" style="margin-left: 8px" @click="router.push(`/project/${p.id}`)">{{ t('dashboard.handle') }}</el-link>
       </template>
     </el-alert>
 
@@ -88,43 +88,43 @@
     <el-card shadow="never" class="recent-card">
       <template #header>
         <div class="recent-header">
-          <span>最近创建的项目</span>
-          <el-button link type="primary" @click="router.push('/project')">查看全部 →</el-button>
+          <span>{{ t('dashboard.recentProjects') }}</span>
+          <el-button link type="primary" @click="router.push('/project')">{{ t('dashboard.viewAll') }}</el-button>
         </div>
       </template>
       <el-table :data="recentProjects" v-loading="loading" stripe size="small">
-        <el-table-column prop="name" label="项目名称" min-width="150" show-overflow-tooltip />
-        <el-table-column label="源 → 目标" min-width="180">
+        <el-table-column prop="name" :label="t('dashboard.projectName')" min-width="150" show-overflow-tooltip />
+        <el-table-column :label="t('dashboard.sourceToTarget')" min-width="180">
           <template #default="{ row }">
             <span>{{ sourceName(row.srcSourceId) }}</span>
             <el-icon style="margin: 0 4px; color: var(--el-color-primary); vertical-align: -2px"><Right /></el-icon>
             <span>{{ sourceName(row.destSourceId) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="90" align="center">
+        <el-table-column :label="t('common.status')" width="90" align="center">
           <template #default="{ row }">
             <el-tag :type="taskStatusTagType(row.status)" size="small">{{ taskStatusLabel(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="任务进度" min-width="200">
+        <el-table-column :label="t('dashboard.taskProgress')" min-width="200">
           <template #default="{ row }">
             <template v-if="row.taskTotal > 0">
-              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">运行 {{ row.taskRunning }}</el-tag>
-              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">失败 {{ row.taskFailed }}</el-tag>
-              <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">完成 {{ row.taskCompleted }}/{{ row.taskTotal }}</el-tag>
+              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">{{ t('dashboard.runningCount', { count: row.taskRunning }) }}</el-tag>
+              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">{{ t('dashboard.failedCount', { count: row.taskFailed }) }}</el-tag>
+              <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">{{ t('dashboard.completedCount', { completed: row.taskCompleted, total: row.taskTotal }) }}</el-tag>
             </template>
             <span v-else style="color: var(--el-text-color-secondary)">-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" label="创建时间" width="170" show-overflow-tooltip />
-        <el-table-column label="操作" width="90" fixed="right">
+        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip />
+        <el-table-column :label="t('common.operation')" width="90" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" @click="router.push(`/project/${row.id}`)">详情</el-button>
+            <el-button link type="primary" @click="router.push(`/project/${row.id}`)">{{ t('common.details') }}</el-button>
           </template>
         </el-table-column>
       </el-table>
       <div v-if="statsTruncated" class="truncated-hint">
-        项目总数超过 {{ STAT_FETCH_SIZE }}，以上统计仅基于前 {{ STAT_FETCH_SIZE }} 个项目
+        {{ t('dashboard.truncated', { limit: STAT_FETCH_SIZE }) }}
       </div>
     </el-card>
   </div>
@@ -138,11 +138,12 @@
  * 存在活跃任务时以 5s 高频自刷新（复用 usePolling 防重入/后台暂停），空闲降为 30s。
  */
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import { getProjectList } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
-import { taskStatusLabel, taskStatusTagType } from '@/constants'
+import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, dbTypeLabel } from '@/constants'
 import { usePolling } from '@/composables/usePolling'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime } from '@/utils/realtime'
@@ -152,6 +153,7 @@ const STAT_FETCH_SIZE = 500
 
 const router = useRouter()
 const userStore = useUserStore()
+const { t } = useI18n()
 
 const loading = ref(false)
 const projects = ref([])
@@ -182,16 +184,20 @@ const recentProjects = computed(() =>
 
 const greeting = computed(() => {
   const h = new Date().getHours()
-  if (h < 6) return '夜深了'
-  if (h < 12) return '早上好'
-  if (h < 14) return '中午好'
-  if (h < 18) return '下午好'
-  return '晚上好'
+  if (h < 6) return t('dashboard.lateNight')
+  if (h < 12) return t('dashboard.morning')
+  if (h < 14) return t('dashboard.noon')
+  if (h < 18) return t('dashboard.afternoon')
+  return t('dashboard.evening')
 })
+
+function taskStatusLabel(status) {
+  return getTaskStatusLabel(status, t)
+}
 
 function sourceName(sourceId) {
   const ds = sourceMap.value[sourceId]
-  return ds ? `${ds.name} (${ds.dbType})` : `数据源#${sourceId}`
+  return ds ? `${ds.name} (${dbTypeLabel(ds.dbType, t)})` : t('dashboard.sourceFallback', { id: sourceId })
 }
 
 /** 拉取项目列表并聚合统计 */

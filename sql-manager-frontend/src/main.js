@@ -15,6 +15,7 @@ import { createPinia } from 'pinia'
 
 import App from './App.vue'
 import router from './router'
+import i18n from './i18n'
 
 // 手动引入函数式组件的样式（unplugin 只处理模板标签与自动导入，无法覆盖手动 import 的 API）
 import 'element-plus/es/components/message/style/css'
@@ -46,6 +47,7 @@ icons.forEach((icon) => {
 // 挂载插件
 app.use(createPinia())       // Pinia 状态管理
 app.use(router)              // Vue Router 路由
+app.use(i18n)                // 应用级国际化
 
 // 挂载到 DOM
 app.mount('#app')

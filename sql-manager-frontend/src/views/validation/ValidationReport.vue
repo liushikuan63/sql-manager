@@ -7,46 +7,46 @@
     <el-card shadow="never">
       <template #header>
         <div class="card-header">
-          <span>数据校验报告</span>
-          <el-button @click="$router.back()">返回</el-button>
+          <span>{{ t('validation.title') }}</span>
+          <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
         </div>
       </template>
 
-      <el-empty v-if="!report && !loading" description="暂无校验报告" />
+      <el-empty v-if="!report && !loading" :description="t('validation.empty')" />
 
       <div v-else-if="report">
         <!-- 校验结论 -->
         <el-result
           :icon="report.result === 1 ? 'success' : 'error'"
-          :title="report.result === 1 ? '校验通过' : '校验不通过'"
-          :sub-title="`差异行数: ${report.diffCount} | 耗时: ${report.durationMs}ms`"
+          :title="report.result === 1 ? t('validation.passed') : t('validation.failed')"
+          :sub-title="t('validation.summary', { count: report.diffCount, duration: report.durationMs })"
         />
 
         <!-- 差异统计 -->
         <el-descriptions :column="3" border style="margin-top: 20px">
-          <el-descriptions-item label="校验方式">{{ checkTypeLabel }}</el-descriptions-item>
-          <el-descriptions-item label="源端记录数">{{ report.srcCount }}</el-descriptions-item>
-          <el-descriptions-item label="目标端记录数">{{ report.destCount }}</el-descriptions-item>
-          <el-descriptions-item label="差异行数">{{ report.diffCount }}</el-descriptions-item>
-          <el-descriptions-item label="校验耗时">{{ report.durationMs }} ms</el-descriptions-item>
-          <el-descriptions-item label="校验时间">{{ report.createTime }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.checkType')">{{ checkTypeLabel }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.sourceCount')">{{ report.srcCount }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.targetCount')">{{ report.destCount }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.diffCount')">{{ report.diffCount }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.duration')">{{ report.durationMs }} ms</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.time')">{{ report.createTime }}</el-descriptions-item>
         </el-descriptions>
 
         <!-- 差异明细 -->
         <div v-if="report.result !== 1 && diffDetails.length > 0" style="margin-top: 20px">
-          <h4>差异明细</h4>
+          <h4>{{ t('validation.diffDetails') }}</h4>
           <el-table :data="diffDetails" stripe>
-            <el-table-column prop="pkValue" label="主键值" />
-            <el-table-column prop="diffType" label="差异类型" />
-            <el-table-column prop="srcValue" label="源端值" />
-            <el-table-column prop="destValue" label="目标端值" />
+            <el-table-column prop="pkValue" :label="t('validation.primaryKey')" />
+            <el-table-column prop="diffType" :label="t('validation.diffType')" />
+            <el-table-column prop="srcValue" :label="t('validation.sourceValue')" />
+            <el-table-column prop="destValue" :label="t('validation.targetValue')" />
           </el-table>
         </div>
 
         <!-- 操作按钮 -->
         <div style="margin-top: 20px; text-align: center">
-          <el-button v-if="report.result !== 1" type="primary" :loading="repairing" @click="handleRepair">差异修复</el-button>
-          <el-button @click="$router.back()">返回</el-button>
+          <el-button v-if="report.result !== 1" type="primary" :loading="repairing" @click="handleRepair">{{ t('validation.repair') }}</el-button>
+          <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
         </div>
       </div>
     </el-card>
@@ -60,12 +60,14 @@
  * 注意：diffDetail 为后端 JSON 字符串，解析失败时静默降级为空明细（不阻塞结论展示）
  */
 import { ref, computed, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getValidationReport, repairDiff } from '@/api/validation'
 import { confirmDanger } from '@/utils/confirm'
 
 const route = useRoute()
+const { t } = useI18n()
 const taskId = route.params.taskId
 
 const loading = ref(false)
@@ -76,8 +78,8 @@ const diffDetails = ref([])
 /** 校验方式字典：1=行数比对 2=主键哈希 3=抽样字段 */
 const checkTypeLabel = computed(() => {
   if (!report.value) return '-'
-  const map = { 1: '行数比对', 2: '主键哈希', 3: '抽样字段' }
-  return map[report.value.checkType] || '-'
+  const map = { 1: 'validation.rowCount', 2: 'validation.primaryKeyHash', 3: 'validation.sampleFields' }
+  return map[report.value.checkType] ? t(map[report.value.checkType]) : '-'
 })
 
 onMounted(async () => {
@@ -105,16 +107,16 @@ onMounted(async () => {
  * repairing 防重复点击；取消时静默返回
  */
 async function handleRepair() {
-  const confirmed = await confirmDanger('确认发起差异修复？修复将按源端数据修正目标端差异行。', {
-    title: '修复确认',
-    confirmText: '确认修复'
+  const confirmed = await confirmDanger(t('validation.repairConfirm'), {
+    title: t('validation.repairTitle'),
+    confirmText: t('validation.repairAction')
   })
   if (!confirmed) return
 
   repairing.value = true
   try {
     await repairDiff(report.value.id)
-    ElMessage.success('修复任务已提交')
+    ElMessage.success(t('validation.repairSubmitted'))
   } catch (err) {
     // 错误提示已由 request.js 统一弹出
     console.error('发起差异修复失败：', err)

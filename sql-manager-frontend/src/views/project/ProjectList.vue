@@ -15,19 +15,19 @@
         <el-col :span="6">
           <el-input
             v-model="searchParams.name"
-            placeholder="项目名称"
+            :placeholder="t('project.namePlaceholder')"
             clearable
             @clear="loadData"
           />
         </el-col>
         <el-col :span="6">
           <el-button type="primary" @click="handleSearch">
-            <el-icon><Search /></el-icon> 查询
+            <el-icon><Search /></el-icon> {{ t('common.search') }}
           </el-button>
         </el-col>
         <el-col :span="12" style="text-align: right">
           <el-button type="primary" @click="router.push('/project/create')">
-            <el-icon><Plus /></el-icon> 创建项目
+            <el-icon><Plus /></el-icon> {{ t('project.create') }}
           </el-button>
         </el-col>
       </el-row>
@@ -37,55 +37,55 @@
     <el-card shadow="never" class="table-card">
       <el-table :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="name" label="项目名称" min-width="150" />
-        <el-table-column label="源 → 目标" min-width="220">
+        <el-table-column prop="name" :label="t('project.name')" min-width="150" />
+        <el-table-column :label="t('project.sourceToTarget')" min-width="220">
           <template #default="{ row }">
             <span>{{ getSourceName(row.srcSourceId) }}</span>
             <el-icon style="margin: 0 6px; color: #409eff"><Right /></el-icon>
             <span>{{ getSourceName(row.destSourceId) }}</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="90" align="center">
+        <el-table-column :label="t('common.status')" width="90" align="center">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)" size="small">
               {{ statusLabel(row.status) }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="任务进度" min-width="230">
+        <el-table-column :label="t('project.taskProgress')" min-width="230">
           <template #default="{ row }">
             <span v-if="row.taskTotal > 0" class="task-stats">
               <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">
-                运行 {{ row.taskRunning }}
+                {{ t('dashboard.runningCount', { count: row.taskRunning }) }}
               </el-tag>
               <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">
-                失败 {{ row.taskFailed }}
+                {{ t('dashboard.failedCount', { count: row.taskFailed }) }}
               </el-tag>
               <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">
-                完成 {{ row.taskCompleted }}/{{ row.taskTotal }}
+                {{ t('dashboard.completedCount', { completed: row.taskCompleted, total: row.taskTotal }) }}
               </el-tag>
             </span>
             <span v-else style="color: #999">-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" label="创建时间" width="180" />
-        <el-table-column label="操作" width="320" fixed="right">
+        <el-table-column prop="createTime" :label="t('project.createdAt')" width="180" />
+        <el-table-column :label="t('common.operation')" width="320" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
-              详情
+              {{ t('common.details') }}
             </el-button>
             <el-button link type="primary" @click="openEdit(row)">
-              修改
+              {{ t('common.edit') }}
             </el-button>
             <el-button
               link type="success"
               :loading="executingId === row.id"
               @click="handleExecuteAll(row)"
             >
-              一键执行
+              {{ t('project.executeAll') }}
             </el-button>
             <el-button link type="danger" @click="handleDelete(row)">
-              删除
+              {{ t('common.delete') }}
             </el-button>
           </template>
         </el-table-column>
@@ -108,16 +108,16 @@
         type="error"
         show-icon
         :closable="false"
-        title="项目列表加载失败"
+        :title="t('project.loadFailed')"
         :description="loadError"
         style="margin-bottom: 12px"
       >
         <template #default>
-          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+          <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无迁移项目，点击右上角创建">
-        <el-button type="primary" @click="router.push('/project/create')">创建项目</el-button>
+      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('project.empty')">
+        <el-button type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
       </el-empty>
     </el-card>
 
@@ -132,17 +132,19 @@
  * 展示所有项目，支持搜索、创建、删除
  */
 import { ref, reactive, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
 import { executeProjectTasks } from '@/api/task'
-import { taskStatusLabel, taskStatusTagType } from '@/constants'
+import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, dbTypeLabel } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const router = useRouter()
+const { t } = useI18n()
 
 // ========== 状态 ==========
 const loading = ref(false)
@@ -189,7 +191,7 @@ async function loadData() {
     console.error('加载项目列表失败：', err)
     tableData.value = []
     total.value = 0
-    loadError.value = getErrorMessage(err, '未知错误')
+    loadError.value = getErrorMessage(err, t('common.unknownError'))
   } finally {
     loading.value = false
   }
@@ -211,20 +213,20 @@ async function loadSources() {
 /** 根据数据源 ID 获取展示名称 */
 function getSourceName(sourceId) {
   const ds = sourceMap.value[sourceId]
-  if (!ds) return `数据源#${sourceId}`
-  return `${ds.name} (${ds.dbType})`
+  if (!ds) return t('dashboard.sourceFallback', { id: sourceId })
+  return `${ds.name} (${dbTypeLabel(ds.dbType, t)})`
 }
 
 /** 删除项目（危险操作：二次确认后执行，取消静默） */
 async function handleDelete(row) {
-  const confirmed = await confirmDanger(`确认删除项目「${row.name}」？删除后不可恢复。`, {
-    title: '删除确认',
-    confirmText: '删除'
+  const confirmed = await confirmDanger(t('project.deleteConfirm', { name: row.name }), {
+    title: t('project.deleteTitle'),
+    confirmText: t('common.delete')
   })
   if (!confirmed) return
   try {
     await deleteProject(row.id)
-    ElMessage.success('删除成功')
+    ElMessage.success(t('common.deleted'))
     loadData()
   } catch (err) {
     // 错误提示已由 request.js 统一弹出，此处仅记录日志
@@ -234,15 +236,15 @@ async function handleDelete(row) {
 
 /** 一键执行项目下所有待执行任务（危险操作：二次确认 + 按钮 loading 防重复提交） */
 async function handleExecuteAll(row) {
-  const confirmed = await confirmDanger(`确认启动项目「${row.name}」下所有待执行任务？`, {
-    title: '一键执行确认',
-    confirmText: '启动'
+  const confirmed = await confirmDanger(t('project.executeConfirm', { name: row.name }), {
+    title: t('project.executeTitle'),
+    confirmText: t('task.start')
   })
   if (!confirmed) return
   executingId.value = row.id
   try {
     const res = await executeProjectTasks(row.id)
-    ElMessage.success(`已启动 ${res.startedCount} 个任务`)
+    ElMessage.success(t('project.executeStarted', { count: res.startedCount }))
     loadData()
   } catch (err) {
     // request.js 已展示执行失败原因。
@@ -253,7 +255,7 @@ async function handleExecuteAll(row) {
 
 // 状态标签映射统一从 constants 取（与后端 1~7 状态字典一致，避免多页重复定义）
 const statusTagType = taskStatusTagType
-const statusLabel = taskStatusLabel
+const statusLabel = (status) => getTaskStatusLabel(status, t)
 
 // ========== 生命周期 ==========
 onMounted(() => {

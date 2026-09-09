@@ -7,12 +7,12 @@
     <el-card shadow="never">
       <template #header>
         <div class="card-header">
-          <span>创建迁移项目</span>
+          <span>{{ t('wizard.title') }}</span>
           <el-steps :active="currentStep" finish-status="success" style="margin-left: 40px; flex: 1">
-            <el-step title="选择数据源" />
-            <el-step title="选择表" />
-            <el-step title="预览DDL" />
-            <el-step title="确认提交" />
+            <el-step :title="t('wizard.stepDatasource')" />
+            <el-step :title="t('wizard.stepTables')" />
+            <el-step :title="t('wizard.stepPreview')" />
+            <el-step :title="t('wizard.stepConfirm')" />
           </el-steps>
         </div>
       </template>
@@ -20,152 +20,152 @@
       <!-- 步骤1: 选择数据源 -->
       <div v-show="currentStep === 0" class="step-content">
         <el-form ref="step0FormRef" :model="form" :rules="step0Rules" label-width="120px">
-          <el-form-item label="项目名称" prop="name">
-            <el-input v-model="form.name" placeholder="请输入项目名称" class="wizard-field" />
+          <el-form-item :label="t('project.name')" prop="name">
+            <el-input v-model="form.name" :placeholder="t('project.namePlaceholder')" class="wizard-field" />
           </el-form-item>
-          <el-form-item label="源数据源" prop="srcSourceId">
-            <el-select v-model="form.srcSourceId" placeholder="请选择源数据源" class="wizard-field" filterable @change="onSrcSourceChange">
-              <el-option v-for="ds in sourceList" :key="ds.id" :label="`${ds.name} (${ds.dbType})`" :value="ds.id" />
+          <el-form-item :label="t('project.sourceDatasource')" prop="srcSourceId">
+            <el-select v-model="form.srcSourceId" :placeholder="t('project.sourceRequired')" class="wizard-field" filterable @change="onSrcSourceChange">
+              <el-option v-for="ds in sourceList" :key="ds.id" :label="sourceLabel(ds)" :value="ds.id" />
             </el-select>
           </el-form-item>
-          <el-form-item label="源 Schema" prop="srcSchema">
-            <el-select v-model="form.srcSchema" placeholder="请选择源 Schema（可多选）" class="wizard-field" filterable
+          <el-form-item :label="t('project.sourceSchema')" prop="srcSchema">
+            <el-select v-model="form.srcSchema" :placeholder="t('project.sourceSchemaPlaceholder')" class="wizard-field" filterable
               multiple collapse-tags collapse-tags-tooltip
               :disabled="!form.srcSourceId" :loading="srcSchemaLoading" @change="onSrcSchemaChange">
               <el-option v-for="s in srcSchemaList" :key="s" :label="s" :value="s" />
             </el-select>
           </el-form-item>
-          <el-form-item label="目标数据源" prop="destSourceId">
-            <el-select v-model="form.destSourceId" placeholder="请选择目标数据源" class="wizard-field" filterable
+          <el-form-item :label="t('project.targetDatasource')" prop="destSourceId">
+            <el-select v-model="form.destSourceId" :placeholder="t('project.targetRequired')" class="wizard-field" filterable
               :disabled="!form.srcSourceId" @change="onDestSourceChange">
-              <el-option v-for="ds in sourceList" :key="ds.id" :label="`${ds.name} (${ds.dbType})`" :value="ds.id" :disabled="ds.id === form.srcSourceId" />
+              <el-option v-for="ds in sourceList" :key="ds.id" :label="sourceLabel(ds)" :value="ds.id" :disabled="ds.id === form.srcSourceId" />
             </el-select>
           </el-form-item>
-          <el-form-item label="目标 Schema" prop="destSchema">
-            <el-select v-model="form.destSchema" placeholder="请选择目标 Schema（可多选）" class="wizard-field" filterable
+          <el-form-item :label="t('project.targetSchema')" prop="destSchema">
+            <el-select v-model="form.destSchema" :placeholder="t('project.targetSchemaPlaceholder')" class="wizard-field" filterable
               multiple collapse-tags collapse-tags-tooltip
               :disabled="!form.destSourceId" :loading="destSchemaLoading">
               <el-option v-for="s in destSchemaList" :key="s" :label="s" :value="s" />
             </el-select>
           </el-form-item>
-          <el-form-item label="迁移模式">
+          <el-form-item :label="t('project.migrateMode')">
             <el-radio-group v-model="form.migrateMode">
-              <el-radio v-for="opt in MIGRATE_MODE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
+              <el-radio v-for="opt in migrateModeOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
             </el-radio-group>
             <div class="strategy-hint">{{ migrateModeHint }}</div>
           </el-form-item>
-          <el-form-item label="建表策略">
+          <el-form-item :label="t('project.tableStrategy')">
             <el-radio-group v-model="form.createTableStrategy" :disabled="form.migrateMode === 2">
-              <el-radio v-for="opt in CREATE_TABLE_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
+              <el-radio v-for="opt in createTableStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
             </el-radio-group>
             <div class="strategy-hint">{{ createTableStrategyHint }}</div>
           </el-form-item>
-          <el-form-item label="备注">
-            <el-input v-model="form.description" type="textarea" :rows="3" class="wizard-field" placeholder="可选，描述本次迁移的目的" />
+          <el-form-item :label="t('common.remark')">
+            <el-input v-model="form.description" type="textarea" :rows="3" class="wizard-field" :placeholder="t('project.descriptionPlaceholder')" />
           </el-form-item>
         </el-form>
       </div>
 
       <!-- 步骤2: 选择表 -->
       <div v-show="currentStep === 1" class="step-content">
-        <el-alert title="请勾选需要迁移的表，支持多选；搜索筛选不会丢失已勾选的记录" type="info" :closable="false" style="margin-bottom: 16px" />
+        <el-alert :title="t('wizard.tableSelectionInfo')" type="info" :closable="false" style="margin-bottom: 16px" />
         <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 12px">
-          <span style="font-size: 13px; color: var(--el-text-color-regular)">源 Schema：</span>
+          <span style="font-size: 13px; color: var(--el-text-color-regular)">{{ t('project.sourceSchema') }}:</span>
           <template v-if="form.srcSchema.length">
             <el-tag v-for="s in form.srcSchema" :key="s" size="small" type="info" style="margin-right: 4px">{{ s }}</el-tag>
           </template>
-          <el-tag v-else size="small" type="info">全部</el-tag>
-          <el-input v-model="tableSearch" placeholder="按表名搜索（模糊匹配）" clearable style="width: 240px" size="small" />
+          <el-tag v-else size="small" type="info">{{ t('common.all') }}</el-tag>
+          <el-input v-model="tableSearch" :placeholder="t('wizard.tableSearch')" clearable style="width: 240px" size="small" />
           <template v-if="selectedTables.length > 0">
             <el-badge :value="selectedTables.length" type="primary">
-              <el-button size="small" @click="clearTableSelection">清空已选</el-button>
+              <el-button size="small" @click="clearTableSelection">{{ t('wizard.clearSelected') }}</el-button>
             </el-badge>
           </template>
           <el-button v-if="isRenderLimited" size="small" type="warning" plain @click="selectAllTables">
-            全选全部 {{ filteredTableList.length }} 张
+            {{ t('wizard.selectAllAll', { count: filteredTableList.length }) }}
           </el-button>
           <el-button size="small" type="primary" plain :disabled="selectedTables.length === 0" @click="openBatchTimeDialog">
-            批量设置时间窗口
+            {{ t('wizard.configureTime') }}
           </el-button>
           <span style="font-size: 13px; color: var(--el-text-color-secondary)">
-            已配时间窗口 {{ timeConfiguredCount }} 张
+            {{ t('wizard.timeConfiguredCount', { count: timeConfiguredCount }) }}
           </span>
           <span style="margin-left: auto; font-size: 13px; color: var(--el-text-color-secondary)">
-            共 {{ filteredTableList.length }} 张表<template v-if="isRenderLimited">，当前界面仅勾选展示前 {{ TABLE_RENDER_LIMIT }} 张，「全选全部」可将 {{ filteredTableList.length }} 张全部纳入</template>
+            {{ tableListStatus }}
           </span>
         </div>
         <el-table ref="tableSelRef" :data="displayTableList" v-loading="tableLoading" @selection-change="onTableSelect" style="width: 100%" max-height="480" :row-key="tableRowKey">
           <el-table-column type="selection" width="55" reserve-selection />
-          <el-table-column prop="tableName" label="表名" min-width="150" />
+          <el-table-column prop="tableName" :label="t('wizard.tableName')" min-width="150" />
           <el-table-column prop="schema" label="Schema" width="120" />
-          <el-table-column prop="remarks" label="备注" min-width="200" show-overflow-tooltip />
-          <el-table-column label="时间迁移" width="200">
+          <el-table-column prop="remarks" :label="t('wizard.remarks')" min-width="200" show-overflow-tooltip />
+          <el-table-column :label="t('wizard.timeMigration')" width="200">
             <template #default="{ row }">
               <template v-if="getTimeConfig(row)">
                 <el-tooltip placement="top" :content="timeConfigTooltip(row)">
                   <el-tag size="small" type="warning" style="cursor: pointer" @click="openTimeDialog(row)">{{ timeConfigSummary(row) }}</el-tag>
                 </el-tooltip>
-                <el-button link type="danger" size="small" @click="clearTimeConfig(row)">清除</el-button>
+                <el-button link type="danger" size="small" @click="clearTimeConfig(row)">{{ t('wizard.clearTime') }}</el-button>
               </template>
               <template v-else>
-                <el-tag size="small" type="info">整表</el-tag>
-                <el-button link type="primary" size="small" @click="openTimeDialog(row)">设置</el-button>
+                <el-tag size="small" type="info">{{ t('wizard.wholeTable') }}</el-tag>
+                <el-button link type="primary" size="small" @click="openTimeDialog(row)">{{ t('wizard.setTime') }}</el-button>
               </template>
             </template>
           </el-table-column>
         </el-table>
-        <el-empty v-if="!tableLoading && filteredTableList.length === 0" description="当前 Schema 下无表，请检查数据源配置或切换 Schema" />
+        <el-empty v-if="!tableLoading && filteredTableList.length === 0" :description="t('wizard.noTables')" />
       </div>
 
       <!-- 步骤3: 预览DDL -->
       <div v-show="currentStep === 2" class="step-content">
-        <el-alert title="预览目标数据库 DDL，可选择不同表查看" type="info" :closable="false" style="margin-bottom: 16px" />
-        <el-select v-model="previewTable" placeholder="选择要预览的表" class="preview-select" @change="loadDDLPreview">
+        <el-alert :title="t('wizard.previewInfo')" type="info" :closable="false" style="margin-bottom: 16px" />
+        <el-select v-model="previewTable" :placeholder="t('wizard.previewTable')" class="preview-select" @change="loadDDLPreview">
           <el-option v-for="t in selectedTables" :key="t.tableName" :label="t.tableName" :value="t.tableName" />
         </el-select>
-        <el-alert v-if="previewError" title="DDL 预览失败" :description="previewError" type="error" show-icon
+        <el-alert v-if="previewError" :title="t('wizard.previewFailed')" :description="previewError" type="error" show-icon
           style="margin-top: 12px" closable @close="previewError = ''">
-          <el-button link type="danger" @click="loadDDLPreview">重新预览</el-button>
+          <el-button link type="danger" @click="loadDDLPreview">{{ t('wizard.retryPreview') }}</el-button>
         </el-alert>
         <el-input v-else v-model="ddlPreview" v-loading="previewLoading" type="textarea" :rows="20" readonly
           class="ddl-preview" />
-        <el-empty v-if="!previewTable" description="请选择一张表预览 DDL" />
+        <el-empty v-if="!previewTable" :description="t('wizard.previewEmpty')" />
       </div>
 
       <!-- 步骤4: 确认提交 -->
       <div v-show="currentStep === 3" class="step-content">
         <el-descriptions :column="1" border>
-          <el-descriptions-item label="项目名称">{{ form.name }}</el-descriptions-item>
-          <el-descriptions-item label="源数据源">{{ srcSourceName }}</el-descriptions-item>
-          <el-descriptions-item label="源 Schema">{{ form.srcSchema.length ? form.srcSchema.join(', ') : '-' }}</el-descriptions-item>
-          <el-descriptions-item label="目标数据源">{{ destSourceName }}</el-descriptions-item>
-          <el-descriptions-item label="目标 Schema">{{ form.destSchema.length ? form.destSchema.join(', ') : '-' }}</el-descriptions-item>
-          <el-descriptions-item label="迁移表数">{{ selectedTables.length }} 张</el-descriptions-item>
-          <el-descriptions-item label="迁移模式">{{ migrateModeLabel(form.migrateMode) }}</el-descriptions-item>
-          <el-descriptions-item label="建表策略">{{ form.migrateMode === 2 ? '不适用（仅数据模式不涉及建表）' : createTableStrategyLabel(form.createTableStrategy) }}</el-descriptions-item>
-          <el-descriptions-item label="备注">{{ form.description || '-' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.name')">{{ form.name }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.sourceDatasource')">{{ srcSourceName }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.sourceSchema')">{{ form.srcSchema.length ? form.srcSchema.join(', ') : '-' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.targetDatasource')">{{ destSourceName }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.targetSchema')">{{ form.destSchema.length ? form.destSchema.join(', ') : '-' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('wizard.tableCount')">{{ t('wizard.tableCountValue', { count: selectedTables.length }) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.migrateMode')">{{ migrateModeLabel(form.migrateMode) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('project.tableStrategy')">{{ form.migrateMode === 2 ? t('wizard.strategyNotApplicable') : createTableStrategyLabel(form.createTableStrategy) }}</el-descriptions-item>
+          <el-descriptions-item :label="t('common.remark')">{{ form.description || '-' }}</el-descriptions-item>
         </el-descriptions>
         <el-alert
           v-if="submitError"
           type="error"
           show-icon
           :closable="true"
-          title="项目提交未完成"
+          :title="t('wizard.submissionIncomplete')"
           :description="submitError"
           style="margin-top: 16px"
           @close="submitError = ''"
         />
         <div style="margin-top: 16px">
-          <h4>迁移表清单：</h4>
+          <h4>{{ t('wizard.stepTables') }}:</h4>
           <el-alert v-if="selectedTables.length" :title="timeWindowSummary" type="info" :closable="false"
             style="margin-bottom: 8px" />
           <el-table :data="selectedTables" stripe size="small" style="margin-top: 8px" max-height="320">
-            <el-table-column prop="tableName" label="表名" />
+            <el-table-column prop="tableName" :label="t('wizard.tableName')" />
             <el-table-column prop="schema" label="Schema" />
-            <el-table-column label="时间迁移" width="260">
+            <el-table-column :label="t('wizard.timeMigration')" width="260">
               <template #default="{ row }">
                 <el-tag v-if="getTimeConfig(row)" size="small" type="warning">{{ timeConfigSummary(row) }}</el-tag>
-                <el-tag v-else size="small" type="info">整表</el-tag>
+                <el-tag v-else size="small" type="info">{{ t('wizard.wholeTable') }}</el-tag>
               </template>
             </el-table-column>
           </el-table>
@@ -175,15 +175,17 @@
       <!-- v3.23：时间窗口配置对话框（单表/批量共用） -->
       <el-dialog
         v-model="timeDialog.visible"
-        :title="timeDialog.mode === 'batch' ? `批量设置时间窗口（${selectedTables.length} 张表）` : `设置时间窗口 - ${timeDialog.table}`"
+        :title="timeDialog.mode === 'batch'
+          ? t('wizard.timeDialogBatchTitle', { count: selectedTables.length })
+          : t('wizard.timeDialogSingleTitle', { table: timeDialog.table })"
         width="520px"
         append-to-body
       >
         <el-form label-width="90px">
-          <el-form-item label="时间字段">
+          <el-form-item :label="t('wizard.timeField')">
             <el-select
               v-model="timeDialog.timeField"
-              placeholder="选择或输入时间字段列名（留空=整表迁移）"
+              :placeholder="t('wizard.timeFieldPlaceholder')"
               style="width: 100%"
               filterable
               allow-create
@@ -193,82 +195,78 @@
             >
               <el-option v-for="f in timeDialog.fieldOptions" :key="f" :label="f" :value="f" />
             </el-select>
-            <div class="strategy-hint">候选字段读取自源表的时间/日期类型列；字段名须为合法标识符</div>
+            <div class="strategy-hint">{{ t('wizard.timeFieldHint') }}</div>
           </el-form-item>
-          <el-form-item label="开始时间">
-            <el-date-picker v-model="timeDialog.timeStart" type="datetime" placeholder="开始时间（含，可只设结束）"
+          <el-form-item :label="t('wizard.startTime')">
+            <el-date-picker v-model="timeDialog.timeStart" type="datetime" :placeholder="t('wizard.startTimePlaceholder')"
               style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
           </el-form-item>
-          <el-form-item label="结束时间">
-            <el-date-picker v-model="timeDialog.timeEnd" type="datetime" placeholder="结束时间（含，可只设开始）"
+          <el-form-item :label="t('wizard.endTime')">
+            <el-date-picker v-model="timeDialog.timeEnd" type="datetime" :placeholder="t('wizard.endTimePlaceholder')"
               style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
           </el-form-item>
         </el-form>
         <div class="strategy-hint" style="margin-left: 90px">
-          仅迁移「时间字段」在 [开始, 结束] 区间内的数据；清空字段则整表迁移。
-          <template v-if="timeDialog.mode === 'batch'">确认后将覆盖全部选中表的既有配置。</template>
+          {{ t('wizard.timeRangeHint') }}
+          <template v-if="timeDialog.mode === 'batch'">{{ t('wizard.timeRangeBatchOverwrite') }}</template>
         </div>
         <div class="strategy-hint" style="margin-left: 90px; color: var(--el-color-warning)">
-          性能提示：Oracle/达梦大表建议「时间字段」为源库索引首列，系统将自动启用时间游标走索引范围扫描（提速可达千倍）。
-          若未建索引将退化为 ROWID 全表扫描，速度明显下降。可先在源库执行
-          <code>CREATE INDEX idx_xxx ON 表名(时间字段)</code> 后重新启动任务加速。
+          {{ t('wizard.timePerformanceHint') }}
         </div>
         <template #footer>
-          <el-button @click="timeDialog.visible = false">取消</el-button>
-          <el-button type="primary" @click="applyTimeDialog">确定</el-button>
+          <el-button @click="timeDialog.visible = false">{{ t('common.cancel') }}</el-button>
+          <el-button type="primary" @click="applyTimeDialog">{{ t('common.confirm') }}</el-button>
         </template>
       </el-dialog>
 
       <!-- v3.24：批量设置时间窗口（逐表列出默认真实时间列，可逐表修改） -->
       <el-dialog
         v-model="batchDialog.visible"
-        :title="`批量设置时间窗口（${batchDialog.rows.length} 张表）`"
+        :title="t('wizard.timeDialogBatchTitle', { count: batchDialog.rows.length })"
         width="880px"
         append-to-body
       >
         <div class="strategy-hint" style="margin-bottom: 12px">
-          已按每张表探测源库真实时间列并设为默认「时间字段」（留空=该表整表迁移）；时间范围统一按行填写（可留空）。
-          提交时将以本列表为准逐表写入配置，杜绝把不存在的列批量套到所有表。
+          {{ t('wizard.batchTimeIntro') }}
         </div>
         <div class="strategy-hint" style="margin-bottom: 12px; color: var(--el-color-warning)">
-          性能提示：大表时间迁移依赖「时间字段」上的源库索引，未建索引将退化为 ROWID 全表扫描（明显变慢）。
-          建议在源库为所选时间列创建索引（如 <code>CREATE INDEX idx_t ON 表(时间列)</code>）后迁移。
+          {{ t('wizard.batchTimePerformance') }}
         </div>
         <el-table :data="batchDialog.rows" size="small" max-height="420" style="width: 100%" :row-key="tableRowKey">
-          <el-table-column prop="tableName" label="表名" min-width="200" show-overflow-tooltip />
-          <el-table-column label="时间字段（默认真实时间列，可修改）" min-width="230">
+          <el-table-column prop="tableName" :label="t('wizard.tableName')" min-width="200" show-overflow-tooltip />
+          <el-table-column :label="t('wizard.timeFieldEditable')" min-width="230">
             <template #default="{ row }">
               <el-select v-model="row.timeField" size="small" filterable allow-create default-first-option clearable
-                :loading="row.loading" placeholder="整表 / 选择或输入" style="width: 100%">
+                :loading="row.loading" :placeholder="t('wizard.selectOrInput')" style="width: 100%">
                 <el-option v-for="f in row.fieldOptions" :key="f" :label="f" :value="f" />
               </el-select>
             </template>
           </el-table-column>
-          <el-table-column label="开始时间" width="165">
+          <el-table-column :label="t('wizard.startTime')" width="165">
             <template #default="{ row }">
               <el-date-picker v-model="row.timeStart" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
-                placeholder="开始（含）" style="width: 100%" />
+                :placeholder="t('wizard.startInclusive')" style="width: 100%" />
             </template>
           </el-table-column>
-          <el-table-column label="结束时间" width="165">
+          <el-table-column :label="t('wizard.endTime')" width="165">
             <template #default="{ row }">
               <el-date-picker v-model="row.timeEnd" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
-                placeholder="结束（含）" style="width: 100%" />
+                :placeholder="t('wizard.endInclusive')" style="width: 100%" />
             </template>
           </el-table-column>
         </el-table>
         <template #footer>
-          <el-button @click="batchDialog.visible = false">取消</el-button>
-          <el-button type="primary" @click="applyBatchTimeDialog">确定</el-button>
+          <el-button @click="batchDialog.visible = false">{{ t('common.cancel') }}</el-button>
+          <el-button type="primary" @click="applyBatchTimeDialog">{{ t('common.confirm') }}</el-button>
         </template>
       </el-dialog>
 
       <!-- 底部按钮（固定在可视区域） -->
       <div class="wizard-footer">
-        <el-button v-if="currentStep > 0" @click="currentStep--">上一步</el-button>
-        <el-button v-if="currentStep < 3" type="primary" @click="nextStep">下一步</el-button>
-        <el-button v-if="currentStep === 3" type="primary" :loading="submitting" @click="submitProject">创建项目</el-button>
-        <el-button @click="$router.back()">取消</el-button>
+        <el-button v-if="currentStep > 0" @click="currentStep--">{{ t('wizard.previous') }}</el-button>
+        <el-button v-if="currentStep < 3" type="primary" @click="nextStep">{{ t('wizard.next') }}</el-button>
+        <el-button v-if="currentStep === 3" type="primary" :loading="submitting" @click="submitProject">{{ t('wizard.submit') }}</el-button>
+        <el-button @click="$router.back()">{{ t('common.cancel') }}</el-button>
       </div>
     </el-card>
   </div>
@@ -283,11 +281,12 @@
  * 4. 确认并提交（创建项目 + 批量创建任务）
  */
 import { ref, reactive, computed, onMounted, nextTick, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { getSourceList, getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
 import { createProject, previewDDL, batchCreateTasks, deleteProject } from '@/api/project'
-import { MIGRATE_MODE_OPTIONS, CREATE_TABLE_STRATEGY_OPTIONS, migrateModeLabel, createTableStrategyLabel } from '@/constants'
+import { getMigrateModeOptions, getCreateTableStrategyOptions, migrateModeLabel as getMigrateModeLabel, createTableStrategyLabel as getCreateTableStrategyLabel, dbTypeLabel } from '@/constants'
 import { getErrorMessage } from '@/utils/error'
 
 /** 批量建任务的默认批次大小（行/批） */
@@ -297,6 +296,11 @@ const DEFAULT_BATCH_SIZE = 10000
 const TABLE_RENDER_LIMIT = 500
 
 const router = useRouter()
+const { t } = useI18n()
+const migrateModeOptions = computed(() => getMigrateModeOptions(t))
+const createTableStrategyOptions = computed(() => getCreateTableStrategyOptions(t))
+const migrateModeLabel = (mode) => getMigrateModeLabel(mode, t)
+const createTableStrategyLabel = (strategy) => getCreateTableStrategyLabel(strategy, t)
 const currentStep = ref(0)
 const tableLoading = ref(false)
 const submitting = ref(false)
@@ -368,12 +372,17 @@ const timeWindowSummary = computed(() => {
   const total = selectedTables.value.length
   const withTime = selectedTables.value.filter(t => getTimeConfig(t)).length
   const full = total - withTime
-  const parts = [`已配置时间窗口 ${withTime} 张，整表迁移 ${full} 张`]
-  if (withTime) {
-    parts.push('时间范围均为闭区间 [开始, 结束]')
-    parts.push('大表请确保时间字段已建源库索引，否则将退化为全表扫描变慢')
-  }
-  return parts.join('；')
+  return t(withTime ? 'wizard.timeWindowDetails' : 'wizard.timeWindowDetailsNoRange', {
+    configured: withTime,
+    whole: full
+  })
+})
+
+const tableListStatus = computed(() => {
+  const truncated = isRenderLimited.value
+    ? t('wizard.tableListTruncated', { limit: TABLE_RENDER_LIMIT, count: filteredTableList.value.length })
+    : ''
+  return t('wizard.tableListStatus', { count: filteredTableList.value.length, truncated })
 })
 
 /** 读取某表的时间窗口配置（未配置返回 null） */
@@ -384,8 +393,8 @@ function getTimeConfig(row) {
 /** 表格/确认页的配置摘要（紧凑展示） */
 function timeConfigSummary(row) {
   const c = getTimeConfig(row)
-  if (!c) return '整表'
-  const range = c.timeStart || c.timeEnd ? `${c.timeStart || '…'} ~ ${c.timeEnd || '…'}` : '不限时间'
+  if (!c) return t('wizard.wholeTable')
+  const range = c.timeStart || c.timeEnd ? `${c.timeStart || '…'} ~ ${c.timeEnd || '…'}` : t('wizard.unboundedTime')
   return `${c.timeField} ${range}`
 }
 
@@ -393,7 +402,11 @@ function timeConfigSummary(row) {
 function timeConfigTooltip(row) {
   const c = getTimeConfig(row)
   if (!c) return ''
-  return `仅迁移 ${c.timeField} 在 [${c.timeStart || '-∞'}, ${c.timeEnd || '+∞'}] 内的数据`
+  return t('wizard.timeRangeTooltip', {
+    field: c.timeField,
+    start: c.timeStart || '-∞',
+    end: c.timeEnd || '+∞'
+  })
 }
 
 /** 加载源表的时间字段候选（后端按 JDBC 类型 + 源类型名识别时间/日期列，失败降级为空可手输） */
@@ -427,7 +440,7 @@ function openTimeDialog(row) {
 /** v3.24：批量打开配置对话框——逐表探测源库真实时间列作为默认字段（可逐表修改），杜绝把不存在的列套到所有表 */
 async function openBatchTimeDialog() {
   if (selectedTables.value.length === 0) {
-    ElMessage.warning('请先勾选要应用的表')
+    ElMessage.warning(t('wizard.batchTimeNoSelection'))
     return
   }
   const selected = selectedTables.value
@@ -466,16 +479,16 @@ function applyBatchTimeDialog() {
   for (const row of batchDialog.rows) {
     const field = (row.timeField || '').trim()
     if (field && !/^[A-Za-z0-9_$]+$/.test(field)) {
-      ElMessage.warning(`表 ${row.tableName} 的时间字段名非法（仅字母/数字/下划线/$）`)
+      ElMessage.warning(t('wizard.timeFieldInvalid', { table: row.tableName }))
       return
     }
     if (!field && (row.timeStart || row.timeEnd)) {
-      ElMessage.warning(`表 ${row.tableName} 已填时间范围但未指定时间字段，请填写字段或清空时间`)
+      ElMessage.warning(t('wizard.timeFieldMissing', { table: row.tableName }))
       return
     }
     // v3.31.3：校验时间范围合法性（开始 > 结束 时后端条件恒假，任务会被误判为空表跳过）
     if (field && row.timeStart && row.timeEnd && row.timeStart > row.timeEnd) {
-      ElMessage.warning(`表 ${row.tableName} 的开始时间不能晚于结束时间`)
+      ElMessage.warning(t('wizard.timeRangeInvalid', { table: row.tableName }))
       return
     }
     const config = field
@@ -488,7 +501,7 @@ function applyBatchTimeDialog() {
     }
   }
   batchDialog.visible = false
-  ElMessage.success(`已应用到 ${batchDialog.rows.length} 张表`)
+  ElMessage.success(t('wizard.appliedToTables', { count: batchDialog.rows.length }))
 }
 
 /** 确认应用：单表写入该表配置；批量覆盖全部选中表配置（三项全空=清除回整表） */
@@ -497,16 +510,16 @@ function applyTimeDialog() {
   const start = timeDialog.timeStart || ''
   const end = timeDialog.timeEnd || ''
   if (field && !/^[A-Za-z0-9_$]+$/.test(field)) {
-    ElMessage.warning('时间字段名须为合法标识符（字母/数字/下划线/$）')
+    ElMessage.warning(t('wizard.timeFieldInvalidGeneral'))
     return
   }
   if (!field && (start || end)) {
-    ElMessage.warning('已填时间范围但未指定时间字段，请填写字段或清空时间')
+    ElMessage.warning(t('wizard.timeFieldMissingGeneral'))
     return
   }
   // v3.31.3：校验时间范围合法性（开始 > 结束 时后端条件恒假，任务会被误判为空表跳过）
   if (field && start && end && start > end) {
-    ElMessage.warning('开始时间不能晚于结束时间')
+    ElMessage.warning(t('wizard.timeRangeInvalidGeneral'))
     return
   }
   const config = field ? { timeField: field, timeStart: start, timeEnd: end } : null
@@ -528,8 +541,8 @@ function applyTimeDialog() {
   }
   timeDialog.visible = false
   ElMessage.success(timeDialog.mode === 'batch'
-    ? `已将时间窗口应用到 ${selectedTables.value.length} 张表`
-    : `已设置 ${timeDialog.table} 的时间窗口`)
+    ? t('wizard.appliedToTables', { count: selectedTables.value.length })
+    : t('wizard.timeSetSingle', { table: timeDialog.table }))
 }
 
 /** 清除某表的时间窗口配置（回整表迁移） */
@@ -571,13 +584,13 @@ function selectAllTables() {
     return
   }
   ElMessageBox.confirm(
-    `确认全选全部 ${filteredTableList.value.length} 张表？界面仅展示前 ${TABLE_RENDER_LIMIT} 张，全选将把完整清单全部纳入迁移。`,
-    '全选全部表',
-    { confirmButtonText: '确认全选', cancelButtonText: '取消', type: 'warning' }
+    `${t('wizard.selectAllConfirm', { count: filteredTableList.value.length })}${t('wizard.selectAllDetail', { limit: TABLE_RENDER_LIMIT })}`,
+    t('wizard.selectAllTitle'),
+    { confirmButtonText: t('wizard.selectAllAction'), cancelButtonText: t('common.cancel'), type: 'warning' }
   ).then(async () => {
     selectedTables.value = [...filteredTableList.value]
     await syncVisibleTableSelection()
-    ElMessage.success(`已全选全部 ${selectedTables.value.length} 张表`)
+    ElMessage.success(t('wizard.selectedAll', { count: selectedTables.value.length }))
   }).catch(() => {})
 }
 
@@ -603,44 +616,48 @@ watch(displayTableList, () => {
 })
 
 /** 步骤1 表单校验规则 */
-const step0Rules = {
-  name: [{ required: true, message: '请输入项目名称', trigger: 'blur' }],
-  srcSourceId: [{ required: true, message: '请选择源数据源', trigger: 'change' }],
-  destSourceId: [{ required: true, message: '请选择目标数据源', trigger: 'change' }]
-}
+const step0Rules = computed(() => ({
+  name: [{ required: true, message: t('project.nameRequired'), trigger: 'blur' }],
+  srcSourceId: [{ required: true, message: t('project.sourceRequired'), trigger: 'change' }],
+  destSourceId: [{ required: true, message: t('project.targetRequired'), trigger: 'change' }]
+}))
 
 const srcSourceName = computed(() => {
   const ds = sourceList.value.find(s => s.id === form.srcSourceId)
-  return ds ? `${ds.name} (${ds.dbType})` : '-'
+  return ds ? sourceLabel(ds) : '-'
 })
 
 const destSourceName = computed(() => {
   const ds = sourceList.value.find(s => s.id === form.destSourceId)
-  return ds ? `${ds.name} (${ds.dbType})` : '-'
+  return ds ? sourceLabel(ds) : '-'
 })
+
+function sourceLabel(source) {
+  return `${source.name} (${dbTypeLabel(source.dbType, t)})`
+}
 
 /** 迁移模式选项说明 */
 const migrateModeHint = computed(() => {
   const map = {
-    1: '只执行建表 DDL，不迁移数据。',
-    2: '跳过建表直接迁移数据，要求目标表已预先存在；此时建表策略不适用。',
-    3: '先按建表策略处理目标表结构，再迁移数据。'
+    1: 'wizard.migrateModeHint.structure',
+    2: 'wizard.migrateModeHint.data',
+    3: 'wizard.migrateModeHint.all'
   }
-  return map[form.migrateMode] || ''
+  return map[form.migrateMode] ? t(map[form.migrateMode]) : ''
 })
 
 /** 建表策略选项说明；仅数据迁移任务不涉及建表，策略自动被忽略 */
 const createTableStrategyHint = computed(() => {
   if (form.migrateMode === 2) {
-    return '仅数据模式不涉及建表，该策略将被忽略。'
+    return t('wizard.tableStrategyHint.data')
   }
   const map = {
-    1: '目标表不存在时自动创建；已存在时按旧冲突策略处理（默认跳过）。与旧冲突策略的关系：仅本选项下冲突策略才生效。',
-    2: '无论目标表是否存在，均先 DROP 再 CREATE，确保结构与源端一致。注意：目标表原有数据将被清空！',
-    3: '不执行任何 DDL，要求目标表已预先存在，直接进入数据迁移；目标表不存在时任务将报错。',
-    4: 'IF NOT EXISTS 语义：目标表存在则跳过建表并保留原数据，不存在则自动创建。'
+    1: 'wizard.tableStrategyHint.auto',
+    2: 'wizard.tableStrategyHint.overwrite',
+    3: 'wizard.tableStrategyHint.skip',
+    4: 'wizard.tableStrategyHint.ifNotExists'
   }
-  return map[form.createTableStrategy] || ''
+  return map[form.createTableStrategy] ? t(map[form.createTableStrategy]) : ''
 })
 
 onMounted(async () => {
@@ -750,7 +767,7 @@ async function nextStep() {
     const valid = await step0FormRef.value.validate().catch(() => false)
     if (!valid) return
     if (form.srcSourceId === form.destSourceId) {
-      ElMessage.warning('源数据源和目标数据源不能相同')
+      ElMessage.warning(t('project.sourceTargetSame'))
       return
     }
     // 先切到步骤2：立即展示表格加载中（v-loading），再异步拉取表清单，
@@ -762,7 +779,7 @@ async function nextStep() {
     return
   }
   if (currentStep.value === 1 && selectedTables.value.length === 0) {
-    ElMessage.warning('请至少选择一张表')
+    ElMessage.warning(t('wizard.noTableSelected'))
     return
   }
   currentStep.value++
@@ -785,7 +802,7 @@ async function loadDDLPreview() {
     }, { silent: true })
     ddlPreview.value = res
   } catch (err) {
-    previewError.value = err?.message || '源数据源可能不可达，请检查连接配置后重试'
+    previewError.value = err?.message || t('wizard.previewSourceUnavailable')
     ddlPreview.value = ''
   } finally {
     previewLoading.value = false
@@ -833,21 +850,21 @@ async function submitProject() {
     })
     await batchCreateTasks(createdProject.id, taskList, { silent: true })
 
-    ElMessage.success('项目创建成功，已生成 ' + taskList.length + ' 个迁移任务')
+    ElMessage.success(t('wizard.created', { count: taskList.length }))
     router.push('/project')
   } catch (err) {
-    const originalMessage = getErrorMessage(err, '迁移任务创建失败')
+    const originalMessage = getErrorMessage(err, t('wizard.taskCreateFailed'))
     if (createdProject?.id) {
       try {
         // 两步调用无法共享后端事务；任务创建失败时尽力删除刚创建的项目，避免遗留无任务项目。
         await deleteProject(createdProject.id, { silent: true })
-        submitError.value = `迁移任务创建失败：${originalMessage}。已自动回滚刚创建的项目，可修正配置后重新提交。`
+        submitError.value = t('wizard.taskCreateRolledBack', { reason: originalMessage })
       } catch (rollbackErr) {
-        submitError.value = `迁移任务创建失败：${originalMessage}。项目 ID ${createdProject.id} 可能已创建但未生成完整任务，自动回滚失败，请到项目列表人工核查。`
+        submitError.value = t('wizard.taskCreateRollbackFailed', { reason: originalMessage, id: createdProject.id })
         console.error('创建项目后的补偿回滚失败：', rollbackErr)
       }
     } else {
-      submitError.value = `创建项目失败：${originalMessage}`
+      submitError.value = t('wizard.projectCreateFailed', { reason: originalMessage })
     }
     console.error('创建项目失败：', err)
   } finally {

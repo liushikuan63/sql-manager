@@ -9,7 +9,9 @@
  * /config → 系统配置
  * /audit → 审计日志
  */
+import { watch } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
+import { activeLocale, translate } from '@/i18n'
 
 /**
  * 路由表定义
@@ -20,7 +22,7 @@ const routes = [
     path: '/login',
     name: 'Login',
     component: () => import('@/views/Login.vue'),
-    meta: { title: '登录', public: true }
+    meta: { titleKey: 'routes.login', public: true }
   },
   {
     path: '/',
@@ -30,55 +32,55 @@ const routes = [
     path: '/dashboard',
     name: 'Dashboard',
     component: () => import('@/views/dashboard/Dashboard.vue'),
-    meta: { title: '工作台', icon: 'Odometer' }
+    meta: { titleKey: 'routes.dashboard', icon: 'Odometer' }
   },
   {
     path: '/datasource',
     name: 'DataSource',
     component: () => import('@/views/datasource/SourceList.vue'),
-    meta: { title: '数据源管理', icon: 'Connection' }
+    meta: { titleKey: 'routes.datasource', icon: 'Connection' }
   },
   {
     path: '/project',
     name: 'ProjectList',
     component: () => import('@/views/project/ProjectList.vue'),
-    meta: { title: '迁移项目', icon: 'FolderOpened' }
+    meta: { titleKey: 'routes.project', icon: 'FolderOpened' }
   },
   {
     path: '/project/create',
     name: 'ProjectWizard',
     component: () => import('@/views/project/ProjectWizard.vue'),
-    meta: { title: '创建项目', icon: 'Plus', hidden: true }
+    meta: { titleKey: 'routes.projectCreate', icon: 'Plus', hidden: true }
   },
   {
     path: '/project/:id',
     name: 'ProjectDetail',
     component: () => import('@/views/project/ProjectDetail.vue'),
-    meta: { title: '项目详情', hidden: true }
+    meta: { titleKey: 'routes.projectDetail', hidden: true }
   },
   {
     path: '/validation/:taskId',
     name: 'ValidationReport',
     component: () => import('@/views/validation/ValidationReport.vue'),
-    meta: { title: '校验报告', hidden: true }
+    meta: { titleKey: 'routes.validation', hidden: true }
   },
   {
     path: '/typemapping',
     name: 'TypeMapping',
     component: () => import('@/views/typemapping/TypeMapping.vue'),
-    meta: { title: '类型映射', icon: 'Switch' }
+    meta: { titleKey: 'routes.typeMapping', icon: 'Switch' }
   },
   {
     path: '/config',
     name: 'SystemConfig',
     component: () => import('@/views/config/SystemConfig.vue'),
-    meta: { title: '系统配置', icon: 'Setting' }
+    meta: { titleKey: 'routes.config', icon: 'Setting' }
   },
   {
     path: '/audit',
     name: 'AuditLog',
     component: () => import('@/views/audit/AuditLog.vue'),
-    meta: { title: '审计日志', icon: 'Document' }
+    meta: { titleKey: 'routes.audit', icon: 'Document' }
   },
   {
     path: '/:pathMatch(.*)*',
@@ -92,16 +94,19 @@ const router = createRouter({
   routes
 })
 
+function updateDocumentTitle(route) {
+  const pageTitle = route.meta.titleKey ? translate(route.meta.titleKey) : ''
+  document.title = pageTitle
+    ? `${pageTitle} - ${translate('app.name')}`
+    : translate('app.name')
+}
+
 /**
  * 全局前置守卫
  * - 检查是否已登录（localStorage 中是否有 token）
  * - 未登录则跳转登录页
  */
 router.beforeEach((to, from, next) => {
-  // 设置页面标题
-  document.title = to.meta.title
-    ? `${to.meta.title} - SQL 管理系统`
-    : 'SQL 管理系统'
   // 鉴权守卫：公开页面放行，否则检查 Token
   const token = localStorage.getItem('token')
   if (to.meta.public) {
@@ -117,5 +122,13 @@ router.beforeEach((to, from, next) => {
     next()
   }
 })
+
+router.afterEach((to) => {
+  updateDocumentTitle(to)
+})
+
+watch(activeLocale, () => {
+  updateDocumentTitle(router.currentRoute.value)
+}, { immediate: true })
 
 export default router

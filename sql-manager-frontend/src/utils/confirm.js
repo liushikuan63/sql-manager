@@ -9,6 +9,7 @@
  *   无需再写 catch 区分「取消」与「真实错误」。
  */
 import { ElMessageBox } from 'element-plus'
+import { translate } from '@/i18n'
 
 /**
  * 弹出危险操作二次确认框
@@ -22,9 +23,9 @@ import { ElMessageBox } from 'element-plus'
  */
 export async function confirmDanger(message, options = {}) {
   const {
-    title = '操作确认',
-    confirmText = '确定',
-    cancelText = '取消',
+    title = translate('task.actionTitle'),
+    confirmText = translate('common.confirm'),
+    cancelText = translate('common.cancel'),
     type = 'warning'
   } = options
   try {

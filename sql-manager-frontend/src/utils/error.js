@@ -12,13 +12,15 @@
  * 避免双重弹窗刷屏。
  */
 
+import { translate } from '@/i18n'
+
 /**
  * 从任意错误对象中提取用户可读的错误信息
  * @param {*} err 捕获到的错误（Error / AxiosError / 字符串 / 未知）
  * @param {string} fallback 提取失败时的兜底文案，默认「操作失败」
  * @returns {string} 用户可读的错误信息
  */
-export function getErrorMessage(err, fallback = '操作失败') {
+export function getErrorMessage(err, fallback = translate('common.operationFailed')) {
   if (!err) return fallback
   // 优先级：HTTP 响应体中的后端 message → Error.message → 字符串本身
   const backendMsg = err.response?.data?.message

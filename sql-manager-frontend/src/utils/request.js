@@ -19,6 +19,7 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import router from '@/router'
 import { useUserStore } from '@/stores/user'
+import { activeLocale, hasTranslation, translate } from '@/i18n'
 
 // 创建 Axios 实例
 const service = axios.create({
@@ -43,6 +44,7 @@ service.interceptors.request.use(
     if (token) {
       config.headers['Authorization'] = `Bearer ${token}`
     }
+    config.headers['Accept-Language'] = activeLocale.value
     return config
   },
   (error) => {
@@ -84,11 +86,31 @@ function handleUnauthorized() {
     localStorage.removeItem('token')
   }
   closeRealtimeAfterUnauthorized()
-  ElMessage.error('登录已过期，请重新登录')
+  ElMessage.error(translate('auth.expired'))
   router.push('/login').finally(() => {
     // 跳转完成后重置防抖标志，允许下次过期再次触发
     redirectingToLogin = false
   })
+}
+
+function responseMessage(payload, fallbackKey = 'common.operationFailed') {
+  if (payload?.messageKey && hasTranslation(payload.messageKey)) {
+    const messageArgs = payload.messageArgs && typeof payload.messageArgs === 'object' && !Array.isArray(payload.messageArgs)
+      ? payload.messageArgs
+      : undefined
+    return translate(payload.messageKey, messageArgs)
+  }
+  return payload?.message || translate(fallbackKey)
+}
+
+function apiError(payload, fallbackKey) {
+  const error = new Error(responseMessage(payload, fallbackKey))
+  error.code = payload?.code
+  error.messageKey = payload?.messageKey
+  error.messageArgs = payload?.messageArgs
+  error.fieldErrors = payload?.errors
+  error.payload = payload
+  return error
 }
 
 service.interceptors.response.use(
@@ -102,51 +124,60 @@ service.interceptors.response.use(
     }
 
     // ===== 业务错误：code !== 0 =====
-    const errMsg = res.message || '操作失败'
+    const error = apiError(res)
 
     // 登录接口的 401 表示凭据错误，由 Login.vue 在表单内展示；其他接口的
     // 401 才表示现有会话失效，需要清理登录态并跳转。
     if (res.code === 401 && response.config.url !== '/auth/login') {
       handleUnauthorized()
-      return Promise.reject(new Error(errMsg))
+      return Promise.reject(error)
     }
 
     // 其他业务错误 → 弹窗提示（silent 场景由调用方处理，不自动提示）
     if (!response.config.silent) {
-      ElMessage.error(errMsg)
+      ElMessage.error(error.message)
     }
-    return Promise.reject(new Error(errMsg))
+    return Promise.reject(error)
   },
   (error) => {
     // ===== HTTP 层错误（网络断开、超时、服务端 5xx 等） =====
-    let message = '网络异常，请稍后重试'
+    let message = translate('http.network')
 
     if (error.response) {
       const status = error.response.status
+      const payload = error.response.data
       switch (status) {
         case 400:
-          message = '请求参数错误'
+          message = responseMessage(payload, 'http.invalidRequest')
           break
         case 401:
           // HTTP 401：登录态失效（区别于业务 code=401，两者走同一处理链路）
-          handleUnauthorized()
-          return Promise.reject(error)
+          if (error.config?.url !== '/auth/login') {
+            handleUnauthorized()
+            return Promise.reject(error)
+          }
+          message = responseMessage(payload, 'auth.loginFailed')
+          break
         case 403:
-          message = '拒绝访问，权限不足'
+          message = responseMessage(payload, 'http.forbidden')
           break
         case 404:
-          message = '请求资源不存在'
+          message = responseMessage(payload, 'http.notFound')
           break
         case 500:
-          // 兜底响应已由后端脱敏，message 取后端返回文案（可能为 null，走通用文案）
-          message = error.response.data?.message || '服务器内部错误'
+          message = responseMessage(payload, 'http.internal')
           break
         default:
-          message = `请求失败 (${status})`
+          message = responseMessage(payload, 'http.failed')
+          if (!payload?.message && !payload?.messageKey) {
+            message = translate('http.failed', { status })
+          }
       }
     } else if (error.code === 'ECONNABORTED') {
-      message = '请求超时，请稍后重试'
+      message = translate('http.timeout')
     }
+
+    error.message = message
 
     // silent 场景跳过自动弹窗（如后台轮询静默失败）
     if (!error.config?.silent) {

@@ -8,23 +8,23 @@
     <el-card shadow="never" class="info-card">
       <template #header>
         <div class="card-header">
-          <span>项目详情</span>
+          <span>{{ t('project.detail') }}</span>
           <div>
-            <el-button type="primary" @click="editVisible = true">修改</el-button>
-            <el-button @click="$router.back()">返回</el-button>
+            <el-button type="primary" @click="editVisible = true">{{ t('common.edit') }}</el-button>
+            <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
           </div>
         </div>
       </template>
       <el-descriptions v-if="project" :column="3" border>
-        <el-descriptions-item label="项目名称">{{ project.name }}</el-descriptions-item>
-        <el-descriptions-item label="状态">
+        <el-descriptions-item :label="t('project.name')">{{ project.name }}</el-descriptions-item>
+        <el-descriptions-item :label="t('common.status')">
           <el-tag :type="statusTagType(project.status)" size="small">{{ statusLabel(project.status) }}</el-tag>
         </el-descriptions-item>
-        <el-descriptions-item label="创建时间">{{ project.createTime }}</el-descriptions-item>
-        <el-descriptions-item label="源数据源">{{ srcSourceName }}</el-descriptions-item>
-        <el-descriptions-item label="目标数据源">{{ destSourceName }}</el-descriptions-item>
-        <el-descriptions-item label="建表策略">{{ createTableStrategyLabel }}</el-descriptions-item>
-        <el-descriptions-item label="备注" :span="3">{{ project.description || '-' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('project.createdAt')">{{ project.createTime }}</el-descriptions-item>
+        <el-descriptions-item :label="t('project.sourceDatasource')">{{ srcSourceName }}</el-descriptions-item>
+        <el-descriptions-item :label="t('project.targetDatasource')">{{ destSourceName }}</el-descriptions-item>
+        <el-descriptions-item :label="t('project.tableStrategy')">{{ createTableStrategyLabel }}</el-descriptions-item>
+        <el-descriptions-item :label="t('common.remark')" :span="3">{{ project.description || '-' }}</el-descriptions-item>
       </el-descriptions>
     </el-card>
 
@@ -32,42 +32,42 @@
     <el-card shadow="never" class="task-card">
       <template #header>
         <div class="card-header">
-          <span>迁移任务</span>
+          <span>{{ t('task.title') }}</span>
           <el-button type="primary" size="small" @click="loadTasks">
-            <el-icon><Refresh /></el-icon> 刷新
+            <el-icon><Refresh /></el-icon> {{ t('task.refresh') }}
           </el-button>
         </div>
       </template>
 
       <!-- 状态筛选栏：常用分组 + 具体状态独立筛选（后端 statusGroup 支持直接传状态码数字） -->
       <div class="filter-bar">
-        <span class="filter-label">状态筛选：</span>
+        <span class="filter-label">{{ t('task.filter') }}</span>
         <el-radio-group v-model="statusGroup" size="small" @change="onFilterChange">
-          <el-radio-button label="all">全部</el-radio-button>
-          <el-radio-button label="unfinished">未完成</el-radio-button>
-          <el-radio-button label="completed">已完成</el-radio-button>
-          <el-radio-button label="8">取消中</el-radio-button>
-          <el-radio-button label="7">排队中</el-radio-button>
-          <el-radio-button label="2">运行中</el-radio-button>
-          <el-radio-button label="1">待执行</el-radio-button>
-          <el-radio-button label="4">失败</el-radio-button>
-          <el-radio-button label="5">已暂停</el-radio-button>
-          <el-radio-button label="6">已取消</el-radio-button>
+          <el-radio-button label="all">{{ t('common.all') }}</el-radio-button>
+          <el-radio-button label="unfinished">{{ t('task.unfinished') }}</el-radio-button>
+          <el-radio-button label="completed">{{ statusLabel(3) }}</el-radio-button>
+          <el-radio-button label="8">{{ statusLabel(8) }}</el-radio-button>
+          <el-radio-button label="7">{{ statusLabel(7) }}</el-radio-button>
+          <el-radio-button label="2">{{ statusLabel(2) }}</el-radio-button>
+          <el-radio-button label="1">{{ statusLabel(1) }}</el-radio-button>
+          <el-radio-button label="4">{{ statusLabel(4) }}</el-radio-button>
+          <el-radio-button label="5">{{ statusLabel(5) }}</el-radio-button>
+          <el-radio-button label="6">{{ statusLabel(6) }}</el-radio-button>
         </el-radio-group>
-        <span class="filter-hint">按状态优先级排序：运行中 &gt; 取消中 &gt; 排队中 &gt; 失败 &gt; 待执行 &gt; 已暂停 &gt; 已取消 &gt; 已完成</span>
+        <span class="filter-hint">{{ t('task.filterHint') }}</span>
       </div>
 
       <!-- 批量操作栏 -->
       <div class="batch-bar">
-        <span class="batch-info">已选 <b>{{ selectedTasks.length }}</b> 项</span>
+        <span class="batch-info">{{ t('task.selected', { count: selectedTasks.length }) }}</span>
         <el-button type="success" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('start')">
-          批量启动
+          {{ t('task.batchStart') }}
         </el-button>
         <el-button type="warning" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('pause')">
-          批量暂停
+          {{ t('task.batchPause') }}
         </el-button>
         <el-button type="danger" size="small" :loading="batchActioning" :disabled="batchActioning || selectedTasks.length === 0" @click="handleBatchAction('cancel')">
-          批量取消
+          {{ t('task.batchCancel') }}
         </el-button>
       </div>
 
@@ -79,26 +79,26 @@
       >
         <el-table-column type="selection" width="45" />
         <el-table-column prop="id" label="ID" width="70" />
-        <el-table-column label="源表" min-width="160" show-overflow-tooltip>
+        <el-table-column :label="t('task.sourceTable')" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">
             {{ row.srcSchema ? row.srcSchema + '.' : '' }}{{ row.srcTable }}
           </template>
         </el-table-column>
-        <el-table-column label="目标表" min-width="160" show-overflow-tooltip>
+        <el-table-column :label="t('task.targetTable')" min-width="160" show-overflow-tooltip>
           <template #default="{ row }">
             {{ row.destSchema ? row.destSchema + '.' : '' }}{{ row.destTable }}
           </template>
         </el-table-column>
-        <el-table-column label="模式" width="80" align="center">
+        <el-table-column :label="t('task.mode')" width="80" align="center">
           <template #default="{ row }">
             {{ migrateModeLabel(row.migrateMode) }}
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="120" align="center">
+        <el-table-column :label="t('common.status')" width="120" align="center">
           <template #default="{ row }">
             <!-- 失败任务：悬浮展示「分类+修复建议+原始报错」三段式诊断信息（对标 DTS 失败诊断） -->
             <el-tooltip
-              v-if="row.status === 4 && row.lastError"
+              v-if="row.status === 4 && (row.lastError || row.failureCode)"
               :content="failedDiagnosisHtml(row)"
               placement="top"
               :show-after="300"
@@ -119,10 +119,10 @@
             <el-tag v-else :type="statusTagType(row.status)" size="small" :class="{ 'status-running': row.status === 2 }">{{ statusLabel(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="进度" min-width="240">
+        <el-table-column :label="t('task.progress')" min-width="240">
           <template #default="{ row }">
             <!-- 未开始执行（非运行中）且总行数尚未统计的任务：显示占位，避免误导性的 xxx/0 行 -->
-            <div v-if="!hasProgress(row)" class="progress-placeholder">待统计</div>
+            <div v-if="!hasProgress(row)" class="progress-placeholder">{{ t('task.pendingStatistics') }}</div>
             <template v-else>
               <el-progress
                 :percentage="getProgress(row)"
@@ -130,22 +130,22 @@
                 :stroke-width="16"
               />
               <div class="progress-detail">
-                <span>{{ formatNumber(row.migratedRows || 0) }} / {{ formatNumber(row.totalRows || 0) }} 行</span>
+                <span>{{ t('task.rows', { count: `${formatNumber(row.migratedRows || 0)} / ${formatNumber(row.totalRows || 0)}` }) }}</span>
                 <span v-if="row.speed != null && row.speed > 0" class="speed-info">
-                  {{ formatNumber(row.speed) }} 行/秒
+                  {{ t('task.rowsPerSecond', { count: formatNumber(row.speed) }) }}
                 </span>
                 <span v-if="row.estimatedRemainingSec > 0" class="eta-info">
-                  剩余 {{ formatDuration(row.estimatedRemainingSec) }}
+                  {{ t('task.remaining', { duration: formatDuration(row.estimatedRemainingSec) }) }}
                 </span>
               </div>
             </template>
           </template>
         </el-table-column>
-        <el-table-column label="断点" width="160">
+        <el-table-column :label="t('task.checkpoint')" width="160">
           <template #default="{ row }">
             <div v-if="row.status === 2 || row.status === 7 || row.status === 8 || row.lastPkValue">
-              <div v-if="row.currentBatch">第 {{ row.currentBatch }} 批</div>
-              <el-tooltip v-if="row.lastPkValue" :content="'断点主键: ' + row.lastPkValue" placement="top">
+              <div v-if="row.currentBatch">{{ t('task.currentBatch', { batch: row.currentBatch }) }}</div>
+              <el-tooltip v-if="row.lastPkValue" :content="t('task.checkpointPrimaryKey', { value: row.lastPkValue })" placement="top">
                 <el-tag type="info" size="small" effect="plain" class="pk-tag">
                   <el-icon><Position /></el-icon>
                   <span class="pk-text">{{ row.lastPkValue }}</span>
@@ -156,19 +156,19 @@
             <span v-else style="color: #999">-</span>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="120" fixed="right" align="center">
+        <el-table-column :label="t('common.operation')" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <template v-if="row.status === 1 || row.status === 4">
-              <el-button link type="success" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'start')">启动</el-button>
+              <el-button link type="success" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'start')">{{ t('task.start') }}</el-button>
             </template>
             <template v-else-if="row.status === 2 || row.status === 7">
-              <el-button link type="warning" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'pause')">暂停</el-button>
+              <el-button link type="warning" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'pause')">{{ t('task.pause') }}</el-button>
             </template>
             <template v-else-if="row.status === 5">
-              <el-button link type="primary" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'resume')">继续</el-button>
+              <el-button link type="primary" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'resume')">{{ t('task.resume') }}</el-button>
             </template>
             <template v-else-if="row.status === 3">
-              <el-button link type="primary" size="small" :loading="validatingId === row.id" :disabled="!!validatingId || !!actioningTaskId || batchActioning" @click="handleValidation(row.id)">校验</el-button>
+              <el-button link type="primary" size="small" :loading="validatingId === row.id" :disabled="!!validatingId || !!actioningTaskId || batchActioning" @click="handleValidation(row.id)">{{ t('task.validate') }}</el-button>
             </template>
             <template v-else-if="row.status === 6 || row.status === 8">
               <span style="color: #999; font-size: 12px">-</span>
@@ -184,21 +184,21 @@
                     :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'cancel')"
                   >
-                    取消任务
+                    {{ t('task.cancelTask') }}
                   </el-dropdown-item>
                   <el-dropdown-item
                     v-if="row.status === 4"
                     :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'retry')"
                   >
-                    重试任务
+                    {{ t('task.retryTask') }}
                   </el-dropdown-item>
                   <el-dropdown-item
                     v-if="row.status === 1 || row.status === 4 || row.status === 5"
                     :disabled="!!actioningTaskId || batchActioning"
                     @click="taskAction(row.id, 'start')"
                   >
-                    启动任务
+                    {{ t('task.startTask') }}
                   </el-dropdown-item>
                 </el-dropdown-menu>
               </template>
@@ -219,7 +219,7 @@
         @current-change="loadTasks"
       />
 
-      <el-empty v-if="!loading && tasks.length === 0" description="暂无任务" />
+      <el-empty v-if="!loading && tasks.length === 0" :description="t('task.empty')" />
     </el-card>
 
     <!-- 项目修改弹窗 -->
@@ -233,22 +233,23 @@
  * 支持实时进度轮询、速率/ETA 展示、断点续传状态显示
  */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useI18n } from 'vue-i18n'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
 import { getProjectDetail } from '@/api/project'
 import { getTaskList, getTaskProgress, taskAction as apiTaskAction, batchTaskAction } from '@/api/task'
 import { startValidation as apiStartValidation } from '@/api/validation'
 import { getSourceList } from '@/api/datasource'
-import { taskStatusLabel, taskStatusTagType, migrateModeLabel as constMigrateModeLabel, createTableStrategyLabel as constCreateTableStrategyLabel, TASK_STATUS } from '@/constants'
+import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, migrateModeLabel as constMigrateModeLabel, createTableStrategyLabel as constCreateTableStrategyLabel, classifyMigrationError, dbTypeLabel, TASK_STATUS } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
-import { getErrorMessage } from '@/utils/error'
 import { usePolling } from '@/composables/usePolling'
 import { subscribeRealtime } from '@/utils/realtime'
+import { formatNumber, formatDuration } from '@/utils/format'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const route = useRoute()
-const router = useRouter()
+const { t, te } = useI18n()
 const projectId = route.params.id
 
 const loading = ref(false)
@@ -295,31 +296,43 @@ function onSelectionChange(selection) {
 const srcSourceName = computed(() => {
   if (!project.value) return '-'
   const ds = sourceList.value.find(s => s.id === project.value.srcSourceId)
-  return ds ? `${ds.name} (${ds.dbType})` : '-'
+  return ds ? `${ds.name} (${dbTypeLabel(ds.dbType, t)})` : '-'
 })
 
 const destSourceName = computed(() => {
   if (!project.value) return '-'
   const ds = sourceList.value.find(s => s.id === project.value.destSourceId)
-  return ds ? `${ds.name} (${ds.dbType})` : '-'
+  return ds ? `${ds.name} (${dbTypeLabel(ds.dbType, t)})` : '-'
 })
 
 const createTableStrategyLabel = computed(() => {
   if (!project.value) return '-'
   // 存量项目未设置建表策略(NULL)时，默认行为等同自动建表（见 constants）
-  return constCreateTableStrategyLabel(project.value.createTableStrategy)
+  return constCreateTableStrategyLabel(project.value.createTableStrategy, t)
 })
 
 // 状态映射统一从 constants 取（与后端 1~8 状态字典一致，避免多页重复定义）
 const statusTagType = taskStatusTagType
-const statusLabel = taskStatusLabel
-const migrateModeLabel = constMigrateModeLabel
+const statusLabel = (status) => getTaskStatusLabel(status, t)
+const migrateModeLabel = (mode) => constMigrateModeLabel(mode, t)
 
 // ========== 失败诊断（对标 DTS 失败分类提示） ==========
 
 /** 对失败任务的 last_error 自动归类（规则口径见 constants.classifyMigrationError） */
 function diag(row) {
-  return classifyMigrationError(row.lastError)
+  const match = classifyMigrationError(row.lastError)
+  return {
+    category: match.categoryKey ? t(match.categoryKey) : '',
+    advice: match.adviceKey ? t(match.adviceKey) : ''
+  }
+}
+
+function failureReason(row) {
+  const key = row.failureCode ? `task.failure.${row.failureCode}` : ''
+  const args = row.failureArgs && typeof row.failureArgs === 'object' && !Array.isArray(row.failureArgs)
+    ? row.failureArgs
+    : undefined
+  return key && te(key) ? t(key, args) : (row.lastError || t('common.unknownReason'))
 }
 
 /** HTML 转义，防止 last_error 中的特殊字符破坏 tooltip 的 raw-content 结构 */
@@ -334,9 +347,15 @@ function escapeHtml(str) {
 /** 失败任务悬浮内容：已分类时展示「分类 + 修复建议 + 原始报错」三段式 */
 function failedDiagnosisHtml(row) {
   const d = diag(row)
-  const rawHtml = escapeHtml(row.lastError)
-  if (!d.category) return rawHtml
-  return `<b>失败分类：${d.category}</b><br/><span style="color:var(--el-color-primary)">建议：${d.advice}</span><br/><br/>原始信息：<span style="opacity:.8">${rawHtml}</span>`
+  const reasonHtml = escapeHtml(failureReason(row))
+  const rawHtml = row.lastError ? escapeHtml(row.lastError) : ''
+  const diagnosisHtml = d.category
+    ? `<b>${escapeHtml(t('task.failureCategory', { category: d.category }))}</b><br/><span style="color:var(--el-color-primary)">${escapeHtml(t('task.recommendation', { advice: d.advice }))}</span><br/><br/>`
+    : ''
+  const rawDetails = rawHtml && rawHtml !== reasonHtml
+    ? `<br/><span style="opacity:.8">${escapeHtml(t('task.rawDetails', { details: row.lastError }))}</span>`
+    : ''
+  return `${diagnosisHtml}${reasonHtml}${rawDetails}`
 }
 
 /** 任务是否已有可展示的进度：运行中(2)始终展示（实时进度），已完成(3)始终展示（含 0 行空表）；
@@ -352,22 +371,6 @@ function getProgress(row) {
     return row.status === 3 ? 100 : 0
   }
   return Math.min(100, Math.round((row.migratedRows || 0) / row.totalRows * 100))
-}
-
-/** 数字千分位格式化 */
-function formatNumber(num) {
-  if (num == null) return '0'
-  return Number(num).toLocaleString()
-}
-
-/** 秒数转可读时长 */
-function formatDuration(seconds) {
-  if (!seconds || seconds <= 0) return '-'
-  if (seconds < 60) return `${seconds}秒`
-  if (seconds < 3600) return `${Math.floor(seconds / 60)}分${seconds % 60}秒`
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  return `${h}时${m}分`
 }
 
 async function loadProject() {
@@ -417,6 +420,8 @@ async function pollProgress() {
         task.checkpointTime = progress.checkpointTime
         task.errorRows = progress.errorRows
         task.lastError = progress.lastError
+        task.failureCode = progress.failureCode
+        task.failureArgs = progress.failureArgs
         // 状态发生变化（排队中→运行中、运行中→失败等）时刷新列表，保证排序与筛选准确
         if (progress.status !== oldStatus) {
           loadTasks()
@@ -440,11 +445,17 @@ async function pollProgress() {
 async function taskAction(taskId, action) {
   // v3.32：防重入——同一任务或批量操作进行中时忽略新点击
   if (actioningTaskId.value || batchActioning.value) return
-  const actionLabel = { start: '启动', pause: '暂停', resume: '继续', cancel: '取消', retry: '重试' }
+  const actionLabel = {
+    start: t('task.start'),
+    pause: t('task.pause'),
+    resume: t('task.resume'),
+    cancel: t('task.cancel'),
+    retry: t('task.retry')
+  }
   // 危险操作确认：取消会中断迁移；重试会清空断点重新迁移
   if (action === 'cancel' || action === 'retry') {
-    const confirmed = await confirmDanger(`确认${actionLabel[action]}该任务？`, {
-      title: '操作确认',
+    const confirmed = await confirmDanger(t('task.actionConfirm', { action: actionLabel[action] }), {
+      title: t('task.actionTitle'),
       confirmText: actionLabel[action]
     })
     if (!confirmed) return
@@ -452,7 +463,7 @@ async function taskAction(taskId, action) {
   actioningTaskId.value = taskId
   try {
     await apiTaskAction(taskId, action)
-    ElMessage.success(`${actionLabel[action]}成功`)
+    ElMessage.success(t('task.actionSuccess', { action: actionLabel[action] }))
     loadTasks()
   } catch (err) {
     // request.js 已展示操作失败原因。
@@ -472,7 +483,7 @@ async function handleBatchAction(action) {
   // v3.32：防重入——单任务操作或批量操作进行中时忽略
   if (actioningTaskId.value || batchActioning.value) return
   if (selectedTasks.value.length === 0) return
-  const actionLabel = { start: '启动', pause: '暂停', cancel: '取消' }
+  const actionLabel = { start: t('task.start'), pause: t('task.pause'), cancel: t('task.cancel') }
   // 前端预过滤：仅保留符合状态机规则的任务，给出准确提示
   const statusRule = {
     start: [TASK_STATUS.PENDING, TASK_STATUS.FAILED, TASK_STATUS.PAUSED],
@@ -481,14 +492,14 @@ async function handleBatchAction(action) {
   }[action]
   const validTasks = selectedTasks.value.filter(t => statusRule.includes(t.status))
   if (validTasks.length === 0) {
-    ElMessage.warning('所选任务均不符合当前操作的状态条件')
+    ElMessage.warning(t('task.noEligibleTask'))
     return
   }
   const skipCount = selectedTasks.value.length - validTasks.length
-  const message = `确认${actionLabel[action]}选中的 ${validTasks.length} 个任务？` +
-    (skipCount > 0 ? `另有 ${skipCount} 个不符合条件将被跳过。` : '')
+  const message = t('task.batchActionConfirm', { action: actionLabel[action], count: validTasks.length }) +
+    (skipCount > 0 ? t('task.batchActionSkipped', { count: skipCount }) : '')
   const confirmed = await confirmDanger(message, {
-    title: '批量操作确认',
+    title: t('task.batchActionTitle'),
     confirmText: actionLabel[action],
     type: action === 'cancel' ? 'warning' : 'info'
   })
@@ -497,7 +508,7 @@ async function handleBatchAction(action) {
   try {
     const taskIds = validTasks.map(t => t.id)
     const res = await batchTaskAction(taskIds, action)
-    ElMessage.success(`成功${actionLabel[action]} ${res.successCount} 个任务` + (res.skipCount > 0 ? `，跳过 ${res.skipCount} 个` : ''))
+    ElMessage.success(t('task.batchActionSuccess', { action: actionLabel[action], count: res.successCount }) + (res.skipCount > 0 ? t('task.batchActionSkipped', { count: res.skipCount }) : ''))
     loadTasks()
   } catch (err) {
     // request.js 已展示操作失败原因。
@@ -515,7 +526,7 @@ async function handleValidation(taskId) {
   validatingId.value = taskId
   try {
     const res = await apiStartValidation(taskId, { checkTypes: [1] })
-    ElMessage.success('校验完成: ' + res.result)
+    ElMessage.success(t('task.validationCompleted', { result: res.result }))
     loadTasks()
   } catch (err) {
     // request.js 已展示校验失败原因。
@@ -575,6 +586,8 @@ function handleRealtimeEvent(event) {
     if (event.migratedRows != null) row.migratedRows = event.migratedRows
     if (event.totalRows != null) row.totalRows = event.totalRows
     if (event.lastError != null) row.lastError = event.lastError
+    if (event.failureCode != null) row.failureCode = event.failureCode
+    if (event.failureArgs != null) row.failureArgs = event.failureArgs
   }
   // 状态跃迁触发节流整表刷新（排序/筛选可能变化）
   if (refreshTimer) clearTimeout(refreshTimer)

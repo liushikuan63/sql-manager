@@ -7,13 +7,13 @@
     <el-card shadow="never" class="search-card">
       <el-row :gutter="16" align="middle">
         <el-col :span="5">
-          <el-input v-model="searchParams.action" placeholder="操作类型" clearable @clear="loadData" />
+          <el-input v-model="searchParams.action" :placeholder="t('audit.actionType')" clearable @clear="loadData" />
         </el-col>
         <el-col :span="5">
-          <el-input v-model="searchParams.userId" placeholder="用户ID（数字）" clearable @clear="loadData" @input="onUserIdInput" />
+          <el-input v-model="searchParams.userId" :placeholder="t('audit.userIdPlaceholder')" clearable @clear="loadData" @input="onUserIdInput" />
         </el-col>
         <el-col :span="4">
-          <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> 查询</el-button>
+          <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
         </el-col>
       </el-row>
     </el-card>
@@ -21,12 +21,12 @@
     <el-card shadow="never">
       <el-table :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="userId" label="用户ID" width="80" />
-        <el-table-column prop="action" label="操作类型" width="150" />
-        <el-table-column prop="target" label="操作对象" min-width="150" show-overflow-tooltip />
-        <el-table-column prop="detail" label="详情" min-width="200" show-overflow-tooltip />
-        <el-table-column prop="ipAddress" label="IP" width="130" />
-        <el-table-column prop="createTime" label="操作时间" width="180" />
+        <el-table-column prop="userId" :label="t('audit.userId')" width="80" />
+        <el-table-column prop="action" :label="t('audit.actionType')" width="150" />
+        <el-table-column prop="target" :label="t('audit.target')" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="detail" :label="t('audit.detail')" min-width="200" show-overflow-tooltip />
+        <el-table-column prop="ipAddress" :label="t('audit.ip')" width="130" />
+        <el-table-column prop="createTime" :label="t('audit.time')" width="180" />
       </el-table>
       <el-pagination
         v-model:current-page="searchParams.page"
@@ -43,15 +43,15 @@
         type="error"
         show-icon
         :closable="false"
-        title="审计日志加载失败"
+        :title="t('audit.loadFailed')"
         :description="loadError"
         style="margin-bottom: 12px"
       >
         <template #default>
-          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+          <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" description="暂无审计日志" />
+      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('audit.empty')" />
     </el-card>
   </div>
 </template>
@@ -63,9 +63,11 @@
  * 注意：userId 后端为数字类型，输入时前端过滤非数字字符，提交前再转 Number
  */
 import { ref, reactive, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { getAuditLogList } from '@/api/auditLog'
 
 const loading = ref(false)
+const { t } = useI18n()
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const tableData = ref([])
 const total = ref(0)
@@ -101,7 +103,7 @@ async function loadData() {
     console.error('加载审计日志失败：', err)
     tableData.value = []
     total.value = 0
-    loadError.value = err?.message || '未知错误'
+    loadError.value = err?.message || t('common.unknownError')
   } finally {
     loading.value = false
   }

@@ -5,19 +5,23 @@
 <template>
   <div class="system-config">
     <el-card shadow="never">
-      <template #header><span style="font-size: 16px; font-weight: 600">系统配置</span></template>
+      <template #header><span style="font-size: 16px; font-weight: 600">{{ t('config.title') }}</span></template>
       <el-table :data="configList" v-loading="loading" stripe>
-        <el-table-column prop="configKey" label="配置键" width="200" />
-        <el-table-column prop="configLabel" label="配置名称" width="180" />
-        <el-table-column prop="configValue" label="当前值" min-width="150">
+        <el-table-column prop="configKey" :label="t('config.key')" width="200" />
+        <el-table-column :label="t('config.name')" width="180">
+          <template #default="{ row }">{{ getConfigLabel(row) }}</template>
+        </el-table-column>
+        <el-table-column prop="configValue" :label="t('config.currentValue')" min-width="150">
           <template #default="{ row }">
             <el-tag>{{ row.configValue }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="description" label="说明" min-width="200" />
-        <el-table-column label="操作" width="120" fixed="right">
+        <el-table-column :label="t('config.description')" min-width="200">
+          <template #default="{ row }">{{ getConfigDescription(row) }}</template>
+        </el-table-column>
+        <el-table-column :label="t('common.operation')" width="120" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openEdit(row)">编辑</el-button>
+            <el-button link type="primary" size="small" @click="openEdit(row)">{{ t('common.edit') }}</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -26,31 +30,31 @@
         type="error"
         show-icon
         :closable="false"
-        title="系统配置加载失败"
+        :title="t('config.loadFailed')"
         :description="loadError"
         style="margin-bottom: 12px"
       >
         <template #default>
-          <el-button size="small" type="danger" plain @click="loadData">重新加载</el-button>
+          <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && configList.length === 0" description="暂无系统配置" />
+      <el-empty v-else-if="!loading && configList.length === 0" :description="t('config.empty')" />
     </el-card>
 
-    <el-dialog v-model="dialogVisible" title="编辑配置" width="400px">
+    <el-dialog v-model="dialogVisible" :title="t('config.edit')" width="400px">
       <el-form :model="editForm" label-width="100px">
-        <el-form-item label="配置名称">{{ editForm.configLabel }}</el-form-item>
-        <el-form-item label="配置值">
+        <el-form-item :label="t('config.name')">{{ getConfigLabel(editForm) }}</el-form-item>
+        <el-form-item :label="t('config.value')">
           <el-select v-if="editForm.options" v-model="editForm.configValue" style="width: 100%">
             <el-option v-for="opt in parsedOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
           <el-input v-else v-model="editForm.configValue" />
         </el-form-item>
-        <el-form-item label="说明">{{ editForm.description }}</el-form-item>
+        <el-form-item :label="t('config.description')">{{ getConfigDescription(editForm) }}</el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="submitting" @click="handleSave">保存</el-button>
+        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="submitting" @click="handleSave">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
   </div>
@@ -63,10 +67,13 @@
  * 注意：配置值修改即时保存（单键更新），错误提示由 request.js 统一弹出
  */
 import { ref, reactive, computed, onMounted } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { getConfigList, updateConfig } from '@/api/config'
+import { configLabel, configDescription, configOptionLabel } from '@/utils/configDisplay'
 
 const loading = ref(false)
+const { t, te } = useI18n()
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
 const configList = ref([])
@@ -84,12 +91,26 @@ const parsedOptions = computed(() => {
     return arr.map(item => {
       if (typeof item === 'object') {
         const [value, label] = Object.entries(item)[0]
-        return { value, label }
+        return {
+          value,
+          label: configOptionLabel(editForm.configKey, value, t, te, label)
+        }
       }
-      return { value: item, label: item }
+      return {
+        value: item,
+        label: configOptionLabel(editForm.configKey, item, t, te, item)
+      }
     })
   } catch { return [] }
 })
+
+function getConfigLabel(config) {
+  return configLabel(config, t, te)
+}
+
+function getConfigDescription(config) {
+  return configDescription(config, t, te)
+}
 
 /** 加载配置列表 */
 async function loadData() {
@@ -100,7 +121,7 @@ async function loadData() {
   } catch (err) {
     console.error('加载系统配置失败：', err)
     configList.value = []
-    loadError.value = err?.message || '未知错误'
+    loadError.value = err?.message || t('common.unknownError')
   } finally {
     loading.value = false
   }
@@ -117,7 +138,7 @@ async function handleSave() {
   submitting.value = true
   try {
     await updateConfig(editForm.configKey, editForm.configValue)
-    ElMessage.success('保存成功')
+    ElMessage.success(t('common.saved'))
     dialogVisible.value = false
     loadData()
   } catch (err) {

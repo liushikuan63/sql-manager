@@ -6,34 +6,34 @@
 <template>
   <el-dialog
     :model-value="modelValue"
-    title="修改项目"
+    :title="t('project.edit')"
     width="560px"
     :close-on-click-modal="false"
     @update:model-value="$emit('update:modelValue', $event)"
     @open="initForm"
   >
     <el-form :model="form" label-width="90px">
-      <el-form-item label="项目名称" required>
-        <el-input v-model="form.name" maxlength="100" placeholder="请输入项目名称" />
+      <el-form-item :label="t('project.name')" required>
+        <el-input v-model="form.name" maxlength="100" :placeholder="t('project.namePlaceholder')" />
       </el-form-item>
-      <el-form-item label="建表策略">
+      <el-form-item :label="t('project.tableStrategy')">
         <el-radio-group v-model="form.createTableStrategy">
-          <el-radio v-for="opt in CREATE_TABLE_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
+          <el-radio v-for="opt in createTableStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">{{ createTableStrategyHint }}</div>
       </el-form-item>
-      <el-form-item label="冲突策略">
+      <el-form-item :label="t('project.conflictStrategy')">
         <el-radio-group v-model="form.conflictStrategy" :disabled="form.createTableStrategy !== 1">
-          <el-radio v-for="opt in CONFLICT_STRATEGY_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
+          <el-radio v-for="opt in conflictStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">
           {{ form.createTableStrategy === 1
-            ? '仅在建表策略为"自动建表"且目标表已存在时生效：跳过=保留原表，覆盖=删除重建，报错=任务失败'
-            : '当前建表策略下冲突策略不生效' }}
+            ? t('project.conflictStrategyHint')
+            : t('project.conflictStrategyDisabledHint') }}
         </div>
       </el-form-item>
-      <el-form-item label="备注">
-        <el-input v-model="form.description" type="textarea" :rows="3" placeholder="可选，描述本次迁移的目的" />
+      <el-form-item :label="t('common.remark')">
+        <el-input v-model="form.description" type="textarea" :rows="3" :placeholder="t('project.descriptionPlaceholder')" />
       </el-form-item>
     </el-form>
     <el-alert
@@ -41,12 +41,12 @@
       type="warning"
       :closable="false"
       show-icon
-      title="覆盖建表会先删除再重建目标表，目标表原有数据将被清空，请谨慎选择"
+      :title="t('project.overwriteWarning')"
       style="margin-bottom: 8px"
     />
     <template #footer>
-      <el-button @click="$emit('update:modelValue', false)">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">保存</el-button>
+      <el-button @click="$emit('update:modelValue', false)">{{ t('common.cancel') }}</el-button>
+      <el-button type="primary" :loading="saving" @click="submit">{{ t('common.save') }}</el-button>
     </template>
   </el-dialog>
 </template>
@@ -56,9 +56,10 @@
  * 项目修改弹窗：v-model 控制显隐，:project 传入当前项目数据，保存成功后触发 saved 事件
  */
 import { reactive, ref, computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { updateProject } from '@/api/project'
-import { CREATE_TABLE_STRATEGY_OPTIONS, CONFLICT_STRATEGY_OPTIONS } from '@/constants'
+import { getCreateTableStrategyOptions, getConflictStrategyOptions } from '@/constants'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -66,6 +67,9 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['update:modelValue', 'saved'])
+const { t } = useI18n()
+const createTableStrategyOptions = computed(() => getCreateTableStrategyOptions(t))
+const conflictStrategyOptions = computed(() => getConflictStrategyOptions(t))
 
 const saving = ref(false)
 const form = reactive({
@@ -87,12 +91,12 @@ function initForm() {
 /** 建表策略说明文案（策略字典见 constants/CREATE_TABLE_STRATEGY_OPTIONS） */
 const createTableStrategyHint = computed(() => {
   const map = {
-    1: '目标表不存在时自动创建；已存在时按冲突策略处理',
-    2: '无论是否存在均先 DROP 再 CREATE，目标表原有数据将被清空',
-    3: '不执行任何 DDL，要求目标表已预先存在，否则任务报错',
-    4: 'IF NOT EXISTS 语义：存在则跳过，不存在则自动创建'
+    1: 'project.tableStrategyHint.auto',
+    2: 'project.tableStrategyHint.overwrite',
+    3: 'project.tableStrategyHint.skip',
+    4: 'project.tableStrategyHint.ifNotExists'
   }
-  return map[form.createTableStrategy] || ''
+  return map[form.createTableStrategy] ? t(map[form.createTableStrategy]) : ''
 })
 
 /**
@@ -101,7 +105,7 @@ const createTableStrategyHint = computed(() => {
  */
 async function submit() {
   if (!form.name.trim()) {
-    ElMessage.warning('项目名称不能为空')
+    ElMessage.warning(t('project.updateNameRequired'))
     return
   }
   saving.value = true
@@ -112,7 +116,7 @@ async function submit() {
       conflictStrategy: form.conflictStrategy,
       description: form.description
     })
-    ElMessage.success('项目修改成功')
+    ElMessage.success(t('project.editSuccess'))
     emit('update:modelValue', false)
     emit('saved')
   } catch (err) {
