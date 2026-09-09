@@ -4,6 +4,8 @@ import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.IndexMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
+import com.sqlmanager.engine.typemapping.SqlTypeExpressionValidator;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
@@ -30,6 +32,7 @@ import java.util.stream.Collectors;
  * - 不生成 INCLUDE/分区等新版本特性 DDL，避免低版本报语法错误
  */
 @Component
+@Slf4j
 public class PostgreSQLDDLGenerator implements DDLGenerator {
 
     @Override
@@ -41,7 +44,7 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
     public String generateCreateTable(TableMeta tableMeta) {
         StringBuilder sb = new StringBuilder();
 
-        sb.append("CREATE TABLE ").append(quoteIdentifier(tableMeta.getTableName())).append(" (\n");
+        sb.append("CREATE TABLE ").append(qualifiedTableName(tableMeta)).append(" (\n");
 
         // 列定义
         List<String> columnDefs = new ArrayList<>();
@@ -62,14 +65,14 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
 
         // 表注释（PG 使用独立的 COMMENT ON 语句）
         if (tableMeta.getComment() != null && !tableMeta.getComment().isEmpty()) {
-            sb.append("\nCOMMENT ON TABLE ").append(quoteIdentifier(tableMeta.getTableName()));
+            sb.append("\nCOMMENT ON TABLE ").append(qualifiedTableName(tableMeta));
             sb.append(" IS '").append(escapeString(tableMeta.getComment())).append("';");
         }
 
         // 列注释
         for (ColumnMeta col : tableMeta.getColumns()) {
             if (col.getComment() != null && !col.getComment().isEmpty()) {
-                sb.append("\nCOMMENT ON COLUMN ").append(quoteIdentifier(tableMeta.getTableName()));
+                sb.append("\nCOMMENT ON COLUMN ").append(qualifiedTableName(tableMeta));
                 sb.append(".").append(quoteIdentifier(col.getColumnName()));
                 sb.append(" IS '").append(escapeString(col.getComment())).append("';");
             }
@@ -93,7 +96,7 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
                 sb.append("CREATE INDEX ");
             }
             sb.append(quoteIdentifier(idx.getIndexName()));
-            sb.append(" ON ").append(quoteIdentifier(tableMeta.getTableName()));
+            sb.append(" ON ").append(qualifiedTableName(tableMeta));
             sb.append(" (");
             sb.append(idx.getColumnNames().stream()
                     .map(this::quoteIdentifier)
@@ -115,9 +118,9 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
                 // 故追加大写变体 DROP（仅在实际发生折叠时存在该变体）。DROP 均幂等（IF EXISTS），
                 // 不存在的变体静默跳过，不会误删其他表
                 String name = tableMeta.getTableName();
-                String dropSql = "DROP TABLE IF EXISTS " + quoteIdentifier(name) + " CASCADE;\n";
+                String dropSql = "DROP TABLE IF EXISTS " + qualifiedTableName(tableMeta) + " CASCADE;\n";
                 if (!name.equals(SqlDialectUtil.foldPgCase(name))) {
-                    dropSql += "DROP TABLE IF EXISTS \"" + name.toUpperCase().replace("\"", "") + "\" CASCADE;\n";
+                    dropSql += "DROP TABLE IF EXISTS " + legacyUppercaseTableName(tableMeta) + " CASCADE;\n";
                 }
                 return dropSql + generateCreateTable(tableMeta);
             }
@@ -148,15 +151,21 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
                 sb.append(" SERIAL");
             }
         } else {
-            sb.append(" ").append(col.getOriginalTypeName() != null ? col.getOriginalTypeName() : "VARCHAR(255)");
+            sb.append(" ").append(safeTypeName(col));
         }
 
         if (!col.isNullable()) {
             sb.append(" NOT NULL");
         }
 
-        if (col.getDefaultValue() != null && !col.getDefaultValue().isEmpty()) {
-            sb.append(" DEFAULT ").append(col.getDefaultValue());
+        if (!col.isAutoIncrement() && col.getDefaultValue() != null && !col.getDefaultValue().isEmpty()) {
+            String defaultValue = SqlDefaultExpressionNormalizer.normalize(col.getDefaultValue(), getDbType());
+            if (defaultValue != null) {
+                sb.append(" DEFAULT ").append(defaultValue);
+            } else {
+                log.warn("跳过无法安全转换为 PostgreSQL 默认值的表达式: column={}, default={}",
+                        col.getColumnName(), col.getDefaultValue());
+            }
         }
 
         return sb.toString();
@@ -164,5 +173,29 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
 
     private String escapeString(String value) {
         return value.replace("'", "''");
+    }
+
+    private String safeTypeName(ColumnMeta col) {
+        if (col.getOriginalTypeName() == null || col.getOriginalTypeName().trim().isEmpty()) {
+            return "VARCHAR(255)";
+        }
+        SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
+                col.getOriginalTypeName(), getDbType(), false);
+        if (validation.isValid()) {
+            return validation.getNormalized();
+        }
+        log.warn("跳过不安全的 PostgreSQL 类型表达式，使用 VARCHAR(255): column={}, type={}, reason={}",
+                col.getColumnName(), col.getOriginalTypeName(), validation.getReason());
+        return "VARCHAR(255)";
+    }
+
+    private String qualifiedTableName(TableMeta tableMeta) {
+        return SqlDialectUtil.quoteTableName(tableMeta.getSchemaName(), tableMeta.getTableName(), getDbType());
+    }
+
+    private String legacyUppercaseTableName(TableMeta tableMeta) {
+        String schema = tableMeta.getSchemaName();
+        String table = tableMeta.getTableName().toUpperCase().replace("\"", "");
+        return (schema == null || schema.isEmpty() ? "" : quoteIdentifier(schema) + ".") + "\"" + table + "\"";
     }
 }

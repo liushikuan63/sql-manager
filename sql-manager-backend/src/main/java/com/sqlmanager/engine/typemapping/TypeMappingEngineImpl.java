@@ -1,14 +1,14 @@
 package com.sqlmanager.engine.typemapping;
 
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
+import com.sqlmanager.entity.TypeMapping;
+import com.sqlmanager.mapper.TypeMappingMapper;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
 import javax.annotation.PostConstruct;
 import javax.annotation.Resource;
 import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.stream.Collectors;
 
 /**
  * 类型映射引擎实现
@@ -20,7 +20,7 @@ import java.util.stream.Collectors;
  * 4. 命中后执行参数替换（如将模板 "VARCHAR(n)" 中的 n 替换为实际值 255）
  *
  * 性能优化：
- * - 规则缓存在内存中（ConcurrentHashMap），避免每次映射都查库
+ * - 规则缓存在内存中的不可变快照，避免每次映射都查库
  * - 规则变更时通过 reloadRules() 刷新缓存
  *
  * 参考最佳实践：
@@ -34,18 +34,28 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     @Resource
     private TypeExpressionParser expressionParser;
 
+    @Resource
+    private TypeMappingMapper typeMappingMapper;
+
     /**
      * 规则缓存：key = "SRC_DB_TYPE->DEST_DB_TYPE"，value = 按优先级降序排列的规则列表
      *
-     * 注意：第一期使用内存缓存 + 内置规则，
-     * 阶段二接入数据库后改为从 t_type_mapping 表加载。
+     * 内置规则是运行时系统目录；持久化层只加载用户规则，
+     * 因而历史种子脚本的展示数据不会意外覆盖经过验证的系统映射。
      */
-    private final Map<String, List<TypeRule>> ruleCache = new ConcurrentHashMap<>();
+    private volatile Map<String, List<TypeRule>> ruleCache = Collections.emptyMap();
+
+    /**
+     * Temporary cache used only while synchronized reloadRules() is rebuilding
+     * a snapshot. Readers always use ruleCache and therefore never observe an
+     * empty or partially sorted cache.
+     */
+    private Map<String, List<TypeRule>> rebuildingRuleCache;
 
     @PostConstruct
     public void init() {
-        loadBuiltinRules();
-        log.info("类型映射引擎初始化完成，已加载 {} 组内置规则", ruleCache.size());
+        reloadRules();
+        log.info("类型映射引擎初始化完成，已加载 {} 组规则", ruleCache.size());
     }
 
     /**
@@ -64,7 +74,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
         // 获取规则列表
         String cacheKey = srcDbType.toUpperCase() + "->" + destDbType.toUpperCase();
-        List<TypeRule> rules = ruleCache.get(cacheKey);
+        Map<String, List<TypeRule>> snapshot = ruleCache;
+        List<TypeRule> rules = snapshot.get(cacheKey);
 
         if (rules == null || rules.isEmpty()) {
             log.warn("未找到 {} → {} 的类型映射规则，使用原始类型", srcDbType, destDbType);
@@ -78,12 +89,19 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
             if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
                 // 命中规则，执行参数替换
                 String destType = resolveDestType(rule, srcColumn);
+                SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
+                        destType, destDbType, false);
+                if (!validation.isValid()) {
+                    log.warn("跳过不安全或未解析的目标类型规则: ruleId={}, destType={}, reason={}",
+                            rule.getId(), destType, validation.getReason());
+                    continue;
+                }
                 boolean paramTransfer = hasWildcardParam(rule.getDestType());
 
                 log.debug("类型映射命中: {} [{}] → {} [rule={}, priority={}]",
-                        srcTypeExpr, srcDbType, destType, rule.getSrcType(), rule.getPriority());
+                        srcTypeExpr, srcDbType, validation.getNormalized(), rule.getSrcType(), rule.getPriority());
 
-                return TypeMatchResult.success(rule, destType, paramTransfer);
+                return TypeMatchResult.success(rule, validation.getNormalized(), paramTransfer);
             }
         }
 
@@ -94,10 +112,64 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     @Override
-    public void reloadRules() {
-        ruleCache.clear();
-        loadBuiltinRules();
-        log.info("类型映射规则缓存已刷新，共 {} 组规则", ruleCache.size());
+    public synchronized void reloadRules() {
+        Map<String, List<TypeRule>> rebuilt = new HashMap<>();
+        rebuildingRuleCache = rebuilt;
+        try {
+            loadBuiltinRules();
+            loadPersistentRules();
+            ruleCache = freezeRuleCache(rebuilt);
+            log.info("类型映射规则缓存已刷新，共 {} 组规则", ruleCache.size());
+        } finally {
+            rebuildingRuleCache = null;
+        }
+    }
+
+    /**
+     * 读取用户保存的规则。系统规则仍以经过版本控制的内置目录为准，避免历史种子中
+     * 不完整或过时的系统展示项改变任务执行语义。数据库不可用或尚未初始化时保留内置
+     * 规则，确保引擎不会因管理规则加载失败而把源类型直接透传到目标库。
+     */
+    private void loadPersistentRules() {
+        if (typeMappingMapper == null) {
+            return;
+        }
+        try {
+            List<TypeMapping> mappings = typeMappingMapper.selectList(null);
+            if (mappings == null) {
+                return;
+            }
+            int loaded = 0;
+            for (TypeMapping mapping : mappings) {
+                if (Integer.valueOf(1).equals(mapping.getIsSystem())) {
+                    continue;
+                }
+                if (mapping.getSrcDbType() == null || mapping.getDestDbType() == null
+                        || mapping.getSrcType() == null || mapping.getDestType() == null) {
+                    log.warn("跳过不完整的持久类型映射: id={}", mapping.getId());
+                    continue;
+                }
+                SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
+                        mapping.getDestType(), mapping.getDestDbType(), true);
+                if (!validation.isValid()) {
+                    log.warn("跳过不安全的持久类型映射: id={}, reason={}", mapping.getId(), validation.getReason());
+                    continue;
+                }
+                addRule(TypeRule.builder()
+                        .id(mapping.getId())
+                        .srcDbType(mapping.getSrcDbType())
+                        .destDbType(mapping.getDestDbType())
+                        .srcType(mapping.getSrcType())
+                        .destType(validation.getNormalized())
+                        .priority(mapping.getPriority() != null ? mapping.getPriority() : 100)
+                        .isSystem(mapping.getIsSystem() != null && mapping.getIsSystem() == 1)
+                        .build());
+                loaded++;
+            }
+            log.info("已加载 {} 条持久类型映射规则", loaded);
+        } catch (Exception e) {
+            log.warn("加载持久类型映射规则失败，继续使用内置规则: {}", e.getMessage());
+        }
     }
 
     /**
@@ -140,16 +212,17 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * - 规则目标 "TINYINT(1)"（固定参数） → "TINYINT(1)"（不替换）
      */
     private String resolveDestType(TypeRule rule, ColumnMeta srcColumn) {
-        String destTemplate = rule.getDestType().toUpperCase();
+        String destTemplate = rule.getDestType().toUpperCase(Locale.ROOT);
+
+        // Fixed declarations such as NVARCHAR(MAX), DECIMAL(38,0), and
+        // INTERVAL DAY(2) TO SECOND(6) must be kept intact. Only templates
+        // with n/p/s-style placeholders need expression parsing and rendering.
+        if (!hasWildcardParam(destTemplate)) {
+            return destTemplate;
+        }
 
         // 解析目标模板
         TypeExpression destExpr = expressionParser.parse(destTemplate);
-
-        // 检查目标模板是否有参数（包括通配符字母参数如 N/P/S）
-        boolean hasTemplateParams = destTemplate.contains("(");
-        if (!hasTemplateParams) {
-            return destTemplate;
-        }
 
         // 获取源列的实际参数值
         Integer actualParam1 = getActualParam1(srcColumn);
@@ -192,7 +265,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 判断目标类型模板是否包含通配符参数
      */
     private boolean hasWildcardParam(String destType) {
-        TypeExpression expr = expressionParser.parse(destType);
         // 检查原始模板字符串中是否包含字母参数
         return destType.matches(".*\\([a-zA-Z]+.*\\).*");
     }
@@ -574,19 +646,56 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     private void addRule(String srcDbType, String destDbType, String srcType, String destType, int priority) {
-        String key = srcDbType + "->" + destDbType;
-        TypeRule rule = TypeRule.builder()
+        addRule(TypeRule.builder()
                 .srcDbType(srcDbType)
                 .destDbType(destDbType)
                 .srcType(srcType)
                 .destType(destType)
                 .priority(priority)
                 .isSystem(true)
-                .build();
+                .build());
+    }
 
-        ruleCache.computeIfAbsent(key, k -> new ArrayList<>()).add(rule);
+    private void addRule(TypeRule rule) {
+        SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
+                rule.getDestType(), rule.getDestDbType(), true);
+        if (!validation.isValid()) {
+            log.error("跳过不安全的内置或持久类型规则: source={} target={} destType={} reason={}",
+                    rule.getSrcDbType(), rule.getDestDbType(), rule.getDestType(), validation.getReason());
+            return;
+        }
+        rule.setDestType(validation.getNormalized());
+        String key = rule.getSrcDbType().toUpperCase() + "->" + rule.getDestDbType().toUpperCase();
 
-        // 每次添加后按优先级降序排序（确保高优先级规则先匹配）
-        ruleCache.get(key).sort((a, b) -> b.getPriority().compareTo(a.getPriority()));
+        Map<String, List<TypeRule>> target = rebuildingRuleCache;
+        if (target == null) {
+            throw new IllegalStateException("类型映射规则只能在刷新快照时加载");
+        }
+        target.computeIfAbsent(key, k -> new ArrayList<>()).add(rule);
+
+        // 高优先级优先；同优先级时用户规则优先于系统规则；用户规则再按较新的 id 优先。
+        target.get(key).sort((a, b) -> {
+            int priorityCompare = Integer.compare(
+                    b.getPriority() != null ? b.getPriority() : 100,
+                    a.getPriority() != null ? a.getPriority() : 100);
+            if (priorityCompare != 0) {
+                return priorityCompare;
+            }
+            int systemCompare = Boolean.compare(Boolean.TRUE.equals(a.getIsSystem()), Boolean.TRUE.equals(b.getIsSystem()));
+            if (systemCompare != 0) {
+                return systemCompare;
+            }
+            long aId = a.getId() != null ? a.getId() : Long.MIN_VALUE;
+            long bId = b.getId() != null ? b.getId() : Long.MIN_VALUE;
+            return Long.compare(bId, aId);
+        });
+    }
+
+    private Map<String, List<TypeRule>> freezeRuleCache(Map<String, List<TypeRule>> mutableCache) {
+        Map<String, List<TypeRule>> frozen = new HashMap<>();
+        for (Map.Entry<String, List<TypeRule>> entry : mutableCache.entrySet()) {
+            frozen.put(entry.getKey(), Collections.unmodifiableList(new ArrayList<>(entry.getValue())));
+        }
+        return Collections.unmodifiableMap(frozen);
     }
 }
