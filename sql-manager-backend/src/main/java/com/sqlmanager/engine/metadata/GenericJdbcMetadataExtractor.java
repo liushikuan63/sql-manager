@@ -148,6 +148,8 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
                 String columnName = rs.getString("COLUMN_NAME");
                 Integer columnSize = getIntOrNull(rs, "COLUMN_SIZE");
                 boolean characterType = isCharacterType(jdbcType);
+                boolean decimalType = isDecimalType(jdbcType);
+                boolean binaryType = isBinaryType(jdbcType);
                 String nullableValue = rs.getString("IS_NULLABLE");
                 boolean nullable = nullableValue != null
                         ? !"NO".equalsIgnoreCase(nullableValue)
@@ -158,8 +160,12 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
                         .originalTypeName(firstNonBlank(rs.getString("TYPE_NAME"), "OTHER"))
                         .jdbcType(jdbcType)
                         .bridgeType(toBridgeType(jdbcType))
-                        .precision(characterType ? null : columnSize)
-                        .scale(getIntOrNull(rs, "DECIMAL_DIGITS"))
+                        // JDBC COLUMN_SIZE for INTEGER and temporal types is a display
+                        // size, not a declared SQL precision. Treating it as precision
+                        // produces invalid expressions such as INT4(10) and
+                        // TIMESTAMP(29,6) in the mapping engine.
+                        .precision(decimalType || binaryType ? columnSize : null)
+                        .scale(decimalType ? getIntOrNull(rs, "DECIMAL_DIGITS") : null)
                         .charMaxLength(characterType ? columnSize : null)
                         .nullable(nullable)
                         .defaultValue(rs.getString("COLUMN_DEF"))
@@ -277,6 +283,14 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
     private boolean isCharacterType(int jdbcType) {
         return jdbcType == Types.CHAR || jdbcType == Types.VARCHAR || jdbcType == Types.LONGVARCHAR
                 || jdbcType == Types.NCHAR || jdbcType == Types.NVARCHAR || jdbcType == Types.LONGNVARCHAR;
+    }
+
+    private boolean isDecimalType(int jdbcType) {
+        return jdbcType == Types.NUMERIC || jdbcType == Types.DECIMAL;
+    }
+
+    private boolean isBinaryType(int jdbcType) {
+        return jdbcType == Types.BINARY || jdbcType == Types.VARBINARY || jdbcType == Types.LONGVARBINARY;
     }
 
     private String toBridgeType(int jdbcType) {

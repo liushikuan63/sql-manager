@@ -69,8 +69,16 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      */
     @Override
     public TypeMatchResult mapType(String srcDbType, String destDbType, ColumnMeta srcColumn) {
+        if (srcDbType == null || srcDbType.trim().isEmpty()
+                || destDbType == null || destDbType.trim().isEmpty()) {
+            return TypeMatchResult.fail("源数据库类型和目标数据库类型不能为空");
+        }
+        if (srcColumn == null) {
+            return TypeMatchResult.fail("源列元数据不能为空");
+        }
+
         // 构造源类型的完整表达式
-        String srcTypeExpr = buildSrcTypeExpr(srcColumn);
+        String srcTypeExpr = buildSrcTypeExpr(srcDbType, srcColumn);
 
         // 获取规则列表
         String cacheKey = srcDbType.toUpperCase() + "->" + destDbType.toUpperCase();
@@ -88,7 +96,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         for (TypeRule rule : rules) {
             if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
                 // 命中规则，执行参数替换
-                String destType = resolveDestType(rule, srcColumn);
+                String destType = resolveDestType(rule, srcColumn, srcTypeExpr);
                 SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
                         destType, destDbType, false);
                 if (!validation.isValid()) {
@@ -176,30 +184,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 构造源类型的完整表达式
      * 根据 ColumnMeta 中的 originalTypeName + precision/scale/charMaxLength 构造
      */
-    private String buildSrcTypeExpr(ColumnMeta column) {
-        String baseType = column.getOriginalTypeName();
-        if (baseType == null || baseType.isEmpty()) {
-            return "UNKNOWN";
-        }
-        baseType = baseType.toUpperCase();
-
-        // 如果原始类型名已经包含参数（如 "NUMBER(10,2)"），直接使用
-        if (baseType.contains("(")) {
-            return baseType;
-        }
-
-        // 否则根据 precision/scale/charMaxLength 拼接参数
-        if (column.getPrecision() != null && column.getScale() != null && column.getScale() > 0) {
-            return baseType + "(" + column.getPrecision() + "," + column.getScale() + ")";
-        }
-        if (column.getPrecision() != null && column.getPrecision() > 0) {
-            return baseType + "(" + column.getPrecision() + ")";
-        }
-        if (column.getCharMaxLength() != null && column.getCharMaxLength() > 0) {
-            return baseType + "(" + column.getCharMaxLength() + ")";
-        }
-
-        return baseType;
+    private String buildSrcTypeExpr(String srcDbType, ColumnMeta column) {
+        return SourceTypeNormalizer.normalize(srcDbType, column);
     }
 
     /**
@@ -211,7 +197,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * - 规则目标 "DECIMAL(p,s)"，源列精度 10/小数位 2 → "DECIMAL(10,2)"
      * - 规则目标 "TINYINT(1)"（固定参数） → "TINYINT(1)"（不替换）
      */
-    private String resolveDestType(TypeRule rule, ColumnMeta srcColumn) {
+    private String resolveDestType(TypeRule rule, ColumnMeta srcColumn, String srcTypeExpr) {
         String destTemplate = rule.getDestType().toUpperCase(Locale.ROOT);
 
         // Fixed declarations such as NVARCHAR(MAX), DECIMAL(38,0), and
@@ -225,8 +211,11 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         TypeExpression destExpr = expressionParser.parse(destTemplate);
 
         // 获取源列的实际参数值
-        Integer actualParam1 = getActualParam1(srcColumn);
-        Integer actualParam2 = getActualParam2(srcColumn);
+        TypeExpression normalizedSource = expressionParser.parse(srcTypeExpr);
+        Integer actualParam1 = normalizedSource.getParam1() != null
+                ? normalizedSource.getParam1() : getActualParam1(srcColumn);
+        Integer actualParam2 = normalizedSource.getParam2() != null
+                ? normalizedSource.getParam2() : getActualParam2(srcColumn);
 
         // 如果目标模板的参数是通配符（n/p/s），替换为源列的实际值
         // 如果目标模板有固定数字参数，保持不变
@@ -255,7 +244,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     private Integer getActualParam2(ColumnMeta column) {
-        if (column.getScale() != null && column.getScale() > 0) {
+        if (column.getScale() != null && column.getScale() >= 0) {
             return column.getScale();
         }
         return null;
@@ -265,8 +254,9 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 判断目标类型模板是否包含通配符参数
      */
     private boolean hasWildcardParam(String destType) {
-        // 检查原始模板字符串中是否包含字母参数
-        return destType.matches(".*\\([a-zA-Z]+.*\\).*");
+        // MAX and CHAR/BYTE are fixed SQL modifiers, not mapping placeholders.
+        return destType.toUpperCase(Locale.ROOT).matches(
+                ".*\\(\\s*(?:N|P|S|LEN|LENGTH)(?:\\s*,\\s*(?:N|P|S|LEN|LENGTH))?\\s*\\).*");
     }
 
     /**

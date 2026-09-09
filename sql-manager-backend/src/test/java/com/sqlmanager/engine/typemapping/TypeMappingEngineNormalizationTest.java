@@ -1,0 +1,106 @@
+package com.sqlmanager.engine.typemapping;
+
+import com.sqlmanager.engine.metadata.model.ColumnMeta;
+import com.sqlmanager.mapper.TypeMappingMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.sql.Types;
+import java.util.Collections;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class TypeMappingEngineNormalizationTest {
+
+    @Test
+    void normalizesDriverAliasesWithoutLeakingJdbcDisplayPrecision() {
+        assertEquals("INTEGER", SourceTypeNormalizer.normalize("POSTGRESQL",
+                column("int4", Types.INTEGER, 10, 0, null)));
+        assertEquals("BIGINT", SourceTypeNormalizer.normalize("HIGHGO",
+                column("int8", Types.BIGINT, 19, 0, null)));
+        assertEquals("BOOLEAN", SourceTypeNormalizer.normalize("HIGHGO",
+                column("bool", Types.BOOLEAN, null, null, null)));
+        assertEquals("TIMESTAMP WITH TIME ZONE", SourceTypeNormalizer.normalize("HIGHGO",
+                column("timestamptz", Types.TIMESTAMP, null, 6, null)));
+    }
+
+    @Test
+    void keepsScaleZeroAndWidensOracleNegativeScale() {
+        assertEquals("NUMBER(10,0)", SourceTypeNormalizer.normalize("ORACLE",
+                column("NUMBER", Types.DECIMAL, 10, 0, null)));
+        assertEquals("NUMBER(7,0)", SourceTypeNormalizer.normalize("ORACLE",
+                column("NUMBER", Types.DECIMAL, 5, -2, null)));
+        assertEquals("DECIMAL(12,0)", SourceTypeNormalizer.normalize("MYSQL",
+                column("decimal(12,0)", Types.DECIMAL, 12, 0, null)));
+    }
+
+    @Test
+    void normalizesMySqlQualifiersAndDoesNotGuessTinyIntBooleanSemantics() {
+        assertEquals("INT UNSIGNED", SourceTypeNormalizer.normalize("MYSQL",
+                column("int(11) unsigned zerofill", Types.INTEGER, 10, 0, null)));
+        assertEquals("TINYINT", SourceTypeNormalizer.normalize("MYSQL",
+                column("tinyint(1)", Types.TINYINT, 3, 0, null)));
+        assertEquals("ENUM", SourceTypeNormalizer.normalize("MYSQL",
+                column("enum('a','b,c')", Types.VARCHAR, null, null, 3)));
+    }
+
+    @Test
+    void preservesSqlServerMaxAndSeparatesRowVersionFromTimestamp() {
+        assertEquals("NVARCHAR(MAX)", SourceTypeNormalizer.normalize("SQLSERVER",
+                column("nvarchar", Types.NVARCHAR, null, null, 1_073_741_823)));
+        assertEquals("VARBINARY(MAX)", SourceTypeNormalizer.normalize("SQLSERVER",
+                column("varbinary(max)", Types.VARBINARY, null, null, null)));
+        assertEquals("ROWVERSION", SourceTypeNormalizer.normalize("SQLSERVER",
+                column("timestamp", Types.BINARY, 8, null, null)));
+    }
+
+    @Test
+    void mapsNormalizedMetadataAndKeepsFixedMaxDestinationDeclarations() {
+        TypeMappingEngineImpl engine = newEngine();
+
+        assertMapped(engine, "POSTGRESQL", "MYSQL",
+                column("int4", Types.INTEGER, 10, 0, null), "INT");
+        assertMapped(engine, "HIGHGO", "MYSQL",
+                column("int4", Types.INTEGER, 10, 0, null), "INT");
+        assertMapped(engine, "ORACLE", "MYSQL",
+                column("NUMBER", Types.DECIMAL, 10, 0, null), "DECIMAL(10,0)");
+        assertMapped(engine, "MYSQL", "HIGHGO",
+                column("decimal(10,0)", Types.DECIMAL, 10, 0, null), "NUMERIC(10,0)");
+        assertMapped(engine, "POSTGRESQL", "SQLSERVER",
+                column("text", Types.LONGVARCHAR, null, null, null), "NVARCHAR(MAX)");
+        assertMapped(engine, "POSTGRESQL", "SQLSERVER",
+                column("bytea", Types.BINARY, 1_000_000, null, null), "VARBINARY(MAX)");
+    }
+
+    private TypeMappingEngineImpl newEngine() {
+        TypeMappingMapper mapper = mock(TypeMappingMapper.class);
+        when(mapper.selectList(isNull())).thenReturn(Collections.emptyList());
+        TypeMappingEngineImpl engine = new TypeMappingEngineImpl();
+        ReflectionTestUtils.setField(engine, "expressionParser", new TypeExpressionParser());
+        ReflectionTestUtils.setField(engine, "typeMappingMapper", mapper);
+        engine.init();
+        return engine;
+    }
+
+    private void assertMapped(TypeMappingEngineImpl engine, String source, String target,
+                              ColumnMeta column, String expected) {
+        TypeMatchResult result = engine.mapType(source, target, column);
+        assertTrue(result.isSuccess(), result.getFailReason());
+        assertEquals(expected, result.getDestType());
+    }
+
+    private ColumnMeta column(String type, int jdbcType, Integer precision, Integer scale, Integer length) {
+        return ColumnMeta.builder()
+                .columnName("value")
+                .originalTypeName(type)
+                .jdbcType(jdbcType)
+                .precision(precision)
+                .scale(scale)
+                .charMaxLength(length)
+                .build();
+    }
+}

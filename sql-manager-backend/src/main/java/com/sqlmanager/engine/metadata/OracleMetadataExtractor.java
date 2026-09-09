@@ -349,7 +349,7 @@ public class OracleMetadataExtractor implements MetadataExtractor {
         Integer scale = getIntOrNull(rs, "DATA_SCALE");
 
         if ("NUMBER".equals(dataType)) {
-            if (precision != null && scale != null && scale > 0) {
+            if (precision != null && scale != null) {
                 return "NUMBER(" + precision + "," + scale + ")";
             }
             if (precision != null) {

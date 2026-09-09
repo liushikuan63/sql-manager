@@ -237,7 +237,8 @@ public class HighGoMetadataExtractor implements MetadataExtractor {
         if (charMaxLen != null && charMaxLen > 0) {
             return udtName.toUpperCase() + "(" + charMaxLen + ")";
         }
-        if (precision != null && scale != null && scale > 0) {
+        if (precision != null && scale != null
+                && ("numeric".equalsIgnoreCase(udtName) || "decimal".equalsIgnoreCase(udtName))) {
             return udtName.toUpperCase() + "(" + precision + "," + scale + ")";
         }
         if (precision != null && ("numeric".equals(udtName) || "decimal".equals(udtName))) {

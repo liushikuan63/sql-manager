@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -46,6 +47,8 @@ class GenericJdbcMetadataExtractorTest {
         assertTrue(columns.get(1).isAutoIncrement());
         assertFalse(columns.get(1).isNullable());
         assertEquals("int4", columns.get(1).getOriginalTypeName());
+        assertNull(columns.get(1).getPrecision());
+        assertNull(columns.get(3).getPrecision());
         assertEquals("VARCHAR", columns.get(2).getBridgeType());
         assertEquals(Integer.valueOf(32), columns.get(2).getCharMaxLength());
         assertEquals("N/A", columns.get(2).getDefaultValue());
