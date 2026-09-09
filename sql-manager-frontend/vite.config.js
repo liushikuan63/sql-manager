@@ -1,12 +1,9 @@
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import AutoImport from 'unplugin-auto-import/vite'
 import Components from 'unplugin-vue-components/vite'
 import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'
 import path from 'path'
-
-// 默认与现有部署保持一致；本地隔离测试或容器编排可显式覆盖代理目标。
-const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:9080'
 
 /**
  * Vite 配置
@@ -14,7 +11,13 @@ const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || 'http://localhost:90
  * - dev 下将 /sql-manager/api 代理到后端（后端 context-path=/sql-manager + mvc.path=/api，无需 rewrite）
  * - Element Plus 按需自动导入（组件 + API）
  */
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  // loadEnv 使 Git 忽略的 .env.local 能在 Vite 配置阶段生效；
+  // 直接读取 process.env 会遗漏 Vite 自己加载的本地环境文件。
+  const env = loadEnv(mode, process.cwd(), '')
+  const apiProxyTarget = env.VITE_API_PROXY_TARGET || 'http://localhost:9080'
+
+  return {
   base: '/sql-manager/',
   plugins: [
     vue(),
@@ -68,5 +71,6 @@ export default defineConfig({
   esbuild: {
     // 生产构建移除 console/debugger，避免调试日志泄露内部细节到浏览器控制台
     drop: ['console', 'debugger']
+  }
   }
 })
