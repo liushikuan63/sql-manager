@@ -62,6 +62,8 @@ CREATE TABLE IF NOT EXISTS t_migration_task (
     last_pk_value VARCHAR(256) DEFAULT NULL,
     checkpoint_time TIMESTAMP DEFAULT NULL,
     last_error VARCHAR(1024) DEFAULT NULL,
+    failure_code VARCHAR(64) DEFAULT NULL,
+    failure_args TEXT DEFAULT NULL,
     start_time TIMESTAMP DEFAULT NULL,
     end_time TIMESTAMP DEFAULT NULL,
     create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -76,6 +78,9 @@ ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS time_start VARCHAR(64) DEF
 ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS time_end VARCHAR(64) DEFAULT NULL;
 -- v3.25：幂等补齐忽略重复主键列
 ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS ignore_dup BOOLEAN NOT NULL DEFAULT false;
+-- 结构化失败信息，避免恢复与实时事件依赖本地化后的 last_error 文本
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS failure_code VARCHAR(64) DEFAULT NULL;
+ALTER TABLE t_migration_task ADD COLUMN IF NOT EXISTS failure_args TEXT DEFAULT NULL;
 
 -- 分片级断点表（v3.19 单大表表内分片并行读；每分片独立断点保证续传正确）
 CREATE TABLE IF NOT EXISTS t_migration_shard_ckpt (
@@ -101,7 +106,8 @@ CREATE TABLE IF NOT EXISTS t_type_mapping (
     is_system SMALLINT NOT NULL DEFAULT 0,
     create_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     update_time TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    PRIMARY KEY (id)
+    PRIMARY KEY (id),
+    CONSTRAINT uk_type_mapping_rule UNIQUE (src_db_type, dest_db_type, src_type, dest_type, is_system)
 );
 
 -- 数据校验报告表
@@ -203,6 +209,8 @@ COMMENT ON COLUMN t_migration_task.migrated_rows IS '已迁移行数';
 COMMENT ON COLUMN t_migration_task.last_pk_value IS '断点续传: 最后一行主键值';
 COMMENT ON COLUMN t_migration_task.checkpoint_time IS '最近断点更新时间';
 COMMENT ON COLUMN t_migration_task.last_error IS '错误信息';
+COMMENT ON COLUMN t_migration_task.failure_code IS '机器可读失败代码';
+COMMENT ON COLUMN t_migration_task.failure_args IS '失败消息参数JSON';
 COMMENT ON COLUMN t_migration_task.deleted IS '逻辑删除';
 
 COMMENT ON TABLE t_type_mapping IS '类型映射规则';

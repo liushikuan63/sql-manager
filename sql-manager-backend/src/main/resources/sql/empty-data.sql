@@ -1,3 +1,3 @@
 -- H2 local smoke-test seed placeholder.
--- Production uses sql/data.sql through the default SQL_DATA_LOCATIONS value.
+-- PostgreSQL production uses sql/data-postgresql.sql through platform selection.
 SELECT 1;

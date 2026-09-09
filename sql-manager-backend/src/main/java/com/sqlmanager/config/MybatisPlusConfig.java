@@ -1,6 +1,5 @@
 package com.sqlmanager.config;
 
-import com.baomidou.mybatisplus.annotation.DbType;
 import com.baomidou.mybatisplus.core.handlers.MetaObjectHandler;
 import com.baomidou.mybatisplus.extension.plugins.MybatisPlusInterceptor;
 import com.baomidou.mybatisplus.extension.plugins.inner.PaginationInnerInterceptor;
@@ -18,13 +17,11 @@ import java.time.LocalDateTime;
 @Configuration
 public class MybatisPlusConfig {
 
-    /**
-     * 分页插件（PostgreSQL 使用 POSTGRE_SQL 类型，生成 LIMIT n OFFSET m 语法）
-     */
+    /** 分页插件使用已校验的应用管理数据库方言。 */
     @Bean
-    public MybatisPlusInterceptor mybatisPlusInterceptor() {
+    public MybatisPlusInterceptor mybatisPlusInterceptor(ManagementDatabasePlatform managementDatabasePlatform) {
         MybatisPlusInterceptor interceptor = new MybatisPlusInterceptor();
-        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(DbType.POSTGRE_SQL));
+        interceptor.addInnerInterceptor(new PaginationInnerInterceptor(managementDatabasePlatform.getMybatisDbType()));
         return interceptor;
     }
 

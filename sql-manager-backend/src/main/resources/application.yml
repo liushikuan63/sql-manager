@@ -36,14 +36,12 @@ spring:
       idle-timeout: 300000
       max-lifetime: 1800000
 
-  # 初始化 SQL（生产默认使用 PostgreSQL 种子；本地 H2 冒烟可通过
-  # SQL_DATA_LOCATIONS=classpath:sql/empty-data.sql 跳过 PostgreSQL 专用种子）。
+  # 初始化开关、编码和分隔符仍由 Spring Boot 管理；具体 schema/data 由
+  # app.management-database.platform 经过校验后选择，避免将 PostgreSQL SQL 误用于 MySQL。
   sql:
     init:
       mode: ${SQL_INIT_MODE:never}
       encoding: UTF-8
-      schema-locations: classpath:sql/schema.sql
-      data-locations: ${SQL_DATA_LOCATIONS:classpath:sql/data.sql}
 
   # Jackson 配置
   jackson:
@@ -76,6 +74,12 @@ knife4j:
 
 # 公开发布安全默认值：所有密钥与部署差异均由环境变量或外部配置提供，禁止提交真实值。
 app:
+  management-database:
+    # 仅支持 MYSQL、POSTGRESQL、H2；大小写无关，默认 PostgreSQL。
+    platform: ${APP_MANAGEMENT_DATABASE_PLATFORM:POSTGRESQL}
+    # 仅在受控部署需要替换内置脚本时设置。保留既有 SQL_* 覆盖变量兼容性。
+    schema-locations: ${SQL_SCHEMA_LOCATIONS:}
+    data-locations: ${SQL_DATA_LOCATIONS:}
   security:
     allowed-origins: ${APP_ALLOWED_ORIGINS:http://localhost:3010}
     data-source-encryption-key: ${DATA_SOURCE_ENCRYPTION_KEY:}
