@@ -79,6 +79,10 @@ const routes = [
     name: 'AuditLog',
     component: () => import('@/views/audit/AuditLog.vue'),
     meta: { title: '审计日志', icon: 'Document' }
+  },
+  {
+    path: '/:pathMatch(.*)*',
+    redirect: { name: 'Dashboard' }
   }
 ]
 
