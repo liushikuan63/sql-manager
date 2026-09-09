@@ -92,7 +92,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
         // 按优先级从高到低遍历规则（规则表已在 addRule 时按 priority DESC 排序，
         // 三级优先级语义：同一源类型可命中多条规则，高优先级规则先匹配，
-        // 例如 NUMBER(1) 同时命中 NUMBER(p,s)→DECIMAL 与 NUMBER(1)→TINYINT，后者优先）
+        // 例如 BIT(1) 同时命中 BIT(n) 与 BIT(1)，精确语义规则应使用更高优先级）
         for (TypeRule rule : rules) {
             if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
                 // 命中规则，执行参数替换
@@ -266,7 +266,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 规则来源于需求文档第 7 节的 6 条主流路径种子数据。
      *
      * 优先级设计（三级匹配策略，参考金仓 KDT）：
-     * 1. 精确类型匹配优先（如 NUMBER(1) → BOOLEAN，priority=300）
+     * 1. 精确类型匹配优先（如 BIT(1) → BOOLEAN，priority=300）
      * 2. 带参数通配匹配次之（如 VARCHAR2(n) → VARCHAR(n)，priority=200）
      * 3. 基类型兜底最后（如 NUMBER → NUMERIC，priority=100）
      */
@@ -277,17 +277,52 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "MYSQL", "NCLOB", "LONGTEXT", 100);
         addRule("ORACLE", "MYSQL", "NUMBER", "DECIMAL(38,0)", 100);
         addRule("ORACLE", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 200);
-        addRule("ORACLE", "MYSQL", "NUMBER(1)", "TINYINT(1)", 300);
         addRule("ORACLE", "MYSQL", "DATE", "DATETIME", 300);
-        addRule("ORACLE", "MYSQL", "TIMESTAMP", "DATETIME(3)", 200);
+        addRule("ORACLE", "MYSQL", "TIMESTAMP", "DATETIME(6)", 200);
+        addRule("ORACLE", "MYSQL", "TIMESTAMP WITH TIME ZONE", "VARCHAR(35)", 300);
+        addRule("ORACLE", "MYSQL", "TIMESTAMP WITH LOCAL TIME ZONE", "DATETIME(6)", 300);
         addRule("ORACLE", "MYSQL", "BLOB", "LONGBLOB", 100);
 
         // ===== MySQL → PostgreSQL =====
-        addRule("MYSQL", "POSTGRESQL", "TINYINT(1)", "BOOLEAN", 300);
+        addRule("MYSQL", "POSTGRESQL", "TINYINT", "SMALLINT", 200);
+        addRule("MYSQL", "POSTGRESQL", "TINYINT UNSIGNED", "SMALLINT", 300);
+        addRule("MYSQL", "POSTGRESQL", "SMALLINT", "SMALLINT", 200);
+        addRule("MYSQL", "POSTGRESQL", "SMALLINT UNSIGNED", "INTEGER", 300);
+        addRule("MYSQL", "POSTGRESQL", "MEDIUMINT", "INTEGER", 200);
+        addRule("MYSQL", "POSTGRESQL", "MEDIUMINT UNSIGNED", "INTEGER", 300);
         addRule("MYSQL", "POSTGRESQL", "INT", "INTEGER", 100);
+        addRule("MYSQL", "POSTGRESQL", "INT UNSIGNED", "BIGINT", 300);
+        addRule("MYSQL", "POSTGRESQL", "BIGINT", "BIGINT", 100);
+        addRule("MYSQL", "POSTGRESQL", "BIGINT UNSIGNED", "NUMERIC(20,0)", 300);
+        addRule("MYSQL", "POSTGRESQL", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "POSTGRESQL", "DOUBLE", "DOUBLE PRECISION", 200);
+        addRule("MYSQL", "POSTGRESQL", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("MYSQL", "POSTGRESQL", "NUMERIC(p,s)", "NUMERIC(p,s)", 200);
         addRule("MYSQL", "POSTGRESQL", "DATETIME", "TIMESTAMP", 300);
+        addRule("MYSQL", "POSTGRESQL", "DATETIME(p)", "TIMESTAMP(p)", 300);
+        addRule("MYSQL", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("MYSQL", "POSTGRESQL", "TIMESTAMP(p)", "TIMESTAMP(p)", 200);
+        addRule("MYSQL", "POSTGRESQL", "DATE", "DATE", 200);
+        addRule("MYSQL", "POSTGRESQL", "TIME", "TIME", 200);
+        addRule("MYSQL", "POSTGRESQL", "TIME(p)", "TIME(p)", 200);
+        addRule("MYSQL", "POSTGRESQL", "YEAR", "SMALLINT", 200);
+        addRule("MYSQL", "POSTGRESQL", "CHAR(n)", "CHAR(n)", 200);
+        addRule("MYSQL", "POSTGRESQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("MYSQL", "POSTGRESQL", "TINYTEXT", "TEXT", 200);
+        addRule("MYSQL", "POSTGRESQL", "TEXT", "TEXT", 200);
+        addRule("MYSQL", "POSTGRESQL", "MEDIUMTEXT", "TEXT", 200);
+        addRule("MYSQL", "POSTGRESQL", "LONGTEXT", "TEXT", 200);
+        addRule("MYSQL", "POSTGRESQL", "TINYBLOB", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "BLOB", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "MEDIUMBLOB", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "LONGBLOB", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "BINARY(n)", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "VARBINARY(n)", "BYTEA", 200);
+        addRule("MYSQL", "POSTGRESQL", "BIT(1)", "BOOLEAN", 300);
+        addRule("MYSQL", "POSTGRESQL", "BIT(n)", "BIT(n)", 200);
         addRule("MYSQL", "POSTGRESQL", "JSON", "JSONB", 300);
         addRule("MYSQL", "POSTGRESQL", "ENUM", "VARCHAR(255)", 300);
+        addRule("MYSQL", "POSTGRESQL", "SET", "TEXT", 300);
 
         // ===== Oracle → 达梦 =====
         addRule("ORACLE", "DAMENG", "VARCHAR2(n)", "VARCHAR(n)", 200);
@@ -296,9 +331,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
         // ===== SQL Server → MySQL =====
         addRule("SQLSERVER", "MYSQL", "BIT", "TINYINT(1)", 300);
-        addRule("SQLSERVER", "MYSQL", "UNIQUEIDENTIFIER", "VARCHAR(36)", 300);
-        addRule("SQLSERVER", "MYSQL", "DATETIME2", "DATETIME(6)", 200);
-        addRule("SQLSERVER", "MYSQL", "MONEY", "DECIMAL(19,4)", 300);
 
         // ===== Oracle → 瀚高 =====
         // 瀚高基于 PostgreSQL，不支持 Oracle 特有类型（VARCHAR2/NUMBER），需转换为 PG 兼容类型
@@ -309,9 +341,10 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "HIGHGO", "NUMBER(p,s)", "NUMERIC(p,s)", 300);
         addRule("ORACLE", "HIGHGO", "NUMBER(p)", "NUMERIC(p)", 300);
         addRule("ORACLE", "HIGHGO", "NUMBER", "NUMERIC", 200);
-        addRule("ORACLE", "HIGHGO", "NUMBER(1)", "BOOLEAN", 300);
         addRule("ORACLE", "HIGHGO", "DATE", "TIMESTAMP", 300);
         addRule("ORACLE", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 300);
+        addRule("ORACLE", "HIGHGO", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule("ORACLE", "HIGHGO", "TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP", 300);
         addRule("ORACLE", "HIGHGO", "CLOB", "TEXT", 300);
         addRule("ORACLE", "HIGHGO", "NCLOB", "TEXT", 300);
         addRule("ORACLE", "HIGHGO", "BLOB", "BYTEA", 300);
@@ -331,19 +364,27 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         // 若目标库启用 PostGIS 可后续升级为 GEOMETRY 精确映射
         addRule("ORACLE", "HIGHGO", "SDO_GEOMETRY", "TEXT", 200);
 
-        // ===== 瀚高/PostgreSQL → Oracle =====
-        addRule("HIGHGO", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
-        addRule("HIGHGO", "ORACLE", "TEXT", "CLOB", 300);
-        addRule("HIGHGO", "ORACLE", "INTEGER", "NUMBER(10)", 200);
-        addRule("HIGHGO", "ORACLE", "BOOLEAN", "NUMBER(1)", 300);
-        addRule("HIGHGO", "ORACLE", "BYTEA", "BLOB", 300);
-        addRule("HIGHGO", "ORACLE", "UUID", "VARCHAR(36)", 300);
-        addRule("HIGHGO", "ORACLE", "JSONB", "CLOB", 300);
-        addRule("HIGHGO", "ORACLE", "SERIAL", "NUMBER(10)", 300);
-
-        // ===== Oracle → PostgreSQL（同瀚高，v3.8 补充 UROWID/ROWID）=====
-        addRule("ORACLE", "POSTGRESQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
-        addRule("ORACLE", "POSTGRESQL", "NUMBER", "NUMERIC", 100);
+        // ===== Oracle → PostgreSQL（同瀚高）=====
+        addRule("ORACLE", "POSTGRESQL", "VARCHAR2(n)", "VARCHAR(n)", 300);
+        addRule("ORACLE", "POSTGRESQL", "NVARCHAR2(n)", "VARCHAR(n)", 300);
+        addRule("ORACLE", "POSTGRESQL", "CHAR(n)", "CHAR(n)", 300);
+        addRule("ORACLE", "POSTGRESQL", "NCHAR(n)", "CHAR(n)", 300);
+        addRule("ORACLE", "POSTGRESQL", "NUMBER(p,s)", "NUMERIC(p,s)", 300);
+        addRule("ORACLE", "POSTGRESQL", "NUMBER(p)", "NUMERIC(p)", 300);
+        addRule("ORACLE", "POSTGRESQL", "NUMBER", "NUMERIC", 200);
+        addRule("ORACLE", "POSTGRESQL", "DATE", "TIMESTAMP", 300);
+        addRule("ORACLE", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 300);
+        addRule("ORACLE", "POSTGRESQL", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule("ORACLE", "POSTGRESQL", "TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP", 300);
+        addRule("ORACLE", "POSTGRESQL", "CLOB", "TEXT", 300);
+        addRule("ORACLE", "POSTGRESQL", "NCLOB", "TEXT", 300);
+        addRule("ORACLE", "POSTGRESQL", "BLOB", "BYTEA", 300);
+        addRule("ORACLE", "POSTGRESQL", "RAW(n)", "BYTEA", 200);
+        addRule("ORACLE", "POSTGRESQL", "FLOAT", "DOUBLE PRECISION", 200);
+        addRule("ORACLE", "POSTGRESQL", "BINARY_FLOAT", "REAL", 200);
+        addRule("ORACLE", "POSTGRESQL", "BINARY_DOUBLE", "DOUBLE PRECISION", 200);
+        addRule("ORACLE", "POSTGRESQL", "LONG", "TEXT", 200);
+        addRule("ORACLE", "POSTGRESQL", "XMLTYPE", "XML", 200);
         addRule("ORACLE", "POSTGRESQL", "UROWID", "VARCHAR(3950)", 200);
         addRule("ORACLE", "POSTGRESQL", "ROWID", "VARCHAR(18)", 200);
         addRule("ORACLE", "POSTGRESQL", "SDO_GEOMETRY", "TEXT", 200);
@@ -364,19 +405,27 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("POSTGRESQL", "ORACLE", "SERIAL", "NUMBER(10)", 300);
 
         // ===== MySQL → HighGo (PostgreSQL 内核，同 PG 规则) =====
-        addRule("MYSQL", "HIGHGO", "TINYINT(1)", "BOOLEAN", 300);
         addRule("MYSQL", "HIGHGO", "TINYINT", "SMALLINT", 200);
+        addRule("MYSQL", "HIGHGO", "TINYINT UNSIGNED", "SMALLINT", 300);
         addRule("MYSQL", "HIGHGO", "SMALLINT", "SMALLINT", 200);
+        addRule("MYSQL", "HIGHGO", "SMALLINT UNSIGNED", "INTEGER", 300);
         addRule("MYSQL", "HIGHGO", "MEDIUMINT", "INTEGER", 200);
+        addRule("MYSQL", "HIGHGO", "MEDIUMINT UNSIGNED", "INTEGER", 300);
         addRule("MYSQL", "HIGHGO", "INT", "INTEGER", 100);
+        addRule("MYSQL", "HIGHGO", "INT UNSIGNED", "BIGINT", 300);
         addRule("MYSQL", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("MYSQL", "HIGHGO", "BIGINT UNSIGNED", "NUMERIC(20,0)", 300);
         addRule("MYSQL", "HIGHGO", "FLOAT", "REAL", 200);
         addRule("MYSQL", "HIGHGO", "DOUBLE", "DOUBLE PRECISION", 200);
         addRule("MYSQL", "HIGHGO", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("MYSQL", "HIGHGO", "NUMERIC(p,s)", "NUMERIC(p,s)", 200);
         addRule("MYSQL", "HIGHGO", "DATETIME", "TIMESTAMP", 300);
+        addRule("MYSQL", "HIGHGO", "DATETIME(p)", "TIMESTAMP(p)", 300);
         addRule("MYSQL", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("MYSQL", "HIGHGO", "TIMESTAMP(p)", "TIMESTAMP(p)", 200);
         addRule("MYSQL", "HIGHGO", "DATE", "DATE", 200);
         addRule("MYSQL", "HIGHGO", "TIME", "TIME", 200);
+        addRule("MYSQL", "HIGHGO", "TIME(p)", "TIME(p)", 200);
         addRule("MYSQL", "HIGHGO", "YEAR", "SMALLINT", 200);
         addRule("MYSQL", "HIGHGO", "CHAR(n)", "CHAR(n)", 200);
         addRule("MYSQL", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
@@ -393,6 +442,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "HIGHGO", "SET", "VARCHAR(255)", 300);
         addRule("MYSQL", "HIGHGO", "BINARY(n)", "BYTEA", 200);
         addRule("MYSQL", "HIGHGO", "VARBINARY(n)", "BYTEA", 200);
+        addRule("MYSQL", "HIGHGO", "BIT(1)", "BOOLEAN", 300);
+        addRule("MYSQL", "HIGHGO", "BIT(n)", "BIT(n)", 200);
 
         // ===== PostgreSQL → MySQL =====
         addRule("POSTGRESQL", "MYSQL", "INTEGER", "INT", 100);
@@ -405,26 +456,39 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("POSTGRESQL", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
         addRule("POSTGRESQL", "MYSQL", "CHAR(n)", "CHAR(n)", 200);
         addRule("POSTGRESQL", "MYSQL", "TEXT", "LONGTEXT", 200);
-        addRule("POSTGRESQL", "MYSQL", "BYTEA", "BLOB", 200);
+        addRule("POSTGRESQL", "MYSQL", "BYTEA", "LONGBLOB", 200);
         addRule("POSTGRESQL", "MYSQL", "TIMESTAMP", "DATETIME", 300);
+        addRule("POSTGRESQL", "MYSQL", "TIMESTAMP WITH TIME ZONE", "VARCHAR(35)", 300);
         addRule("POSTGRESQL", "MYSQL", "DATE", "DATE", 200);
         addRule("POSTGRESQL", "MYSQL", "TIME", "TIME", 200);
+        addRule("POSTGRESQL", "MYSQL", "TIME WITH TIME ZONE", "VARCHAR(25)", 300);
+        addRule("POSTGRESQL", "MYSQL", "JSON", "JSON", 300);
         addRule("POSTGRESQL", "MYSQL", "JSONB", "JSON", 300);
         addRule("POSTGRESQL", "MYSQL", "UUID", "VARCHAR(36)", 300);
-        addRule("POSTGRESQL", "MYSQL", "SERIAL", "INT AUTO_INCREMENT", 300);
-        addRule("POSTGRESQL", "MYSQL", "BIGSERIAL", "BIGINT AUTO_INCREMENT", 300);
+        addRule("POSTGRESQL", "MYSQL", "SERIAL", "INT", 300);
+        addRule("POSTGRESQL", "MYSQL", "BIGSERIAL", "BIGINT", 300);
         addRule("POSTGRESQL", "MYSQL", "MONEY", "DECIMAL(19,4)", 300);
 
         // ===== PostgreSQL → HighGo（内核一致，类型完全兼容）=====
         addRule("POSTGRESQL", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("POSTGRESQL", "HIGHGO", "CHAR(n)", "CHAR(n)", 200);
         addRule("POSTGRESQL", "HIGHGO", "TEXT", "TEXT", 200);
+        addRule("POSTGRESQL", "HIGHGO", "SMALLINT", "SMALLINT", 100);
         addRule("POSTGRESQL", "HIGHGO", "INTEGER", "INTEGER", 100);
         addRule("POSTGRESQL", "HIGHGO", "BIGINT", "BIGINT", 100);
         addRule("POSTGRESQL", "HIGHGO", "BOOLEAN", "BOOLEAN", 100);
         addRule("POSTGRESQL", "HIGHGO", "BYTEA", "BYTEA", 100);
         addRule("POSTGRESQL", "HIGHGO", "NUMERIC(p,s)", "NUMERIC(p,s)", 100);
         addRule("POSTGRESQL", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 100);
+        addRule("POSTGRESQL", "HIGHGO", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 100);
+        addRule("POSTGRESQL", "HIGHGO", "DATE", "DATE", 100);
+        addRule("POSTGRESQL", "HIGHGO", "TIME", "TIME", 100);
+        addRule("POSTGRESQL", "HIGHGO", "TIME WITH TIME ZONE", "TIME WITH TIME ZONE", 100);
+        addRule("POSTGRESQL", "HIGHGO", "REAL", "REAL", 100);
+        addRule("POSTGRESQL", "HIGHGO", "DOUBLE PRECISION", "DOUBLE PRECISION", 100);
+        addRule("POSTGRESQL", "HIGHGO", "JSON", "JSON", 100);
         addRule("POSTGRESQL", "HIGHGO", "JSONB", "JSONB", 100);
+        addRule("POSTGRESQL", "HIGHGO", "XML", "XML", 100);
         addRule("POSTGRESQL", "HIGHGO", "UUID", "UUID", 100);
         addRule("POSTGRESQL", "HIGHGO", "SERIAL", "SERIAL", 100);
         addRule("POSTGRESQL", "HIGHGO", "BIGSERIAL", "BIGSERIAL", 100);
@@ -448,27 +512,55 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("SQLSERVER", "POSTGRESQL", "SMALLMONEY", "NUMERIC(10,4)", 300);
         addRule("SQLSERVER", "POSTGRESQL", "DATETIME", "TIMESTAMP", 300);
         addRule("SQLSERVER", "POSTGRESQL", "DATETIME2", "TIMESTAMP", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "DATETIMEOFFSET", "TIMESTAMP WITH TIME ZONE", 300);
         addRule("SQLSERVER", "POSTGRESQL", "DATE", "DATE", 200);
         addRule("SQLSERVER", "POSTGRESQL", "TIME", "TIME", 200);
         addRule("SQLSERVER", "POSTGRESQL", "SMALLDATETIME", "TIMESTAMP", 200);
         addRule("SQLSERVER", "POSTGRESQL", "UNIQUEIDENTIFIER", "UUID", 300);
         addRule("SQLSERVER", "POSTGRESQL", "IMAGE", "BYTEA", 200);
         addRule("SQLSERVER", "POSTGRESQL", "VARBINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "VARBINARY(MAX)", "BYTEA", 300);
         addRule("SQLSERVER", "POSTGRESQL", "BINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "POSTGRESQL", "ROWVERSION", "BYTEA", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "VARCHAR(MAX)", "TEXT", 300);
+        addRule("SQLSERVER", "POSTGRESQL", "NVARCHAR(MAX)", "TEXT", 300);
         addRule("SQLSERVER", "POSTGRESQL", "XML", "XML", 200);
         addRule("SQLSERVER", "POSTGRESQL", "GEOMETRY", "TEXT", 200);
         addRule("SQLSERVER", "POSTGRESQL", "GEOGRAPHY", "TEXT", 200);
         // SQL Server → HighGo（同 PostgreSQL）
         addRule("SQLSERVER", "HIGHGO", "VARCHAR(n)", "VARCHAR(n)", 200);
         addRule("SQLSERVER", "HIGHGO", "NVARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "HIGHGO", "VARCHAR(MAX)", "TEXT", 300);
+        addRule("SQLSERVER", "HIGHGO", "NVARCHAR(MAX)", "TEXT", 300);
+        addRule("SQLSERVER", "HIGHGO", "CHAR(n)", "CHAR(n)", 200);
+        addRule("SQLSERVER", "HIGHGO", "NCHAR(n)", "CHAR(n)", 200);
         addRule("SQLSERVER", "HIGHGO", "INT", "INTEGER", 100);
         addRule("SQLSERVER", "HIGHGO", "BIGINT", "BIGINT", 100);
+        addRule("SQLSERVER", "HIGHGO", "SMALLINT", "SMALLINT", 100);
+        addRule("SQLSERVER", "HIGHGO", "TINYINT", "SMALLINT", 200);
         addRule("SQLSERVER", "HIGHGO", "BIT", "BOOLEAN", 300);
         addRule("SQLSERVER", "HIGHGO", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
+        addRule("SQLSERVER", "HIGHGO", "FLOAT", "DOUBLE PRECISION", 200);
+        addRule("SQLSERVER", "HIGHGO", "REAL", "REAL", 200);
+        addRule("SQLSERVER", "HIGHGO", "MONEY", "NUMERIC(19,4)", 300);
+        addRule("SQLSERVER", "HIGHGO", "SMALLMONEY", "NUMERIC(10,4)", 300);
         addRule("SQLSERVER", "HIGHGO", "DATETIME", "TIMESTAMP", 300);
+        addRule("SQLSERVER", "HIGHGO", "DATETIME2", "TIMESTAMP", 200);
+        addRule("SQLSERVER", "HIGHGO", "DATETIMEOFFSET", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule("SQLSERVER", "HIGHGO", "DATE", "DATE", 200);
+        addRule("SQLSERVER", "HIGHGO", "TIME", "TIME", 200);
+        addRule("SQLSERVER", "HIGHGO", "SMALLDATETIME", "TIMESTAMP", 200);
         addRule("SQLSERVER", "HIGHGO", "UNIQUEIDENTIFIER", "UUID", 300);
         addRule("SQLSERVER", "HIGHGO", "IMAGE", "BYTEA", 200);
+        addRule("SQLSERVER", "HIGHGO", "VARBINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "HIGHGO", "VARBINARY(MAX)", "BYTEA", 300);
+        addRule("SQLSERVER", "HIGHGO", "BINARY(n)", "BYTEA", 200);
+        addRule("SQLSERVER", "HIGHGO", "ROWVERSION", "BYTEA", 300);
         addRule("SQLSERVER", "HIGHGO", "TEXT", "TEXT", 200);
+        addRule("SQLSERVER", "HIGHGO", "NTEXT", "TEXT", 200);
+        addRule("SQLSERVER", "HIGHGO", "XML", "XML", 200);
+        addRule("SQLSERVER", "HIGHGO", "GEOMETRY", "TEXT", 200);
+        addRule("SQLSERVER", "HIGHGO", "GEOGRAPHY", "TEXT", 200);
         // SQL Server → Oracle
         addRule("SQLSERVER", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
         addRule("SQLSERVER", "ORACLE", "NVARCHAR(n)", "NVARCHAR2(n)", 200);
@@ -491,8 +583,17 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("SQLSERVER", "MYSQL", "BIGINT", "BIGINT", 100);
         addRule("SQLSERVER", "MYSQL", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
         addRule("SQLSERVER", "MYSQL", "DATETIME", "DATETIME", 200);
+        addRule("SQLSERVER", "MYSQL", "DATETIME2", "DATETIME(6)", 200);
+        addRule("SQLSERVER", "MYSQL", "DATETIMEOFFSET", "VARCHAR(35)", 300);
+        addRule("SQLSERVER", "MYSQL", "DATE", "DATE", 200);
+        addRule("SQLSERVER", "MYSQL", "TIME", "TIME(6)", 200);
         addRule("SQLSERVER", "MYSQL", "TEXT", "LONGTEXT", 200);
+        addRule("SQLSERVER", "MYSQL", "NTEXT", "LONGTEXT", 200);
         addRule("SQLSERVER", "MYSQL", "IMAGE", "LONGBLOB", 200);
+        addRule("SQLSERVER", "MYSQL", "BINARY(n)", "VARBINARY(n)", 200);
+        addRule("SQLSERVER", "MYSQL", "VARBINARY(n)", "LONGBLOB", 200);
+        addRule("SQLSERVER", "MYSQL", "VARBINARY(MAX)", "LONGBLOB", 300);
+        addRule("SQLSERVER", "MYSQL", "ROWVERSION", "BINARY(8)", 300);
         addRule("SQLSERVER", "MYSQL", "UNIQUEIDENTIFIER", "VARCHAR(36)", 300);
         addRule("SQLSERVER", "MYSQL", "MONEY", "DECIMAL(19,4)", 300);
         addRule("SQLSERVER", "MYSQL", "XML", "LONGTEXT", 200);
@@ -504,7 +605,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("DAMENG", "POSTGRESQL", "NUMBER(p,s)", "NUMERIC(p,s)", 200);
         addRule("DAMENG", "POSTGRESQL", "NUMBER(p)", "NUMERIC(p)", 200);
         addRule("DAMENG", "POSTGRESQL", "NUMBER", "NUMERIC", 100);
-        addRule("DAMENG", "POSTGRESQL", "NUMBER(1)", "BOOLEAN", 300);
         addRule("DAMENG", "POSTGRESQL", "DATE", "TIMESTAMP", 300);
         addRule("DAMENG", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 300);
         addRule("DAMENG", "POSTGRESQL", "CLOB", "TEXT", 300);
@@ -537,7 +637,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("DAMENG", "MYSQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
         addRule("DAMENG", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 200);
         addRule("DAMENG", "MYSQL", "NUMBER", "DECIMAL(38,0)", 100);
-        addRule("DAMENG", "MYSQL", "NUMBER(1)", "TINYINT(1)", 300);
         addRule("DAMENG", "MYSQL", "DATE", "DATETIME", 300);
         addRule("DAMENG", "MYSQL", "TIMESTAMP", "DATETIME(3)", 200);
         addRule("DAMENG", "MYSQL", "CLOB", "LONGTEXT", 100);
@@ -561,7 +660,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
         // ===== MySQL → Oracle =====
         addRule("MYSQL", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
-        addRule("MYSQL", "ORACLE", "TINYINT(1)", "NUMBER(1)", 300);
         addRule("MYSQL", "ORACLE", "TINYINT", "NUMBER(3)", 200);
         addRule("MYSQL", "ORACLE", "SMALLINT", "NUMBER(5)", 200);
         addRule("MYSQL", "ORACLE", "MEDIUMINT", "NUMBER(7)", 200);
@@ -595,13 +693,17 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("HIGHGO", "MYSQL", "BOOLEAN", "TINYINT(1)", 300);
         addRule("HIGHGO", "MYSQL", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
         addRule("HIGHGO", "MYSQL", "TEXT", "LONGTEXT", 200);
-        addRule("HIGHGO", "MYSQL", "BYTEA", "BLOB", 200);
+        addRule("HIGHGO", "MYSQL", "BYTEA", "LONGBLOB", 200);
         addRule("HIGHGO", "MYSQL", "TIMESTAMP", "DATETIME", 300);
+        addRule("HIGHGO", "MYSQL", "TIMESTAMP WITH TIME ZONE", "VARCHAR(35)", 300);
         addRule("HIGHGO", "MYSQL", "DATE", "DATE", 200);
+        addRule("HIGHGO", "MYSQL", "TIME", "TIME", 200);
+        addRule("HIGHGO", "MYSQL", "TIME WITH TIME ZONE", "VARCHAR(25)", 300);
+        addRule("HIGHGO", "MYSQL", "JSON", "JSON", 300);
         addRule("HIGHGO", "MYSQL", "JSONB", "JSON", 300);
         addRule("HIGHGO", "MYSQL", "UUID", "VARCHAR(36)", 300);
-        addRule("HIGHGO", "MYSQL", "SERIAL", "INT AUTO_INCREMENT", 300);
-        addRule("HIGHGO", "MYSQL", "BIGSERIAL", "BIGINT AUTO_INCREMENT", 300);
+        addRule("HIGHGO", "MYSQL", "SERIAL", "INT", 300);
+        addRule("HIGHGO", "MYSQL", "BIGSERIAL", "BIGINT", 300);
         // HighGo → Oracle
         addRule("HIGHGO", "ORACLE", "VARCHAR(n)", "VARCHAR2(n)", 200);
         addRule("HIGHGO", "ORACLE", "INTEGER", "NUMBER(10)", 200);
@@ -618,21 +720,188 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("HIGHGO", "ORACLE", "BIGSERIAL", "NUMBER(19)", 300);
 
         // ===== PostgreSQL → SQL Server =====
-        addRule("POSTGRESQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "CHAR(n)", "NVARCHAR(MAX)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "SMALLINT", "SMALLINT", 100);
         addRule("POSTGRESQL", "SQLSERVER", "INTEGER", "INT", 100);
         addRule("POSTGRESQL", "SQLSERVER", "BIGINT", "BIGINT", 100);
         addRule("POSTGRESQL", "SQLSERVER", "BOOLEAN", "BIT", 300);
         addRule("POSTGRESQL", "SQLSERVER", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
-        addRule("POSTGRESQL", "SQLSERVER", "TIMESTAMP", "DATETIME2", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", "DATETIMEOFFSET", 300);
         addRule("POSTGRESQL", "SQLSERVER", "DATE", "DATE", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "TIME", "TIME", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "TIME WITH TIME ZONE", "VARCHAR(25)", 300);
         addRule("POSTGRESQL", "SQLSERVER", "BYTEA", "VARBINARY(MAX)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "UUID", "UNIQUEIDENTIFIER", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "JSON", "NVARCHAR(MAX)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "JSONB", "NVARCHAR(MAX)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "XML", "XML", 200);
         addRule("POSTGRESQL", "SQLSERVER", "MONEY", "MONEY", 200);
         addRule("POSTGRESQL", "SQLSERVER", "REAL", "REAL", 200);
         addRule("POSTGRESQL", "SQLSERVER", "DOUBLE PRECISION", "FLOAT(53)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "SERIAL", "INT", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "BIGSERIAL", "BIGINT", 300);
+        addRule("POSTGRESQL", "SQLSERVER", "BIT(n)", "VARBINARY(MAX)", 200);
+
+        // Directions backed by an executable SQL Server or PostgreSQL DDL generator.
+        addMySqlToSqlServerRules();
+        addOracleToSqlServerRules();
+        addHighGoToPostgreSqlRules();
+        addPostgreSqlFamilyToSqlServerRules("HIGHGO");
+        addDamengToSqlServerRules();
+    }
+
+    private void addMySqlToSqlServerRules() {
+        addRule("MYSQL", "SQLSERVER", "TINYINT", "SMALLINT", 200);
+        addRule("MYSQL", "SQLSERVER", "TINYINT UNSIGNED", "TINYINT", 300);
+        addRule("MYSQL", "SQLSERVER", "SMALLINT", "SMALLINT", 200);
+        addRule("MYSQL", "SQLSERVER", "SMALLINT UNSIGNED", "INT", 300);
+        addRule("MYSQL", "SQLSERVER", "MEDIUMINT", "INT", 200);
+        addRule("MYSQL", "SQLSERVER", "MEDIUMINT UNSIGNED", "INT", 300);
+        addRule("MYSQL", "SQLSERVER", "INT", "INT", 100);
+        addRule("MYSQL", "SQLSERVER", "INT UNSIGNED", "BIGINT", 300);
+        addRule("MYSQL", "SQLSERVER", "BIGINT", "BIGINT", 100);
+        addRule("MYSQL", "SQLSERVER", "BIGINT UNSIGNED", "DECIMAL(20,0)", 300);
+        addRule("MYSQL", "SQLSERVER", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "SQLSERVER", "DOUBLE", "FLOAT(53)", 200);
+        addRule("MYSQL", "SQLSERVER", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
+        addRule("MYSQL", "SQLSERVER", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("MYSQL", "SQLSERVER", "DATE", "DATE", 200);
+        addRule("MYSQL", "SQLSERVER", "TIME", "TIME", 200);
+        addRule("MYSQL", "SQLSERVER", "TIME(p)", "TIME(p)", 200);
+        addRule("MYSQL", "SQLSERVER", "DATETIME", "DATETIME2(6)", 300);
+        addRule("MYSQL", "SQLSERVER", "DATETIME(p)", "DATETIME2(p)", 300);
+        addRule("MYSQL", "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 200);
+        addRule("MYSQL", "SQLSERVER", "TIMESTAMP(p)", "DATETIME2(p)", 200);
+        addRule("MYSQL", "SQLSERVER", "YEAR", "SMALLINT", 200);
+        addRule("MYSQL", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
+        // MySQL VARCHAR may exceed SQL Server NVARCHAR(4000); MAX is the safe default.
+        addRule("MYSQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "TINYTEXT", "NVARCHAR(255)", 200);
+        addRule("MYSQL", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "MEDIUMTEXT", "NVARCHAR(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "LONGTEXT", "NVARCHAR(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "TINYBLOB", "VARBINARY(255)", 200);
+        addRule("MYSQL", "SQLSERVER", "BLOB", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "MEDIUMBLOB", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "LONGBLOB", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "BINARY(n)", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "VARBINARY(n)", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "BIT(1)", "BIT", 300);
+        addRule("MYSQL", "SQLSERVER", "BIT(n)", "VARBINARY(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "JSON", "NVARCHAR(MAX)", 300);
+        addRule("MYSQL", "SQLSERVER", "ENUM", "NVARCHAR(255)", 300);
+        addRule("MYSQL", "SQLSERVER", "SET", "NVARCHAR(MAX)", 300);
+    }
+
+    private void addOracleToSqlServerRules() {
+        addRule("ORACLE", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(MAX)", 200);
+        addRule("ORACLE", "SQLSERVER", "NVARCHAR2(n)", "NVARCHAR(MAX)", 200);
+        addRule("ORACLE", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
+        addRule("ORACLE", "SQLSERVER", "NCHAR(n)", "NCHAR(n)", 200);
+        addRule("ORACLE", "SQLSERVER", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
+        addRule("ORACLE", "SQLSERVER", "NUMBER(p)", "DECIMAL(p,0)", 200);
+        // Unconstrained Oracle NUMBER has no exact fixed-precision SQL Server peer.
+        addRule("ORACLE", "SQLSERVER", "NUMBER", "NVARCHAR(64)", 100);
+        addRule("ORACLE", "SQLSERVER", "DATE", "DATETIME2(0)", 300);
+        addRule("ORACLE", "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 300);
+        addRule("ORACLE", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", "DATETIMEOFFSET", 300);
+        addRule("ORACLE", "SQLSERVER", "TIMESTAMP WITH LOCAL TIME ZONE", "DATETIME2(6)", 300);
+        addRule("ORACLE", "SQLSERVER", "CLOB", "NVARCHAR(MAX)", 300);
+        addRule("ORACLE", "SQLSERVER", "NCLOB", "NVARCHAR(MAX)", 300);
+        addRule("ORACLE", "SQLSERVER", "BLOB", "VARBINARY(MAX)", 300);
+        addRule("ORACLE", "SQLSERVER", "RAW(n)", "VARBINARY(MAX)", 200);
+        addRule("ORACLE", "SQLSERVER", "FLOAT", "FLOAT(53)", 200);
+        addRule("ORACLE", "SQLSERVER", "BINARY_FLOAT", "REAL", 200);
+        addRule("ORACLE", "SQLSERVER", "BINARY_DOUBLE", "FLOAT(53)", 200);
+        addRule("ORACLE", "SQLSERVER", "LONG", "NVARCHAR(MAX)", 200);
+        addRule("ORACLE", "SQLSERVER", "XMLTYPE", "XML", 200);
+        addRule("ORACLE", "SQLSERVER", "UROWID", "NVARCHAR(3950)", 200);
+        addRule("ORACLE", "SQLSERVER", "ROWID", "NVARCHAR(18)", 200);
+        addRule("ORACLE", "SQLSERVER", "SDO_GEOMETRY", "NVARCHAR(MAX)", 200);
+    }
+
+    private void addHighGoToPostgreSqlRules() {
+        addRule("HIGHGO", "POSTGRESQL", "VARCHAR(n)", "VARCHAR(n)", 100);
+        addRule("HIGHGO", "POSTGRESQL", "CHAR(n)", "CHAR(n)", 100);
+        addRule("HIGHGO", "POSTGRESQL", "TEXT", "TEXT", 100);
+        addRule("HIGHGO", "POSTGRESQL", "SMALLINT", "SMALLINT", 100);
+        addRule("HIGHGO", "POSTGRESQL", "INTEGER", "INTEGER", 100);
+        addRule("HIGHGO", "POSTGRESQL", "BIGINT", "BIGINT", 100);
+        addRule("HIGHGO", "POSTGRESQL", "BOOLEAN", "BOOLEAN", 100);
+        addRule("HIGHGO", "POSTGRESQL", "NUMERIC(p,s)", "NUMERIC(p,s)", 100);
+        addRule("HIGHGO", "POSTGRESQL", "REAL", "REAL", 100);
+        addRule("HIGHGO", "POSTGRESQL", "DOUBLE PRECISION", "DOUBLE PRECISION", 100);
+        addRule("HIGHGO", "POSTGRESQL", "BYTEA", "BYTEA", 100);
+        addRule("HIGHGO", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 100);
+        addRule("HIGHGO", "POSTGRESQL", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 100);
+        addRule("HIGHGO", "POSTGRESQL", "DATE", "DATE", 100);
+        addRule("HIGHGO", "POSTGRESQL", "TIME", "TIME", 100);
+        addRule("HIGHGO", "POSTGRESQL", "TIME WITH TIME ZONE", "TIME WITH TIME ZONE", 100);
+        addRule("HIGHGO", "POSTGRESQL", "JSON", "JSON", 100);
+        addRule("HIGHGO", "POSTGRESQL", "JSONB", "JSONB", 100);
+        addRule("HIGHGO", "POSTGRESQL", "UUID", "UUID", 100);
+        addRule("HIGHGO", "POSTGRESQL", "XML", "XML", 100);
+        addRule("HIGHGO", "POSTGRESQL", "SERIAL", "SERIAL", 100);
+        addRule("HIGHGO", "POSTGRESQL", "BIGSERIAL", "BIGSERIAL", 100);
+        addRule("HIGHGO", "POSTGRESQL", "BIT(n)", "BIT(n)", 100);
+    }
+
+    private void addPostgreSqlFamilyToSqlServerRules(String source) {
+        addRule(source, "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "CHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "SMALLINT", "SMALLINT", 100);
+        addRule(source, "SQLSERVER", "INTEGER", "INT", 100);
+        addRule(source, "SQLSERVER", "BIGINT", "BIGINT", 100);
+        addRule(source, "SQLSERVER", "BOOLEAN", "BIT", 300);
+        addRule(source, "SQLSERVER", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule(source, "SQLSERVER", "REAL", "REAL", 200);
+        addRule(source, "SQLSERVER", "DOUBLE PRECISION", "FLOAT(53)", 200);
+        addRule(source, "SQLSERVER", "BYTEA", "VARBINARY(MAX)", 200);
+        addRule(source, "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 300);
+        addRule(source, "SQLSERVER", "TIMESTAMP WITH TIME ZONE", "DATETIMEOFFSET", 300);
+        addRule(source, "SQLSERVER", "DATE", "DATE", 200);
+        addRule(source, "SQLSERVER", "TIME", "TIME", 200);
+        addRule(source, "SQLSERVER", "TIME WITH TIME ZONE", "VARCHAR(25)", 300);
+        addRule(source, "SQLSERVER", "UUID", "UNIQUEIDENTIFIER", 300);
+        addRule(source, "SQLSERVER", "JSON", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "JSONB", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "XML", "XML", 200);
+        addRule(source, "SQLSERVER", "MONEY", "MONEY", 200);
+        addRule(source, "SQLSERVER", "SERIAL", "INT", 300);
+        addRule(source, "SQLSERVER", "BIGSERIAL", "BIGINT", 300);
+        addRule(source, "SQLSERVER", "BIT(n)", "VARBINARY(MAX)", 200);
+    }
+
+    private void addDamengToSqlServerRules() {
+        addRule("DAMENG", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
+        addRule("DAMENG", "SQLSERVER", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
+        addRule("DAMENG", "SQLSERVER", "NUMBER(p)", "DECIMAL(p,0)", 200);
+        addRule("DAMENG", "SQLSERVER", "NUMBER", "NVARCHAR(64)", 100);
+        addRule("DAMENG", "SQLSERVER", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
+        addRule("DAMENG", "SQLSERVER", "INT", "INT", 100);
+        addRule("DAMENG", "SQLSERVER", "BIGINT", "BIGINT", 100);
+        addRule("DAMENG", "SQLSERVER", "SMALLINT", "SMALLINT", 100);
+        addRule("DAMENG", "SQLSERVER", "TINYINT", "SMALLINT", 200);
+        addRule("DAMENG", "SQLSERVER", "BIT", "BIT", 300);
+        addRule("DAMENG", "SQLSERVER", "FLOAT", "FLOAT(53)", 200);
+        addRule("DAMENG", "SQLSERVER", "DOUBLE", "FLOAT(53)", 200);
+        addRule("DAMENG", "SQLSERVER", "REAL", "REAL", 200);
+        addRule("DAMENG", "SQLSERVER", "DATE", "DATETIME2(0)", 300);
+        addRule("DAMENG", "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 300);
+        addRule("DAMENG", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", "DATETIMEOFFSET", 300);
+        addRule("DAMENG", "SQLSERVER", "CLOB", "NVARCHAR(MAX)", 300);
+        addRule("DAMENG", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "BLOB", "VARBINARY(MAX)", 300);
+        addRule("DAMENG", "SQLSERVER", "IMAGE", "VARBINARY(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "BINARY", "VARBINARY(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "VARBINARY", "VARBINARY(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "XMLTYPE", "XML", 200);
     }
 
     private void addRule(String srcDbType, String destDbType, String srcType, String destType, int priority) {
