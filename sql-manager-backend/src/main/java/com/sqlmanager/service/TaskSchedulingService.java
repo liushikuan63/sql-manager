@@ -38,16 +38,21 @@ public class TaskSchedulingService {
                 .eq(MigrationTask::getProjectId, projectId)
                 .eq(MigrationTask::getStatus, expectedStatus)
                 .set(MigrationTask::getStatus, 7)
+                .set(MigrationTask::getFailureCode, null)
+                .set(MigrationTask::getFailureArgs, null)
                 .set(MigrationTask::getLastError, null)) == 1;
     }
 
     /** Restores a rejected queued task only while no worker has claimed it. */
     @Transactional
-    public void restoreRejectedQueue(Long taskId, int restoreStatus, String lastError) {
+    public void restoreRejectedQueue(Long taskId, int restoreStatus, String lastError,
+                                     String failureCode, String failureArgs) {
         taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                 .eq(MigrationTask::getId, taskId)
                 .eq(MigrationTask::getStatus, 7)
                 .set(MigrationTask::getStatus, restoreStatus)
+                .set(MigrationTask::getFailureCode, failureCode)
+                .set(MigrationTask::getFailureArgs, failureArgs)
                 .set(MigrationTask::getLastError, lastError));
     }
 }

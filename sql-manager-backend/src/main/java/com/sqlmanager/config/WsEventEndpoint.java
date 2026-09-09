@@ -136,6 +136,17 @@ public class WsEventEndpoint extends TextWebSocketHandler {
      */
     public void publishTaskStatus(Long taskId, Long projectId, String srcTable, int status,
                                   Long migratedRows, Long totalRows, String lastError) {
+        publishTaskStatus(taskId, projectId, srcTable, status, migratedRows, totalRows,
+                lastError, null, null);
+    }
+
+    /**
+     * Publishes a stable failure category alongside the legacy raw diagnostic. The browser chooses
+     * its own language from failureCode; lastError remains available for technical investigation.
+     */
+    public void publishTaskStatus(Long taskId, Long projectId, String srcTable, int status,
+                                  Long migratedRows, Long totalRows, String lastError,
+                                  String failureCode, String failureArgs) {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"type\":\"").append(TYPE_TASK_STATUS)
           .append("\",\"taskId\":").append(taskId)
@@ -150,6 +161,12 @@ public class WsEventEndpoint extends TextWebSocketHandler {
         }
         if (lastError != null && !lastError.isEmpty()) {
             sb.append(",\"lastError\":\"").append(escapeJson(truncate(lastError, 500))).append("\"");
+        }
+        if (failureCode != null && !failureCode.isEmpty()) {
+            sb.append(",\"failureCode\":\"").append(escapeJson(failureCode)).append("\"");
+        }
+        if (failureArgs != null && !failureArgs.isEmpty()) {
+            sb.append(",\"failureArgs\":\"").append(escapeJson(truncate(failureArgs, 500))).append("\"");
         }
         sb.append(",\"time\":\"").append(LocalDateTime.now().format(TIME_FMT)).append("\"}");
         broadcast(sb.toString());

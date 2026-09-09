@@ -1,5 +1,8 @@
 package com.sqlmanager.config;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.common.i18n.I18nMessageService;
+import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.util.JwtUtil;
 import io.jsonwebtoken.Claims;
 import lombok.extern.slf4j.Slf4j;
@@ -24,6 +27,11 @@ public class JwtInterceptor implements HandlerInterceptor {
     @Autowired
     private JwtUtil jwtUtil;
 
+    @Autowired(required = false)
+    private I18nMessageService messages;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         // OPTIONS 预检请求直接放行
@@ -37,19 +45,19 @@ public class JwtInterceptor implements HandlerInterceptor {
 
         String authHeader = request.getHeader("Authorization");
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
-            return reject(response, "未登录或Token已过期");
+            return reject(response, "auth.token.missing", "未登录或 Token 已过期");
         }
 
         String token = authHeader.substring(7);
         if (!jwtUtil.validateToken(token)) {
-            return reject(response, "Token无效或已过期");
+            return reject(response, "auth.token.invalid", "Token 无效或已过期");
         }
 
         try {
             Claims claims = jwtUtil.parseToken(token);
             Object rawUserId = claims.get("userId");
             if (!(rawUserId instanceof Number) || claims.getExpiration() == null) {
-                return reject(response, "Token无效或已过期");
+                return reject(response, "auth.token.invalid", "Token 无效或已过期");
             }
             request.setAttribute("userId", ((Number) rawUserId).longValue());
             request.setAttribute("username", claims.getSubject());
@@ -57,14 +65,15 @@ public class JwtInterceptor implements HandlerInterceptor {
             request.setAttribute("tokenExpiresAt", claims.getExpiration().getTime());
             return true;
         } catch (Exception e) {
-            return reject(response, "Token无效或已过期");
+            return reject(response, "auth.token.invalid", "Token 无效或已过期");
         }
     }
 
-    private boolean reject(HttpServletResponse response, String message) throws IOException {
+    private boolean reject(HttpServletResponse response, String key, String fallback) throws IOException {
         response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
         response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write("{\"code\":401,\"message\":\"" + message + "\",\"data\":null}");
+        String message = messages == null ? fallback : messages.get(key, fallback);
+        response.getWriter().write(objectMapper.writeValueAsString(Result.localizedFail(401, message, key)));
         return false;
     }
 }

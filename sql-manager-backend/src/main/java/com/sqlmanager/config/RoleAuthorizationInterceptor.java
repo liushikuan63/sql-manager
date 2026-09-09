@@ -1,5 +1,9 @@
 package com.sqlmanager.config;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.common.i18n.I18nMessageService;
+import com.sqlmanager.common.result.Result;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.annotation.AnnotationUtils;
 import org.springframework.stereotype.Component;
 import org.springframework.web.method.HandlerMethod;
@@ -28,6 +32,11 @@ public class RoleAuthorizationInterceptor implements HandlerInterceptor {
     private static final Set<String> OPERATORS = new HashSet<>(
             Arrays.asList("ADMIN", "DBA"));
 
+    @Autowired(required = false)
+    private I18nMessageService messages;
+
+    private final ObjectMapper objectMapper = new ObjectMapper();
+
     @Override
     public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) throws Exception {
         if ("OPTIONS".equalsIgnoreCase(request.getMethod()) || PublicEndpointPaths.isPublic(request)
@@ -38,10 +47,8 @@ public class RoleAuthorizationInterceptor implements HandlerInterceptor {
         Object roleAttribute = request.getAttribute("role");
         String role = roleAttribute instanceof String ? (String) roleAttribute : null;
         if (!KNOWN_ROLES.contains(role)) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType("application/json;charset=UTF-8");
-            response.getWriter().write("{\"code\":401,\"message\":\"未登录或Token缺少有效角色声明\",\"data\":null}");
-            return false;
+            return reject(response, HttpServletResponse.SC_UNAUTHORIZED, "auth.token.roleMissing",
+                    "未登录或 Token 缺少有效角色声明");
         }
         HandlerMethod handlerMethod = (HandlerMethod) handler;
         RequireRoles policy = handlerMethod.getMethodAnnotation(RequireRoles.class);
@@ -59,9 +66,14 @@ public class RoleAuthorizationInterceptor implements HandlerInterceptor {
             return true;
         }
 
-        response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+        return reject(response, HttpServletResponse.SC_FORBIDDEN, "auth.role.forbidden", "当前角色无权执行此操作");
+    }
+
+    private boolean reject(HttpServletResponse response, int status, String key, String fallback) throws Exception {
+        response.setStatus(status);
         response.setContentType("application/json;charset=UTF-8");
-        response.getWriter().write("{\"code\":403,\"message\":\"当前角色无权执行此操作\",\"data\":null}");
+        String message = messages == null ? fallback : messages.get(key, fallback);
+        response.getWriter().write(objectMapper.writeValueAsString(Result.localizedFail(status, message, key)));
         return false;
     }
 

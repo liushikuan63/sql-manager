@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.common.util.SqlStatementSplitter;
 import com.sqlmanager.config.WsEventEndpoint;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
@@ -17,6 +18,7 @@ import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.engine.migration.MigrationContext;
 import com.sqlmanager.engine.migration.MigrationExecutor;
+import com.sqlmanager.engine.typemapping.SqlTypeExpressionValidator;
 import com.sqlmanager.engine.typemapping.TypeMappingEngine;
 import com.sqlmanager.engine.typemapping.TypeMatchResult;
 import com.sqlmanager.engine.validation.RowCountValidator;
@@ -117,7 +119,9 @@ public class TaskController {
                 return;
             }
             wsEventEndpoint.publishTaskStatus(task.getId(), task.getProjectId(), task.getSrcTable(),
-                    status, migratedRows, totalRows, lastError);
+                    status, migratedRows, totalRows, lastError,
+                    status == 4 ? task.getFailureCode() : null,
+                    status == 4 ? task.getFailureArgs() : null);
         } catch (Exception e) {
             log.warn("WebSocket 状态事件发布失败（忽略）: taskId={}, {}", task.getId(), e.getMessage());
         }
@@ -302,12 +306,16 @@ public class TaskController {
             return false;
         }
         String previousError = task.getLastError();
+        String previousFailureCode = task.getFailureCode();
+        String previousFailureArgs = task.getFailureArgs();
         // This commits under the owning project's row lock before safeSubmit can
         // start a worker. A project delete therefore cannot race an enqueue.
         if (!taskSchedulingService.markQueued(taskId, task.getProjectId(), expectedStatus)) {
             return false;
         }
         task.setStatus(7);
+        task.setFailureCode(null);
+        task.setFailureArgs(null);
         task.setLastError(null);
         if (safeSubmit(() -> executeMigration(task)) == SubmitStatus.SUBMITTED) {
             rowCountPrefetchService.ensureTotalRowsAsync(taskId);
@@ -315,8 +323,11 @@ public class TaskController {
             return true;
         }
 
-        taskSchedulingService.restoreRejectedQueue(taskId, expectedStatus, previousError);
+        taskSchedulingService.restoreRejectedQueue(taskId, expectedStatus, previousError,
+                previousFailureCode, previousFailureArgs);
         task.setStatus(expectedStatus);
+        task.setFailureCode(previousFailureCode);
+        task.setFailureArgs(previousFailureArgs);
         task.setLastError(previousError);
         publishStatus(task, expectedStatus, previousError);
         return false;
@@ -643,6 +654,12 @@ public class TaskController {
         if (task.getLastError() != null) {
             data.put("lastError", task.getLastError());
         }
+        if (task.getFailureCode() != null) {
+            data.put("failureCode", task.getFailureCode());
+        }
+        if (task.getFailureArgs() != null) {
+            data.put("failureArgs", task.getFailureArgs());
+        }
 
         return Result.success(data);
     }
@@ -731,6 +748,8 @@ public class TaskController {
                         .set(MigrationTask::getMigratedRows, 0L)
                         .set(MigrationTask::getLastPkValue, null)
                         .set(MigrationTask::getCheckpointTime, null)
+                        .set(MigrationTask::getFailureCode, null)
+                        .set(MigrationTask::getFailureArgs, null)
                         .set(MigrationTask::getLastError, null));
                 if (reset != 1) {
                     return Result.fail(400, "当前状态不允许重试");
@@ -739,6 +758,8 @@ public class TaskController {
                 task.setMigratedRows(0L);
                 task.setLastPkValue(null);
                 task.setCheckpointTime(null);
+                task.setFailureCode(null);
+                task.setFailureArgs(null);
                 task.setLastError(null);
                 publishStatus(task, 1, null);
                 break;
@@ -895,6 +916,16 @@ public class TaskController {
                     }
                 }
 
+                // 类型名称会被 DDL 生成器直接写入 SQL，不能像数据值一样使用 JDBC 参数。
+                // 映射命中、历史规则和原始类型回退都必须经过同一声明语法校验。
+                SqlTypeExpressionValidator.ValidationResult typeValidation = SqlTypeExpressionValidator.validate(
+                        destType, destDs.getDbType(), false);
+                if (!typeValidation.isValid()) {
+                    throw new IllegalStateException("列 " + srcCol.getColumnName()
+                            + " 的目标类型表达式不安全或无法解析: " + typeValidation.getReason());
+                }
+                destType = typeValidation.getNormalized();
+
                 columnMappings.add(MigrationContext.ColumnMapping.builder()
                         .srcColumnName(srcCol.getColumnName())
                         .srcJdbcType(srcCol.getJdbcType() != null ? srcCol.getJdbcType() : 0)
@@ -1005,6 +1036,8 @@ public class TaskController {
                         .set(MigrationTask::getEndTime, LocalDateTime.now())
                         .set(MigrationTask::getTotalRows, 0L)
                         .set(MigrationTask::getMigratedRows, 0L)
+                        .set(MigrationTask::getFailureCode, null)
+                        .set(MigrationTask::getFailureArgs, null)
                         .set(MigrationTask::getLastError, null));
                 if (completed != 1) {
                     log.info("仅结构迁移完成前任务状态已变化，保留当前状态: taskId={}", taskId);
@@ -1107,8 +1140,12 @@ public class TaskController {
                         .set(MigrationTask::getEndTime, LocalDateTime.now())
                         .set(MigrationTask::getMigratedRows, migratedRowCount)
                         .set(MigrationTask::getTotalRows, totalRowCount)
+                        .set(MigrationTask::getFailureCode, "dataIncomplete")
+                        .set(MigrationTask::getFailureArgs, "migratedRows=" + migratedRowCount + ",totalRows=" + totalRowCount)
                         .set(MigrationTask::getLastError, "迁移数据不完整：已迁移 " + migratedRowCount
                                 + " 行，源表总行数 " + totalRowCount + " 行"));
+                task.setFailureCode("dataIncomplete");
+                task.setFailureArgs("migratedRows=" + migratedRowCount + ",totalRows=" + totalRowCount);
                 publishStatus(task, 4, migratedRowCount, totalRowCount,
                         "迁移数据不完整：已迁移 " + migratedRowCount + " 行，源表总行数 " + totalRowCount + " 行");
                 return;
@@ -1140,8 +1177,12 @@ public class TaskController {
                                 .set(MigrationTask::getStatus, 4)
                                 .set(MigrationTask::getEndTime, LocalDateTime.now())
                                 .set(MigrationTask::getMigratedRows, migratedRowCount)
+                                .set(MigrationTask::getFailureCode, "targetRowMismatch")
+                                .set(MigrationTask::getFailureArgs, "targetRows=" + destRowCount + ",migratedRows=" + migratedRowCount)
                                 .set(MigrationTask::getLastError, "目标表行数(" + destRowCount + ")与迁移行数("
                                         + migratedRowCount + ")不一致，疑似重复写入或写入异常"));
+                        task.setFailureCode("targetRowMismatch");
+                        task.setFailureArgs("targetRows=" + destRowCount + ",migratedRows=" + migratedRowCount);
                         publishStatus(task, 4, migratedRowCount, null,
                                 "目标表行数(" + destRowCount + ")与迁移行数(" + migratedRowCount + ")不一致，疑似重复写入或写入异常");
                         return;
@@ -1184,6 +1225,8 @@ public class TaskController {
             // 显式清除 lastError（MyBatis-Plus updateById 默认跳过 null 字段，需用 UpdateWrapper）
             taskMapper.update(new LambdaUpdateWrapper<MigrationTask>()
                     .eq(MigrationTask::getId, taskId)
+                    .set(MigrationTask::getFailureCode, null)
+                    .set(MigrationTask::getFailureArgs, null)
                     .set(MigrationTask::getLastError, null));
 
             log.info("迁移任务完成: taskId={}, 迁移{}行", taskId, context.getMigratedRows());
@@ -1211,6 +1254,8 @@ public class TaskController {
                     .eq(MigrationTask::getStatus, 2)
                     .set(MigrationTask::getStatus, 4)
                     .set(MigrationTask::getEndTime, LocalDateTime.now())
+                    .set(MigrationTask::getFailureCode, "executionFailed")
+                    .set(MigrationTask::getFailureArgs, null)
                     .set(MigrationTask::getLastError, errorMsg)) == 1) {
                 if (task == null) {
                     task = new MigrationTask();
@@ -1218,6 +1263,8 @@ public class TaskController {
                 }
                 task.setStatus(4);
                 task.setEndTime(LocalDateTime.now());
+                task.setFailureCode("executionFailed");
+                task.setFailureArgs(null);
                 task.setLastError(errorMsg);
                 publishStatus(task, 4, errorMsg);
             }
@@ -1329,16 +1376,11 @@ public class TaskController {
         }
     }
 
-    /**
-     * 执行 DDL 脚本（按分号拆分为多条语句依次执行）
-     */
+    /** 执行 DDL 脚本，仅按 SQL 上下文之外的分号分割语句。 */
     private void executeDdlScript(Connection conn, String ddl) throws java.sql.SQLException {
         try (java.sql.Statement stmt = conn.createStatement()) {
-            for (String sql : ddl.split(";")) {
-                String trimmed = sql.trim();
-                if (!trimmed.isEmpty()) {
-                    stmt.execute(trimmed);
-                }
+            for (String sql : SqlStatementSplitter.split(ddl)) {
+                stmt.execute(sql);
             }
         }
     }

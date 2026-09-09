@@ -13,6 +13,7 @@ import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -62,25 +63,43 @@ public class TaskRecoveryService {
             taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                     .eq(MigrationTask::getStatus, 8)
                     .set(MigrationTask::getStatus, 6)
+                    .set(MigrationTask::getFailureCode, null)
+                    .set(MigrationTask::getFailureArgs, null)
                     .set(MigrationTask::getEndTime, java.time.LocalDateTime.now()));
-            LambdaUpdateWrapper<MigrationTask> wrapper = new LambdaUpdateWrapper<MigrationTask>()
-                    .in(MigrationTask::getStatus, 2, 7)
-                    .set(MigrationTask::getStatus, 1)
-                    .set(MigrationTask::getLastError, "系统重启导致任务中断，已重置为待执行（断点保留，重新启动可续传）");
-            int count = taskMapper.update(null, wrapper);
-            if (count > 0) {
-                log.warn("启动恢复：检测到 {} 个上一进程中断的孤儿任务（运行中/排队中），已全部重置为待执行(1)，可重新启动", count);
-                // v3.21：向可能在线的客户端广播重置事件（尽力而为）
-                try {
-                    List<MigrationTask> reset = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
-                            .eq(MigrationTask::getStatus, 1)
-                            .eq(MigrationTask::getLastError, "系统重启导致任务中断，已重置为待执行（断点保留，重新启动可续传）"));
-                    for (MigrationTask t : reset) {
-                        wsEventEndpoint.publishTaskStatus(t.getId(), t.getProjectId(), t.getSrcTable(),
-                                1, t.getMigratedRows(), t.getTotalRows(), null);
+            List<MigrationTask> interrupted = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                    .in(MigrationTask::getStatus, 2, 7));
+            if (!interrupted.isEmpty()) {
+                List<MigrationTask> recovered = new ArrayList<>();
+                String reason = "系统重启导致任务中断，已重置为待执行（断点保留，重新启动可续传）";
+                for (MigrationTask task : interrupted) {
+                    // A task may be claimed by another node after the snapshot above.
+                    // Keep the status predicate in this per-task CAS and only notify
+                    // clients about records this process actually recovered.
+                    int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                            .eq(MigrationTask::getId, task.getId())
+                            .in(MigrationTask::getStatus, 2, 7)
+                            .set(MigrationTask::getStatus, 1)
+                            .set(MigrationTask::getFailureCode, "restartInterrupted")
+                            .set(MigrationTask::getFailureArgs, null)
+                            .set(MigrationTask::getLastError, reason));
+                    if (updated == 1) {
+                        recovered.add(task);
                     }
-                } catch (Exception ex) {
-                    log.warn("启动恢复事件广播失败（忽略）: {}", ex.getMessage());
+                }
+                if (recovered.isEmpty()) {
+                    log.info("启动恢复：候选任务状态已被并发修改，无需处理");
+                } else {
+                    log.warn("启动恢复：检测到 {} 个上一进程中断的孤儿任务（运行中/排队中），已全部重置为待执行(1)，可重新启动",
+                            recovered.size());
+                    try {
+                        for (MigrationTask task : recovered) {
+                            wsEventEndpoint.publishTaskStatus(task.getId(), task.getProjectId(), task.getSrcTable(),
+                                    1, task.getMigratedRows(), task.getTotalRows(), null,
+                                    "restartInterrupted", null);
+                        }
+                    } catch (Exception ex) {
+                        log.warn("启动恢复事件广播失败（忽略）: {}", ex.getMessage());
+                    }
                 }
             } else {
                 log.info("启动恢复：未发现需要处理的孤儿任务");
@@ -129,25 +148,35 @@ public class TaskRecoveryService {
             if (fakeCompleted.isEmpty()) {
                 return;
             }
+            int downgraded = 0;
             for (MigrationTask t : fakeCompleted) {
                 long migrated = t.getMigratedRows() != null ? t.getMigratedRows() : 0L;
                 String reason = "启动自检发现迁移数据不完整（历史假完成）：已迁移 "
                         + migrated + " 行，源表总行数 " + t.getTotalRows()
                         + " 行。请重试任务（目标表已有部分数据时建议先改用覆盖建表策略）";
-                taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                         .eq(MigrationTask::getId, t.getId())
                         .eq(MigrationTask::getStatus, 3)
                         .set(MigrationTask::getStatus, 4)
+                        .set(MigrationTask::getFailureCode, "dataIncomplete")
+                        .set(MigrationTask::getFailureArgs, "migratedRows=" + migrated + ",totalRows=" + t.getTotalRows())
                         .set(MigrationTask::getLastError, reason));
+                if (updated != 1) {
+                    log.debug("启动审计：任务状态已被并发修改，跳过失败广播: taskId={}", t.getId());
+                    continue;
+                }
+                downgraded++;
                 // v3.21：广播假完成降级事件（尽力而为）
                 try {
                     wsEventEndpoint.publishTaskStatus(t.getId(), t.getProjectId(), t.getSrcTable(),
-                            4, t.getMigratedRows(), t.getTotalRows(), reason);
+                            4, t.getMigratedRows(), t.getTotalRows(), reason,
+                            "dataIncomplete", "migratedRows=" + migrated + ",totalRows=" + t.getTotalRows());
                 } catch (Exception ex) {
                     log.warn("启动审计事件广播失败（忽略）: taskId={}, {}", t.getId(), ex.getMessage());
                 }
             }
-            log.warn("启动审计：发现 {} 个假完成任务（已迁移行数 < 源表总行数），已全部降级为失败(4)，可重试", fakeCompleted.size());
+            log.warn("启动审计：发现 {} 个假完成任务（已迁移行数 < 源表总行数），其中 {} 个已降级为失败(4)，可重试",
+                    fakeCompleted.size(), downgraded);
         } catch (Exception e) {
             log.error("启动审计：假完成任务检查失败，请人工核查 status=3 且 migrated_rows < total_rows 的任务", e);
         }

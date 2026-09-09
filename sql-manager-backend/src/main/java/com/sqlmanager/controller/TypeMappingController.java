@@ -3,6 +3,8 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.engine.typemapping.SqlTypeExpressionValidator;
+import com.sqlmanager.engine.typemapping.TypeMappingEngine;
 import com.sqlmanager.entity.TypeMapping;
 import com.sqlmanager.mapper.TypeMappingMapper;
 import io.swagger.annotations.Api;
@@ -22,6 +24,9 @@ public class TypeMappingController {
 
     @Autowired
     private TypeMappingMapper typeMappingMapper;
+
+    @Autowired
+    private TypeMappingEngine typeMappingEngine;
 
     @ApiOperation("分页查询映射规则")
     @GetMapping
@@ -44,9 +49,17 @@ public class TypeMappingController {
     @ApiOperation("新增自定义映射规则")
     @PostMapping
     public Result<?> create(@RequestBody TypeMapping mapping) {
+        ValidationError validationError = validateAndNormalize(mapping);
+        if (validationError != null) {
+            return Result.localizedFail(400, validationError.fallbackMessage, validationError.messageKey);
+        }
         mapping.setIsSystem(0);
+        if (mapping.getPriority() == null) {
+            mapping.setPriority(100);
+        }
         typeMappingMapper.insert(mapping);
-        return Result.success("创建成功");
+        typeMappingEngine.reloadRules();
+        return Result.success();
     }
 
     @ApiOperation("更新映射规则")
@@ -54,22 +67,84 @@ public class TypeMappingController {
     public Result<?> update(@PathVariable Long id, @RequestBody TypeMapping mapping) {
         // 系统内置规则不可修改
         TypeMapping existing = typeMappingMapper.selectById(id);
-        if (existing != null && existing.getIsSystem() == 1) {
-            return Result.fail(403, "系统内置规则不可修改");
+        if (existing == null) {
+            return Result.localizedFail(404, "映射规则不存在", "error.typeMapping.ruleNotFound");
         }
+        if (Integer.valueOf(1).equals(existing.getIsSystem())) {
+            return Result.localizedFail(403, "系统内置规则不可修改", "error.typeMapping.systemProtected");
+        }
+        ValidationError validationError = validateAndNormalize(mapping);
+        if (validationError != null) {
+            return Result.localizedFail(400, validationError.fallbackMessage, validationError.messageKey);
+        }
+        mapping.setIsSystem(0);
         mapping.setId(id);
         typeMappingMapper.updateById(mapping);
-        return Result.success("更新成功");
+        typeMappingEngine.reloadRules();
+        return Result.success();
     }
 
     @ApiOperation("删除映射规则")
     @DeleteMapping("/{id}")
     public Result<?> delete(@PathVariable Long id) {
         TypeMapping existing = typeMappingMapper.selectById(id);
-        if (existing != null && existing.getIsSystem() == 1) {
-            return Result.fail(403, "系统内置规则不可删除");
+        if (existing == null) {
+            return Result.localizedFail(404, "映射规则不存在", "error.typeMapping.ruleNotFound");
+        }
+        if (Integer.valueOf(1).equals(existing.getIsSystem())) {
+            return Result.localizedFail(403, "系统内置规则不可删除", "error.typeMapping.systemProtected");
         }
         typeMappingMapper.deleteById(id);
-        return Result.success("删除成功");
+        typeMappingEngine.reloadRules();
+        return Result.success();
+    }
+
+    private boolean isComplete(TypeMapping mapping) {
+        return mapping != null
+                && hasText(mapping.getSrcDbType())
+                && hasText(mapping.getDestDbType())
+                && hasText(mapping.getSrcType())
+                && hasText(mapping.getDestType());
+    }
+
+    private boolean hasText(String value) {
+        return value != null && !value.trim().isEmpty();
+    }
+
+    /**
+     * Type declarations are inserted into generated DDL and cannot be bound as
+     * JDBC parameters. Keep only the supported declaration grammar here and
+     * normalize it before it is persisted.
+     */
+    private ValidationError validateAndNormalize(TypeMapping mapping) {
+        if (!isComplete(mapping)) {
+            return new ValidationError(
+                    "validation.typeMapping.required",
+                    "源库、目标库、源类型和目标类型均不能为空");
+        }
+        SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
+                mapping.getDestType(), mapping.getDestDbType(), true);
+        if (!validation.isValid()) {
+            log.warn("拒绝不安全的自定义目标类型映射: destDbType={}, destType={}, reason={}",
+                    mapping.getDestDbType(), mapping.getDestType(), validation.getReason());
+            return new ValidationError(
+                    "validation.typeMapping.unsafe",
+                    "目标类型表达式不安全或不受支持");
+        }
+        mapping.setSrcDbType(mapping.getSrcDbType().trim());
+        mapping.setDestDbType(mapping.getDestDbType().trim());
+        mapping.setSrcType(mapping.getSrcType().trim());
+        mapping.setDestType(validation.getNormalized());
+        return null;
+    }
+
+    private static final class ValidationError {
+        private final String messageKey;
+        private final String fallbackMessage;
+
+        private ValidationError(String messageKey, String fallbackMessage) {
+            this.messageKey = messageKey;
+            this.fallbackMessage = fallbackMessage;
+        }
     }
 }

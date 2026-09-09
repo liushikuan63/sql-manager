@@ -11,12 +11,12 @@ public class LoginRequest {
     private static final int MAX_USERNAME_LENGTH = 64;
     private static final int MAX_PASSWORD_UTF8_BYTES = 72;
 
-    @NotBlank(message = "用户名不能为空")
-    @Size(max = MAX_USERNAME_LENGTH, message = "用户名长度不能超过64个字符")
+    @NotBlank(message = "{validation.username.required}")
+    @Size(max = MAX_USERNAME_LENGTH, message = "{validation.username.max}")
     private String username;
 
-    @NotBlank(message = "密码不能为空")
-    @Size(max = MAX_PASSWORD_UTF8_BYTES, message = "密码长度不能超过72个字符")
+    @NotBlank(message = "{validation.password.required}")
+    @Size(max = MAX_PASSWORD_UTF8_BYTES, message = "{validation.password.max}")
     private String password;
 
     public String getUsername() {
@@ -35,7 +35,7 @@ public class LoginRequest {
         this.password = password;
     }
 
-    @AssertTrue(message = "密码长度不能超过72个UTF-8字节")
+    @AssertTrue(message = "{validation.password.bytes}")
     public boolean isPasswordWithinBcryptByteLimit() {
         return password == null || password.getBytes(StandardCharsets.UTF_8).length <= MAX_PASSWORD_UTF8_BYTES;
     }

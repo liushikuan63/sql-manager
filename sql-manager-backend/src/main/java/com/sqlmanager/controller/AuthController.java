@@ -1,6 +1,7 @@
 package com.sqlmanager.controller;
 
 import com.sqlmanager.common.security.LoginAttemptLimiter;
+import com.sqlmanager.common.i18n.I18nMessageService;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.util.JwtUtil;
 import com.sqlmanager.config.RequireRoles;
@@ -53,6 +54,9 @@ public class AuthController {
     @Autowired
     private WebSocketTicketService webSocketTicketService;
 
+    @Autowired(required = false)
+    private I18nMessageService messages;
+
     @ApiOperation("用户登录")
     @PostMapping("/login")
     public Result<Map<String, Object>> login(@Valid @RequestBody LoginRequest loginReq,
@@ -60,7 +64,7 @@ public class AuthController {
         String username = loginReq.getUsername().trim();
         String password = loginReq.getPassword();
         if (!loginAttemptLimiter.tryAcquire(request == null ? null : request.getRemoteAddr(), username)) {
-            return Result.fail(429, "登录尝试过于频繁，请稍后再试");
+            return failure(429, "auth.login.rateLimited", "登录尝试过于频繁，请稍后再试");
         }
 
         SysUser user = userMapper.selectOne(
@@ -81,7 +85,7 @@ public class AuthController {
         data.put("username", user.getUsername());
         data.put("realName", user.getRealName());
         data.put("role", user.getRole());
-        return Result.success(data);
+        return Result.localizedSuccess(data, text("result.success", "操作成功"), "result.success");
     }
 
     private boolean verifyPassword(String password, String storedHash) {
@@ -99,7 +103,7 @@ public class AuthController {
     }
 
     private Result<Map<String, Object>> loginFailed() {
-        return Result.fail(401, "用户名或密码错误");
+        return failure(401, "auth.login.invalid", "用户名或密码错误");
     }
 
     @ApiOperation("获取当前用户信息")
@@ -107,7 +111,7 @@ public class AuthController {
     public Result<Map<String, Object>> getUserInfo(@RequestAttribute("userId") Long userId) {
         SysUser user = userMapper.selectById(userId);
         if (user == null) {
-            return Result.fail(404, "用户不存在");
+            return failure(404, "auth.user.notFound", "用户不存在");
         }
         Map<String, Object> data = new HashMap<>();
         data.put("userId", user.getId());
@@ -129,16 +133,24 @@ public class AuthController {
         response.setHeader("Cache-Control", "no-store");
         response.setHeader("Pragma", "no-cache");
         if (tokenExpiresAt == null) {
-            return Result.fail(401, "登录已过期，请重新登录");
+            return failure(401, "auth.expired", "登录已过期，请重新登录");
         }
         Map<String, String> data = new HashMap<>();
         try {
             data.put("ticket", webSocketTicketService.issue(userId, username, role, tokenExpiresAt));
         } catch (WebSocketTicketService.TicketCapacityExceededException e) {
-            return Result.fail(429, e.getMessage());
+            return failure(429, "auth.ws.capacity", "实时连接请求过多，请稍后重试");
         } catch (IllegalArgumentException e) {
-            return Result.fail(401, "登录已过期，请重新登录");
+            return failure(401, "auth.expired", "登录已过期，请重新登录");
         }
-        return Result.success(data);
+        return Result.localizedSuccess(data, text("result.success", "操作成功"), "result.success");
+    }
+
+    private <T> Result<T> failure(int code, String key, String fallback) {
+        return Result.localizedFail(code, text(key, fallback), key);
+    }
+
+    private String text(String key, String fallback) {
+        return messages == null ? fallback : messages.get(key, fallback);
     }
 }

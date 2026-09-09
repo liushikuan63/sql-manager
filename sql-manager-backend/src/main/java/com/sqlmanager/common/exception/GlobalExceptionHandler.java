@@ -1,7 +1,9 @@
 package com.sqlmanager.common.exception;
 
+import com.sqlmanager.common.i18n.I18nMessageService;
 import com.sqlmanager.common.result.Result;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.validation.BindException;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
@@ -27,10 +29,16 @@ import javax.validation.ConstraintViolationException;
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
+    @Autowired(required = false)
+    private I18nMessageService messages;
+
     /** 业务异常：直接透传错误码与文案 */
     @ExceptionHandler(BusinessException.class)
     public Result<?> handleBusinessException(BusinessException e) {
         log.warn("业务异常: code={}, message={}", e.getCode(), e.getMessage());
+        if (e.getErrorCode() != null) {
+            return localized(e.getErrorCode());
+        }
         return Result.fail(e.getCode(), e.getMessage());
     }
 
@@ -40,8 +48,8 @@ public class GlobalExceptionHandler {
         String message = e.getBindingResult().getFieldErrors().stream()
                 .map(fe -> fe.getField() + ": " + fe.getDefaultMessage())
                 .reduce((a, b) -> a + "; " + b)
-                .orElse("参数校验失败");
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), message);
+                .orElse(text("validation.failed", "参数校验失败"));
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(), message, "validation.failed");
     }
 
     /** 表单绑定异常（form-data 请求） */
@@ -50,8 +58,8 @@ public class GlobalExceptionHandler {
         String message = e.getFieldErrors().stream()
                 .map(fe -> fe.getField() + ": " + fe.getDefaultMessage())
                 .reduce((a, b) -> a + "; " + b)
-                .orElse("参数绑定失败");
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), message);
+                .orElse(text("validation.bindingFailed", "参数绑定失败"));
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(), message, "validation.bindingFailed");
     }
 
     /** Bean 约束校验失败（@Validated 方法参数场景，如 Controller 方法级校验） */
@@ -60,29 +68,34 @@ public class GlobalExceptionHandler {
         String message = e.getConstraintViolations().stream()
                 .map(v -> v.getPropertyPath() + ": " + v.getMessage())
                 .reduce((a, b) -> a + "; " + b)
-                .orElse("参数校验失败");
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), message);
+                .orElse(text("validation.failed", "参数校验失败"));
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(), message, "validation.failed");
     }
 
     /** 请求体不可读（JSON 格式错误、字段类型不匹配等） */
     @ExceptionHandler(HttpMessageNotReadableException.class)
     public Result<?> handleNotReadable(HttpMessageNotReadableException e) {
         log.warn("请求体解析失败: {}", e.getMessage());
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), "请求体格式错误或字段类型不匹配");
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(),
+                text("request.body.invalid", "请求体格式错误或字段类型不匹配"), "request.body.invalid");
     }
 
     /** 缺少必需的请求参数 */
     @ExceptionHandler(MissingServletRequestParameterException.class)
     public Result<?> handleMissingParam(MissingServletRequestParameterException e) {
         log.warn("缺少必需请求参数: {}", e.getParameterName());
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), "缺少必需参数: " + e.getParameterName());
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(),
+                text("request.parameter.missing", "缺少必需参数：" + e.getParameterName(), e.getParameterName()),
+                "request.parameter.missing");
     }
 
     /** 路径参数类型转换失败（如 /tasks/abc/progress） */
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
     public Result<?> handleTypeMismatch(MethodArgumentTypeMismatchException e) {
         log.warn("参数类型不匹配: {}={}", e.getName(), e.getValue());
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), "参数类型不匹配: " + e.getName());
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(),
+                text("request.parameter.typeMismatch", "参数类型不匹配：" + e.getName(), e.getName()),
+                "request.parameter.typeMismatch");
     }
 
     /** Explicit client-side value errors raised by controller validation helpers. */
@@ -96,20 +109,31 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
     public Result<?> handleMethodNotSupported(HttpRequestMethodNotSupportedException e) {
         log.warn("请求方法不支持: {} {}", e.getMethod(), e.getMessage());
-        return Result.fail(ErrorCode.PARAM_ERROR.getCode(), "请求方法不支持: " + e.getMethod());
+        return Result.localizedFail(ErrorCode.PARAM_ERROR.getCode(),
+                text("request.method.unsupported", "请求方法不支持：" + e.getMethod(), e.getMethod()),
+                "request.method.unsupported");
     }
 
     /** 空指针异常：日志记录完整堆栈，响应不泄露细节 */
     @ExceptionHandler(NullPointerException.class)
     public Result<?> handleNullPointer(NullPointerException e) {
         log.error("系统内部错误(NPE)", e);
-        return Result.fail(ErrorCode.INTERNAL_ERROR.getCode(), ErrorCode.INTERNAL_ERROR.getMessage());
+        return localized(ErrorCode.INTERNAL_ERROR);
     }
 
     /** 兜底：未知异常，日志记录完整堆栈，响应统一为通用文案（不泄露内部细节） */
     @ExceptionHandler(Exception.class)
     public Result<?> handleException(Exception e) {
         log.error("系统内部错误", e);
-        return Result.fail(ErrorCode.INTERNAL_ERROR.getCode(), ErrorCode.INTERNAL_ERROR.getMessage());
+        return localized(ErrorCode.INTERNAL_ERROR);
+    }
+
+    private Result<?> localized(ErrorCode errorCode) {
+        return Result.localizedFail(errorCode.getCode(),
+                text(errorCode.getMessageKey(), errorCode.getMessage()), errorCode.getMessageKey());
+    }
+
+    private String text(String key, String fallback, Object... args) {
+        return messages == null ? fallback : messages.get(key, fallback, args);
     }
 }

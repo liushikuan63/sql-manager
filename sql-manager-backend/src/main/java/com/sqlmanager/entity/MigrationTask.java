@@ -56,6 +56,13 @@ public class MigrationTask {
     /** 最近断点更新时间 */
     private LocalDateTime checkpointTime;
 
+    /** Stable failure category for localized clients; null for legacy records or non-failed tasks. */
+    private String failureCode;
+
+    /** Optional structured failure arguments kept separate from the raw diagnostic. */
+    private String failureArgs;
+
+    /** Raw JDBC or historical diagnostic. This field is never used as an i18n key. */
     private String lastError;
 
     private LocalDateTime startTime;
