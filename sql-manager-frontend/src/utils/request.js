@@ -94,6 +94,9 @@ function handleUnauthorized() {
 }
 
 function responseMessage(payload, fallbackKey = 'common.operationFailed') {
+  if (typeof payload === 'string' && payload.trim().toLowerCase() === 'invalid cors request') {
+    return translate('http.corsRejected')
+  }
   if (payload?.messageKey && hasTranslation(payload.messageKey)) {
     const messageArgs = payload.messageArgs && typeof payload.messageArgs === 'object' && !Array.isArray(payload.messageArgs)
       ? payload.messageArgs

@@ -94,6 +94,7 @@ export default {
   http: {
     network: 'Network error. Try again later.',
     invalidRequest: 'Invalid request parameters',
+    corsRejected: 'This page origin is not allowed by the backend. Check APP_ALLOWED_ORIGINS.',
     forbidden: 'Access denied. Insufficient permissions.',
     notFound: 'Requested resource was not found',
     internal: 'Internal server error',

@@ -94,6 +94,7 @@ export default {
   http: {
     network: '网络异常，请稍后重试',
     invalidRequest: '请求参数错误',
+    corsRejected: '当前页面地址未加入后端允许来源，请检查 APP_ALLOWED_ORIGINS',
     forbidden: '拒绝访问，权限不足',
     notFound: '请求资源不存在',
     internal: '服务器内部错误',
