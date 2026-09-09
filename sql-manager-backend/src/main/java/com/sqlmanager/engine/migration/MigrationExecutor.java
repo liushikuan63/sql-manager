@@ -1282,20 +1282,19 @@ public class MigrationExecutor {
                 // 故该格式校验仅对非 Oracle 库（使用 '|' 分隔复合主键元组游标）生效，避免误判 rowid 为不兼容断点。
                 String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
                 boolean oracleCursor = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
-                // v3.31.2：旧 ROWID 断点（非 TS| 前缀）与时间列游标不兼容——
-                // 时间游标需要 "TS|ts|rowid" 格式断点才能从索引位点续传；若任务当前已探测到
+                // 时间游标需要 "TS2|epochSecond|nanos|rowid"（或兼容的旧
+                // "TS|epochMillis|rowid"）格式才能从索引位点续传；若任务当前已探测到
                 // 时间列索引（时间游标可用）但断点是旧的纯 ROWID，则走 ROWID 游标=全表物理扫描，
                 // 与时间窗口条件叠加后每批仍扫数千万行（单批数十秒，如 task2172 PREDICTBASE 停滞）。
-                // v3.31.3：同样处理损坏的 TS| 断点（TS| 前缀但格式不完整/时间非法，见
+                // 同样处理损坏的 TS/TS2 断点（前缀存在但格式不完整/时间非法，见
                 // BatchReader.isValidTimeCursorFormat）——完整校验而非仅前缀，避免 NPE 与乱序。
                 // 处理：清除断点，从头走时间游标（目标表已有数据时依赖 ignore_dup 跳过重复行）。
-                boolean malformedTimeCkpt = oracleCursor && context.isTimeCursorIndexed()
-                        && context.getTimeCursorIndexName() != null
-                        && restoredPk instanceof String && ((String) restoredPk).startsWith("TS|")
-                        && !com.sqlmanager.engine.migration.BatchReader.isValidTimeCursorFormat((String) restoredPk);
-                boolean staleRowidCkpt = oracleCursor && context.isTimeCursorIndexed()
-                        && context.getTimeCursorIndexName() != null
-                        && restoredPk instanceof String && !((String) restoredPk).startsWith("TS|");
+                boolean hasTimeCursorPrefix = restoredPk instanceof String
+                        && (((String) restoredPk).startsWith("TS|") || ((String) restoredPk).startsWith("TS2|"));
+                boolean incompatibleTimeCkpt = requiresTimeCursorCheckpointReset(restoredPk, srcDbType,
+                        context.isTimeCursorIndexed(), context.getTimeCursorIndexName());
+                boolean malformedTimeCkpt = incompatibleTimeCkpt && hasTimeCursorPrefix;
+                boolean staleRowidCkpt = incompatibleTimeCkpt && !hasTimeCursorPrefix;
                 if (staleRowidCkpt || malformedTimeCkpt) {
                     if (!context.isIgnoreDup()) {
                         long destRows = countDestRows(context);
@@ -1649,5 +1648,18 @@ public class MigrationExecutor {
             log.warn("目标表行数查询失败（表可能不存在）: {}", e.getMessage());
         }
         return -1;
+    }
+
+    /**
+     * 判断 Oracle/达梦时间游标任务的持久断点是否必须清除。
+     * 有效的 TS/TS2 断点保留；旧纯 ROWID 或格式损坏的 TS/TS2 断点会从时间索引起点重新读取。
+     */
+    static boolean requiresTimeCursorCheckpointReset(Object checkpoint, String sourceDbType,
+                                                     boolean timeCursorIndexed, String timeCursorIndexName) {
+        if (!(checkpoint instanceof String) || !timeCursorIndexed || timeCursorIndexName == null) {
+            return false;
+        }
+        boolean oracleFamily = "ORACLE".equalsIgnoreCase(sourceDbType) || "DAMENG".equalsIgnoreCase(sourceDbType);
+        return oracleFamily && !BatchReader.isValidTimeCursorFormat((String) checkpoint);
     }
 }

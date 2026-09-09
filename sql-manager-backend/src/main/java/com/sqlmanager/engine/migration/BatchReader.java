@@ -34,6 +34,16 @@ import java.util.List;
 public class BatchReader {
 
     /**
+     * 时间游标 v2：用 epochSecond + nanos 保存 JDBC Timestamp 的完整精度。
+     *
+     * <p>旧格式 {@code TS|epochMillis|rowid} 仍可读取，但它本身只记录到毫秒，
+     * 因而恢复后只能保证旧断点已经持久化的精度；新生成的断点一律使用本格式，避免
+     * 微秒/纳秒相同毫秒值的记录在恢复时被跳过。</p>
+     */
+    private static final String TIME_CURSOR_V2_PREFIX = "TS2|";
+    private static final String LEGACY_TIME_CURSOR_PREFIX = "TS|";
+
+    /**
      * 游标分批读取语句超时（秒，默认 3600）：由 MigrationExecutor 注入配置。
      *
      * ORA-01013 根因说明（v3.14 排查结论）：本值经 Statement.setQueryTimeout 落到 Oracle
@@ -92,6 +102,11 @@ public class BatchReader {
      */
     public BatchResult readBatch(Connection conn, MigrationContext context, Object lastPkValue) throws SQLException {
         boolean hasPk = context.getPrimaryKeyColumns() != null && !context.getPrimaryKeyColumns().isEmpty();
+        // SQL Server 的 OFFSET/FETCH 必须有确定的 ORDER BY；无主键时无法构造可续传的稳定顺序。
+        // 拒绝该组合，不能以常量排序伪装成可恢复迁移，否则并发写入/执行计划变化会重复或漏行。
+        if (!hasPk && isSqlServerSource(context)) {
+            throw new SQLException("SQL Server 无主键表不支持可断点续传的数据迁移，请先建立稳定主键");
+        }
         // v3.31：时间列游标（大表提速核心）——任务配置了时间窗口(timeField)且时间列有索引时，
         // 以时间列作游标（ORDER BY timeCol, ROWID），走索引范围扫描只读窗口内行，避免 ROWID 游标
         // 在数亿行大表上的全表物理扫描（此前每批 500~900s）。断点格式 "TS|<ts>|<rowid>"。
@@ -113,6 +128,10 @@ public class BatchReader {
                 if (tc == null) {
                     throw new java.sql.SQLException("时间游标断点格式异常（无法解析）: " + lastPkValue
                             + "，请重置任务断点后重试");
+                }
+                if (isLegacyTimeCursor(lastPkValue.toString())) {
+                    log.warn("使用旧毫秒级时间游标断点恢复: taskId={}, checkpoint={}; 本批完成后将升级为 TS2 格式",
+                            context.getTaskId(), lastPkValue);
                 }
                 ps.setTimestamp(1, (Timestamp) tc[0]);
                 ps.setTimestamp(2, (Timestamp) tc[0]);
@@ -144,12 +163,14 @@ public class BatchReader {
                     rows.add(row);
 
                     if (timeCursor) {
-                        // v3.31：时间游标位点 = (末行时间值, 末行rowid)，合并为 "TS|ts|rowid"
+                        // 时间游标位点 = (末行时间值, 末行 rowid)。TS2 保留 Timestamp 的纳秒精度，
+                        // rowid 作为同一时间戳多行的 tie-breaker，二者缺一不可。
                         java.sql.Timestamp lastTs = rs.getTimestamp(timeCol);
                         String lastRid = rs.getString(ridCol);
-                        newLastPk = lastTs == null
-                                ? lastRid
-                                : "TS|" + lastTs.getTime() + "|" + lastRid;
+                        if (lastTs == null || lastRid == null || lastRid.isEmpty()) {
+                            throw new SQLException("时间游标结果缺少时间值或 ROWID，无法安全保存断点");
+                        }
+                        newLastPk = formatTimeCursor(lastTs, lastRid);
                     } else if (rowidCursor) {
                         newLastPk = rs.getString(ridCol);
                     } else if (hasPk) {
@@ -176,7 +197,8 @@ public class BatchReader {
     /**
      * v3.31：时间列游标是否可用——任务配置了时间窗口(timeField 非空) + 源为 Oracle/达梦 +
      * 断点为时间游标格式（或首批无断点）。时间列是否有索引由上下文已探测结果决定（避免每批探测）。
-     * v3.31.3：完整校验断点格式（TS|<epochMillis>|<rowid>），仅校验前缀会放过损坏断点，
+     * 完整校验断点格式（TS2|&lt;epochSecond&gt;|&lt;nanos&gt;|&lt;rowid&gt;，或旧
+     * TS|&lt;epochMillis&gt;|&lt;rowid&gt;），仅校验前缀会放过损坏断点，
      * 导致后续 parseTimeCursor 返回 null 强转 NPE；损坏断点交由 execute() 断点兼容逻辑清除。
      * 另：并行提示(PARALLEL)会破坏索引扫描的 (timeCol, ROWID) 顺序保证（时间游标依赖该顺序），
      * 启用并行时强制回退 ROWID 游标，避免并行执行结果乱序导致游标跳行丢数据。
@@ -196,33 +218,54 @@ public class BatchReader {
      * 静态方法，供 MigrationExecutor 断点兼容逻辑复用（识别损坏断点并清除重迁）。
      */
     static boolean isValidTimeCursorFormat(String s) {
-        if (s == null || !s.startsWith("TS|")) return false;
-        String[] parts = s.split("\\|", -1);
-        if (parts.length < 3) return false;
-        try {
-            Long.parseLong(parts[1]);
-        } catch (NumberFormatException e) {
-            return false;
-        }
-        return parts[2] != null && !parts[2].isEmpty();
-    }
-
-    /** v3.31：解析时间游标断点 "TS|<epochMillis>|<rowid>" → (Timestamp, rowid)；格式不符返回 null */
-    private Object[] parseTimeCursor(Object v) {
-        String s = v.toString();
-        if (!s.startsWith("TS|")) return null;
-        String[] parts = s.split("\\|", -1);
-        if (parts.length < 3) return null;
-        try {
-            long millis = Long.parseLong(parts[1]);
-            return new Object[]{new java.sql.Timestamp(millis), parts[2]};
-        } catch (NumberFormatException e) {
-            return null;
-        }
+        return parseTimeCursor(s) != null;
     }
 
     /**
-     * v3.31.1：从时间游标断点 "TS|ts|rowid" 中解包 rowid 段；非 TS| 格式原样返回。
+     * 解析时间游标断点。TS2 完整恢复秒和纳秒；旧 TS 格式显式按毫秒兼容，
+     * 不会把一个已包含纳秒的 TS2 断点悄然截断为毫秒。
+     */
+    static Object[] parseTimeCursor(Object v) {
+        if (v == null) return null;
+        String s = v.toString();
+        try {
+            if (s.startsWith(TIME_CURSOR_V2_PREFIX)) {
+                // limit=4 允许极少数非标准 ROWID 中出现分隔符，同时固定前三个结构字段。
+                String[] parts = s.split("\\|", 4);
+                if (parts.length != 4 || parts[3].isEmpty()) return null;
+                long epochSecond = Long.parseLong(parts[1]);
+                int nanos = Integer.parseInt(parts[2]);
+                if (nanos < 0 || nanos > 999_999_999) return null;
+                return new Object[]{java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(epochSecond, nanos)), parts[3]};
+            }
+            if (s.startsWith(LEGACY_TIME_CURSOR_PREFIX)) {
+                // 旧格式仅存 epochMillis，无法凭空恢复已丢失的微秒/纳秒；保留其原有语义以便升级。
+                String[] parts = s.split("\\|", 3);
+                if (parts.length != 3 || parts[2].isEmpty()) return null;
+                long millis = Long.parseLong(parts[1]);
+                return new Object[]{new java.sql.Timestamp(millis), parts[2]};
+            }
+        } catch (NumberFormatException | java.time.DateTimeException e) {
+            return null;
+        }
+        return null;
+    }
+
+    /** 按 TS2 输出时间游标，作为新断点的唯一写入格式。 */
+    static String formatTimeCursor(java.sql.Timestamp timestamp, String rowid) {
+        if (timestamp == null || rowid == null || rowid.isEmpty()) {
+            throw new IllegalArgumentException("时间游标必须包含 Timestamp 和 ROWID");
+        }
+        java.time.Instant instant = timestamp.toInstant();
+        return TIME_CURSOR_V2_PREFIX + instant.getEpochSecond() + "|" + timestamp.getNanos() + "|" + rowid;
+    }
+
+    private static boolean isLegacyTimeCursor(String value) {
+        return value != null && value.startsWith(LEGACY_TIME_CURSOR_PREFIX);
+    }
+
+    /**
+     * 从 TS2 或旧 TS 时间游标断点中解包 rowid 段；非时间游标格式原样返回。
      * 用于时间游标不可用（索引探测失败/功能关闭）时，ROWID 游标能复用同一位点续传，
      * 避免把 "TS|..." 整串绑给 ROWID>? 触发 ORA-01410（无效的 ROWID）。
      */
@@ -332,7 +375,7 @@ public class BatchReader {
         if (lastPkValue != null) {
             if (pkCols.size() == 1) {
                 conditions.add(quoteIdentifier(pkCols.get(0), context.getSrcDbType()) + " > ?");
-            } else if (isOracleFamily) {
+            } else if (requiresExpandedCompositeCursor(srcDbType)) {
                 List<String> terms = new ArrayList<>();
                 for (int i = 0; i < pkCols.size(); i++) {
                     List<String> parts = new ArrayList<>();
@@ -431,7 +474,11 @@ public class BatchReader {
             return "SELECT " + columnList + " FROM (SELECT oracle_pg_.*, ROWNUM rn__ FROM ("
                     + inner + ") oracle_pg_ WHERE ROWNUM <= " + (offset + limit) + ") WHERE rn__ > " + offset;
         }
-        // MySQL / PostgreSQL 等标准偏移分页
+        if (isSqlServerSource(context)) {
+            // 防御性保护：正常入口 readBatch 已明确拒绝 SQL Server 无主键续传。
+            throw new IllegalStateException("SQL Server 无主键表不支持稳定 OFFSET 续传");
+        }
+        // MySQL / PostgreSQL / HighGo 等标准偏移分页
         return inner + " LIMIT " + limit + " OFFSET " + offset;
     }
 
@@ -563,10 +610,10 @@ public class BatchReader {
             values = new Object[] { lastPkValue };
         }
 
-        // Oracle/达梦复合主键：与 buildReadSQL 的 OR 级联展开保持同序
+        // Oracle/达梦/SQL Server 复合主键：与 buildReadSQL 的 OR 级联展开保持同序。
+        // SQL Server 不支持 (a,b) > (?,?) 行值比较，必须走同一展开与绑定规则。
         String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
-        boolean isOracleFamily = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
-        if (isOracleFamily && values.length > 1 && values.length == pkColCount) {
+        if (requiresExpandedCompositeCursor(srcDbType) && values.length > 1 && values.length == pkColCount) {
             int idx = 1;
             for (int i = 0; i < values.length; i++) {
                 for (int j = 0; j <= i; j++) {
@@ -579,6 +626,16 @@ public class BatchReader {
         for (int i = 0; i < values.length; i++) {
             ps.setObject(i + 1, values[i]);
         }
+    }
+
+    private static boolean requiresExpandedCompositeCursor(String dbType) {
+        return "ORACLE".equalsIgnoreCase(dbType)
+                || "DAMENG".equalsIgnoreCase(dbType)
+                || "SQLSERVER".equalsIgnoreCase(dbType);
+    }
+
+    private static boolean isSqlServerSource(MigrationContext context) {
+        return context != null && "SQLSERVER".equalsIgnoreCase(context.getSrcDbType());
     }
 
     /**

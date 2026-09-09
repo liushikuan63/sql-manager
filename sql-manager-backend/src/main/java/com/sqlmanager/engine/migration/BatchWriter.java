@@ -5,8 +5,14 @@ import lombok.extern.slf4j.Slf4j;
 
 import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /**
  * JDBC 批量写入器
@@ -75,6 +81,18 @@ public class BatchWriter {
             return;
         }
 
+        PrimaryKeyBinding primaryKeyBinding = null;
+        if (context.isIgnoreDup()) {
+            // "ignore duplicate" is intentionally limited to already-existing target
+            // primary keys. A unique business key collision must remain visible to
+            // the operator instead of silently dropping a new source row.
+            primaryKeyBinding = resolvePrimaryKeyBinding(context);
+            if (!isPgFamily(context.getDestDbType())) {
+                writeRowsIgnoringDuplicates(conn, context, rows, primaryKeyBinding);
+                return;
+            }
+        }
+
         // v3.19 目标库 COPY 协议装载：开启且为 PG/HIGHGO 且非 LOB 表时提速（COPY 约 5-20× 于 addBatch）。
         // 默认关闭；仅支持无 LOB 列的表（COPY 文本格式对 byte[]/CLOB/BLOB 序列化不友好，规避数据损坏）。
         // v3.25 忽略重复主键时跳过 COPY：COPY 不支持 ON CONFLICT，忽略重复行必须走 addBatch
@@ -89,17 +107,15 @@ public class BatchWriter {
             }
         }
 
-        String insertSQL = buildInsertSQL(context);
+        String insertSQL = buildInsertSQL(context, primaryKeyBinding);
         int columnCount = context.getColumnMappings().size();
 
         try (PreparedStatement ps = conn.prepareStatement(insertSQL)) {
             applyQueryTimeout(ps);
             for (Object[] row : rows) {
-                for (int i = 0; i < columnCount; i++) {
-                    // v3.18：DataConverter 已在读取阶段将 LOB 物料化为 byte[]/String，
-                    // 此处统一 setObject 写入，避免流式写（getBinaryStream）耦合源库慢速 LOB 读取导致写批阻塞
-                    ps.setObject(i + 1, row[i]);
-                }
+                // v3.18：DataConverter 已在读取阶段将 LOB 物料化为 byte[]/String，
+                // 此处统一 setObject 写入，避免流式写（getBinaryStream）耦合源库慢速 LOB 读取导致写批阻塞
+                bindRow(ps, row, columnCount);
                 ps.addBatch();
             }
 
@@ -147,6 +163,152 @@ public class BatchWriter {
      */
     public void rebuildIndexes(Connection conn, MigrationContext context) throws SQLException {
         log.info("目标表 {} 索引重建（待实现）", context.getDestTable());
+    }
+
+    private void writeRowsIgnoringDuplicates(Connection conn, MigrationContext context, List<Object[]> rows,
+                                             PrimaryKeyBinding primaryKeyBinding)
+            throws SQLException {
+        String insertSql = buildInsertSQL(context, primaryKeyBinding);
+        int columnCount = context.getColumnMappings().size();
+        int skipped = 0;
+        try (PreparedStatement ps = conn.prepareStatement(insertSql)) {
+            applyQueryTimeout(ps);
+            for (Object[] row : rows) {
+                Savepoint savepoint = null;
+                try {
+                    if (!conn.getAutoCommit()) {
+                        savepoint = conn.setSavepoint();
+                    }
+                    bindRow(ps, row, columnCount);
+                    ps.executeUpdate();
+                } catch (SQLException e) {
+                    if (!isUniqueConstraintViolation(e)) {
+                        throw e;
+                    }
+                    if (savepoint != null) {
+                        conn.rollback(savepoint);
+                    }
+                    if (!targetPrimaryKeyExists(conn, context, primaryKeyBinding, row)) {
+                        // The unique collision is not an existing target primary key.
+                        // Re-throw it so callers can correct the non-PK constraint/data.
+                        throw e;
+                    }
+                    skipped++;
+                } finally {
+                    if (savepoint != null) {
+                        try {
+                            conn.releaseSavepoint(savepoint);
+                        } catch (SQLException ignored) {
+                            log.debug("释放重复键跳过保存点失败（忽略）: {}", ignored.getMessage());
+                        }
+                    }
+                }
+            }
+        }
+        if (skipped > 0) {
+            log.info("已跳过 {} 条重复键记录: taskId={}, 表={}",
+                    skipped, context.getTaskId(), context.getDestTable());
+        }
+    }
+
+    private void bindRow(PreparedStatement ps, Object[] row, int columnCount) throws SQLException {
+        for (int i = 0; i < columnCount; i++) {
+            ps.setObject(i + 1, row[i]);
+        }
+    }
+
+    private boolean isUniqueConstraintViolation(SQLException exception) {
+        for (SQLException current = exception; current != null; current = current.getNextException()) {
+            String state = current.getSQLState();
+            int code = current.getErrorCode();
+            // PostgreSQL/H2 = 23505；MySQL/SQL Server/Oracle 常见状态为 23000，
+            // 再用供应商错误码收窄，避免把其它完整性约束误判成可忽略的重复键。
+            if ("23505".equals(state)
+                    || ("23000".equals(state) && (code == 1062 || code == 1 || code == 2601 || code == 2627))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean targetPrimaryKeyExists(Connection conn, MigrationContext context,
+                                           PrimaryKeyBinding primaryKeyBinding, Object[] row) throws SQLException {
+        try (PreparedStatement ps = conn.prepareStatement(primaryKeyBinding.existsSql)) {
+            applyQueryTimeout(ps);
+            for (int i = 0; i < primaryKeyBinding.rowIndexes.size(); i++) {
+                ps.setObject(i + 1, row[primaryKeyBinding.rowIndexes.get(i)]);
+            }
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        }
+    }
+
+    /**
+     * Resolves every target primary-key column to the corresponding batch value.
+     * Ignore-duplicate mode is unsafe without this exact relation, so it is
+     * rejected instead of falling back to an unqualified unique-key policy.
+     */
+    private PrimaryKeyBinding resolvePrimaryKeyBinding(MigrationContext context) throws SQLException {
+        List<String> primaryKeyColumns = targetPrimaryKeyColumns(context);
+        if (primaryKeyColumns.isEmpty()) {
+            throw new SQLException("忽略重复主键需要目标表完整主键元数据: " + context.getDestTable());
+        }
+        if (context.getColumnMappings() == null || context.getColumnMappings().isEmpty()) {
+            throw new SQLException("忽略重复主键需要目标列映射: " + context.getDestTable());
+        }
+
+        Map<String, Integer> mappingIndexes = new HashMap<>();
+        for (int i = 0; i < context.getColumnMappings().size(); i++) {
+            MigrationContext.ColumnMapping mapping = context.getColumnMappings().get(i);
+            if (mapping != null && mapping.getDestColumnName() != null) {
+                mappingIndexes.putIfAbsent(normalizeIdentifier(mapping.getDestColumnName()), i);
+            }
+        }
+
+        List<Integer> rowIndexes = new ArrayList<>();
+        List<String> quotedColumns = new ArrayList<>();
+        for (String column : primaryKeyColumns) {
+            Integer rowIndex = mappingIndexes.get(normalizeIdentifier(column));
+            if (rowIndex == null) {
+                throw new SQLException("忽略重复主键要求迁移完整主键列: " + column);
+            }
+            rowIndexes.add(rowIndex);
+            quotedColumns.add(quoteIdentifier(column, context.getDestDbType()));
+        }
+
+        StringBuilder existsSql = new StringBuilder("SELECT 1 FROM ")
+                .append(quoteTable(context.getDestSchema(), context.getDestTable(), context.getDestDbType()))
+                .append(" WHERE ");
+        for (int i = 0; i < quotedColumns.size(); i++) {
+            if (i > 0) {
+                existsSql.append(" AND ");
+            }
+            existsSql.append(quotedColumns.get(i)).append(" = ?");
+        }
+        return new PrimaryKeyBinding(quotedColumns, rowIndexes, existsSql.toString());
+    }
+
+    private List<String> targetPrimaryKeyColumns(MigrationContext context) {
+        if (context.getTargetTableMeta() != null
+                && context.getTargetTableMeta().getPrimaryKey() != null
+                && context.getTargetTableMeta().getPrimaryKey().getColumnNames() != null
+                && !context.getTargetTableMeta().getPrimaryKey().getColumnNames().isEmpty()) {
+            return context.getTargetTableMeta().getPrimaryKey().getColumnNames();
+        }
+        if (context.getPrimaryKeyColumns() != null && !context.getPrimaryKeyColumns().isEmpty()) {
+            return context.getPrimaryKeyColumns();
+        }
+        if (context.getSourceTableMeta() != null
+                && context.getSourceTableMeta().getPrimaryKey() != null
+                && context.getSourceTableMeta().getPrimaryKey().getColumnNames() != null) {
+            return context.getSourceTableMeta().getPrimaryKey().getColumnNames();
+        }
+        return java.util.Collections.emptyList();
+    }
+
+    private String normalizeIdentifier(String value) {
+        return value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
     }
 
     /**
@@ -250,7 +412,7 @@ public class BatchWriter {
                 .replace("\r", "\\\\r");
     }
 
-    private String buildInsertSQL(MigrationContext context) {
+    private String buildInsertSQL(MigrationContext context, PrimaryKeyBinding primaryKeyBinding) {
         StringBuilder sql = new StringBuilder("INSERT INTO ");
 
         // 目标表名
@@ -272,10 +434,15 @@ public class BatchWriter {
         }
         sql.append(")");
 
-        // v3.25 忽略重复主键：PG/HIGHGO 追加 ON CONFLICT DO NOTHING（重复键行跳过保留首条），
-        // 其余方言不支持则维持普通 INSERT（错误仍会上抛，由上层决定是否启用该标志）
+        // PostgreSQL/HighGo require an explicit target. Without it, ON CONFLICT
+        // would hide collisions from unrelated UNIQUE constraints as well.
         if (context.isIgnoreDup() && isPgFamily(context.getDestDbType())) {
-            sql.append(" ON CONFLICT DO NOTHING");
+            if (primaryKeyBinding == null || primaryKeyBinding.quotedColumns.isEmpty()) {
+                throw new IllegalStateException("忽略重复主键缺少目标主键绑定");
+            }
+            sql.append(" ON CONFLICT (")
+                    .append(String.join(", ", primaryKeyBinding.quotedColumns))
+                    .append(") DO NOTHING");
         }
 
         log.debug("生成写入SQL: {}", sql);
@@ -288,5 +455,17 @@ public class BatchWriter {
 
     private String quoteIdentifier(String name, String dbType) {
         return SqlDialectUtil.quoteIdentifier(name, dbType);
+    }
+
+    private static final class PrimaryKeyBinding {
+        private final List<String> quotedColumns;
+        private final List<Integer> rowIndexes;
+        private final String existsSql;
+
+        private PrimaryKeyBinding(List<String> quotedColumns, List<Integer> rowIndexes, String existsSql) {
+            this.quotedColumns = quotedColumns;
+            this.rowIndexes = rowIndexes;
+            this.existsSql = existsSql;
+        }
     }
 }

@@ -62,7 +62,7 @@ public class JdbcUtil {
             case "MYSQL":
                 // connectTimeout/socketTimeout 单位毫秒；读写超时 10 分钟兼容大表批次
                 return String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=utf8&useSSL=false"
-                        + "&serverTimezone=Asia/Shanghai&connectTimeout=%d&socketTimeout=%d",
+                        + "&serverTimezone=Asia/Shanghai&rewriteBatchedStatements=true&connectTimeout=%d&socketTimeout=%d",
                         host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000, DEFAULT_SOCKET_TIMEOUT_MS);
             case "ORACLE":
                 // 连接超时经 Properties 的 oracle.net.CONNECT_TIMEOUT 传递（见 getConnection）

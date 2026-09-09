@@ -4,10 +4,12 @@ import com.sqlmanager.common.util.SqlDialectUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -19,8 +21,8 @@ import java.util.List;
  * 3. 逐字段对比值是否一致（NULL 安全比较）
  *
  * 抽样策略：
- * - 随机抽样：ORDER BY RAND() LIMIT N（适用于数据分布均匀的场景）
- * - 边界抽样：取主键最小值、最大值附近的记录（适用于边界值易出错的场景）
+ * - 稳定抽样：按主键顺序读取前 N 行（跨库可复现，避免依赖 RAND/RANDOM 方言）
+ * - 边界抽样：可在后续按主键范围扩展
  *
  * 注意：
  * - 使用 COALESCE 处理 NULL 值，避免假不一致
@@ -44,6 +46,9 @@ public class SamplingValidator implements ValidationExecutor {
         List<String> diffDetails = new ArrayList<>();
 
         try {
+            if (context.getPrimaryKeyColumns() == null || context.getPrimaryKeyColumns().size() != 1) {
+                return failedResult(context, start, "抽样校验当前要求表具有单列主键");
+            }
             String pkCol = context.getPrimaryKeyColumns().get(0);
             String srcTable = SqlDialectUtil.quoteTableName(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
             String destTable = SqlDialectUtil.quoteTableName(context.getDestSchema(), context.getDestTable(), context.getDestDbType());
@@ -52,51 +57,56 @@ public class SamplingValidator implements ValidationExecutor {
             long srcCount = getCount(context.getSourceConnection(), srcTable);
             long destCount = getCount(context.getTargetConnection(), destTable);
 
-            // 随机抽样：从源端取 sampleSize 条记录
+            // 使用 JDBC setMaxRows 限制结果集。与 LIMIT/OFFSET 相比，这对 Oracle、达梦、
+            // SQL Server、MySQL 和 PostgreSQL 都由各自 JDBC 驱动适配，且排序结果可复现。
             String sampleSql = String.format(
-                    "SELECT * FROM %s ORDER BY %s LIMIT %d",
-                    srcTable, SqlDialectUtil.quoteIdentifier(pkCol, context.getSrcDbType()), sampleSize);
+                    "SELECT * FROM %s ORDER BY %s",
+                    srcTable, SqlDialectUtil.quoteIdentifier(pkCol, context.getSrcDbType()));
 
-            try (Statement srcStmt = context.getSourceConnection().createStatement();
-                 ResultSet srcRs = srcStmt.executeQuery(sampleSql)) {
+            try (Statement srcStmt = context.getSourceConnection().createStatement()) {
+                srcStmt.setMaxRows(sampleSize);
+                try (ResultSet srcRs = srcStmt.executeQuery(sampleSql)) {
 
-                ResultSetMetaData metaData = srcRs.getMetaData();
-                int columnCount = metaData.getColumnCount();
+                    ResultSetMetaData metaData = srcRs.getMetaData();
+                    int columnCount = metaData.getColumnCount();
 
-                while (srcRs.next()) {
-                    // 获取主键值
-                    Object pkValue = srcRs.getObject(pkCol);
+                    while (srcRs.next()) {
+                        // 获取主键值
+                        Object pkValue = srcRs.getObject(pkCol);
 
-                    // 在目标端查找对应记录
-                    String destSql = String.format(
-                            "SELECT * FROM %s WHERE %s = '%s'",
-                            destTable, SqlDialectUtil.quoteIdentifier(pkCol, context.getDestDbType()), pkValue);
+                        // 主键值必须作为参数绑定：既兼容含单引号/二进制主键，也不能将源数据解释为 SQL。
+                        String destSql = String.format(
+                                "SELECT * FROM %s WHERE %s = ?",
+                                destTable, SqlDialectUtil.quoteIdentifier(pkCol, context.getDestDbType()));
 
-                    boolean found = false;
-                    try (Statement destStmt = context.getTargetConnection().createStatement();
-                         ResultSet destRs = destStmt.executeQuery(destSql)) {
+                        boolean found = false;
+                        try (PreparedStatement destStmt = context.getTargetConnection().prepareStatement(destSql)) {
+                            destStmt.setObject(1, pkValue);
+                            try (ResultSet destRs = destStmt.executeQuery()) {
 
-                        if (destRs.next()) {
-                            found = true;
-                            // 逐字段比对
-                            for (int i = 1; i <= columnCount; i++) {
-                                String colName = metaData.getColumnName(i);
-                                Object srcVal = srcRs.getObject(i);
-                                Object destVal = destRs.getObject(colName);
+                                if (destRs.next()) {
+                                    found = true;
+                                    // 逐字段比对
+                                    for (int i = 1; i <= columnCount; i++) {
+                                        String colName = metaData.getColumnName(i);
+                                        Object srcVal = srcRs.getObject(i);
+                                        Object destVal = destRs.getObject(colName);
 
-                                if (!equalsNullSafe(srcVal, destVal)) {
-                                    diffCount++;
-                                    diffDetails.add(String.format(
-                                            "PK=%s, 列=%s, 源值=%s, 目标值=%s",
-                                            pkValue, colName, srcVal, destVal));
+                                        if (!equalsNullSafe(srcVal, destVal)) {
+                                            diffCount++;
+                                            diffDetails.add(String.format(
+                                                    "PK=%s, 列=%s, 源值=%s, 目标值=%s",
+                                                    pkValue, colName, srcVal, destVal));
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if (!found) {
-                        diffCount++;
-                        diffDetails.add(String.format("PK=%s, 目标端缺失记录", pkValue));
+                        if (!found) {
+                            diffCount++;
+                            diffDetails.add(String.format("PK=%s, 目标端缺失记录", pkValue));
+                        }
                     }
                 }
             }
@@ -119,12 +129,7 @@ public class SamplingValidator implements ValidationExecutor {
 
         } catch (Exception e) {
             log.error("抽样校验失败: taskId={}", context.getTaskId(), e);
-            return ValidationResult.builder()
-                    .checkType(3)
-                    .result(2)
-                    .diffDetail("校验执行异常: " + e.getMessage())
-                    .durationMs(System.currentTimeMillis() - start)
-                    .build();
+            return failedResult(context, start, "校验执行异常: " + e.getMessage());
         }
     }
 
@@ -135,9 +140,14 @@ public class SamplingValidator implements ValidationExecutor {
         if (src == null && dest == null) return true;
         if (src == null || dest == null) return false;
 
-        // 字符串比较：去除尾部空格
+        if (src instanceof byte[] && dest instanceof byte[]) {
+            return Arrays.equals((byte[]) src, (byte[]) dest);
+        }
+
+        // 默认严格比较字符串。VARCHAR 的前导或尾随空格可能是业务数据的一部分；
+        // 未掌握源/目标两端均为 CHAR 的元数据时，不能擅自 trim 后掩盖差异。
         if (src instanceof String && dest instanceof String) {
-            return ((String) src).trim().equals(((String) dest).trim());
+            return src.equals(dest);
         }
 
         // 数值比较：转为 BigDecimal 避免精度问题
@@ -154,5 +164,14 @@ public class SamplingValidator implements ValidationExecutor {
              ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM " + table)) {
             return rs.next() ? rs.getLong(1) : 0;
         }
+    }
+
+    private ValidationResult failedResult(ValidationContext context, long start, String detail) {
+        return ValidationResult.builder()
+                .checkType(getCheckType())
+                .result(2)
+                .diffDetail(detail)
+                .durationMs(System.currentTimeMillis() - start)
+                .build();
     }
 }
