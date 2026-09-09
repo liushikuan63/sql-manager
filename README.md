@@ -1,22 +1,22 @@
 # SQL Manager
 
-SQL Manager 是一个面向受控网络环境的数据库迁移管理应用。它提供数据源管理、迁移项目与任务管理、DDL 预览、断点续传、进度查询、数据校验和审计日志等能力。
+SQL Manager 是一个部署在受控网络中的数据库迁移管理应用。它提供数据源、迁移项目与任务、DDL 预览、断点续传、进度查询、数据校验和审计记录管理。
 
-本仓库当前由 Vue 3/Vite 前端、Spring Boot 后端和 PostgreSQL 管理数据库组成。它不是云托管服务，也不应在未完成权限、网络、备份和兼容性验证前直接用于生产数据迁移。
+项目由 Vue 3/Vite 前端、Spring Boot 后端和独立的应用管理数据库组成。它不是云托管服务；任何真实迁移都必须先完成权限、网络、备份、版本和数据特征验证。
 
 ## 当前边界
 
-| 项目 | 当前状态 | 说明 |
+| 项目 | 当前实现 | 验证边界 |
 | --- | --- | --- |
-| 后端运行时 | 已提供 | Java 8、Spring Boot 2.7.18、Maven 构建。 |
-| 前端运行时 | 已提供 | Node.js 20、npm、Vue 3、Vite。 |
-| 应用管理数据库 | PostgreSQL 基线 | 内置 `schema.sql` 与 `data.sql` 是 PostgreSQL 路径的权威初始化来源。 |
-| H2 | 仅本地冒烟 | 仅用于本地启动和基础连通性检查，不代表 PostgreSQL 或异构迁移验收。 |
-| 源库元数据采集 | MySQL、Oracle、HighGo | 仓库中存在对应的 `MetadataExtractor` 实现。 |
-| 目标库 DDL 生成 | MySQL、PostgreSQL、HighGo | 仓库中存在对应的 `DDLGenerator` 实现。 |
-| SQL Server、达梦、其他组合 | 未作为端到端支持承诺 | 页面选项、类型规则或 JDBC 依赖的存在不等于完整迁移路径已验证。 |
+| 后端运行时 | Java 8、Spring Boot 2.7.18、Maven | 以 `mvn verify` 为本地代码门禁。 |
+| 前端运行时 | Node.js 20、Vue 3、Vite | `npm run check:i18n` 和生产构建验证词条与打包。 |
+| 应用管理数据库 | PostgreSQL、MySQL 8.3、H2 本地冒烟 | 运行时按 `APP_MANAGEMENT_DATABASE_PLATFORM` 选取对应 schema/data；H2 不代表真实数据库验收。 |
+| 源库元数据 | MySQL、Oracle、HighGo 专用采集；PostgreSQL、SQL Server 标准 JDBC 采集 | 数据库特有分区、表达式索引、方言注释等仍需按实际版本验证。 |
+| 目标 DDL | MySQL、PostgreSQL、HighGo、SQL Server | 默认值只转换受控的安全表达式；未知跨方言表达式不会原样注入 DDL。 |
+| 达梦 | 可选 JDBC 元数据适配 | 仅当运行环境另行提供 `dm.jdbc.driver.DmDriver`；当前不随构建分发驱动，也不作端到端承诺。 |
+| 数据写入与校验 | 通用 JDBC 写入、主键分片校验和抽样校验 | Oracle、达梦、SQL Server 等真实驱动、权限、LOB、性能与恢复场景必须在隔离环境验收。 |
 
-完整说明见 [兼容性矩阵](docs/wiki/兼容性矩阵.md)。所有迁移组合都应先在隔离的、可回滚的环境中验证。
+完整约束见 [兼容性矩阵](docs/wiki/兼容性矩阵.md)。UI 选项、JDBC 依赖或单条类型规则都不能单独证明某个源到目标组合已经验收。
 
 ## 架构
 
@@ -27,18 +27,18 @@ SQL Manager 是一个面向受控网络环境的数据库迁移管理应用。�
   |
   +-- /sql-manager/api/ ------> Spring Boot API :9080
                                       |
-                                      +-- PostgreSQL 管理数据库
-                                      +-- 受控的源库/目标库 JDBC 连接
+                                      +-- PostgreSQL / MySQL 应用管理数据库
+                                      +-- 受控的源库 / 目标库 JDBC 连接
 ```
 
-默认公开路径约定为：
+默认公开路径约定：
 
 - 前端：`/sql-manager/`
 - REST API：`/sql-manager/api/`
 - 健康检查：`/sql-manager/api/health`
 - WebSocket：`/sql-manager/api/ws`
 
-前端目前将 `/sql-manager` 作为构建基址、路由基址和 API 基址。不要仅修改后端的 `APP_CONTEXT_PATH` 或 `API_SERVLET_PATH`；若需要改变路径，必须同步调整并重新构建前端。
+前端将 `/sql-manager` 作为构建基址、路由基址和 API 基址。修改 `APP_CONTEXT_PATH` 或 `API_SERVLET_PATH` 时，必须同步调整并重新构建前端。
 
 ## 快速开始
 
@@ -47,32 +47,49 @@ SQL Manager 是一个面向受控网络环境的数据库迁移管理应用。�
 - JDK 8
 - Maven 3.8 或更高版本
 - Node.js 20 与随附 npm
-- 一个仅用于应用管理数据的 PostgreSQL 实例
+- 一个只用于应用管理数据的 PostgreSQL 或 MySQL 实例
 
-不要将真实连接串、密码、JWT 密钥或数据源加密密钥写进 `application.yml`、`.env` 或提交记录。使用环境变量、CI Secret、系统服务密钥注入或受控的外部配置文件。
+不要将真实连接串、密码、JWT 密钥或数据源加密密钥写进 `application.yml`、`.env` 或 Git 历史。使用环境变量、受控外部配置或密钥管理系统。
 
 ### 1. 配置后端环境变量
 
-最少需要设置以下变量：
+所有部署都需要：
 
 | 变量 | 要求 |
 | --- | --- |
-| `APP_DB_URL` | PostgreSQL JDBC URL。 |
-| `APP_DB_USERNAME` / `APP_DB_PASSWORD` | 应用管理数据库的最小权限账号。 |
+| `APP_DB_URL` | 与管理库平台匹配的 JDBC URL。 |
+| `APP_DB_USERNAME` / `APP_DB_PASSWORD` | 管理数据库的最小权限账号。 |
+| `APP_MANAGEMENT_DATABASE_PLATFORM` | `POSTGRESQL`、`MYSQL` 或 `H2`；必须与 JDBC URL 前缀匹配。 |
 | `JWT_SECRET` | 至少 32 个 UTF-8 字节的随机密钥。 |
-| `DATA_SOURCE_ENCRYPTION_KEY` | Base64 编码的随机 32 字节 AES 密钥；已保存的数据源密码依赖此密钥。 |
-| `APP_ALLOWED_ORIGINS` | 逗号分隔的精确浏览器 Origin，例如 `http://localhost:3010`；不得使用 `*`。 |
+| `DATA_SOURCE_ENCRYPTION_KEY` | Base64 编码的随机 32 字节 AES 密钥。 |
+| `APP_ALLOWED_ORIGINS` | 精确、逗号分隔的浏览器 Origin，例如 `http://localhost:3010`；不能使用 `*`。 |
 
-对一个空白的 PostgreSQL 管理数据库，才可额外设置：
+PostgreSQL 示例：
+
+```text
+APP_MANAGEMENT_DATABASE_PLATFORM=POSTGRESQL
+APP_DB_URL=jdbc:postgresql://<host>:5432/<database>
+```
+
+MySQL 8.3 示例：
+
+```text
+APP_MANAGEMENT_DATABASE_PLATFORM=MYSQL
+APP_DB_URL=jdbc:mysql://<host>:3306/<database>?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia/Shanghai
+```
+
+应用会在启动前检查平台和 URL 是否匹配，避免把一种方言的 schema 误用于另一种数据库。它不会创建或切换 MySQL 数据库；请由数据库管理员先创建空的专用管理库和最小权限账号。
+
+对空白管理数据库首次初始化时，才额外设置：
 
 ```text
 SQL_INIT_MODE=always
 APP_BOOTSTRAP_ENABLED=true
-INITIAL_ADMIN_USERNAME=<自定义管理员账号>
+INITIAL_ADMIN_USERNAME=<管理员账号>
 INITIAL_ADMIN_PASSWORD=<至少 12 位的随机强密码>
 ```
 
-首次成功启动后，应将 `APP_BOOTSTRAP_ENABLED` 改回 `false`。初始化逻辑只创建不存在的管理员，绝不会重置已有用户密码。更多变量、密钥生成和轮换要求见[配置与密钥](docs/wiki/配置与密钥.md)。
+用户名和展示名最多 64 个字符；密码必须至少 12 位且不超过 BCrypt 的 72 个 UTF-8 字节。首次成功启动后将 `SQL_INIT_MODE` 改回 `never`，将 `APP_BOOTSTRAP_ENABLED` 改回 `false`。初始化只创建不存在的管理员，绝不重置已有账号的密码或角色。
 
 ### 2. 启动后端
 
@@ -80,7 +97,7 @@ INITIAL_ADMIN_PASSWORD=<至少 12 位的随机强密码>
 mvn -f sql-manager-backend/pom.xml spring-boot:run
 ```
 
-后端默认只监听 `http://localhost:9080/sql-manager/api/health`，使同机 Nginx 成为唯一入口。跨主机或容器部署必须显式设置 `SERVER_ADDRESS`，并用网络策略或防火墙拒绝绕过反向代理的直连访问；详见[反向代理、API 与 WebSocket](docs/wiki/反向代理-API-WebSocket.md)。健康检查可用于本地和反向代理探活，但不替代数据库迁移验收。
+后端默认只监听 `http://localhost:9080/sql-manager/api/health`。跨主机或容器部署必须显式设置 `SERVER_ADDRESS`，并通过网络策略拒绝绕过反向代理的直连访问。详见[反向代理、API 与 WebSocket](docs/wiki/反向代理-API-WebSocket.md)。
 
 ### 3. 启动前端
 
@@ -89,25 +106,39 @@ npm --prefix sql-manager-frontend ci
 npm --prefix sql-manager-frontend run dev
 ```
 
-开发服务器默认使用 `http://localhost:3010/sql-manager/`，并将 `/sql-manager/api` 与 WebSocket 请求代理到本地后端。
+开发服务器默认地址为 `http://localhost:3010/sql-manager/`，会将 `/sql-manager/api` 和 WebSocket 请求代理到本地后端。
+
+界面提供简体中文与 English 两种语言。选择保存在浏览器 `localStorage` 的 `sql-manager.locale`，请求会携带相应的 `Accept-Language`。固定界面文案、Element Plus、路由标题和已知任务失败码会随语言切换；数据库名、表名、审计内容及原始驱动诊断会保留原文以避免损失排障信息。
 
 ### 4. 构建发布产物
 
 ```powershell
 mvn -B -ntp -f sql-manager-backend/pom.xml verify
 npm --prefix sql-manager-frontend ci
+npm --prefix sql-manager-frontend run check:i18n
 npm --prefix sql-manager-frontend run build
 ```
 
 前端构建产物位于 `sql-manager-frontend/dist/`。部署前请阅读[反向代理、API 与 WebSocket](docs/wiki/反向代理-API-WebSocket.md)，尤其是 `/sql-manager/` 路径、TLS 和 WebSocket Upgrade 配置。
 
-## 本地 H2 冒烟
+## H2 本地冒烟
 
-H2 是后端的运行时依赖，只用于本地冒烟。它不是生产数据库，也不能证明 PostgreSQL、Oracle、MySQL、HighGo、SQL Server 或达梦迁移的正确性。使用 H2 时应通过 `SQL_DATA_LOCATIONS=classpath:sql/empty-data.sql` 跳过 PostgreSQL 专用种子数据，并保留独立的临时数据目录或内存库。具体边界与示例见[安装与运行](docs/wiki/安装与运行.md)。
+H2 只用于临时本地冒烟，不是生产管理库，也不能证明 PostgreSQL、MySQL、Oracle、HighGo、SQL Server 或达梦迁移正确。使用 H2 时选择显式平台和对应脚本：
+
+```text
+APP_MANAGEMENT_DATABASE_PLATFORM=H2
+APP_DB_URL=jdbc:h2:mem:sql_manager;DB_CLOSE_DELAY=-1
+SQL_INIT_MODE=always
+```
+
+`schema-h2.sql` 使用 H2 2.x 原生 identity 语法，不依赖 PostgreSQL 兼容模式；如开发环境需要
+`MODE=MySQL`，同一脚本也可初始化。
+
+详细环境要求和边界见[安装与运行](docs/wiki/安装与运行.md)。
 
 ## 文档与 Wiki
 
-本地 Wiki 源文件位于 [`docs/wiki/`](docs/wiki/Home.md)。它们与 GitHub Wiki 页面一一对应：
+本地 Wiki 源文件位于 [`docs/wiki/`](docs/wiki/Home.md)，与 GitHub Wiki 页面一一对应：
 
 - [安装与运行](docs/wiki/安装与运行.md)
 - [配置与密钥](docs/wiki/配置与密钥.md)
