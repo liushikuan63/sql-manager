@@ -22,6 +22,9 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$RuntimePort = 19080,
 
+    [ValidateRange(1024, 65535)]
+    [int]$FrontendPort = 3010,
+
     [ValidateRange(10, 300)]
     [int]$StartupTimeoutSeconds = 90,
 
@@ -208,6 +211,7 @@ if ($provisioningSql) {
 }
 
 $jdbcUrl = "jdbc:mysql://127.0.0.1:3306/${DatabaseName}?useUnicode=true&characterEncoding=utf8&serverTimezone=Asia%2FShanghai&useSSL=false&allowPublicKeyRetrieval=true"
+$allowedOrigins = "http://localhost:$FrontendPort,http://127.0.0.1:$FrontendPort"
 if ($createRuntimeConfig) {
     New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
     $runtimeConfig = @"
@@ -231,6 +235,7 @@ app:
   management-database:
     platform: MYSQL
   security:
+    allowed-origins: '$allowedOrigins'
     data-source-encryption-key: '$dataSourceEncryptionKey'
   bootstrap:
     enabled: false

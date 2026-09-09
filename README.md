@@ -80,7 +80,7 @@ APP_DB_URL=jdbc:mysql://<host>:3306/<database>?useUnicode=true&characterEncoding
 
 应用会在启动前检查平台和 URL 是否匹配，避免把一种方言的 schema 误用于另一种数据库。它不会创建或切换 MySQL 数据库；请由数据库管理员先创建空的专用管理库和最小权限账号。
 
-在 Windows 的新建本机 MySQL 实例中，可使用 [`scripts/provision-local-mysql.ps1`](scripts/provision-local-mysql.ps1) 通过 `mysql_config_editor` 的加密登录路径完成一次性预配。该脚本生成最小权限应用账号、Git 忽略的本地运行配置和受保护的初始 `admin` 凭据，并会拒绝覆盖已有数据库、账号或本地配置；完整边界见[安装与运行](docs/wiki/安装与运行.md)。
+在 Windows 的新建本机 MySQL 实例中，可使用 [`scripts/provision-local-mysql.ps1`](scripts/provision-local-mysql.ps1) 通过 `mysql_config_editor` 的加密登录路径完成一次性预配。该脚本生成最小权限应用账号、Git 忽略的本地运行配置和受保护的初始 `admin` 凭据，并按 `-FrontendPort` 将 `localhost` 与 `127.0.0.1` 的精确 Origin 写入 CORS 白名单；脚本会拒绝覆盖已有数据库、账号或本地配置。完整边界见[安装与运行](docs/wiki/安装与运行.md)。
 
 对空白管理数据库首次初始化时，才额外设置：
 
