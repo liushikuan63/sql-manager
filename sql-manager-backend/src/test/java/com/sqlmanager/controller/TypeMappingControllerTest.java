@@ -1,0 +1,66 @@
+package com.sqlmanager.controller;
+
+import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.sqlmanager.common.result.Result;
+import com.sqlmanager.engine.typemapping.TypeMappingEngine;
+import com.sqlmanager.engine.typemapping.TypeRuleSnapshot;
+import com.sqlmanager.entity.TypeMapping;
+import com.sqlmanager.mapper.TypeMappingMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
+
+import java.util.Arrays;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+
+class TypeMappingControllerTest {
+
+    private TypeMappingController controller;
+    private TypeMappingEngine engine;
+    private TypeMappingMapper mapper;
+
+    @BeforeEach
+    void setUp() {
+        engine = mock(TypeMappingEngine.class);
+        mapper = mock(TypeMappingMapper.class);
+        controller = new TypeMappingController();
+        ReflectionTestUtils.setField(controller, "typeMappingEngine", engine);
+        ReflectionTestUtils.setField(controller, "typeMappingMapper", mapper);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void listFiltersAndPaginatesTheEffectiveRuntimeCatalog() {
+        when(engine.getRuleSnapshot()).thenReturn(Arrays.asList(
+                rule(42L, "MYSQL", "POSTGRESQL", "INT", "BIGINT", 100, false),
+                rule(null, "MYSQL", "POSTGRESQL", "INT", "INTEGER", 100, true),
+                rule(null, "MYSQL", "SQLSERVER", "INT", "INT", 100, true),
+                rule(null, "ORACLE", "POSTGRESQL", "DATE", "TIMESTAMP", 300, true)));
+
+        Result<?> result = controller.list(" mysql ", "postgresql", 2, 1);
+
+        assertEquals(0, result.getCode());
+        Page<TypeMapping> page = (Page<TypeMapping>) result.getData();
+        assertEquals(2L, page.getTotal());
+        assertEquals(2L, page.getCurrent());
+        assertEquals(1L, page.getSize());
+        assertEquals(1, page.getRecords().size());
+        TypeMapping record = page.getRecords().get(0);
+        assertNull(record.getId());
+        assertEquals("INTEGER", record.getDestType());
+        assertEquals(Integer.valueOf(1), record.getIsSystem());
+        verifyNoInteractions(mapper);
+    }
+
+    private TypeRuleSnapshot rule(Long id, String sourceDatabase, String destinationDatabase,
+                                  String sourceType, String destinationType, int priority,
+                                  boolean system) {
+        return new TypeRuleSnapshot(id, sourceDatabase, destinationDatabase, sourceType,
+                destinationType, priority, system);
+    }
+}

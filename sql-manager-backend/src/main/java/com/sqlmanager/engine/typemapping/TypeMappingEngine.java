@@ -2,6 +2,8 @@ package com.sqlmanager.engine.typemapping;
 
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 
+import java.util.List;
+
 /**
  * 类型映射引擎接口
  *
@@ -38,4 +40,13 @@ public interface TypeMappingEngine {
      * 当用户新增/修改/删除映射规则后调用
      */
     void reloadRules();
+
+    /**
+     * Returns the effective runtime catalog used by {@link #mapType}.
+     *
+     * <p>The list and every entry are immutable deep copies. Entries are
+     * grouped by source/target pair in deterministic key order and retain the
+     * exact priority order used by the engine inside each group.</p>
+     */
+    List<TypeRuleSnapshot> getRuleSnapshot();
 }

@@ -76,6 +76,18 @@ class TypeMappingEngineNormalizationTest {
                 column("bytea", Types.BINARY, 1_000_000, null, null), "VARBINARY(MAX)");
     }
 
+    @Test
+    void keepsCanonicalTypesForSameDatabaseMigrations() {
+        TypeMappingEngineImpl engine = newEngine();
+
+        assertMapped(engine, "MYSQL", "MYSQL",
+                column("varchar(64)", Types.VARCHAR, null, null, 64), "VARCHAR(64)");
+        assertMapped(engine, "POSTGRESQL", "POSTGRESQL",
+                column("int4", Types.INTEGER, 10, 0, null), "INTEGER");
+        assertMapped(engine, "SQLSERVER", "SQLSERVER",
+                column("nvarchar", Types.NVARCHAR, null, null, 1_073_741_823), "NVARCHAR(MAX)");
+    }
+
     private TypeMappingEngineImpl newEngine() {
         TypeMappingMapper mapper = mock(TypeMappingMapper.class);
         when(mapper.selectList(isNull())).thenReturn(Collections.emptyList());

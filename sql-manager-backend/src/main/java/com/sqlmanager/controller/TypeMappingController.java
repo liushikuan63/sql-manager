@@ -1,10 +1,10 @@
 package com.sqlmanager.controller;
 
-import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.engine.typemapping.SqlTypeExpressionValidator;
 import com.sqlmanager.engine.typemapping.TypeMappingEngine;
+import com.sqlmanager.engine.typemapping.TypeRuleSnapshot;
 import com.sqlmanager.entity.TypeMapping;
 import com.sqlmanager.mapper.TypeMappingMapper;
 import io.swagger.annotations.Api;
@@ -12,6 +12,9 @@ import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
+
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * 类型映射规则管理控制器
@@ -34,16 +37,43 @@ public class TypeMappingController {
                           @RequestParam(required = false) String destDbType,
                           @RequestParam(defaultValue = "1") Integer page,
                           @RequestParam(defaultValue = "20") Integer size) {
-        Page<TypeMapping> pageObj = new Page<>(page, size);
-        LambdaQueryWrapper<TypeMapping> wrapper = new LambdaQueryWrapper<>();
-        if (srcDbType != null && !srcDbType.isEmpty()) {
-            wrapper.eq(TypeMapping::getSrcDbType, srcDbType);
+        List<TypeMapping> filtered = new ArrayList<>();
+        for (TypeRuleSnapshot rule : typeMappingEngine.getRuleSnapshot()) {
+            if (!matchesDatabaseType(srcDbType, rule.getSrcDbType())
+                    || !matchesDatabaseType(destDbType, rule.getDestDbType())) {
+                continue;
+            }
+            filtered.add(toTypeMapping(rule));
         }
-        if (destDbType != null && !destDbType.isEmpty()) {
-            wrapper.eq(TypeMapping::getDestDbType, destDbType);
-        }
-        wrapper.orderByDesc(TypeMapping::getPriority);
-        return Result.success(typeMappingMapper.selectPage(pageObj, wrapper));
+
+        long current = page != null && page > 0 ? page : 1L;
+        long pageSize = size != null && size > 0 ? size : 20L;
+        long offset = (current - 1L) * pageSize;
+        int fromIndex = offset >= filtered.size() ? filtered.size() : (int) offset;
+        long requestedEnd = offset + pageSize;
+        int toIndex = requestedEnd >= filtered.size() ? filtered.size() : (int) requestedEnd;
+
+        Page<TypeMapping> pageObj = new Page<>(current, pageSize);
+        pageObj.setTotal(filtered.size());
+        pageObj.setRecords(new ArrayList<>(filtered.subList(fromIndex, toIndex)));
+        return Result.success(pageObj);
+    }
+
+    private boolean matchesDatabaseType(String requested, String actual) {
+        return requested == null || requested.trim().isEmpty()
+                || (actual != null && requested.trim().equalsIgnoreCase(actual));
+    }
+
+    private TypeMapping toTypeMapping(TypeRuleSnapshot rule) {
+        TypeMapping mapping = new TypeMapping();
+        mapping.setId(rule.getId());
+        mapping.setSrcDbType(rule.getSrcDbType());
+        mapping.setDestDbType(rule.getDestDbType());
+        mapping.setSrcType(rule.getSrcType());
+        mapping.setDestType(rule.getDestType());
+        mapping.setPriority(rule.getPriority());
+        mapping.setIsSystem(rule.isSystem() ? 1 : 0);
+        return mapping;
     }
 
     @ApiOperation("新增自定义映射规则")

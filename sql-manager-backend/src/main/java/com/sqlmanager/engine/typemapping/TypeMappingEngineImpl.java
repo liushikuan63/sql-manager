@@ -77,28 +77,38 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
             return TypeMatchResult.fail("源列元数据不能为空");
         }
 
-        // 构造源类型的完整表达式
-        String srcTypeExpr = buildSrcTypeExpr(srcDbType, srcColumn);
+        String sourceDatabase = srcDbType.trim().toUpperCase(Locale.ROOT);
+        String destinationDatabase = destDbType.trim().toUpperCase(Locale.ROOT);
+        // Built-in rules use canonical driver-independent names. Persisted
+        // custom rules also get a chance to match the original declaration so
+        // upgrades do not silently invalidate rules such as int4 or tinyint(1).
+        String srcTypeExpr = buildSrcTypeExpr(sourceDatabase, srcColumn);
+        String customSrcTypeExpr = buildCustomSrcTypeExpr(srcColumn);
 
         // 获取规则列表
-        String cacheKey = srcDbType.toUpperCase() + "->" + destDbType.toUpperCase();
+        String cacheKey = sourceDatabase + "->" + destinationDatabase;
         Map<String, List<TypeRule>> snapshot = ruleCache;
         List<TypeRule> rules = snapshot.get(cacheKey);
-
-        if (rules == null || rules.isEmpty()) {
-            log.warn("未找到 {} → {} 的类型映射规则，使用原始类型", srcDbType, destDbType);
-            return TypeMatchResult.fail("无可用映射规则: " + cacheKey);
-        }
 
         // 按优先级从高到低遍历规则（规则表已在 addRule 时按 priority DESC 排序，
         // 三级优先级语义：同一源类型可命中多条规则，高优先级规则先匹配，
         // 例如 BIT(1) 同时命中 BIT(n) 与 BIT(1)，精确语义规则应使用更高优先级）
-        for (TypeRule rule : rules) {
-            if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
+        if (rules != null) {
+            for (TypeRule rule : rules) {
+                String matchedSourceExpression = null;
+                if (!Boolean.TRUE.equals(rule.getIsSystem())
+                        && expressionParser.matches(rule.getSrcType(), customSrcTypeExpr)) {
+                    matchedSourceExpression = customSrcTypeExpr;
+                } else if (expressionParser.matches(rule.getSrcType(), srcTypeExpr)) {
+                    matchedSourceExpression = srcTypeExpr;
+                }
+                if (matchedSourceExpression == null) {
+                    continue;
+                }
                 // 命中规则，执行参数替换
-                String destType = resolveDestType(rule, srcColumn, srcTypeExpr);
+                String destType = resolveDestType(rule, srcColumn, matchedSourceExpression);
                 SqlTypeExpressionValidator.ValidationResult validation = SqlTypeExpressionValidator.validate(
-                        destType, destDbType, false);
+                        destType, destinationDatabase, false);
                 if (!validation.isValid()) {
                     log.warn("跳过不安全或未解析的目标类型规则: ruleId={}, destType={}, reason={}",
                             rule.getId(), destType, validation.getReason());
@@ -107,10 +117,31 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
                 boolean paramTransfer = hasWildcardParam(rule.getDestType());
 
                 log.debug("类型映射命中: {} [{}] → {} [rule={}, priority={}]",
-                        srcTypeExpr, srcDbType, validation.getNormalized(), rule.getSrcType(), rule.getPriority());
+                        matchedSourceExpression, sourceDatabase, validation.getNormalized(),
+                        rule.getSrcType(), rule.getPriority());
 
                 return TypeMatchResult.success(rule, validation.getNormalized(), paramTransfer);
             }
+        }
+
+        if (sourceDatabase.equals(destinationDatabase)) {
+            if ("MYSQL".equals(sourceDatabase) && ("ENUM".equals(srcTypeExpr) || "SET".equals(srcTypeExpr))) {
+                return TypeMatchResult.fail("同库 ENUM/SET 需要显式的安全目标类型映射");
+            }
+            SqlTypeExpressionValidator.ValidationResult identity = SqlTypeExpressionValidator.validate(
+                    srcTypeExpr, destinationDatabase, false);
+            if (identity.isValid()) {
+                TypeRule identityRule = TypeRule.builder()
+                        .srcDbType(sourceDatabase)
+                        .destDbType(destinationDatabase)
+                        .srcType(srcTypeExpr)
+                        .destType(identity.getNormalized())
+                        .priority(0)
+                        .isSystem(true)
+                        .build();
+                return TypeMatchResult.success(identityRule, identity.getNormalized(), false);
+            }
+            return TypeMatchResult.fail("同库类型无法安全复用: " + identity.getReason());
         }
 
         // 所有规则均未命中：fail-safe 策略保留原始类型，由 DDL 生成阶段最终校验；
@@ -131,6 +162,21 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         } finally {
             rebuildingRuleCache = null;
         }
+    }
+
+    @Override
+    public List<TypeRuleSnapshot> getRuleSnapshot() {
+        Map<String, List<TypeRule>> snapshot = ruleCache;
+        List<String> keys = new ArrayList<>(snapshot.keySet());
+        Collections.sort(keys);
+
+        List<TypeRuleSnapshot> result = new ArrayList<>();
+        for (String key : keys) {
+            for (TypeRule rule : snapshot.get(key)) {
+                result.add(TypeRuleSnapshot.copyOf(rule));
+            }
+        }
+        return Collections.unmodifiableList(result);
     }
 
     /**
@@ -186,6 +232,34 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      */
     private String buildSrcTypeExpr(String srcDbType, ColumnMeta column) {
         return SourceTypeNormalizer.normalize(srcDbType, column);
+    }
+
+    private String buildCustomSrcTypeExpr(ColumnMeta column) {
+        String original = column.getOriginalTypeName();
+        if (original == null || original.trim().isEmpty()) {
+            return "UNKNOWN";
+        }
+        String expression = original.trim().toUpperCase(Locale.ROOT).replaceAll("\\s+", " ");
+        if (expression.contains("(")) {
+            return expression;
+        }
+
+        Integer jdbcType = column.getJdbcType();
+        Integer precision = column.getPrecision();
+        Integer scale = column.getScale();
+        if (jdbcType != null && (jdbcType == java.sql.Types.DECIMAL || jdbcType == java.sql.Types.NUMERIC)
+                && precision != null && precision > 0) {
+            return scale == null ? expression + "(" + precision + ")"
+                    : expression + "(" + precision + "," + scale + ")";
+        }
+        if (jdbcType != null && (jdbcType == java.sql.Types.CHAR || jdbcType == java.sql.Types.VARCHAR
+                || jdbcType == java.sql.Types.LONGVARCHAR || jdbcType == java.sql.Types.NCHAR
+                || jdbcType == java.sql.Types.NVARCHAR || jdbcType == java.sql.Types.LONGNVARCHAR
+                || jdbcType == java.sql.Types.BINARY || jdbcType == java.sql.Types.VARBINARY)
+                && column.getCharMaxLength() != null && column.getCharMaxLength() > 0) {
+            return expression + "(" + column.getCharMaxLength() + ")";
+        }
+        return expression;
     }
 
     /**
@@ -254,9 +328,10 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
      * 判断目标类型模板是否包含通配符参数
      */
     private boolean hasWildcardParam(String destType) {
-        // MAX and CHAR/BYTE are fixed SQL modifiers, not mapping placeholders.
+        // A template can mix placeholders and fixed values, for example
+        // DECIMAL(p,0) or DECIMAL(38,s). MAX and CHAR/BYTE stay fixed modifiers.
         return destType.toUpperCase(Locale.ROOT).matches(
-                ".*\\(\\s*(?:N|P|S|LEN|LENGTH)(?:\\s*,\\s*(?:N|P|S|LEN|LENGTH))?\\s*\\).*");
+                ".*\\([^)]*\\b(?:N|P|S|LEN|LENGTH)\\b[^)]*\\).*");
     }
 
     /**

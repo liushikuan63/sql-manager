@@ -68,11 +68,13 @@ class TypeMappingDirectionCoverageTest {
 
                 Arguments.of("ORACLE", "MYSQL", "NUMBER", Types.DECIMAL, 10, 0, null, "DECIMAL(10,0)"),
                 Arguments.of("ORACLE", "POSTGRESQL", "NUMBER", Types.DECIMAL, 12, 4, null, "NUMERIC(12,4)"),
+                Arguments.of("ORACLE", "POSTGRESQL", "NUMBER", Types.DECIMAL, 4, 5, null, "NUMERIC(4,5)"),
                 Arguments.of("ORACLE", "POSTGRESQL", "DATE", Types.TIMESTAMP, null, null, null, "TIMESTAMP"),
                 Arguments.of("ORACLE", "POSTGRESQL", "CLOB", Types.CLOB, null, null, null, "TEXT"),
                 Arguments.of("ORACLE", "HIGHGO", "TIMESTAMP WITH TIME ZONE", Types.TIMESTAMP_WITH_TIMEZONE,
                         null, null, null, "TIMESTAMP WITH TIME ZONE"),
                 Arguments.of("ORACLE", "SQLSERVER", "NUMBER", Types.DECIMAL, null, null, null, "NVARCHAR(64)"),
+                Arguments.of("ORACLE", "SQLSERVER", "NUMBER", Types.DECIMAL, 10, null, null, "DECIMAL(10,0)"),
                 Arguments.of("ORACLE", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", Types.TIMESTAMP_WITH_TIMEZONE,
                         null, null, null, "DATETIMEOFFSET"),
                 Arguments.of("ORACLE", "SQLSERVER", "BLOB", Types.BLOB, null, null, null, "VARBINARY(MAX)"),
@@ -99,6 +101,7 @@ class TypeMappingDirectionCoverageTest {
                 Arguments.of("DAMENG", "POSTGRESQL", "VARCHAR2(64)", Types.VARCHAR, null, null, 64, "VARCHAR(64)"),
                 Arguments.of("DAMENG", "HIGHGO", "BLOB", Types.BLOB, null, null, null, "BYTEA"),
                 Arguments.of("DAMENG", "SQLSERVER", "NUMBER", Types.DECIMAL, 18, 2, null, "DECIMAL(18,2)"),
+                Arguments.of("DAMENG", "SQLSERVER", "NUMBER", Types.DECIMAL, 10, null, null, "DECIMAL(10,0)"),
                 Arguments.of("DAMENG", "SQLSERVER", "CLOB", Types.CLOB, null, null, null, "NVARCHAR(MAX)")
         );
     }
