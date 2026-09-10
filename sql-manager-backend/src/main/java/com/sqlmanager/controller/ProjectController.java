@@ -9,6 +9,8 @@ import com.sqlmanager.common.util.TimeFieldResolver;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.engine.ddl.DDLGenerator;
+import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.TableMeta;
@@ -16,6 +18,7 @@ import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationShardCkptMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
+import com.sqlmanager.service.TargetTablePlanner;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
@@ -25,7 +28,6 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.sql.Connection;
-import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.util.*;
 
@@ -49,6 +51,12 @@ public class ProjectController {
 
     @Autowired
     private MetadataExtractorFactory metadataExtractorFactory;
+
+    @Autowired
+    private DDLGeneratorFactory ddlGeneratorFactory;
+
+    @Autowired
+    private TargetTablePlanner targetTablePlanner;
 
     @Autowired
     private JdbcConnectionFactory jdbcConnectionFactory;
@@ -303,91 +311,80 @@ public class ProjectController {
     @ApiOperation("预览目标DDL")
     @PostMapping("/preview-ddl")
     public Result<?> previewDDL(@RequestBody Map<String, Object> params) {
-        Long sourceId = Long.valueOf(params.get("sourceId").toString());
-        String tableName = params.get("tableName").toString();
-        String destDbType = params.get("destDbType").toString();
-        String schema = params.getOrDefault("schema", "").toString();
+        if (params == null || params.get("sourceId") == null || params.get("tableName") == null) {
+            return Result.localizedFail(400, "sourceId 和 tableName 不能为空", "preview.source.required");
+        }
+
+        Long sourceId;
+        try {
+            sourceId = Long.valueOf(params.get("sourceId").toString());
+        } catch (NumberFormatException e) {
+            return Result.localizedFail(400, "sourceId 格式不正确", "preview.sourceId.invalid");
+        }
+        String tableName = params.get("tableName").toString().trim();
+        if (tableName.isEmpty()) {
+            return Result.localizedFail(400, "tableName 不能为空", "preview.table.required");
+        }
+        String sourceSchema = stringParam(params, "sourceSchema", stringParam(params, "schema", ""));
+        String destSchema = stringParam(params, "destSchema", "");
+        String destTable = stringParam(params, "destTable", tableName);
 
         DataSource ds = dataSourceMapper.selectById(sourceId);
         if (ds == null) {
-            return Result.fail(404, "数据源不存在");
+            return Result.localizedFail(404, "数据源不存在", "error.source.notFound");
+        }
+
+        String destDbType = stringParam(params, "destDbType", "");
+        if (params.get("destSourceId") != null) {
+            try {
+                Long destSourceId = Long.valueOf(params.get("destSourceId").toString());
+                DataSource destDataSource = dataSourceMapper.selectById(destSourceId);
+                if (destDataSource == null) {
+                    return Result.localizedFail(404, "目标数据源不存在", "preview.destination.notFound");
+                }
+                destDbType = destDataSource.getDbType();
+            } catch (NumberFormatException e) {
+                return Result.localizedFail(400, "destSourceId 格式不正确", "preview.destinationId.invalid");
+            }
+        }
+        if (destDbType == null || destDbType.trim().isEmpty()) {
+            return Result.localizedFail(400, "destSourceId 或 destDbType 不能为空",
+                    "preview.destination.required");
+        }
+        destDbType = destDbType.trim().toUpperCase(Locale.ROOT);
+        if (!ddlGeneratorFactory.isSupported(destDbType)) {
+            return Result.localizedFail(422, "当前不支持生成 " + destDbType + " 目标库 DDL",
+                    "preview.destination.unsupported", destDbType);
         }
 
         try (Connection conn = jdbcConnectionFactory.getConnection(ds)) {
-            DatabaseMetaData metaData = conn.getMetaData();
-
-            // 提取表结构
-            StringBuilder ddl = new StringBuilder();
-            ddl.append("-- 目标数据库: ").append(destDbType).append("\n");
-            ddl.append("-- 源表: ").append(tableName).append("\n\n");
-            ddl.append("CREATE TABLE ").append(tableName).append(" (\n");
-
-            List<String> columns = new ArrayList<>();
-            List<String> primaryKeys = new ArrayList<>();
-
-            try (ResultSet rs = metaData.getColumns(null, schema, tableName, "%")) {
-                while (rs.next()) {
-                    String colName = rs.getString("COLUMN_NAME");
-                    String typeName = rs.getString("TYPE_NAME");
-                    int colSize = rs.getInt("COLUMN_SIZE");
-                    int nullable = rs.getInt("NULLABLE");
-                    String mappedType = mapType(typeName, colSize, destDbType);
-                    String colDef = "  " + colName + " " + mappedType;
-                    if (nullable == DatabaseMetaData.columnNoNulls) {
-                        colDef += " NOT NULL";
-                    }
-                    columns.add(colDef);
-                }
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
+            TableMeta sourceTable = extractor.extractFullTable(conn, sourceSchema, tableName);
+            if (sourceTable == null || sourceTable.getColumns() == null || sourceTable.getColumns().isEmpty()) {
+                return Result.localizedFail(404, "源表不存在或没有列定义", "preview.sourceTable.notFound");
             }
 
-            try (ResultSet rs = metaData.getPrimaryKeys(null, schema, tableName)) {
-                while (rs.next()) {
-                    primaryKeys.add(rs.getString("COLUMN_NAME"));
-                }
-            }
-
-            ddl.append(String.join(",\n", columns));
-            if (!primaryKeys.isEmpty()) {
-                ddl.append(",\n  PRIMARY KEY (").append(String.join(", ", primaryKeys)).append(")");
-            }
-            ddl.append("\n);");
-
-            return Result.success(ddl.toString());
+            TargetTablePlanner.Plan plan = targetTablePlanner.plan(
+                    ds.getDbType(), destDbType, sourceTable, destSchema, destTable);
+            DDLGenerator generator = ddlGeneratorFactory.getGenerator(destDbType);
+            return Result.success(generator.generateCreateTable(plan.getTargetTable()));
+        } catch (TargetTablePlanner.PlanningException e) {
+            log.warn("DDL预览无法生成: sourceId={}, schema={}, table={}, reason={}",
+                    sourceId, sourceSchema, tableName, e.getMessage());
+            return Result.localizedFail(422, e.getMessage(), e.getMessageKey(), e.getMessageArgs());
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("DDL预览无法生成: sourceId={}, schema={}, table={}, reason={}",
+                    sourceId, sourceSchema, tableName, e.getMessage());
+            return Result.localizedFail(422, "无法生成安全的目标表结构", "preview.mapping.failed");
         } catch (Exception e) {
             log.error("DDL预览失败", e);
-            return Result.fail(500, "DDL预览失败，请检查数据源连接与表信息");
+            return Result.localizedFail(500, "DDL预览失败，请检查数据源连接与表信息", "preview.failed");
         }
     }
 
-    /** 简易类型映射（实际应调用 TypeMappingEngine） */
-    private String mapType(String srcType, int size, String destDbType) {
-        String upper = srcType.toUpperCase();
-        switch (destDbType.toUpperCase()) {
-            case "MYSQL":
-                if (upper.contains("VARCHAR") || upper.contains("CHAR")) return "VARCHAR(" + size + ")";
-                if (upper.contains("INT") || upper.contains("NUMBER")) return "INT";
-                if (upper.contains("TEXT") || upper.contains("CLOB")) return "TEXT";
-                if (upper.contains("DATE")) return "DATETIME";
-                if (upper.contains("BLOB")) return "LONGBLOB";
-                return "VARCHAR(" + size + ")";
-            case "POSTGRESQL": case "HIGHGO":
-                if (upper.contains("VARCHAR") || upper.contains("CHAR")) return "VARCHAR(" + size + ")";
-                if (upper.contains("INT")) return "INTEGER";
-                if (upper.contains("NUMBER") || upper.contains("DECIMAL")) return "NUMERIC";
-                if (upper.contains("TEXT") || upper.contains("CLOB")) return "TEXT";
-                if (upper.contains("DATE")) return "TIMESTAMP";
-                if (upper.contains("BLOB")) return "BYTEA";
-                return "VARCHAR(" + size + ")";
-            case "ORACLE":
-                if (upper.contains("VARCHAR") || upper.contains("CHAR")) return "VARCHAR2(" + size + ")";
-                if (upper.contains("INT") || upper.contains("NUMBER")) return "NUMBER(10)";
-                if (upper.contains("TEXT") || upper.contains("CLOB")) return "CLOB";
-                if (upper.contains("DATE")) return "DATE";
-                if (upper.contains("BLOB")) return "BLOB";
-                return "VARCHAR2(" + size + ")";
-            default:
-                return srcType;
-        }
+    private String stringParam(Map<String, Object> params, String key, String defaultValue) {
+        Object value = params.get(key);
+        return value == null ? defaultValue : value.toString().trim();
     }
 
     // ==================== v3.24 补齐/修复能力 ====================

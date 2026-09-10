@@ -238,7 +238,8 @@ export default {
     tableName: '表名',
     timeMigration: '时间迁移',
     remarks: '备注',
-    previewInfo: '预览目标数据库 DDL，可选择不同表查看',
+    previewInfo: '预览基础建表 DDL，可选择不同表查看；不含冲突策略和二级索引',
+    previewTableMissing: '所选预览表已不在当前表清单中，请重新选择',
     previewTable: '选择要预览的表',
     previewFailed: 'DDL 预览失败',
     retryPreview: '重新预览',
@@ -380,6 +381,7 @@ export default {
       restartInterrupted: '系统重启导致任务中断；任务已重置为待执行，断点保留，可重新启动续传。',
       dataIncomplete: '启动自检发现迁移数据不完整；任务已标记为失败，请核查并重试。',
       executionFailed: '迁移执行失败，请查看原始错误信息。',
+      typeMappingFailed: '类型映射无法安全生成目标结构，请检查原始信息并配置经过验证的自定义映射。',
       targetRowMismatch: '目标端行数与已迁移行数不一致，请核查目标表后重试。'
     },
     status: {

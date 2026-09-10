@@ -121,7 +121,8 @@
       <div v-show="currentStep === 2" class="step-content">
         <el-alert :title="t('wizard.previewInfo')" type="info" :closable="false" style="margin-bottom: 16px" />
         <el-select v-model="previewTable" :placeholder="t('wizard.previewTable')" class="preview-select" @change="loadDDLPreview">
-          <el-option v-for="t in selectedTables" :key="t.tableName" :label="t.tableName" :value="t.tableName" />
+          <el-option v-for="table in selectedTables" :key="tableRowKey(table)"
+            :label="tableQualifiedLabel(table)" :value="tableRowKey(table)" />
         </el-select>
         <el-alert v-if="previewError" :title="t('wizard.previewFailed')" :description="previewError" type="error" show-icon
           style="margin-top: 12px" closable @close="previewError = ''">
@@ -568,6 +569,10 @@ function tableRowKey(row) {
   return `${row.schema || ''}.${row.tableName}`
 }
 
+function tableQualifiedLabel(row) {
+  return row.schema ? `${row.schema}.${row.tableName}` : row.tableName
+}
+
 /** 一键清空全部已选（含因搜索被隐藏但被 reserve-selection 保留的勾选） */
 async function clearTableSelection() {
   selectedTables.value = []
@@ -792,13 +797,18 @@ async function loadDDLPreview() {
   previewError.value = ''
   try {
     const destDs = sourceList.value.find(s => s.id === form.destSourceId)
-    const selectedTable = selectedTables.value.find(t => t.tableName === previewTable.value)
+    const selectedTable = selectedTables.value.find(t => tableRowKey(t) === previewTable.value)
+    if (!selectedTable) throw new Error(t('wizard.previewTableMissing'))
     const schema = selectedTable?.schema || (form.srcSchema.length > 0 ? form.srcSchema[0] : '')
     const res = await previewDDL({
       sourceId: form.srcSourceId,
-      tableName: previewTable.value,
+      destSourceId: form.destSourceId,
+      tableName: selectedTable.tableName,
       destDbType: destDs?.dbType || 'MYSQL',
-      schema
+      sourceSchema: schema,
+      schema,
+      destSchema: form.destSchema.length > 0 ? form.destSchema[0] : '',
+      destTable: selectedTable.tableName
     }, { silent: true })
     ddlPreview.value = res
   } catch (err) {

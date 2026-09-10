@@ -238,7 +238,8 @@ export default {
     tableName: 'Table name',
     timeMigration: 'Time-range migration',
     remarks: 'Notes',
-    previewInfo: 'Preview target database DDL. Select a table to inspect it.',
+    previewInfo: 'Preview base CREATE TABLE DDL. Conflict policies and secondary indexes are not included.',
+    previewTableMissing: 'The selected preview table is no longer available. Select it again.',
     previewTable: 'Select a table to preview',
     previewFailed: 'DDL preview failed',
     retryPreview: 'Preview again',
@@ -380,6 +381,7 @@ export default {
       restartInterrupted: 'The task was interrupted by a system restart. It has been reset to pending and retains its checkpoint; start it again to resume.',
       dataIncomplete: 'Startup validation found incomplete migration data. The task has been marked failed; inspect it and retry.',
       executionFailed: 'Migration execution failed. Review the raw error details.',
+      typeMappingFailed: 'Type mapping could not build a safe destination structure. Review the raw details and add a verified custom mapping.',
       targetRowMismatch: 'The target row count does not match the migrated row count. Inspect the target table and retry.'
     },
     status: {

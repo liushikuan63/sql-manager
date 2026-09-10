@@ -14,19 +14,16 @@ import com.sqlmanager.engine.ddl.DDLGenerator;
 import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
-import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.engine.migration.MigrationContext;
 import com.sqlmanager.engine.migration.MigrationExecutor;
-import com.sqlmanager.engine.typemapping.SqlTypeExpressionValidator;
-import com.sqlmanager.engine.typemapping.TypeMappingEngine;
-import com.sqlmanager.engine.typemapping.TypeMatchResult;
 import com.sqlmanager.engine.validation.RowCountValidator;
 import com.sqlmanager.engine.validation.ValidationExecutor;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import com.sqlmanager.mapper.ValidationReportMapper;
+import com.sqlmanager.service.TargetTablePlanner;
 import com.sqlmanager.service.TaskSchedulingService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
@@ -38,7 +35,6 @@ import org.springframework.web.bind.annotation.*;
 import javax.annotation.PostConstruct;
 import javax.annotation.PreDestroy;
 import java.sql.Connection;
-import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -90,7 +86,7 @@ public class TaskController {
     private DDLGeneratorFactory ddlGeneratorFactory;
 
     @Autowired
-    private TypeMappingEngine typeMappingEngine;
+    private TargetTablePlanner targetTablePlanner;
 
     @Autowired
     private com.sqlmanager.service.RowCountPrefetchService rowCountPrefetchService;
@@ -890,72 +886,11 @@ public class TaskController {
             log.info("源表 {} 采集到 {} 列, 主键: {}", tableFullName, sourceTableMeta.getColumns().size(), pkColumns);
 
             // ===== 阶段 4: 构建列映射关系（源列 → 目标列 + 类型转换） =====
-            java.util.List<MigrationContext.ColumnMapping> columnMappings = new java.util.ArrayList<>();
-            java.util.List<ColumnMeta> targetColumns = new java.util.ArrayList<>();
-            for (ColumnMeta srcCol : sourceTableMeta.getColumns()) {
-                TypeMatchResult matchResult = typeMappingEngine.mapType(
-                        srcDs.getDbType(), destDs.getDbType(), srcCol);
-                String destType;
-                if (matchResult != null && matchResult.getDestType() != null) {
-                    destType = matchResult.getDestType();
-                } else {
-                    // v3.8 加固：映射规则未命中时，源类型名直接透传到目标库可能不可执行
-                    // （如 Oracle UROWID 在 PG/瀚高不存在，曾导致 DDL 报“类型 urowid 不存在”而整任务失败）。
-                    // 按 JDBC 类型分类降级：字符类统一降级 VARCHAR(4000)（可执行且不丢文本数据），
-                    // 其余类型保留原名透传并输出 WARN，交由 DDL 阶段兜底
-                    Integer jdbcType = srcCol.getJdbcType();
-                    if (jdbcType != null && (jdbcType == Types.VARCHAR || jdbcType == Types.CHAR
-                            || jdbcType == Types.LONGVARCHAR || jdbcType == Types.NVARCHAR)) {
-                        log.warn("列 {} 类型 {} 未命中映射规则，降级为 VARCHAR(4000)（v3.8 加固）",
-                                srcCol.getColumnName(), srcCol.getOriginalTypeName());
-                        destType = "VARCHAR(4000)";
-                    } else {
-                        log.warn("列 {} 类型 {} 未命中映射规则，保留原始类型透传（可能不被目标库支持）",
-                                srcCol.getColumnName(), srcCol.getOriginalTypeName());
-                        destType = srcCol.getOriginalTypeName();
-                    }
-                }
-
-                // 类型名称会被 DDL 生成器直接写入 SQL，不能像数据值一样使用 JDBC 参数。
-                // 映射命中、历史规则和原始类型回退都必须经过同一声明语法校验。
-                SqlTypeExpressionValidator.ValidationResult typeValidation = SqlTypeExpressionValidator.validate(
-                        destType, destDs.getDbType(), false);
-                if (!typeValidation.isValid()) {
-                    throw new IllegalStateException("列 " + srcCol.getColumnName()
-                            + " 的目标类型表达式不安全或无法解析: " + typeValidation.getReason());
-                }
-                destType = typeValidation.getNormalized();
-
-                columnMappings.add(MigrationContext.ColumnMapping.builder()
-                        .srcColumnName(srcCol.getColumnName())
-                        .srcJdbcType(srcCol.getJdbcType() != null ? srcCol.getJdbcType() : 0)
-                        .srcTypeName(srcCol.getOriginalTypeName())
-                        .destColumnName(srcCol.getColumnName()) // 同名映射
-                        .destTypeName(destType)
-                        .destJdbcType(srcCol.getJdbcType() != null ? srcCol.getJdbcType() : 0)
-                        .ordinalPosition(srcCol.getOrdinalPosition())
-                        .build());
-
-                // 构建目标列元数据（用于 DDL 生成）
-                targetColumns.add(ColumnMeta.builder()
-                        .columnName(srcCol.getColumnName())
-                        .originalTypeName(destType)
-                        .jdbcType(srcCol.getJdbcType())
-                        .nullable(srcCol.isNullable())
-                        .autoIncrement(srcCol.isAutoIncrement())
-                        .primaryKey(srcCol.isPrimaryKey())
-                        .defaultValue(srcCol.getDefaultValue())
-                        .build());
-            }
-
-            // 构建目标表元数据
-            TableMeta targetTableMeta = TableMeta.builder()
-                    .schemaName(task.getDestSchema())
-                    .tableName(task.getDestTable())
-                    .columns(targetColumns)
-                    .primaryKey(sourceTableMeta.getPrimaryKey())
-                    .indexes(sourceTableMeta.getIndexes())
-                    .build();
+            TargetTablePlanner.Plan targetPlan = targetTablePlanner.plan(
+                    srcDs.getDbType(), destDs.getDbType(), sourceTableMeta,
+                    task.getDestSchema(), task.getDestTable());
+            java.util.List<MigrationContext.ColumnMapping> columnMappings = targetPlan.getColumnMappings();
+            TableMeta targetTableMeta = targetPlan.getTargetTable();
 
             // ===== 阶段 5: 结构迁移（migrateMode=1 或 3） =====
             // 建表策略 createTableStrategy: 1=自动建表(默认，已存在时按旧 conflictStrategy 处理)
@@ -963,6 +898,7 @@ public class TaskController {
             // 未设置时默认 1，行为与历史版本完全一致（向后兼容）
             int migrateMode = task.getMigrateMode() != null ? task.getMigrateMode() : 3;
             int createTableStrategy = project.getCreateTableStrategy() != null ? project.getCreateTableStrategy() : 1;
+            boolean targetStructureCreated = false;
             if (migrateMode == 1 || migrateMode == 3) {
                 try {
                     assertTaskStillRunnable(taskId, context);
@@ -994,13 +930,19 @@ public class TaskController {
                             break;
                         default: // 1=自动建表：不存在则创建；已存在时按旧 conflictStrategy 处理（向后兼容）
                             int conflict = project.getConflictStrategy() != null ? project.getConflictStrategy() : 1;
-                            ddl = ddlGenerator.handleConflict(targetTableMeta, conflict);
+                            if (tableExists && conflict == 1) {
+                                log.info("目标表 {}.{} 已存在且冲突策略=跳过，不执行建表、注释或索引 DDL",
+                                        task.getDestSchema(), task.getDestTable());
+                            } else {
+                                ddl = ddlGenerator.handleConflict(targetTableMeta, conflict);
+                            }
                             break;
                     }
                     if (ddl != null) {
                         assertTaskStillRunnable(taskId, context);
                         log.info("执行目标 DDL (建表策略={}): {}", createTableStrategy, ddl);
                         executeDdlScript(destConn, ddl);
+                        targetStructureCreated = true;
                     }
                     destConn.commit();
                     assertTaskStillRunnable(taskId, context);
@@ -1015,6 +957,7 @@ public class TaskController {
                     // 时即使配置 AFTER_DATA 也须在此创建（无数据阶段可等待）。索引为独立 DDL 单元，
                     // 与建表解耦，便于按需选择创建时机；失败仅记 WARN 不阻断迁移（数据不受影响）。
                     if (migrateSecondaryIndexes
+                            && targetStructureCreated
                             && ("BEFORE_DATA".equalsIgnoreCase(indexCreateTiming) || migrateMode == 1)) {
                         executeIndexDdl(destConn, ddlGenerator, targetTableMeta);
                     }
@@ -1197,6 +1140,7 @@ public class TaskController {
             // 避免大表数据装载期间逐行维护索引开销，显著提升装载速度）。失败仅记 WARN，
             // 数据已迁移完成，索引缺失可由运维人工补建（不阻断完成标记）。
             if (migrateSecondaryIndexes
+                    && targetStructureCreated
                     && "AFTER_DATA".equalsIgnoreCase(indexCreateTiming) && migrateMode != 1) {
                 try {
                     assertTaskStillRunnable(taskId, context);
@@ -1237,6 +1181,8 @@ public class TaskController {
         } catch (Exception e) {
             log.error("迁移任务失败: taskId={}, 源表={}", taskId, tableFullName, e);
             String errorMsg = e.getMessage();
+            boolean mappingFailure = findPlanningException(e) != null;
+            String failureCode = mappingFailure ? "typeMappingFailed" : "executionFailed";
             if (errorMsg != null && errorMsg.length() > 500) {
                 errorMsg = errorMsg.substring(0, 500) + "...";
             }
@@ -1254,7 +1200,7 @@ public class TaskController {
                     .eq(MigrationTask::getStatus, 2)
                     .set(MigrationTask::getStatus, 4)
                     .set(MigrationTask::getEndTime, LocalDateTime.now())
-                    .set(MigrationTask::getFailureCode, "executionFailed")
+                    .set(MigrationTask::getFailureCode, failureCode)
                     .set(MigrationTask::getFailureArgs, null)
                     .set(MigrationTask::getLastError, errorMsg)) == 1) {
                 if (task == null) {
@@ -1263,7 +1209,7 @@ public class TaskController {
                 }
                 task.setStatus(4);
                 task.setEndTime(LocalDateTime.now());
-                task.setFailureCode("executionFailed");
+                task.setFailureCode(failureCode);
                 task.setFailureArgs(null);
                 task.setLastError(errorMsg);
                 publishStatus(task, 4, errorMsg);
@@ -1279,6 +1225,17 @@ public class TaskController {
             finishCancellationAfterCleanup(taskId);
             runningContexts.remove(taskId);
         }
+    }
+
+    private TargetTablePlanner.PlanningException findPlanningException(Throwable error) {
+        Throwable current = error;
+        while (current != null) {
+            if (current instanceof TargetTablePlanner.PlanningException) {
+                return (TargetTablePlanner.PlanningException) current;
+            }
+            current = current.getCause();
+        }
+        return null;
     }
 
     /**
