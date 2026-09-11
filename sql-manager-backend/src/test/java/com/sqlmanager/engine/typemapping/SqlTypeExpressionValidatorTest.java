@@ -155,4 +155,36 @@ class SqlTypeExpressionValidatorTest {
         assertTrue(SqlTypeExpressionValidator.isValid("FLOAT(53)", "MYSQL", false));
         assertFalse(SqlTypeExpressionValidator.isValid("FLOAT(54)", "MYSQL", false));
     }
+
+    @Test
+    void damengDecimalRequiresScaleNotGreaterThanPrecision() {
+        // 达梦 NUMBER/DECIMAL 要求 m>=n（与 Oracle 允许 s>p 相反）
+        assertTrue(SqlTypeExpressionValidator.isValid("NUMBER(38,38)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("DECIMAL(20,0)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("NUMBER", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("NUMERIC(5,5)", "DAMENG", false));
+        assertFalse(SqlTypeExpressionValidator.isValid("NUMBER(4,5)", "DAMENG", false));
+        assertFalse(SqlTypeExpressionValidator.isValid("DECIMAL(10,11)", "DAMENG", false));
+        assertFalse(SqlTypeExpressionValidator.isValid("NUMBER(39,0)", "DAMENG", false));
+        // Oracle 目标仍保留 s>p 语义
+        assertTrue(SqlTypeExpressionValidator.isValid("NUMBER(4,5)", "ORACLE", false));
+    }
+
+    @Test
+    void damengAcceptsOracleCompatibleLengthSemanticsAndCoreTypes() {
+        assertTrue(SqlTypeExpressionValidator.isValid("VARCHAR2(64)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("NVARCHAR2(64)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("VARCHAR(64 CHAR)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("VARCHAR(64 BYTE)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("TIMESTAMP(6) WITH TIME ZONE", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("TIMESTAMP WITH TIME ZONE", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("BLOB", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("CLOB", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("VARBINARY(16)", "DAMENG", false));
+        assertTrue(SqlTypeExpressionValidator.isValid("BOOLEAN", "DAMENG", false));
+        // 放错方言的声明仍被拒绝
+        assertFalse(SqlTypeExpressionValidator.isValid("BYTEA", "DAMENG", false));
+        assertFalse(SqlTypeExpressionValidator.isValid("JSONB", "DAMENG", false));
+        assertFalse(SqlTypeExpressionValidator.isValid("NVARCHAR(MAX)", "DAMENG", false));
+    }
 }

@@ -328,7 +328,39 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
                 return "NVARCHAR(" + resolvedParam1 + ")";
             }
         }
+
+        String scaleAdjusted = resolveScaleExceedingPrecision(rule, destExpr, resolvedParam1, resolvedParam2);
+        if (scaleAdjusted != null) {
+            return scaleAdjusted;
+        }
         return destExpr.renderWith(resolvedParam1, resolvedParam2);
+    }
+
+    /**
+     * Oracle/达梦的 {@code NUMBER(p,s)} 允许小数位大于精度（如 NUMBER(4,5) 表示纯小数）。
+     * MySQL、SQL Server 和达梦目标都要求 {@code scale<=precision}。与其让引擎跳过整条规则、
+     * 由单参兜底把 (4,5) 降级为零小数造成静默截断，不如按 {@code p'=s} 生成等容量声明：
+     * NUMBER(5,5) 与 NUMBER(4,5) 的可取值集合一致，且在所有严格目标上合法。
+     */
+    private String resolveScaleExceedingPrecision(TypeRule rule, TypeExpression destination,
+                                                  Integer resolvedParam1, Integer resolvedParam2) {
+        if (!Boolean.TRUE.equals(rule.getIsSystem())
+                || resolvedParam1 == null || resolvedParam2 == null
+                || resolvedParam2 <= resolvedParam1) {
+            return null;
+        }
+        String baseType = destination.getBaseType();
+        if (!"NUMBER".equals(baseType) && !"DECIMAL".equals(baseType) && !"NUMERIC".equals(baseType)) {
+            return null;
+        }
+        switch (rule.getDestDbType().toUpperCase(Locale.ROOT)) {
+            case "MYSQL":
+            case "SQLSERVER":
+            case "DAMENG":
+                return baseType + "(" + resolvedParam2 + "," + resolvedParam2 + ")";
+            default:
+                return null;
+        }
     }
 
     private String resolveBuiltInMySqlFloat(TypeRule rule, String sourceExpression) {
@@ -349,6 +381,9 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
                 return doublePrecision ? "FLOAT(53)" : "REAL";
             case "ORACLE":
                 return doublePrecision ? "BINARY_DOUBLE" : "BINARY_FLOAT";
+            case "DAMENG":
+                // 达梦 DOUBLE 即 8 字节双精度，REAL 即 4 字节单精度
+                return doublePrecision ? "DOUBLE" : "REAL";
             default:
                 return null;
         }
@@ -460,12 +495,35 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "POSTGRESQL", "ENUM", "VARCHAR(255)", 300);
         addRule("MYSQL", "POSTGRESQL", "SET", "TEXT", 300);
 
-        // ===== Oracle → 达梦 =====
+        // ===== Oracle → 达梦（DM8，Oracle 兼容方向）=====
+        // 达梦 DATE 只保存年月日，而 Oracle DATE 含时分秒；官方迁移文档要求把 Oracle 的
+        // date/datetime/timestamp 一律落到达梦 TIMESTAMP，否则时分秒会静默丢失。
         addRule("ORACLE", "DAMENG", "VARCHAR2(n)", "VARCHAR(n)", 200);
+        addRule("ORACLE", "DAMENG", "NVARCHAR2(n)", "NVARCHAR2(n)", 200);
+        addRule("ORACLE", "DAMENG", "CHAR(n)", "CHAR(n)", 200);
+        addRule("ORACLE", "DAMENG", "NCHAR(n)", "NCHAR(n)", 200);
         addRule("ORACLE", "DAMENG", "NUMBER(p,s)", "NUMBER(p,s)", 300);
         addRule("ORACLE", "DAMENG", "NUMBER(p)", "NUMBER(p,0)", 200);
         addRule("ORACLE", "DAMENG", "NUMBER", "NUMBER", 100);
-        addRule("ORACLE", "DAMENG", "DATE", "DATE", 300);
+        addRule("ORACLE", "DAMENG", "DATE", "TIMESTAMP", 300);
+        addRule("ORACLE", "DAMENG", "TIMESTAMP(p)", "TIMESTAMP(p)", 250);
+        addRule("ORACLE", "DAMENG", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("ORACLE", "DAMENG", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule("ORACLE", "DAMENG", "CLOB", "CLOB", 200);
+        addRule("ORACLE", "DAMENG", "NCLOB", "CLOB", 200);
+        addRule("ORACLE", "DAMENG", "BLOB", "BLOB", 200);
+        // Oracle RAW 在官方迁移文档中明确可用达梦 VARBINARY 代替
+        addRule("ORACLE", "DAMENG", "RAW(n)", "VARBINARY(n)", 200);
+        addRule("ORACLE", "DAMENG", "LONG", "CLOB", 200);
+        addRule("ORACLE", "DAMENG", "FLOAT", "DOUBLE", 200);
+        addRule("ORACLE", "DAMENG", "BINARY_FLOAT", "REAL", 200);
+        addRule("ORACLE", "DAMENG", "BINARY_DOUBLE", "DOUBLE", 200);
+        addRule("ORACLE", "DAMENG", "ROWID", "VARCHAR(18)", 200);
+        addRule("ORACLE", "DAMENG", "UROWID", "VARCHAR(3950)", 200);
+        // 空间与 XML 类型在达梦侧没有经验证的等价类型（PostGIS 未启用、XMLTYPE 行为待验收），
+        // 统一按文本保存结构化内容，避免自定义类型无法创建
+        addRule("ORACLE", "DAMENG", "SDO_GEOMETRY", "TEXT", 200);
+        addRule("ORACLE", "DAMENG", "XMLTYPE", "TEXT", 200);
 
         // ===== SQL Server → MySQL =====
         addRule("SQLSERVER", "MYSQL", "BIT", "TINYINT(1)", 300);
@@ -884,12 +942,16 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("POSTGRESQL", "SQLSERVER", "BIGSERIAL", "BIGINT", 300);
         addRule("POSTGRESQL", "SQLSERVER", "BIT(n)", "VARBINARY(MAX)", 200);
 
-        // Directions backed by an executable SQL Server or PostgreSQL DDL generator.
+        // Directions backed by an executable SQL Server, PostgreSQL, or Dameng DDL generator.
         addMySqlToSqlServerRules();
         addOracleToSqlServerRules();
         addHighGoToPostgreSqlRules();
         addPostgreSqlFamilyToSqlServerRules("HIGHGO");
         addDamengToSqlServerRules();
+        addMySqlToDamengRules();
+        addPostgreSqlFamilyToDamengRules("POSTGRESQL");
+        addPostgreSqlFamilyToDamengRules("HIGHGO");
+        addSqlServerToDamengRules();
     }
 
     private void addMySqlToSqlServerRules() {
@@ -1040,6 +1102,130 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("DAMENG", "SQLSERVER", "BINARY", "VARBINARY(MAX)", 200);
         addRule("DAMENG", "SQLSERVER", "VARBINARY", "VARBINARY(MAX)", 200);
         addRule("DAMENG", "SQLSERVER", "XMLTYPE", "XML", 200);
+    }
+
+    /**
+     * MySQL → 达梦（DM8）。
+     *
+     * <p>无符号整数按目标容量上调；MySQL BIT(n&gt;1) 经 Connector/J 读为 byte[]，
+     * 按字节上界写入达梦 VARBINARY(n)（n 位不超过 n 字节）；TEXT/BLOB 家族归并到达梦
+     * 同名大字段；DATETIME 落到 TIMESTAMP（达梦 DATE 不含时分秒）。</p>
+     */
+    private void addMySqlToDamengRules() {
+        addRule("MYSQL", "DAMENG", "TINYINT", "TINYINT", 200);
+        addRule("MYSQL", "DAMENG", "TINYINT UNSIGNED", "SMALLINT", 300);
+        addRule("MYSQL", "DAMENG", "SMALLINT", "SMALLINT", 200);
+        addRule("MYSQL", "DAMENG", "SMALLINT UNSIGNED", "INT", 300);
+        addRule("MYSQL", "DAMENG", "MEDIUMINT", "INT", 200);
+        addRule("MYSQL", "DAMENG", "MEDIUMINT UNSIGNED", "INT", 300);
+        addRule("MYSQL", "DAMENG", "INT", "INT", 100);
+        addRule("MYSQL", "DAMENG", "INT UNSIGNED", "BIGINT", 300);
+        addRule("MYSQL", "DAMENG", "BIGINT", "BIGINT", 100);
+        addRule("MYSQL", "DAMENG", "BIGINT UNSIGNED", "DECIMAL(20,0)", 300);
+        addRule("MYSQL", "DAMENG", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "DAMENG", "FLOAT(p)", "REAL", 210);
+        addRule("MYSQL", "DAMENG", "DOUBLE", "DOUBLE", 200);
+        addRule("MYSQL", "DAMENG", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
+        addRule("MYSQL", "DAMENG", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("MYSQL", "DAMENG", "DATETIME", "TIMESTAMP", 300);
+        addRule("MYSQL", "DAMENG", "DATETIME(p)", "TIMESTAMP(p)", 300);
+        addRule("MYSQL", "DAMENG", "TIMESTAMP", "TIMESTAMP", 200);
+        addRule("MYSQL", "DAMENG", "TIMESTAMP(p)", "TIMESTAMP(p)", 200);
+        addRule("MYSQL", "DAMENG", "DATE", "DATE", 200);
+        addRule("MYSQL", "DAMENG", "TIME", "TIME", 200);
+        addRule("MYSQL", "DAMENG", "TIME(p)", "TIME(p)", 200);
+        addRule("MYSQL", "DAMENG", "YEAR", "SMALLINT", 200);
+        addRule("MYSQL", "DAMENG", "CHAR(n)", "CHAR(n)", 200);
+        addRule("MYSQL", "DAMENG", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("MYSQL", "DAMENG", "TINYTEXT", "TEXT", 200);
+        addRule("MYSQL", "DAMENG", "TEXT", "TEXT", 200);
+        addRule("MYSQL", "DAMENG", "MEDIUMTEXT", "TEXT", 200);
+        addRule("MYSQL", "DAMENG", "LONGTEXT", "TEXT", 200);
+        addRule("MYSQL", "DAMENG", "TINYBLOB", "BLOB", 200);
+        addRule("MYSQL", "DAMENG", "BLOB", "BLOB", 200);
+        addRule("MYSQL", "DAMENG", "MEDIUMBLOB", "BLOB", 200);
+        addRule("MYSQL", "DAMENG", "LONGBLOB", "BLOB", 200);
+        addRule("MYSQL", "DAMENG", "BINARY(n)", "BINARY(n)", 200);
+        addRule("MYSQL", "DAMENG", "VARBINARY(n)", "VARBINARY(n)", 200);
+        addRule("MYSQL", "DAMENG", "BIT(1)", "BIT", 300);
+        addRule("MYSQL", "DAMENG", "BIT(n)", "VARBINARY(n)", 200);
+        addRule("MYSQL", "DAMENG", "JSON", "TEXT", 300);
+        addRule("MYSQL", "DAMENG", "ENUM", "VARCHAR(255)", 300);
+        addRule("MYSQL", "DAMENG", "SET", "TEXT", 300);
+    }
+
+    /**
+     * PostgreSQL/瀚高 → 达梦（DM8）。
+     *
+     * <p>达梦自带 BIT/BOOLEAN 与 CLOB/BLOB，因此布尔与二进制类型按原生语义落地，
+     * 不像 Oracle 目标那样退化为 NUMBER(1)。时区时间类型使用达梦 TIMESTAMP WITH TIME ZONE；
+     * PG 的 TIME WITH TIME ZONE 没有达梦等价类型，与其它目标方向一致按文本保存。</p>
+     */
+    private void addPostgreSqlFamilyToDamengRules(String source) {
+        addRule(source, "DAMENG", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule(source, "DAMENG", "CHAR(n)", "CHAR(n)", 200);
+        addRule(source, "DAMENG", "TEXT", "TEXT", 200);
+        addRule(source, "DAMENG", "SMALLINT", "SMALLINT", 100);
+        addRule(source, "DAMENG", "INTEGER", "INT", 100);
+        addRule(source, "DAMENG", "BIGINT", "BIGINT", 100);
+        addRule(source, "DAMENG", "BOOLEAN", "BOOLEAN", 300);
+        addRule(source, "DAMENG", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule(source, "DAMENG", "REAL", "REAL", 200);
+        addRule(source, "DAMENG", "DOUBLE PRECISION", "DOUBLE", 200);
+        addRule(source, "DAMENG", "BYTEA", "BLOB", 200);
+        addRule(source, "DAMENG", "TIMESTAMP", "TIMESTAMP", 300);
+        addRule(source, "DAMENG", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule(source, "DAMENG", "DATE", "DATE", 200);
+        addRule(source, "DAMENG", "TIME", "TIME", 200);
+        addRule(source, "DAMENG", "TIME WITH TIME ZONE", "VARCHAR(25)", 300);
+        addRule(source, "DAMENG", "UUID", "VARCHAR(36)", 300);
+        addRule(source, "DAMENG", "JSON", "TEXT", 200);
+        addRule(source, "DAMENG", "JSONB", "TEXT", 200);
+        addRule(source, "DAMENG", "XML", "TEXT", 200);
+        addRule(source, "DAMENG", "MONEY", "DECIMAL(19,4)", 200);
+        addRule(source, "DAMENG", "SERIAL", "INT", 300);
+        addRule(source, "DAMENG", "BIGSERIAL", "BIGINT", 300);
+        addRule(source, "DAMENG", "BIT(n)", "VARBINARY(n)", 200);
+    }
+
+    /**
+     * SQL Server → 达梦（DM8）。
+     *
+     * <p>SQL Server TIMESTAMP 语义是 8 字节行版本（规范化为 ROWVERSION），因此落到达梦
+     * BINARY(8) 而不是时间类型；DATETIMEOFFSET 使用达梦 TIMESTAMP WITH TIME ZONE；
+     * NVARCHAR/NCHAR 使用达梦 Unicode 类型 NVARCHAR2/NCHAR，避免 Unicode 数据被按字节截断。</p>
+     */
+    private void addSqlServerToDamengRules() {
+        addRule("SQLSERVER", "DAMENG", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "NVARCHAR(n)", "NVARCHAR2(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "CHAR(n)", "CHAR(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "NCHAR(n)", "NCHAR(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "TEXT", "TEXT", 200);
+        addRule("SQLSERVER", "DAMENG", "NTEXT", "TEXT", 200);
+        addRule("SQLSERVER", "DAMENG", "TINYINT", "TINYINT", 100);
+        addRule("SQLSERVER", "DAMENG", "SMALLINT", "SMALLINT", 100);
+        addRule("SQLSERVER", "DAMENG", "INT", "INT", 100);
+        addRule("SQLSERVER", "DAMENG", "BIGINT", "BIGINT", 100);
+        addRule("SQLSERVER", "DAMENG", "BIT", "BIT", 300);
+        addRule("SQLSERVER", "DAMENG", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
+        addRule("SQLSERVER", "DAMENG", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("SQLSERVER", "DAMENG", "MONEY", "DECIMAL(19,4)", 300);
+        addRule("SQLSERVER", "DAMENG", "SMALLMONEY", "DECIMAL(10,4)", 300);
+        addRule("SQLSERVER", "DAMENG", "FLOAT", "DOUBLE", 200);
+        addRule("SQLSERVER", "DAMENG", "REAL", "REAL", 200);
+        addRule("SQLSERVER", "DAMENG", "DATETIME", "TIMESTAMP(3)", 300);
+        addRule("SQLSERVER", "DAMENG", "DATETIME2", "TIMESTAMP(6)", 300);
+        addRule("SQLSERVER", "DAMENG", "SMALLDATETIME", "TIMESTAMP", 300);
+        addRule("SQLSERVER", "DAMENG", "DATETIMEOFFSET", "TIMESTAMP WITH TIME ZONE", 300);
+        addRule("SQLSERVER", "DAMENG", "DATE", "DATE", 200);
+        addRule("SQLSERVER", "DAMENG", "TIME", "TIME", 200);
+        addRule("SQLSERVER", "DAMENG", "BINARY(n)", "BINARY(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "VARBINARY(n)", "VARBINARY(n)", 200);
+        addRule("SQLSERVER", "DAMENG", "VARBINARY(MAX)", "BLOB", 300);
+        addRule("SQLSERVER", "DAMENG", "IMAGE", "BLOB", 200);
+        addRule("SQLSERVER", "DAMENG", "ROWVERSION", "BINARY(8)", 300);
+        addRule("SQLSERVER", "DAMENG", "UNIQUEIDENTIFIER", "VARCHAR(36)", 300);
+        addRule("SQLSERVER", "DAMENG", "XML", "TEXT", 200);
     }
 
     private void addRule(String srcDbType, String destDbType, String srcType, String destType, int priority) {

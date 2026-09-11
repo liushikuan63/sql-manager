@@ -4,6 +4,7 @@ import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
+import com.sqlmanager.engine.ddl.DamengDDLGenerator;
 import com.sqlmanager.engine.ddl.MySQLDDLGenerator;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
@@ -115,6 +116,30 @@ class ProjectControllerPreviewDDLTest {
         assertEquals(422, result.getCode());
         assertTrue(result.getMessage().contains("当前不支持生成 ORACLE"));
         assertEquals("preview.destination.unsupported", result.getMessageKey());
+    }
+
+    @Test
+    void previewGeneratesDamengDdlThroughTheSharedPlannerAndGenerator() {
+        DataSource dameng = dataSource(4L, "DAMENG");
+        when(dataSourceMapper.selectById(4L)).thenReturn(dameng);
+        when(ddlGeneratorFactory.isSupported("DAMENG")).thenReturn(true);
+        when(ddlGeneratorFactory.getGenerator("DAMENG")).thenReturn(new DamengDDLGenerator());
+        Map<String, Object> params = new HashMap<>();
+        params.put("sourceId", 1L);
+        params.put("destSourceId", 4L);
+        params.put("tableName", "events");
+        params.put("sourceSchema", "public");
+        params.put("destSchema", "APP");
+        params.put("destTable", "EVENTS");
+
+        Result<?> result = controller.previewDDL(params);
+
+        assertEquals(0, result.getCode());
+        String ddl = String.valueOf(result.getData());
+        assertTrue(ddl.contains("CREATE TABLE \"APP\".\"EVENTS\""));
+        // 源 int4 自增列在达梦目标上生成为整数 + IDENTITY(1,1)
+        assertTrue(ddl.contains("\"id\" INT NOT NULL IDENTITY(1,1)"));
+        verify(ddlGeneratorFactory).getGenerator("DAMENG");
     }
 
     private TargetTablePlanner planner() {

@@ -40,10 +40,10 @@ public final class SqlDefaultExpressionNormalizer {
             return "NULL";
         }
         if ("TRUE".equals(upper)) {
-            return "SQLSERVER".equals(target) ? "1" : "TRUE";
+            return usesNumericBooleanLiterals(target) ? "1" : "TRUE";
         }
         if ("FALSE".equals(upper)) {
-            return "SQLSERVER".equals(target) ? "0" : "FALSE";
+            return usesNumericBooleanLiterals(target) ? "0" : "FALSE";
         }
 
         if (isCurrentTimestamp(upper)) {
@@ -79,6 +79,14 @@ public final class SqlDefaultExpressionNormalizer {
     private static boolean isCurrentTimestamp(String upperValue) {
         return "SYSDATE".equals(upperValue) || "SYSTIMESTAMP".equals(upperValue)
                 || "NOW()".equals(upperValue) || CURRENT_TIMESTAMP.matcher(upperValue).matches();
+    }
+
+    /**
+     * SQL Server 与达梦的布尔/位列不接受 {@code TRUE}/{@code FALSE} 作为列默认值
+     * （达梦对 BIT 列会报“DEFAULT 约束表达式无效”），必须写 0/1。
+     */
+    private static boolean usesNumericBooleanLiterals(String target) {
+        return "SQLSERVER".equals(target) || "DAMENG".equals(target);
     }
 
     private static boolean containsUnsafeSyntax(String value) {

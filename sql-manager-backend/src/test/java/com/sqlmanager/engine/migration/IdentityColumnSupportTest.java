@@ -549,6 +549,141 @@ class IdentityColumnSupportTest {
         return statement;
     }
 
+    // ==================== 达梦（DM8）身份列 ====================
+
+    @Test
+    void damengEnablesIdentityInsertWhenJdbcMetadataReportsAnAutoIncrementColumn() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        ResultSet columns = damengColumnsResult("ORDERS", "ID", "YES");
+        Statement statement = mock(Statement.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(columns);
+        when(connection.createStatement()).thenReturn(statement);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", true, null);
+
+        IdentityColumnSupport.Session session = IdentityColumnSupport.open(connection, context);
+        session.finish(connection, context, true);
+
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" ON");
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" OFF");
+        assertTrue(session.requiresSingleTargetConnection());
+    }
+
+    @Test
+    void damengSkipsIdentityInsertWhenTheCatalogReportsNoIdentityColumn() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        // 目录明确回答“该表没有自增列”：即使规划元数据仍带 autoIncrement，也不发送 SET IDENTITY_INSERT
+        ResultSet columns = damengColumnsResult("ORDERS", "ID", "NO");
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(columns);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", true, null);
+
+        IdentityColumnSupport.Session session = IdentityColumnSupport.open(connection, context);
+        session.finish(connection, context, true);
+
+        verify(connection, never()).createStatement();
+        assertFalse(session.requiresSingleTargetConnection());
+    }
+
+    @Test
+    void damengFallsBackToPlannedMetadataWhenCatalogIntrospectionFails() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        Statement statement = mock(Statement.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null)))
+                .thenThrow(new SQLException("driver does not support getColumns"));
+        when(connection.createStatement()).thenReturn(statement);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", true, null);
+
+        IdentityColumnSupport.Session session = IdentityColumnSupport.open(connection, context);
+        session.finish(connection, context, true);
+
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" ON");
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" OFF");
+    }
+
+    @Test
+    void damengLeavesPlainTablesAloneWithoutPlannedIdentity() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(null);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", false, null);
+
+        IdentityColumnSupport.Session session = IdentityColumnSupport.open(connection, context);
+        session.finish(connection, context, true);
+
+        verify(connection, never()).createStatement();
+        assertFalse(session.requiresSingleTargetConnection());
+    }
+
+    @Test
+    void damengIdentityOffFailureIsOutcomeUnknownAndPreservesCause() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        Statement statement = mock(Statement.class);
+        SQLException offFailure = new SQLException("connection reset", "08S01", 10054);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(null);
+        when(connection.createStatement()).thenReturn(statement);
+        doThrow(offFailure).when(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" OFF");
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", true, null);
+
+        IdentityColumnSupport.Session session = IdentityColumnSupport.open(connection, context);
+        CommitOutcomeUnknownException thrown = assertThrows(CommitOutcomeUnknownException.class,
+                () -> session.finish(connection, context, true));
+
+        assertSame(offFailure, thrown.getCause());
+        assertTrue(thrown.getMessage().contains("身份列"));
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" ON");
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" OFF");
+    }
+
+    @Test
+    void reconnectPathReIssuesTheSameIdentityInsertStatement() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        Statement statement = mock(Statement.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        // 目录无结果且规划元数据带自增列：回退判断为“是”，重开连接后重发同一条 ON 语句
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(null);
+        when(connection.createStatement()).thenReturn(statement);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", true, null);
+
+        String enabledTable = IdentityColumnSupport.enableIdentityInsertIfNeeded(connection, context);
+
+        assertEquals("\"APP\".\"ORDERS\"", enabledTable);
+        verify(statement).execute("SET IDENTITY_INSERT \"APP\".\"ORDERS\" ON");
+    }
+
+    @Test
+    void reconnectPathReturnsNullWhenNothingSuggestsAnIdentityColumn() throws Exception {
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(connection.getMetaData()).thenReturn(metadata);
+        when(metadata.getColumns(eq(null), eq("APP"), eq("ORDERS"), eq(null))).thenReturn(null);
+        MigrationContext context = context("DAMENG", "APP", "ORDERS", "id", false, null);
+
+        String enabledTable = IdentityColumnSupport.enableIdentityInsertIfNeeded(connection, context);
+
+        assertEquals(null, enabledTable);
+        verify(connection, never()).createStatement();
+    }
+
+    private ResultSet damengColumnsResult(String tableName, String columnName,
+                                           String isAutoIncrement) throws Exception {
+        ResultSet columns = mock(ResultSet.class);
+        AtomicInteger index = new AtomicInteger(-1);
+        when(columns.next()).thenAnswer(ignored -> index.incrementAndGet() < 1);
+        when(columns.getString("TABLE_NAME")).thenAnswer(ignored -> tableName);
+        when(columns.getString("COLUMN_NAME")).thenAnswer(ignored -> columnName);
+        when(columns.getString("IS_AUTOINCREMENT")).thenAnswer(ignored -> isAutoIncrement);
+        return columns;
+    }
+
     private PreparedStatement longStatement(long value) throws Exception {
         PreparedStatement statement = mock(PreparedStatement.class);
         ResultSet resultSet = mock(ResultSet.class);

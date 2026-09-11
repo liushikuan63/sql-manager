@@ -601,4 +601,118 @@ class TargetTablePlannerTest {
                         .build()))
                 .build();
     }
+
+    // ==================== 达梦（DM8）目标端 ====================
+
+    @Test
+    void damengPlansOracleNumberScaleGreaterThanPrecisionWithoutZeroScaleTruncation() {
+        ColumnMeta amount = ColumnMeta.builder()
+                .columnName("rate")
+                .originalTypeName("NUMBER")
+                .jdbcType(Types.DECIMAL)
+                .precision(4)
+                .scale(5)
+                .ordinalPosition(1)
+                .build();
+        TableMeta source = TableMeta.builder()
+                .tableName("rates")
+                .columns(Collections.singletonList(amount))
+                .build();
+
+        TargetTablePlanner.Plan plan = planner.plan("ORACLE", "DAMENG", source, "APP", "RATES");
+
+        ColumnMeta target = plan.getTargetTable().getColumns().get(0);
+        assertEquals("NUMBER(5,5)", target.getOriginalTypeName());
+        assertEquals(Types.DECIMAL, target.getJdbcType());
+        assertEquals("NUMBER(5,5)", plan.getColumnMappings().get(0).getDestTypeName());
+    }
+
+    @Test
+    void damengAcceptsIntegerIdentityColumns() {
+        TableMeta source = TableMeta.builder()
+                .tableName("counters")
+                .columns(Collections.singletonList(ColumnMeta.builder()
+                        .columnName("id")
+                        .originalTypeName("bigint")
+                        .jdbcType(Types.BIGINT)
+                        .autoIncrement(true)
+                        .primaryKey(true)
+                        .nullable(false)
+                        .ordinalPosition(1)
+                        .build()))
+                .primaryKey(TableMeta.PrimaryKeyMeta.builder()
+                        .columnNames(Collections.singletonList("id"))
+                        .build())
+                .build();
+
+        TargetTablePlanner.Plan plan = planner.plan("MYSQL", "DAMENG", source, "APP", "COUNTERS");
+
+        assertTrue(plan.getTargetTable().getColumns().get(0).isAutoIncrement());
+        assertEquals("BIGINT", plan.getTargetTable().getColumns().get(0).getOriginalTypeName());
+    }
+
+    @Test
+    void damengRejectsIdentitySemanticsOnZeroScaleDecimal() {
+        TableMeta source = TableMeta.builder()
+                .tableName("counters")
+                .columns(Collections.singletonList(ColumnMeta.builder()
+                        .columnName("id")
+                        .originalTypeName("decimal(19,0)")
+                        .jdbcType(Types.DECIMAL)
+                        .precision(19)
+                        .scale(0)
+                        .autoIncrement(true)
+                        .ordinalPosition(1)
+                        .build()))
+                .build();
+
+        TargetTablePlanner.PlanningException error = assertThrows(TargetTablePlanner.PlanningException.class,
+                () -> planner.plan("MYSQL", "DAMENG", source, "APP", "COUNTERS"));
+
+        assertEquals("mapping.identity.unsupported", error.getMessageKey());
+        assertTrue(error.getMessage().contains("DAMENG"));
+    }
+
+    @Test
+    void damengRejectsLargeObjectColumnsAsIndexKeys() {
+        TableMeta source = TableMeta.builder()
+                .tableName("documents")
+                .columns(Collections.singletonList(ColumnMeta.builder()
+                        .columnName("body")
+                        .originalTypeName("longtext")
+                        .jdbcType(Types.LONGVARCHAR)
+                        .ordinalPosition(1)
+                        .build()))
+                .indexes(Collections.singletonList(IndexMeta.builder()
+                        .indexName("IX_documents_body")
+                        .columnNames(Collections.singletonList("body"))
+                        .build()))
+                .build();
+
+        TargetTablePlanner.PlanningException error = assertThrows(TargetTablePlanner.PlanningException.class,
+                () -> planner.plan("MYSQL", "DAMENG", source, "APP", "DOCUMENTS"));
+
+        assertEquals("mapping.indexedType.unsupported", error.getMessageKey());
+        assertTrue(error.getMessage().contains("TEXT"));
+    }
+
+    @Test
+    void damengFallsBackToTextForUnmappedCharacterColumns() {
+        TableMeta source = singleColumn("citext", Types.VARCHAR);
+
+        TargetTablePlanner.Plan plan = planner.plan("POSTGRESQL", "DAMENG", source, "APP", "SOURCE");
+
+        assertEquals("TEXT", plan.getTargetTable().getColumns().get(0).getOriginalTypeName());
+    }
+
+    @Test
+    void damengMapsBinaryAndTemporalDeclarationsToJdbcTypes() {
+        assertEquals(Types.VARBINARY, planner.toJdbcType("IMAGE", "DAMENG"));
+        assertEquals(Types.VARBINARY, planner.toJdbcType("BLOB", "DAMENG"));
+        assertEquals(Types.LONGVARCHAR, planner.toJdbcType("CLOB", "DAMENG"));
+        assertEquals(Types.TIMESTAMP, planner.toJdbcType("TIMESTAMP(6)", "DAMENG"));
+        assertEquals(Types.TIMESTAMP_WITH_TIMEZONE,
+                planner.toJdbcType("TIMESTAMP WITH TIME ZONE", "DAMENG"));
+        assertEquals(Types.DECIMAL, planner.toJdbcType("NUMBER(10,2)", "DAMENG"));
+    }
 }

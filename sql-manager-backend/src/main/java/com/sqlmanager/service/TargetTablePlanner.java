@@ -566,6 +566,9 @@ public class TargetTablePlanner {
                 case "POSTGRESQL":
                 case "HIGHGO":
                     return "TEXT";
+                case "DAMENG":
+                    // 达梦没有“无长度 VARCHAR”语义；未命中显式规则的长文本列按 TEXT（CLOB 等价）保存。
+                    return "TEXT";
                 case "SQLSERVER":
                     return "NVARCHAR(MAX)";
                 default:
@@ -609,6 +612,11 @@ public class TargetTablePlanner {
             case "HIGHGO":
                 supported = type.matches("SMALLINT|INT|INTEGER|BIGINT|SERIAL|BIGSERIAL");
                 break;
+            case "DAMENG":
+                // 达梦身份列（IDENTITY(1,1)）只附着在整数类型上；DECIMAL(p,0) 等零小数数值
+                // 无法直接表达身份语义，拒绝而不是生成错误 DDL。
+                supported = type.matches("TINYINT|SMALLINT|INT|INTEGER|BIGINT");
+                break;
             case "SQLSERVER":
                 supported = type.matches("TINYINT|SMALLINT|INT|INTEGER|BIGINT")
                         || type.matches("(?:DECIMAL|NUMERIC)\\([0-9]+,0\\)");
@@ -639,6 +647,10 @@ public class TargetTablePlanner {
                     || type.equals("IMAGE") || type.startsWith("XML");
         } else if ("POSTGRESQL".equals(database) || "HIGHGO".equals(database)) {
             unsupported = type.startsWith("JSON") || type.startsWith("XML");
+        } else if ("DAMENG".equals(database)) {
+            // 达梦不允许对大字段（CLOB/BLOB/TEXT/IMAGE/XMLTYPE）列建普通索引或排序。
+            unsupported = type.contains("TEXT") || type.contains("CLOB") || type.contains("BLOB")
+                    || type.equals("IMAGE") || type.startsWith("XML") || type.startsWith("LONG");
         }
         if (unsupported) {
             throw new PlanningException("列 " + sourceColumn.getColumnName() + " 属于主键或索引，目标类型 "
@@ -766,7 +778,7 @@ public class TargetTablePlanner {
             return Types.TIMESTAMP;
         }
         if (type.contains("BINARY") || type.contains("BLOB") || type.startsWith("BYTEA")
-                || type.startsWith("RAW") || type.startsWith("BIT(")) {
+                || type.startsWith("RAW") || type.startsWith("BIT(") || type.startsWith("IMAGE")) {
             return Types.VARBINARY;
         }
         if (type.startsWith("XML")) {

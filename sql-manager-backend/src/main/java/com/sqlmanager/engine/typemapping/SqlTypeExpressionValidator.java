@@ -241,9 +241,16 @@ public final class SqlTypeExpressionValidator {
                 }
                 break;
             case "ORACLE":
-            case "DAMENG":
                 if (precision > 38) {
                     return ValidationResult.invalid("destination NUMBER exceeds precision 38");
+                }
+                break;
+            case "DAMENG":
+                // 达梦 NUMBER/DECIMAL 要求小数位不大于精度（m>=n），与 Oracle 允许 s>p 不同；
+                // 违反时在规划阶段失败关闭，而不是把不可创建的结构交给目标库
+                if (precision > 38 || scale > precision) {
+                    return ValidationResult.invalid(
+                            "Dameng NUMBER/DECIMAL requires precision <= 38 and scale <= precision");
                 }
                 break;
             case "POSTGRESQL":

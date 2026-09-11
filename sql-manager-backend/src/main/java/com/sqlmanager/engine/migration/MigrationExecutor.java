@@ -1294,7 +1294,7 @@ public class MigrationExecutor {
             // v3.26：重开的新连接默认 autoCommit=true，必须关闭自动提交，
             // 否则 runWrite 中 commit()/rollback() 会抛 "Cannot commit/rollback when autoCommit is enabled"
             fresh.setAutoCommit(false);
-            IdentityColumnSupport.enableSqlServerIdentityInsertIfNeeded(fresh, context);
+            IdentityColumnSupport.enableIdentityInsertIfNeeded(fresh, context);
             context.setTargetConnection(fresh);
             if (previous != null && previous != fresh) {
                 try { previous.close(); } catch (Exception ignore) { }

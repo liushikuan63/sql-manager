@@ -58,22 +58,42 @@ final class IdentityColumnSupport {
     }
 
     static Session open(Connection connection, MigrationContext context) throws SQLException {
-        boolean sqlServerIdentity = enableSqlServerIdentityInsertIfNeeded(connection, context);
+        String identityInsertTable = enableIdentityInsertIfNeeded(connection, context);
         List<PgSequencePlan> pgSequences = discoverPgSequences(connection, context);
         verifyPgSequenceMaintenanceBeforeWrite(connection, context, pgSequences);
-        return new Session(sqlServerIdentity, pgSequences);
+        return new Session(identityInsertTable, pgSequences);
     }
 
-    static boolean enableSqlServerIdentityInsertIfNeeded(Connection connection,
-                                                          MigrationContext context) throws SQLException {
-        if (!"SQLSERVER".equals(database(context)) || insertedColumnNames(context).isEmpty()) {
-            return false;
+    /**
+     * Enables explicit identity values for SQL Server and Dameng targets.
+     *
+     * <p>Both engines reject an explicit value for a generated column unless the
+     * session switched the table into identity-insert mode. Returning the quoted
+     * table name (instead of a boolean) keeps the exact statement pair used at
+     * finish time, so a reconnect path can re-issue the same ON statement.</p>
+     *
+     * @return the quoted table with identity insert enabled, or {@code null}
+     */
+    static String enableIdentityInsertIfNeeded(Connection connection,
+                                               MigrationContext context) throws SQLException {
+        if (insertedColumnNames(context).isEmpty()) {
+            return null;
         }
-        if (!hasSqlServerIdentityColumn(connection, context)) {
-            return false;
+        String database = database(context);
+        final boolean hasIdentity;
+        if ("SQLSERVER".equals(database)) {
+            hasIdentity = hasSqlServerIdentityColumn(connection, context);
+        } else if ("DAMENG".equals(database)) {
+            hasIdentity = hasDamengIdentityColumn(connection, context);
+        } else {
+            return null;
         }
-        executeStatement(connection, "SET IDENTITY_INSERT " + quotedTable(context) + " ON");
-        return true;
+        if (!hasIdentity) {
+            return null;
+        }
+        String table = quotedTable(context);
+        executeStatement(connection, "SET IDENTITY_INSERT " + table + " ON");
+        return table;
     }
 
     /**
@@ -168,6 +188,115 @@ final class IdentityColumnSupport {
                         return true;
                     }
                 }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Detects an identity (generated) column on a Dameng target through standard
+     * JDBC column metadata ({@code IS_AUTOINCREMENT}), because the Dameng driver
+     * is optional and no vendor dictionary is bundled.
+     *
+     * <p>Identifier folding differs between quoted and unquoted objects, so the
+     * catalog is probed with the declared name plus its upper/lower-case variants
+     * and the first table match wins. When the catalog cannot answer, the planned
+     * target metadata decides; enabling the session flag on a table without an
+     * identity column fails visibly at {@code SET IDENTITY_INSERT}, which is
+     * preferable to silently dropping identity values.</p>
+     */
+    private static boolean hasDamengIdentityColumn(Connection connection,
+                                                    MigrationContext context) throws SQLException {
+        try {
+            Boolean metadataAnswer = readDamengAutoIncrement(connection, context);
+            if (metadataAnswer != null) {
+                return metadataAnswer;
+            }
+        } catch (SQLException ignored) {
+            // Fall back to the planned metadata below instead of aborting a
+            // migration only because optional catalog introspection failed.
+        }
+        return plannedIdentityColumn(context);
+    }
+
+    private static Boolean readDamengAutoIncrement(Connection connection,
+                                                    MigrationContext context) throws SQLException {
+        if (connection == null || context == null || blankToEmpty(context.getDestTable()).isEmpty()) {
+            return null;
+        }
+        DatabaseMetaData metadata = connection.getMetaData();
+        if (metadata == null) {
+            return null;
+        }
+        Set<String> insertedUpper = new LinkedHashSet<>();
+        for (String columnName : insertedColumnNames(context)) {
+            insertedUpper.add(columnName.toUpperCase(Locale.ROOT));
+        }
+        for (String schemaCandidate : identifierCandidates(context.getDestSchema())) {
+            for (String tableCandidate : identifierCandidates(context.getDestTable())) {
+                ResultSet columns = metadata.getColumns(null, schemaCandidate, tableCandidate, null);
+                if (columns == null) {
+                    continue;
+                }
+                boolean tableMatched = false;
+                boolean autoIncrement = false;
+                try {
+                    while (columns.next()) {
+                        String tableName = columns.getString("TABLE_NAME");
+                        if (tableName == null || !tableName.equalsIgnoreCase(tableCandidate)) {
+                            continue;
+                        }
+                        tableMatched = true;
+                        String columnName = columns.getString("COLUMN_NAME");
+                        if (columnName == null
+                                || !insertedUpper.contains(columnName.toUpperCase(Locale.ROOT))) {
+                            continue;
+                        }
+                        if ("YES".equalsIgnoreCase(columns.getString("IS_AUTOINCREMENT"))) {
+                            autoIncrement = true;
+                        }
+                    }
+                } finally {
+                    columns.close();
+                }
+                if (tableMatched) {
+                    return autoIncrement;
+                }
+            }
+        }
+        return null;
+    }
+
+    /** Catalog probe order: declared name first, then the folded variants Dameng stores. */
+    private static List<String> identifierCandidates(String identifier) {
+        String value = blankToEmpty(identifier);
+        if (value.isEmpty()) {
+            return Collections.singletonList(null);
+        }
+        Set<String> candidates = new LinkedHashSet<>();
+        candidates.add(value);
+        candidates.add(value.toUpperCase(Locale.ROOT));
+        candidates.add(value.toLowerCase(Locale.ROOT));
+        return new ArrayList<>(candidates);
+    }
+
+    /**
+     * Fallback answer built from the target table model this migration generated
+     * or planned. It cannot observe columns that were added outside the tool.
+     */
+    private static boolean plannedIdentityColumn(MigrationContext context) {
+        if (context == null || context.getTargetTableMeta() == null
+                || context.getTargetTableMeta().getColumns() == null) {
+            return false;
+        }
+        Set<String> inserted = new LinkedHashSet<>(insertedColumnNames(context));
+        for (ColumnMeta column : context.getTargetTableMeta().getColumns()) {
+            if (column == null || !column.isAutoIncrement()
+                    || column.getColumnName() == null || column.getColumnName().trim().isEmpty()) {
+                continue;
+            }
+            if (inserted.contains(column.getColumnName())) {
+                return true;
             }
         }
         return false;
@@ -643,18 +772,18 @@ final class IdentityColumnSupport {
     }
 
     static final class Session {
-        private final boolean sqlServerIdentityEnabled;
+        private final String identityInsertTable;
         private final List<PgSequencePlan> pgSequencePlans;
 
-        private Session(boolean sqlServerIdentityEnabled,
+        private Session(String identityInsertTable,
                         List<PgSequencePlan> pgSequencePlans) {
-            this.sqlServerIdentityEnabled = sqlServerIdentityEnabled;
+            this.identityInsertTable = identityInsertTable;
             this.pgSequencePlans = pgSequencePlans == null
                     ? Collections.emptyList() : pgSequencePlans;
         }
 
         boolean requiresSingleTargetConnection() {
-            return sqlServerIdentityEnabled;
+            return identityInsertTable != null;
         }
 
         void finish(Connection connection, MigrationContext context,
@@ -671,12 +800,12 @@ final class IdentityColumnSupport {
                                     + context.getTaskId(), e));
                 }
             }
-            if (sqlServerIdentityEnabled) {
+            if (identityInsertTable != null) {
                 try {
-                    executeStatement(connection, "SET IDENTITY_INSERT " + quotedTable(context) + " OFF");
+                    executeStatement(connection, "SET IDENTITY_INSERT " + identityInsertTable + " OFF");
                 } catch (SQLException e) {
                     failure = appendFailure(failure, new CommitOutcomeUnknownException(
-                            "SQL Server 身份列会话收尾失败，已提交数据禁止自动重试: taskId="
+                            "目标身份列会话收尾失败，已提交数据禁止自动重试: taskId="
                                     + context.getTaskId(), e));
                 }
             }

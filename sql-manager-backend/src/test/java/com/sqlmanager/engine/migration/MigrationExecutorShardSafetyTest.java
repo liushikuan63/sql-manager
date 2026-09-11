@@ -453,9 +453,10 @@ class MigrationExecutorShardSafetyTest {
     }
 
     private IdentityColumnSupport.Session identitySession(boolean enabled) throws Exception {
+        // 会话现在保存身份列目标表名（null 表示未开启），而不是布尔开关
         java.lang.reflect.Constructor<IdentityColumnSupport.Session> constructor =
-                IdentityColumnSupport.Session.class.getDeclaredConstructor(boolean.class, java.util.List.class);
+                IdentityColumnSupport.Session.class.getDeclaredConstructor(String.class, java.util.List.class);
         constructor.setAccessible(true);
-        return constructor.newInstance(enabled, Collections.emptyList());
+        return constructor.newInstance(enabled ? "\"APP\".\"ORDERS\"" : null, Collections.emptyList());
     }
 }
