@@ -464,6 +464,9 @@ export default {
     deleteTitle: 'Confirm deletion',
     empty: 'No type mappings',
     loadFailed: 'Failed to load type mappings',
+    directionMatrix: 'Direction coverage',
+    directionHint: 'Counts come from the runtime catalog. Click a cell to filter; click it again to clear.',
+    directionTooltip: '{count} rule(s) for this direction',
     priorityHint: 'Higher values match first. The default 400 overrides built-in rules; lower it to keep built-ins first.'
   },
   config: {

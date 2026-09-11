@@ -464,6 +464,9 @@ export default {
     deleteTitle: '删除确认',
     empty: '暂无类型映射规则',
     loadFailed: '类型映射加载失败',
+    directionMatrix: '方向覆盖',
+    directionHint: '条数来自运行时目录，点击格子筛选该方向，再次点击取消筛选。',
+    directionTooltip: '该方向共 {count} 条规则',
     priorityHint: '数值越大越先匹配。默认 400 可覆盖内置规则；需要保留内置规则优先时请调低。'
   },
   config: {

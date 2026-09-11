@@ -14,6 +14,18 @@ export function getTypeMappingList(params, { silent = false } = {}) {
   })
 }
 
+/**
+ * 查询各源库到目标库方向的规则条数（用于方向覆盖矩阵）
+ * 返回 [{ srcDbType, destDbType, ruleCount }]
+ */
+export function getTypeMappingDirectionSummary({ silent = false } = {}) {
+  return request({
+    url: '/type-mappings/direction-summary',
+    method: 'get',
+    silent
+  })
+}
+
 /** 新增自定义映射规则 */
 export function createTypeMapping(data) {
   return request({

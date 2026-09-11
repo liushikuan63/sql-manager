@@ -14,7 +14,11 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.TreeMap;
 
 /**
  * 类型映射规则管理控制器
@@ -64,6 +68,37 @@ public class TypeMappingController {
     private boolean matchesDatabaseType(String requested, String actual) {
         return requested == null || requested.trim().isEmpty()
                 || (actual != null && requested.trim().equalsIgnoreCase(actual));
+    }
+
+    /**
+     * 方向覆盖汇总：按 {@code srcDbType->destDbType} 返回运行时目录中的规则条数。
+     *
+     * <p>列表接口按分页返回，前端无法据此判断某个方向是否已有内置规则。类型映射页用它
+     * 渲染方向覆盖矩阵，便于“先看覆盖、再筛规则、再补自定义映射”。计数来自与执行引擎
+     * 同一份运行时快照，因此内置规则和持久化自定义规则都会被计入。</p>
+     */
+    @ApiOperation("查询各源到目标方向的规则条数")
+    @GetMapping("/direction-summary")
+    public Result<?> directionSummary() {
+        Map<String, Integer> counts = new TreeMap<>();
+        for (TypeRuleSnapshot rule : typeMappingEngine.getRuleSnapshot()) {
+            if (rule.getSrcDbType() == null || rule.getDestDbType() == null) {
+                continue;
+            }
+            String key = rule.getSrcDbType().toUpperCase(Locale.ROOT)
+                    + "->" + rule.getDestDbType().toUpperCase(Locale.ROOT);
+            counts.merge(key, 1, Integer::sum);
+        }
+        List<Map<String, Object>> directions = new ArrayList<>();
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            String[] parts = entry.getKey().split("->", 2);
+            Map<String, Object> direction = new LinkedHashMap<>();
+            direction.put("srcDbType", parts[0]);
+            direction.put("destDbType", parts[1]);
+            direction.put("ruleCount", entry.getValue());
+            directions.add(direction);
+        }
+        return Result.success(directions);
     }
 
     private TypeMapping toTypeMapping(TypeRuleSnapshot rule) {

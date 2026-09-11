@@ -1,7 +1,7 @@
 <!--
   TypeMapping.vue - 类型映射规则管理页
-  功能：分页列表、按源/目标库类型搜索、新增/编辑/删除（系统规则只读）
-  规则匹配逻辑：源库+目标库+源类型 → 目标类型，优先级数值越小越先匹配（后端处理）
+  功能：分页列表、按源/目标库类型搜索、方向覆盖快捷筛选、新增/编辑/删除（系统规则只读）
+  规则匹配逻辑：源库+目标库+源类型 → 目标类型，优先级数值越大越先匹配（后端处理）
 -->
 <template>
   <div class="type-mapping">
@@ -25,6 +25,35 @@
           <el-button type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('typeMapping.add') }}</el-button>
         </el-col>
       </el-row>
+    </el-card>
+
+    <!-- 方向覆盖快捷筛选：一眼看出可执行迁移方向与规则条数，点击即筛选 -->
+    <el-card shadow="never" class="direction-card">
+      <div class="direction-header">
+        <span class="direction-title">{{ t('typeMapping.directionMatrix') }}</span>
+        <span class="direction-hint">{{ t('typeMapping.directionHint') }}</span>
+      </div>
+      <div class="direction-grid">
+        <div v-for="src in dbTypeOptions" :key="src.value" class="direction-row">
+          <span class="direction-source">{{ src.label }}</span>
+          <el-tooltip
+            v-for="dest in destOptions(src.value)"
+            :key="dest.value"
+            :content="t('typeMapping.directionTooltip', { count: dest.count })"
+            placement="top"
+          >
+            <button
+              type="button"
+              class="direction-cell"
+              :class="{ 'is-selected': isCurrentDirection(src.value, dest.value), 'is-empty': dest.count === 0 }"
+              @click="selectDirection(src.value, dest.value)"
+            >
+              <span class="direction-cell-label">{{ dest.label }}</span>
+              <span class="direction-cell-count">{{ dest.count }}</span>
+            </button>
+          </el-tooltip>
+        </div>
+      </div>
     </el-card>
 
     <!-- 规则列表 -->
@@ -115,13 +144,19 @@
 <script setup>
 /**
  * 类型映射规则管理页
- * 职责：规则分页展示、按源/目标库类型筛选、自定义规则的新增/编辑/删除
+ * 职责：规则分页展示、按源/目标库类型筛选、方向覆盖矩阵快捷筛选、自定义规则的新增/编辑/删除
  * 注意：系统内置规则（isSystem=true）后端禁止修改，前端同时隐藏操作按钮双保险
  */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { getTypeMappingList, createTypeMapping, updateTypeMapping, deleteTypeMapping } from '@/api/typeMapping'
+import {
+  getTypeMappingList,
+  getTypeMappingDirectionSummary,
+  createTypeMapping,
+  updateTypeMapping,
+  deleteTypeMapping
+} from '@/api/typeMapping'
 import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 
@@ -137,6 +172,8 @@ const isEdit = ref(false)
 const editId = ref(null)
 const formRef = ref(null)
 const DEFAULT_CUSTOM_PRIORITY = 400
+/** 方向规则条数：键为 `SRC->DEST`，数据来自运行时规则快照 */
+const directionCounts = ref({})
 
 const searchParams = reactive({ srcDbType: '', destDbType: '', page: 1, size: 10 })
 const editForm = reactive({ srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: DEFAULT_CUSTOM_PRIORITY })
@@ -151,6 +188,51 @@ const formRules = computed(() => ({
 
 function dbTypeLabel(value) {
   return getDbTypeLabel(value, t)
+}
+
+/** 某个源库除自身外的目标列：附规则条数，0 条表示尚无内置规则 */
+function destOptions(srcDbType) {
+  return dbTypeOptions.value
+    .filter(opt => opt.value !== srcDbType)
+    .map(opt => ({
+      value: opt.value,
+      label: opt.label,
+      count: directionCounts.value[`${srcDbType}->${opt.value}`] || 0
+    }))
+}
+
+function isCurrentDirection(srcDbType, destDbType) {
+  return searchParams.srcDbType === srcDbType && searchParams.destDbType === destDbType
+}
+
+/** 点击矩阵格子：同一格再次点击即取消筛选，否则填入源/目标并回到第一页 */
+function selectDirection(srcDbType, destDbType) {
+  if (isCurrentDirection(srcDbType, destDbType)) {
+    searchParams.srcDbType = ''
+    searchParams.destDbType = ''
+  } else {
+    searchParams.srcDbType = srcDbType
+    searchParams.destDbType = destDbType
+  }
+  searchParams.page = 1
+  loadData()
+}
+
+/** 加载方向覆盖条数（失败只影响矩阵展示，不阻塞规则列表） */
+async function loadDirections() {
+  try {
+    const res = await getTypeMappingDirectionSummary({ silent: true })
+    const counts = {}
+    for (const item of res || []) {
+      if (item?.srcDbType && item?.destDbType) {
+        counts[`${item.srcDbType}->${item.destDbType}`] = item.ruleCount || 0
+      }
+    }
+    directionCounts.value = counts
+  } catch (err) {
+    console.error('加载类型映射方向覆盖失败：', err)
+    directionCounts.value = {}
+  }
 }
 
 /** 加载规则列表（分页 + 筛选） */
@@ -171,19 +253,25 @@ async function loadData() {
   }
 }
 
-/** 打开新增/编辑弹窗：编辑时用行数据回填，新增时恢复默认值 */
+/** 打开新增/编辑弹窗：编辑时用行数据回填，新增时沿用当前筛选方向或恢复默认值 */
 function openDialog(row) {
   isEdit.value = !!row
   editId.value = row?.id || null
   if (row) {
     Object.assign(editForm, { srcDbType: row.srcDbType, destDbType: row.destDbType, srcType: row.srcType, destType: row.destType, priority: row.priority })
   } else {
-    Object.assign(editForm, { srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: DEFAULT_CUSTOM_PRIORITY })
+    Object.assign(editForm, {
+      srcDbType: searchParams.srcDbType || 'MYSQL',
+      destDbType: searchParams.destDbType || 'MYSQL',
+      srcType: '',
+      destType: '',
+      priority: DEFAULT_CUSTOM_PRIORITY
+    })
   }
   dialogVisible.value = true
 }
 
-/** 提交新增/编辑：先走表单校验，submitting 防重复点击，成功后刷新列表 */
+/** 提交新增/编辑：先走表单校验，submitting 防重复点击，成功后刷新列表与矩阵 */
 async function handleSubmit() {
   const valid = await formRef.value.validate().catch(() => false)
   if (!valid) return
@@ -198,6 +286,7 @@ async function handleSubmit() {
       ElMessage.success(t('common.created'))
     }
     dialogVisible.value = false
+    loadDirections()
     loadData()
   } catch (err) {
     // 错误提示已由 request.js 统一弹出，此处仅记录日志避免双重弹窗
@@ -217,17 +306,45 @@ async function handleDelete(row) {
   try {
     await deleteTypeMapping(row.id)
     ElMessage.success(t('common.deleted'))
+    loadDirections()
     loadData()
   } catch (err) {
     console.error('删除类型映射失败：', err)
   }
 }
 
-onMounted(() => { loadData() })
+onMounted(() => {
+  loadDirections()
+  loadData()
+})
 </script>
 
 <style scoped>
 .type-mapping { display: flex; flex-direction: column; gap: 16px; }
 .search-card :deep(.el-card__body) { padding-bottom: 0; }
 .priority-hint { font-size: 12px; color: #909399; line-height: 1.5; margin-top: 4px; }
+
+.direction-header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.direction-title { font-weight: 600; }
+.direction-hint { font-size: 12px; color: #909399; }
+.direction-grid { display: flex; flex-direction: column; gap: 8px; }
+.direction-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.direction-source { width: 96px; font-size: 13px; color: #606266; flex: none; }
+.direction-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 10px;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  background: #fff;
+  font-size: 12px;
+  color: #303133;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.direction-cell:hover { border-color: #409eff; color: #409eff; }
+.direction-cell.is-selected { border-color: #409eff; color: #409eff; background: #ecf5ff; }
+.direction-cell.is-empty { color: #c0c4cc; }
+.direction-cell-count { font-variant-numeric: tabular-nums; }
 </style>

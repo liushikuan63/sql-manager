@@ -110,6 +110,29 @@ class TypeMappingControllerTest {
         verifyNoInteractions(mapper, engine);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void directionSummaryAggregatesRuleCountsPerDatabasePair() {
+        when(engine.getRuleSnapshot()).thenReturn(Arrays.asList(
+                rule(null, "mysql", "POSTGRESQL", "INT", "INTEGER", 100, true),
+                rule(null, "MYSQL", "postgresql", "VARCHAR(n)", "VARCHAR(n)", 200, true),
+                rule(null, "ORACLE", "DAMENG", "DATE", "TIMESTAMP", 300, true),
+                rule(null, null, "DAMENG", "DATE", "TIMESTAMP", 300, true)));
+
+        Result<?> result = controller.directionSummary();
+
+        assertEquals(0, result.getCode());
+        java.util.List<java.util.Map<String, Object>> directions =
+                (java.util.List<java.util.Map<String, Object>>) result.getData();
+        assertEquals(2, directions.size());
+        assertEquals("MYSQL", directions.get(0).get("srcDbType"));
+        assertEquals("POSTGRESQL", directions.get(0).get("destDbType"));
+        assertEquals(2, directions.get(0).get("ruleCount"));
+        assertEquals("ORACLE", directions.get(1).get("srcDbType"));
+        assertEquals("DAMENG", directions.get(1).get("destDbType"));
+        assertEquals(1, directions.get(1).get("ruleCount"));
+    }
+
     private TypeRuleSnapshot rule(Long id, String sourceDatabase, String destinationDatabase,
                                   String sourceType, String destinationType, int priority,
                                   boolean system) {
