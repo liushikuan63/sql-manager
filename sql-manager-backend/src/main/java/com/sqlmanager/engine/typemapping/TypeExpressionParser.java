@@ -122,8 +122,10 @@ public class TypeExpressionParser {
             // 模板有两个参数，实际类型也必须有两个参数
             return actualExpr.getParam1() != null && actualExpr.getParam2() != null;
         } else if (templateParam1 != null) {
-            // 模板有一个参数，实际类型也必须有一个参数
-            return actualExpr.getParam1() != null;
+            // 模板有一个参数，实际类型必须恰好只有一个参数。
+            // 若允许匹配双参实际类型，单参模板（如 NUMBER(p)）会把 NUMBER(4,5) 静默改写为
+            // NUMBER(4,0)，在目标库要求 scale<=precision 时造成小数位丢失。
+            return actualExpr.getParam1() != null && actualExpr.getParam2() == null;
         } else {
             // 模板无参数
             return actualExpr.isNoParam();
