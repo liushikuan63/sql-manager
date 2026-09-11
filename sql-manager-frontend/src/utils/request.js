@@ -98,7 +98,7 @@ function responseMessage(payload, fallbackKey = 'common.operationFailed') {
     return translate('http.corsRejected')
   }
   if (payload?.messageKey && hasTranslation(payload.messageKey)) {
-    const messageArgs = payload.messageArgs && typeof payload.messageArgs === 'object' && !Array.isArray(payload.messageArgs)
+    const messageArgs = payload.messageArgs && typeof payload.messageArgs === 'object'
       ? payload.messageArgs
       : undefined
     return translate(payload.messageKey, messageArgs)

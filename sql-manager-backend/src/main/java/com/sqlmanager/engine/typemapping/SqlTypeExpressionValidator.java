@@ -2,8 +2,10 @@ package com.sqlmanager.engine.typemapping;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -20,6 +22,8 @@ public final class SqlTypeExpressionValidator {
 
     private static final int MAX_EXPRESSION_LENGTH = 128;
     private static final int MAX_NUMERIC_PARAMETER = 1_000_000;
+    private static final String PARAMETER_SUFFIX =
+            "(?:\\([A-Z0-9_]+(?:,[A-Z0-9_]+)?(?: (?:CHAR|BYTE))?\\))?";
 
     private static final Pattern TYPE_EXPRESSION = Pattern.compile(
             "^[A-Z][A-Z0-9_]*(?: [A-Z][A-Z0-9_]*)*(?:\\([A-Z0-9_]+(?:,[A-Z0-9_]+)?(?: (?:CHAR|BYTE))?\\))?"
@@ -28,18 +32,40 @@ public final class SqlTypeExpressionValidator {
             "\\(([A-Z0-9_]+)(?:,([A-Z0-9_]+))?(?: (?:CHAR|BYTE))?\\)");
     private static final Pattern WORD = Pattern.compile("[A-Z][A-Z0-9_]*");
     private static final Pattern DECIMAL_LITERAL = Pattern.compile("[0-9]+");
+    private static final Pattern SIMPLE_TYPE = Pattern.compile(
+            "^[A-Z][A-Z0-9_]*" + PARAMETER_SUFFIX + "$");
+    private static final Pattern VARYING_TYPE = Pattern.compile(
+            "^(?:(?:NATIONAL )?(?:CHAR|CHARACTER)|BIT) VARYING" + PARAMETER_SUFFIX + "$");
+    private static final Pattern NATIONAL_CHARACTER_TYPE = Pattern.compile(
+            "^NATIONAL (?:CHAR|CHARACTER)" + PARAMETER_SUFFIX + "$");
+    private static final Pattern ZONED_TEMPORAL_TYPE = Pattern.compile(
+            "^(?:TIME|TIMESTAMP)" + PARAMETER_SUFFIX
+                    + " (?:WITH(?: LOCAL)?|WITHOUT) TIME ZONE$");
+    private static final Pattern INTERVAL_TYPE = Pattern.compile(
+            "^INTERVAL (?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)" + PARAMETER_SUFFIX
+                    + "(?: TO (?:YEAR|MONTH|DAY|HOUR|MINUTE|SECOND)" + PARAMETER_SUFFIX + ")?$");
+    private static final Pattern MYSQL_UNSIGNED_TYPE = Pattern.compile(
+            "^(?:TINYINT|SMALLINT|MEDIUMINT|INT|INTEGER|BIGINT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL)"
+                    + PARAMETER_SUFFIX + " UNSIGNED$");
 
     private static final Set<String> TEMPLATE_PARAMETERS = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("N", "P", "S", "LEN", "LENGTH")));
     private static final Set<String> DANGEROUS_TOKENS = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("ALTER", "CALL", "CHECK", "COLLATE", "COMMENT", "CONSTRAINT", "CREATE",
                     "DECLARE", "DEFAULT", "DELETE", "DROP", "EXEC", "EXECUTE", "FOREIGN", "FROM",
-                    "GRANT", "INSERT", "INTO", "JOIN", "KEY", "MERGE", "PRIMARY", "REFERENCES",
-                    "REVOKE", "SELECT", "SET", "TRUNCATE", "UNION", "UPDATE", "USE", "WHERE")));
+                    "GENERATED", "GRANT", "IDENTITY", "INSERT", "INTO", "JOIN", "KEY", "MERGE",
+                    "NOT", "NULL", "ON", "PRIMARY", "REFERENCES", "REVOKE", "SELECT", "SET",
+                    "TRUNCATE", "UNION", "UNIQUE", "UPDATE", "USE", "WHERE", "ALWAYS", "AS",
+                    "AUTO_INCREMENT")));
     private static final Set<String> SQL_SERVER_MAX_TYPES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("VARCHAR", "NVARCHAR", "VARBINARY")));
+    private static final Set<String> SQL_SERVER_FRACTIONAL_SECOND_TYPES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("TIME", "DATETIME2", "DATETIMEOFFSET")));
+    private static final Set<String> POSTGRESQL_FRACTIONAL_SECOND_TYPES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList("TIME", "TIMESTAMP")));
     private static final Set<String> DECIMAL_TYPES = Collections.unmodifiableSet(new HashSet<>(
             Arrays.asList("DECIMAL", "NUMERIC", "NUMBER")));
+    private static final Map<String, Set<String>> DIALECT_ALLOWED_BASE_TYPES = createDialectTypeAllowlist();
 
     private SqlTypeExpressionValidator() {
     }
@@ -67,6 +93,9 @@ public final class SqlTypeExpressionValidator {
         if (!TYPE_EXPRESSION.matcher(normalized).matches()) {
             return ValidationResult.invalid("type expression does not match the supported grammar");
         }
+        if (!hasTypeOnlyShape(normalized, destinationDbType)) {
+            return ValidationResult.invalid("type expression contains unsupported words or column-definition clauses");
+        }
 
         Matcher wordMatcher = WORD.matcher(normalized);
         while (wordMatcher.find()) {
@@ -75,9 +104,11 @@ public final class SqlTypeExpressionValidator {
             }
         }
 
-        String baseType = normalized.substring(0, normalized.indexOf(' ') >= 0
-                ? normalized.indexOf(' ') : normalized.indexOf('(') >= 0
-                ? normalized.indexOf('(') : normalized.length());
+        String baseType = extractBaseType(normalized);
+        ValidationResult dialectType = validateDialectType(normalized, baseType, destinationDbType);
+        if (!dialectType.isValid()) {
+            return dialectType;
+        }
         Matcher parameterMatcher = PARAMETER_GROUP.matcher(normalized);
         while (parameterMatcher.find()) {
             if (("MAX".equals(parameterMatcher.group(1)) && parameterMatcher.group(2) != null)
@@ -163,6 +194,9 @@ public final class SqlTypeExpressionValidator {
             if ("BIT".equals(baseType) && (first < 1 || first > 64)) {
                 return ValidationResult.invalid("MySQL BIT length must be between 1 and 64");
             }
+            if ("FLOAT".equals(baseType) && first > 53) {
+                return ValidationResult.invalid("MySQL FLOAT binary precision must be between 0 and 53");
+            }
             if (("TIME".equals(baseType) || "DATETIME".equals(baseType) || "TIMESTAMP".equals(baseType))
                     && first > 6) {
                 return ValidationResult.invalid("MySQL fractional seconds precision exceeds 6");
@@ -176,6 +210,17 @@ public final class SqlTypeExpressionValidator {
                     || "BINARY".equals(baseType) || "VARBINARY".equals(baseType)) && first > 8000) {
                 return ValidationResult.invalid("SQL Server character or binary length exceeds 8000; use MAX");
             }
+            if ("FLOAT".equals(baseType) && (first < 1 || first > 53)) {
+                return ValidationResult.invalid("SQL Server FLOAT precision must be between 1 and 53");
+            }
+            if (SQL_SERVER_FRACTIONAL_SECOND_TYPES.contains(baseType) && (first < 0 || first > 7)) {
+                return ValidationResult.invalid("SQL Server fractional seconds precision must be between 0 and 7");
+            }
+        }
+        if (("POSTGRESQL".equals(database) || "HIGHGO".equals(database))
+                && POSTGRESQL_FRACTIONAL_SECOND_TYPES.contains(baseType)
+                && (first < 0 || first > 6)) {
+            return ValidationResult.invalid("PostgreSQL-compatible fractional seconds precision must be between 0 and 6");
         }
         return ValidationResult.valid(null);
     }
@@ -234,6 +279,130 @@ public final class SqlTypeExpressionValidator {
 
     private static boolean isDecimalLiteral(String value) {
         return value != null && DECIMAL_LITERAL.matcher(value).matches();
+    }
+
+    private static ValidationResult validateDialectType(String normalized, String baseType,
+                                                        String destinationDbType) {
+        String database = normalizeDatabase(destinationDbType);
+        Set<String> allowedBaseTypes = DIALECT_ALLOWED_BASE_TYPES.get(database);
+        if (allowedBaseTypes == null) {
+            return ValidationResult.invalid("destination database dialect has no supported type allowlist");
+        }
+        if (!allowedBaseTypes.contains(baseType)) {
+            return ValidationResult.invalid("base type " + baseType
+                    + " is not allowed for destination dialect " + database);
+        }
+
+        boolean postgresqlFamily = "POSTGRESQL".equals(database) || "HIGHGO".equals(database);
+        boolean oracleFamily = "ORACLE".equals(database) || "DAMENG".equals(database);
+        if ((VARYING_TYPE.matcher(normalized).matches()
+                || NATIONAL_CHARACTER_TYPE.matcher(normalized).matches()) && !postgresqlFamily) {
+            return ValidationResult.invalid("VARYING and NATIONAL CHARACTER declarations are not allowed for "
+                    + database);
+        }
+        if (ZONED_TEMPORAL_TYPE.matcher(normalized).matches()) {
+            if (postgresqlFamily && normalized.contains("WITH LOCAL TIME ZONE")) {
+                return ValidationResult.invalid("WITH LOCAL TIME ZONE is not allowed for " + database);
+            }
+            if (oracleFamily && ("TIME".equals(baseType)
+                    || normalized.contains("WITHOUT TIME ZONE"))) {
+                return ValidationResult.invalid("temporal zone qualifier is not allowed for " + database);
+            }
+            if (!postgresqlFamily && !oracleFamily) {
+                return ValidationResult.invalid("temporal zone qualifiers are not allowed for " + database);
+            }
+        }
+        if (hasOracleLengthSemantic(normalized) && !oracleFamily) {
+            return ValidationResult.invalid("CHAR/BYTE length semantics are only allowed for Oracle-compatible targets");
+        }
+        return ValidationResult.valid(null);
+    }
+
+    private static boolean hasOracleLengthSemantic(String normalized) {
+        Matcher parameters = PARAMETER_GROUP.matcher(normalized);
+        while (parameters.find()) {
+            String group = parameters.group();
+            if (group.endsWith(" CHAR)") || group.endsWith(" BYTE)")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Map<String, Set<String>> createDialectTypeAllowlist() {
+        Map<String, Set<String>> allowlist = new HashMap<>();
+        allowlist.put("MYSQL", immutableSet(
+                "BIT", "BOOL", "BOOLEAN", "TINYINT", "SMALLINT", "MEDIUMINT", "INT", "INTEGER",
+                "BIGINT", "DECIMAL", "NUMERIC", "FLOAT", "DOUBLE", "REAL", "DATE", "TIME",
+                "DATETIME", "TIMESTAMP", "YEAR", "CHAR", "NCHAR", "VARCHAR", "NVARCHAR",
+                "BINARY", "VARBINARY", "TINYTEXT", "TEXT", "MEDIUMTEXT", "LONGTEXT", "TINYBLOB",
+                "BLOB", "MEDIUMBLOB", "LONGBLOB", "JSON", "SERIAL"));
+
+        Set<String> postgresqlTypes = immutableSet(
+                "SMALLINT", "INT", "INTEGER", "BIGINT", "DECIMAL", "NUMERIC", "REAL", "FLOAT",
+                "DOUBLE", "SMALLSERIAL", "SERIAL", "BIGSERIAL", "MONEY", "CHAR", "CHARACTER",
+                "VARCHAR", "NATIONAL", "TEXT", "BYTEA", "DATE", "TIME", "TIMESTAMP", "INTERVAL",
+                "BOOLEAN", "BIT", "VARBIT", "UUID", "XML", "JSON", "JSONB");
+        allowlist.put("POSTGRESQL", postgresqlTypes);
+        allowlist.put("HIGHGO", postgresqlTypes);
+
+        allowlist.put("SQLSERVER", immutableSet(
+                "BIGINT", "INT", "INTEGER", "SMALLINT", "TINYINT", "BIT", "DECIMAL", "NUMERIC",
+                "MONEY", "SMALLMONEY", "FLOAT", "REAL", "DATE", "TIME", "DATETIME", "DATETIME2",
+                "SMALLDATETIME", "DATETIMEOFFSET", "CHAR", "VARCHAR", "TEXT", "NCHAR", "NVARCHAR",
+                "NTEXT", "BINARY", "VARBINARY", "IMAGE", "ROWVERSION", "TIMESTAMP",
+                "UNIQUEIDENTIFIER", "XML"));
+
+        allowlist.put("ORACLE", immutableSet(
+                "CHAR", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR2", "LONG", "CLOB", "NCLOB",
+                "RAW", "BLOB", "BFILE", "NUMBER", "DECIMAL", "NUMERIC", "INTEGER", "FLOAT",
+                "BINARY_FLOAT", "BINARY_DOUBLE", "DATE", "TIMESTAMP", "INTERVAL", "ROWID", "UROWID",
+                "XMLTYPE"));
+
+        allowlist.put("DAMENG", immutableSet(
+                "BIT", "BOOLEAN", "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "DECIMAL",
+                "NUMERIC", "NUMBER", "FLOAT", "DOUBLE", "REAL", "BINARY_FLOAT", "BINARY_DOUBLE",
+                "CHAR", "CHARACTER", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2", "TEXT",
+                "LONG", "CLOB", "NCLOB", "BINARY", "VARBINARY", "RAW", "BLOB", "IMAGE", "DATE",
+                "TIME", "DATETIME", "TIMESTAMP", "INTERVAL", "ROWID", "UROWID", "XML", "XMLTYPE"));
+        return Collections.unmodifiableMap(allowlist);
+    }
+
+    private static Set<String> immutableSet(String... values) {
+        return Collections.unmodifiableSet(new HashSet<>(Arrays.asList(values)));
+    }
+
+    private static String normalizeDatabase(String destinationDbType) {
+        return destinationDbType == null ? "" : destinationDbType.trim().toUpperCase(Locale.ROOT);
+    }
+
+    private static boolean hasTypeOnlyShape(String normalized, String destinationDbType) {
+        if (SIMPLE_TYPE.matcher(normalized).matches()
+                || "DOUBLE PRECISION".equals(normalized)
+                || "LONG RAW".equals(normalized)
+                || "LONG VARCHAR".equals(normalized)
+                || "LONG VARBINARY".equals(normalized)
+                || VARYING_TYPE.matcher(normalized).matches()
+                || NATIONAL_CHARACTER_TYPE.matcher(normalized).matches()
+                || ZONED_TEMPORAL_TYPE.matcher(normalized).matches()
+                || INTERVAL_TYPE.matcher(normalized).matches()) {
+            return true;
+        }
+        return "MYSQL".equalsIgnoreCase(destinationDbType)
+                && MYSQL_UNSIGNED_TYPE.matcher(normalized).matches();
+    }
+
+    private static String extractBaseType(String normalized) {
+        int end = normalized.length();
+        int space = normalized.indexOf(' ');
+        int parameter = normalized.indexOf('(');
+        if (space >= 0) {
+            end = Math.min(end, space);
+        }
+        if (parameter >= 0) {
+            end = Math.min(end, parameter);
+        }
+        return normalized.substring(0, end);
     }
 
     private static String normalizeWhitespace(String value) {

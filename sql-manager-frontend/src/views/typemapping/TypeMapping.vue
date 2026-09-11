@@ -136,9 +136,10 @@ const dialogVisible = ref(false)
 const isEdit = ref(false)
 const editId = ref(null)
 const formRef = ref(null)
+const DEFAULT_CUSTOM_PRIORITY = 400
 
 const searchParams = reactive({ srcDbType: '', destDbType: '', page: 1, size: 10 })
-const editForm = reactive({ srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: 100 })
+const editForm = reactive({ srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: DEFAULT_CUSTOM_PRIORITY })
 
 /** 表单校验规则：四个关键字段必填，防止提交空规则 */
 const formRules = computed(() => ({
@@ -177,7 +178,7 @@ function openDialog(row) {
   if (row) {
     Object.assign(editForm, { srcDbType: row.srcDbType, destDbType: row.destDbType, srcType: row.srcType, destType: row.destType, priority: row.priority })
   } else {
-    Object.assign(editForm, { srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: 100 })
+    Object.assign(editForm, { srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: DEFAULT_CUSTOM_PRIORITY })
   }
   dialogVisible.value = true
 }

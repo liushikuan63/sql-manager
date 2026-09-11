@@ -3,10 +3,15 @@ package com.sqlmanager.service;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.engine.migration.CheckpointManager;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 
 /**
  * Persists task queue transitions before a worker is submitted.
@@ -33,26 +38,144 @@ public class TaskSchedulingService {
         if (project == null) {
             return false;
         }
+        return updateQueued(taskId, projectId, expectedStatus) == 1;
+    }
+
+    /**
+     * Queues one dependency plan in a single management-database transaction.
+     * Any stale task or persistence failure rolls the whole group back, so a
+     * coordinator is never omitted while an earlier subset remains queued.
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public void markDependencyGroupQueued(Long projectId, List<MigrationTask> tasks) {
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+        if (project == null) {
+            throw new QueueGroupRejectedException("迁移项目已删除或不可用");
+        }
+        for (MigrationTask task : tasks) {
+            if (task == null || task.getId() == null || task.getStatus() == null
+                    || !projectId.equals(task.getProjectId())
+                    || updateQueued(task.getId(), projectId, task.getStatus()) != 1) {
+                throw new QueueGroupRejectedException("依赖任务状态已变化，整组排队已回滚");
+            }
+        }
+    }
+
+    /**
+     * Restores members of an executor-rejected dependency group that are still
+     * queued. A concurrent pause or cancellation wins for that member without
+     * preventing the remaining orphaned queued rows from being restored.
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public Set<Long> restoreDependencyGroupQueued(Long projectId, List<QueueRestoreState> states) {
+        for (QueueRestoreState state : states) {
+            if (state == null || state.getTaskId() == null || state.getProjectId() == null
+                    || state.getRestoreStatus() == null
+                    || !projectId.equals(state.getProjectId())
+                    || (state.getRestoreStatus() != 1 && state.getRestoreStatus() != 4
+                    && state.getRestoreStatus() != 5)) {
+                throw new QueueGroupRejectedException("依赖任务原状态快照无效，无法恢复排队状态");
+            }
+        }
+        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+        if (project == null) {
+            throw new QueueGroupRejectedException("迁移项目已删除或不可用，依赖任务组原状态恢复失败");
+        }
+        Set<Long> restoredTaskIds = new LinkedHashSet<>();
+        for (QueueRestoreState state : states) {
+            if (restoreQueued(state) == 1) {
+                restoredTaskIds.add(state.getTaskId());
+            }
+        }
+        return restoredTaskIds;
+    }
+
+    private int updateQueued(Long taskId, Long projectId, int expectedStatus) {
         return taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                 .eq(MigrationTask::getId, taskId)
                 .eq(MigrationTask::getProjectId, projectId)
                 .eq(MigrationTask::getStatus, expectedStatus)
+                .and(w -> w.isNull(MigrationTask::getFailureCode)
+                        .or().notIn(MigrationTask::getFailureCode,
+                                CheckpointManager.COMMIT_PENDING_CODE,
+                                CheckpointManager.COMMIT_OUTCOME_UNKNOWN_CODE,
+                                CheckpointManager.TARGET_ROW_MISMATCH_CODE))
                 .set(MigrationTask::getStatus, 7)
                 .set(MigrationTask::getFailureCode, null)
                 .set(MigrationTask::getFailureArgs, null)
-                .set(MigrationTask::getLastError, null)) == 1;
+                .set(MigrationTask::getLastError, null));
+    }
+
+    private int restoreQueued(QueueRestoreState state) {
+        return taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                .eq(MigrationTask::getId, state.getTaskId())
+                .eq(MigrationTask::getProjectId, state.getProjectId())
+                .eq(MigrationTask::getStatus, 7)
+                .set(MigrationTask::getStatus, state.getRestoreStatus())
+                .set(MigrationTask::getFailureCode, state.getFailureCode())
+                .set(MigrationTask::getFailureArgs, state.getFailureArgs())
+                .set(MigrationTask::getLastError, state.getLastError()));
     }
 
     /** Restores a rejected queued task only while no worker has claimed it. */
     @Transactional
-    public void restoreRejectedQueue(Long taskId, int restoreStatus, String lastError,
-                                     String failureCode, String failureArgs) {
-        taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+    public boolean restoreRejectedQueue(Long taskId, int restoreStatus, String lastError,
+                                        String failureCode, String failureArgs) {
+        return taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                 .eq(MigrationTask::getId, taskId)
                 .eq(MigrationTask::getStatus, 7)
                 .set(MigrationTask::getStatus, restoreStatus)
                 .set(MigrationTask::getFailureCode, failureCode)
                 .set(MigrationTask::getFailureArgs, failureArgs)
-                .set(MigrationTask::getLastError, lastError));
+                .set(MigrationTask::getLastError, lastError)) == 1;
+    }
+
+    public static final class QueueGroupRejectedException extends RuntimeException {
+        public QueueGroupRejectedException(String message) {
+            super(message);
+        }
+    }
+
+    public static final class QueueRestoreState {
+        private final Long taskId;
+        private final Long projectId;
+        private final Integer restoreStatus;
+        private final String lastError;
+        private final String failureCode;
+        private final String failureArgs;
+
+        public QueueRestoreState(Long taskId, Long projectId, Integer restoreStatus,
+                                 String lastError, String failureCode, String failureArgs) {
+            this.taskId = taskId;
+            this.projectId = projectId;
+            this.restoreStatus = restoreStatus;
+            this.lastError = lastError;
+            this.failureCode = failureCode;
+            this.failureArgs = failureArgs;
+        }
+
+        public Long getTaskId() {
+            return taskId;
+        }
+
+        public Long getProjectId() {
+            return projectId;
+        }
+
+        public Integer getRestoreStatus() {
+            return restoreStatus;
+        }
+
+        public String getLastError() {
+            return lastError;
+        }
+
+        public String getFailureCode() {
+            return failureCode;
+        }
+
+        public String getFailureArgs() {
+            return failureArgs;
+        }
     }
 }

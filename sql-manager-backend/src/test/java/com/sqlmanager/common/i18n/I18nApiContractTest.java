@@ -66,4 +66,56 @@ class I18nApiContractTest {
         assertEquals("Operation succeeded", result.getMessage());
         assertEquals("payload", result.getData());
     }
+
+    @Test
+    void localizesDependencyPlanningArgumentsForEnglishClients() {
+        LocaleContextHolder.setLocale(Locale.US);
+        I18nConfig config = new I18nConfig();
+        Result<?> result = Result.localizedFail(409,
+                "外键父表未纳入当前迁移项目，已拒绝执行: [public.accounts]",
+                "task.dependencyPlan.externalParent", "[public.accounts]");
+
+        new ResultLocalizationAdvice(new I18nMessageService(config.messageSource()))
+                .beforeBodyWrite(result, null, null, null, null, null);
+
+        assertEquals("task.dependencyPlan.externalParent", result.getMessageKey());
+        assertEquals("A foreign-key parent table is outside this migration project, "
+                        + "so destination parent data cannot be verified and execution was rejected: "
+                        + "[public.accounts]",
+                result.getMessage());
+    }
+
+    @Test
+    void localizesCommitReconciliationGuardForEnglishClients() {
+        LocaleContextHolder.setLocale(Locale.US);
+        I18nConfig config = new I18nConfig();
+        Result<?> result = Result.localizedFail(409,
+                "目标库状态尚未核对，禁止启动；请先人工核对目标表和断点",
+                "task.commitReconciliation.startRequired");
+
+        new ResultLocalizationAdvice(new I18nMessageService(config.messageSource()))
+                .beforeBodyWrite(result, null, null, null, null, null);
+
+        assertEquals("task.commitReconciliation.startRequired", result.getMessageKey());
+        assertEquals("The destination state has not been reconciled. Starting is blocked; "
+                        + "review the destination table and checkpoint first",
+                result.getMessage());
+    }
+
+    @Test
+    void localizesReferencedDataSourceIdentityGuardWithArguments() {
+        LocaleContextHolder.setLocale(Locale.US);
+        I18nConfig config = new I18nConfig();
+        Result<?> result = Result.localizedFail(409,
+                "该数据源已被 2 个迁移项目引用；只能修改名称。请复制数据源并为新连接创建新项目",
+                "datasource.connectionImmutable", 2L);
+
+        new ResultLocalizationAdvice(new I18nMessageService(config.messageSource()))
+                .beforeBodyWrite(result, null, null, null, null, null);
+
+        assertEquals("datasource.connectionImmutable", result.getMessageKey());
+        assertEquals("This data source is referenced by 2 migration project(s). Only its name can be "
+                        + "changed. Copy it and create a new project for different connection settings",
+                result.getMessage());
+    }
 }

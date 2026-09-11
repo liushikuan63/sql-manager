@@ -32,7 +32,7 @@ public class MigrationShardCkpt {
     /** 本分片已迁移行数 */
     private Long migratedRows;
 
-    /** 1=进行中 2=已完成 0=待执行 */
+    /** 0=待执行，1=进行中，2=已完成，3=目标提交中（重启后必须人工核对） */
     private Integer status;
 
     private LocalDateTime updateTime;

@@ -9,10 +9,14 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
+import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * JDBC 批量写入器
@@ -24,11 +28,9 @@ import java.util.Map;
  *    - 一次网络往返写入多条记录，大幅减少网络开销
  *    - MySQL 需要开启 rewriteBatchedStatements=true 才能真正批量
  *
- * 2. 索引预删除策略（大表优化）：
- *    - 写入前 DROP 目标表的非主键索引 → 避免每行 INSERT 都触发索引维护
- *    - 写入完成后 REBUILD 索引
- *    - 参考：腾讯云 DTS 全量迁移的 "先删索引-批量写入-重建索引" 策略
- *    - 对于小表（行数 < large_table_threshold），跳过此优化
+ * 2. 索引协作策略：
+ *    - 本类不删除或重建索引；索引由控制器按 BEFORE_DATA / AFTER_DATA / NONE 独立编排
+ *    - 唯一索引失败会阻断完成，普通非唯一索引按控制器策略记录告警
  *
  * 3. 事务控制：
  *    - 每 batch 一次 commit（而非每行 commit）
@@ -36,11 +38,26 @@ import java.util.Map;
  *    - 如果某批失败，整批回滚，不会部分写入
  *
  * 4. 写入模式：
- *    - INSERT INTO（默认）
- *    - 可选：REPLACE INTO / INSERT IGNORE（处理目标端已有数据的情况）
+ *    - 默认使用参数化 INSERT INTO
+ *    - ignore_dup 仅生成目标方言支持且经过主键语义校验的冲突忽略语句
+ *    - MySQL 写批临时启用 NO_AUTO_VALUE_ON_ZERO 并在提交前恢复，保留显式自增键 0
  */
 @Slf4j
 public class BatchWriter {
+
+    private static final int POSTGRESQL_MAX_BIT_LENGTH = 83_886_080;
+    private static final Pattern PG_BIT_TYPE = Pattern.compile(
+            "^(BIT|VARBIT|BIT VARYING)(?:\\s*\\(\\s*([0-9]+)\\s*\\))?$",
+            Pattern.CASE_INSENSITIVE);
+    private static final Set<String> PG_NATIVE_TEXT_CAST_TYPES = Collections.unmodifiableSet(
+            new HashSet<>(Arrays.asList(
+                    "JSON", "JSONB", "UUID", "XML",
+                    "INET", "CIDR", "MACADDR", "MACADDR8",
+                    "TSVECTOR", "TSQUERY", "PG_LSN", "INTERVAL", "MONEY",
+                    "POINT", "LINE", "LSEG", "BOX", "PATH", "POLYGON", "CIRCLE",
+                    "INT4RANGE", "INT8RANGE", "NUMRANGE", "TSRANGE", "TSTZRANGE", "DATERANGE",
+                    "INT4MULTIRANGE", "INT8MULTIRANGE", "NUMMULTIRANGE",
+                    "TSMULTIRANGE", "TSTZMULTIRANGE", "DATEMULTIRANGE")));
 
     /** 批量写入语句超时（秒，默认 600）：防止目标库异常时写入无限阻塞；由 MigrationExecutor 注入配置 */
     private int queryTimeoutSeconds = 600;
@@ -80,6 +97,19 @@ public class BatchWriter {
         if (rows == null || rows.isEmpty()) {
             return;
         }
+
+        // This scope is deliberately per write connection and per batch. The
+        // temporary MySQL mode is therefore applied to primary, shard, and
+        // reconnected sessions alike, then restored before MigrationExecutor
+        // decides whether the target transaction may be committed.
+        try (IdentityColumnSupport.MySqlModeScope ignored =
+                     IdentityColumnSupport.preserveMySqlExplicitZero(conn, context)) {
+            writeBatchWithIdentitySemantics(conn, context, rows);
+        }
+    }
+
+    private void writeBatchWithIdentitySemantics(Connection conn, MigrationContext context,
+                                                 List<Object[]> rows) throws SQLException {
 
         PrimaryKeyBinding primaryKeyBinding = null;
         if (context.isIgnoreDup()) {
@@ -258,21 +288,10 @@ public class BatchWriter {
             throw new SQLException("忽略重复主键需要目标列映射: " + context.getDestTable());
         }
 
-        Map<String, Integer> mappingIndexes = new HashMap<>();
-        for (int i = 0; i < context.getColumnMappings().size(); i++) {
-            MigrationContext.ColumnMapping mapping = context.getColumnMappings().get(i);
-            if (mapping != null && mapping.getDestColumnName() != null) {
-                mappingIndexes.putIfAbsent(normalizeIdentifier(mapping.getDestColumnName()), i);
-            }
-        }
-
         List<Integer> rowIndexes = new ArrayList<>();
         List<String> quotedColumns = new ArrayList<>();
         for (String column : primaryKeyColumns) {
-            Integer rowIndex = mappingIndexes.get(normalizeIdentifier(column));
-            if (rowIndex == null) {
-                throw new SQLException("忽略重复主键要求迁移完整主键列: " + column);
-            }
+            int rowIndex = resolveMappingIndex(column, context.getColumnMappings());
             rowIndexes.add(rowIndex);
             quotedColumns.add(quoteIdentifier(column, context.getDestDbType()));
         }
@@ -287,6 +306,47 @@ public class BatchWriter {
             existsSql.append(quotedColumns.get(i)).append(" = ?");
         }
         return new PrimaryKeyBinding(quotedColumns, rowIndexes, existsSql.toString());
+    }
+
+    /**
+     * PostgreSQL/HighGo quoted identifiers are case-sensitive, so an exact
+     * physical name must win over compatibility matching. Case-insensitive
+     * fallback is accepted only when it identifies one mapping unambiguously.
+     */
+    private int resolveMappingIndex(String primaryKeyColumn,
+                                    List<MigrationContext.ColumnMapping> mappings) throws SQLException {
+        Integer exactIndex = null;
+        List<Integer> caseInsensitiveIndexes = new ArrayList<>();
+        for (int i = 0; i < mappings.size(); i++) {
+            MigrationContext.ColumnMapping mapping = mappings.get(i);
+            String mappedColumn = mapping == null ? null : mapping.getDestColumnName();
+            if (mappedColumn == null || primaryKeyColumn == null) {
+                continue;
+            }
+            if (primaryKeyColumn.equals(mappedColumn)) {
+                if (exactIndex != null) {
+                    throw ambiguousPrimaryKeyMapping(primaryKeyColumn);
+                }
+                exactIndex = i;
+            }
+            if (primaryKeyColumn.equalsIgnoreCase(mappedColumn)) {
+                caseInsensitiveIndexes.add(i);
+            }
+        }
+        if (exactIndex != null) {
+            return exactIndex;
+        }
+        if (caseInsensitiveIndexes.size() == 1) {
+            return caseInsensitiveIndexes.get(0);
+        }
+        if (caseInsensitiveIndexes.size() > 1) {
+            throw ambiguousPrimaryKeyMapping(primaryKeyColumn);
+        }
+        throw new SQLException("忽略重复主键要求迁移完整主键列: " + primaryKeyColumn);
+    }
+
+    private SQLException ambiguousPrimaryKeyMapping(String primaryKeyColumn) {
+        return new SQLException("忽略重复主键的列映射存在大小写歧义: " + primaryKeyColumn);
     }
 
     private List<String> targetPrimaryKeyColumns(MigrationContext context) {
@@ -305,10 +365,6 @@ public class BatchWriter {
             return context.getSourceTableMeta().getPrimaryKey().getColumnNames();
         }
         return java.util.Collections.emptyList();
-    }
-
-    private String normalizeIdentifier(String value) {
-        return value == null ? "" : value.trim().toUpperCase(Locale.ROOT);
     }
 
     /**
@@ -430,7 +486,7 @@ public class BatchWriter {
         sql.append(") VALUES (");
         for (int i = 0; i < context.getColumnMappings().size(); i++) {
             if (i > 0) sql.append(", ");
-            sql.append("?");
+            sql.append(parameterExpression(context, context.getColumnMappings().get(i)));
         }
         sql.append(")");
 
@@ -447,6 +503,58 @@ public class BatchWriter {
 
         log.debug("生成写入SQL: {}", sql);
         return sql.toString();
+    }
+
+    /**
+     * pgJDBC and HighGo commonly bind Java strings as VARCHAR. PostgreSQL-native
+     * targets such as JSONB or UUID do not accept that assignment implicitly, so
+     * provide target type context in SQL without depending on a driver-specific
+     * PGobject class. Only canonical built-in names are returned by the whitelist.
+     */
+    private String parameterExpression(MigrationContext context,
+                                       MigrationContext.ColumnMapping mapping) {
+        if (!isPgFamily(context.getDestDbType()) || mapping == null) {
+            return "?";
+        }
+        String castType = pgNativeCastType(mapping.getDestTypeName());
+        return castType == null ? "?" : "CAST(? AS " + castType + ")";
+    }
+
+    private String pgNativeCastType(String declaredType) {
+        if (declaredType == null) {
+            return null;
+        }
+        String normalized = declaredType.trim().replaceAll("\\s+", " ")
+                .toUpperCase(Locale.ROOT);
+        boolean array = normalized.endsWith("[]");
+        String baseType = array
+                ? normalized.substring(0, normalized.length() - 2).trim()
+                : normalized;
+
+        String canonical = null;
+        if (PG_NATIVE_TEXT_CAST_TYPES.contains(baseType)) {
+            canonical = baseType;
+        } else {
+            Matcher bitType = PG_BIT_TYPE.matcher(baseType);
+            if (bitType.matches()) {
+                String base = "BIT VARYING".equalsIgnoreCase(bitType.group(1))
+                        ? "VARBIT" : bitType.group(1).toUpperCase(Locale.ROOT);
+                String length = bitType.group(2);
+                if (length == null) {
+                    canonical = base;
+                } else {
+                    try {
+                        int parsedLength = Integer.parseInt(length);
+                        if (parsedLength >= 1 && parsedLength <= POSTGRESQL_MAX_BIT_LENGTH) {
+                            canonical = base + "(" + parsedLength + ")";
+                        }
+                    } catch (NumberFormatException ignored) {
+                        return null;
+                    }
+                }
+            }
+        }
+        return canonical == null ? null : canonical + (array ? "[]" : "");
     }
 
     private String quoteTable(String schema, String table, String dbType) {

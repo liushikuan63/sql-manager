@@ -25,6 +25,8 @@ import java.util.List;
 @Api(tags = "类型映射规则管理")
 public class TypeMappingController {
 
+    private static final int DEFAULT_CUSTOM_PRIORITY = 400;
+
     @Autowired
     private TypeMappingMapper typeMappingMapper;
 
@@ -85,7 +87,7 @@ public class TypeMappingController {
         }
         mapping.setIsSystem(0);
         if (mapping.getPriority() == null) {
-            mapping.setPriority(100);
+            mapping.setPriority(DEFAULT_CUSTOM_PRIORITY);
         }
         typeMappingMapper.insert(mapping);
         typeMappingEngine.reloadRules();

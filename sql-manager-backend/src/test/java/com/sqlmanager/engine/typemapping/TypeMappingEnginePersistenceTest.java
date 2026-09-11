@@ -210,6 +210,28 @@ class TypeMappingEnginePersistenceTest {
                 .getMatchedRuleId());
     }
 
+    @Test
+    void explicitCustomSqlServerUnicodeLengthIsNotSilentlyExpanded() {
+        TypeMapping custom = mapping(
+                61L, "MYSQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 400);
+        TypeMappingMapper mapper = mock(TypeMappingMapper.class);
+        when(mapper.selectList(isNull())).thenReturn(Collections.singletonList(custom));
+        TypeMappingEngineImpl engine = new TypeMappingEngineImpl();
+        ReflectionTestUtils.setField(engine, "expressionParser", new TypeExpressionParser());
+        ReflectionTestUtils.setField(engine, "typeMappingMapper", mapper);
+        engine.init();
+
+        TypeMatchResult result = engine.mapType("MYSQL", "SQLSERVER",
+                ColumnMeta.builder()
+                        .originalTypeName("varchar(64)")
+                        .jdbcType(java.sql.Types.VARCHAR)
+                        .charMaxLength(64)
+                        .build());
+
+        assertEquals("NVARCHAR(64)", result.getDestType());
+        assertEquals(Long.valueOf(61L), result.getMatchedRuleId());
+    }
+
     private TypeMapping customRule(long id, String destinationType) {
         return mapping(id, "MYSQL", "POSTGRESQL", "INT", destinationType, 100);
     }

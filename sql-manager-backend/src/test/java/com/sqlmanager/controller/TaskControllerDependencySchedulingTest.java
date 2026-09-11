@@ -33,6 +33,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -398,6 +399,42 @@ class TaskControllerDependencySchedulingTest {
     }
 
     @Test
+    @SuppressWarnings("unchecked")
+    void rejectedExecutorReconcilesLostRestoreCommitAcknowledgement() {
+        MigrationTask task = task(68L, "orders");
+        task.setStatus(1);
+        MigrationTaskMapper mapper = mapper(state(task));
+        when(mapper.update(isNull(), any())).thenReturn(0);
+        TaskSchedulingService schedulingService = mock(TaskSchedulingService.class);
+        when(schedulingService.markQueued(task.getId(), task.getProjectId(), 1)).thenReturn(true);
+        when(schedulingService.restoreRejectedQueue(
+                task.getId(), 1, null, null, null)).thenAnswer(invocation -> {
+            task.setStatus(1);
+            throw new IllegalStateException("restore commit acknowledgement lost");
+        });
+        ThreadPoolExecutor executor = mock(ThreadPoolExecutor.class);
+        when(executor.isShutdown()).thenReturn(true);
+        TaskController controller = new TaskController();
+        ReflectionTestUtils.setField(controller, "taskMapper", mapper);
+        ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
+        ReflectionTestUtils.setField(controller, "executorService", executor);
+
+        RuntimeException failure = assertThrows(RuntimeException.class,
+                () -> ReflectionTestUtils.invokeMethod(controller, "enqueueMigration", task, 1));
+
+        assertTrue(failure.getMessage().contains("restore commit acknowledgement lost"));
+        assertEquals(1, task.getStatus());
+        Map<Long, String> owners = (ConcurrentHashMap<Long, String>)
+                ReflectionTestUtils.getField(controller, "dependencyRecoveryTaskOwners");
+        assertTrue(owners.isEmpty());
+        Map<String, Object> pending = (ConcurrentHashMap<String, Object>)
+                ReflectionTestUtils.getField(controller, "pendingDependencyRecoveries");
+        assertTrue(pending.isEmpty());
+        verify(mapper).update(isNull(), any());
+        verify(mapper).selectById(task.getId());
+    }
+
+    @Test
     void workerFailurePersistenceConvergesAfterCommitAcknowledgementIsLost() {
         MigrationTask task = task(66L, "orders");
         task.setStatus(2);
@@ -445,6 +482,89 @@ class TaskControllerDependencySchedulingTest {
         assertEquals(6, task.getStatus());
         verify(mapper).update(isNull(), any());
         verify(mapper).selectById(task.getId());
+    }
+
+    @Test
+    void targetWriteConflictDetectionNormalizesCaseAndDefaultSchemaConservatively() {
+        MigrationTask exactLeft = targetTask(801L, 10L, "sales", "orders");
+        MigrationTask exactRight = targetTask(802L, 11L, "sales", "orders");
+        MigrationTask caseVariant = targetTask(803L, 12L, " SALES ", " Orders ");
+        MigrationTask defaultSchema = targetTask(804L, 13L, " ", "orders");
+
+        assertFalse(TaskController.findTargetWriteConflicts(
+                Arrays.asList(exactLeft, exactRight)).isEmpty());
+        assertFalse(TaskController.findTargetWriteConflicts(
+                Arrays.asList(exactLeft, caseVariant)).isEmpty());
+        assertFalse(TaskController.findTargetWriteConflicts(
+                Arrays.asList(exactLeft, defaultSchema)).isEmpty());
+        assertTrue(TaskController.findTargetWriteConflicts(Arrays.asList(
+                targetTask(805L, 10L, "sales", "orders"),
+                targetTask(806L, 11L, "archive", "orders"))).isEmpty());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cancellationAfterInnerCleanupStillFinalizesAfterWorkerClaimRemoval() throws Exception {
+        MigrationTask task = task(807L, "orders");
+        task.setStatus(7);
+        MigrationTask stoppedView = task(807L, "orders");
+        stoppedView.setStatus(5);
+        MigrationTaskMapper mapper = mock(MigrationTaskMapper.class);
+        AtomicInteger reads = new AtomicInteger();
+        when(mapper.selectById(task.getId())).thenAnswer(invocation ->
+                reads.incrementAndGet() == 1 ? task : stoppedView);
+        AtomicInteger writes = new AtomicInteger();
+        when(mapper.update(isNull(), any())).thenAnswer(invocation -> {
+            int write = writes.incrementAndGet();
+            if (write == 1) {
+                task.setStatus(2);
+                return 1;
+            }
+            if (write == 2) {
+                return 0;
+            }
+            if (write == 3) {
+                task.setStatus(8);
+                return 1;
+            }
+            if (write == 4 && task.getStatus() == 8) {
+                task.setStatus(6);
+                return 1;
+            }
+            return 0;
+        });
+        CountDownLatch claimRemovalEntered = new CountDownLatch(1);
+        CountDownLatch allowClaimRemoval = new CountDownLatch(1);
+        BlockingWorkerClaims claims = new BlockingWorkerClaims(
+                claimRemovalEntered, allowClaimRemoval);
+        TaskController controller = new TaskController();
+        ReflectionTestUtils.setField(controller, "taskMapper", mapper);
+        ReflectionTestUtils.setField(controller, "workerClaims", claims);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread worker = new Thread(() -> {
+            try {
+                controller.executeMigration(task);
+            } catch (Throwable throwable) {
+                failure.set(throwable);
+            }
+        }, "cancel-after-inner-cleanup");
+        worker.setDaemon(true);
+        worker.start();
+
+        try {
+            assertTrue(claimRemovalEntered.await(2, TimeUnit.SECONDS));
+            assertTrue(ReflectionTestUtils.<Boolean>invokeMethod(controller, "cancelTask", task));
+            assertEquals(8, task.getStatus());
+        } finally {
+            allowClaimRemoval.countDown();
+            worker.join(2000);
+        }
+
+        assertFalse(worker.isAlive());
+        assertNull(failure.get());
+        assertEquals(6, task.getStatus());
+        assertTrue(claims.isEmpty());
+        assertEquals(4, writes.get());
     }
 
     @Test
@@ -572,17 +692,36 @@ class TaskControllerDependencySchedulingTest {
                                                          MigrationTask child) throws Exception {
         Connection connection = mock(Connection.class);
         DatabaseMetaData metadata = mock(DatabaseMetaData.class);
-        ResultSet noKeys = mock(ResultSet.class);
+        ResultSet noImportedKeys = mock(ResultSet.class);
+        ResultSet noParentExportedKeys = mock(ResultSet.class);
+        ResultSet noChildExportedKeys = mock(ResultSet.class);
         ResultSet childKey = mock(ResultSet.class);
         when(connection.getSchema()).thenReturn("public");
         when(connection.getCatalog()).thenReturn("app");
         when(connection.getMetaData()).thenReturn(metadata);
-        when(noKeys.next()).thenReturn(false);
+        when(noImportedKeys.next()).thenReturn(false);
+        when(noParentExportedKeys.next()).thenReturn(false);
+        when(noChildExportedKeys.next()).thenReturn(false);
         when(childKey.next()).thenReturn(true, false);
         when(childKey.getString("PKTABLE_NAME")).thenReturn("orders");
         when(childKey.getString("PKTABLE_SCHEM")).thenReturn("public");
-        when(metadata.getImportedKeys(eq("app"), eq("public"), eq("orders"))).thenReturn(noKeys);
+        when(childKey.getString("FK_NAME")).thenReturn("fk_order_items_orders");
+        when(childKey.getString("FKCOLUMN_NAME")).thenReturn("order_id");
+        when(childKey.getString("PKCOLUMN_NAME")).thenReturn("id");
+        when(childKey.getShort("KEY_SEQ")).thenReturn((short) 1);
+        when(childKey.getShort("UPDATE_RULE"))
+                .thenReturn((short) DatabaseMetaData.importedKeyNoAction);
+        when(childKey.getShort("DELETE_RULE"))
+                .thenReturn((short) DatabaseMetaData.importedKeyRestrict);
+        when(childKey.getShort("DEFERRABILITY"))
+                .thenReturn((short) DatabaseMetaData.importedKeyNotDeferrable);
+        when(metadata.getImportedKeys(eq("app"), eq("public"), eq("orders")))
+                .thenReturn(noImportedKeys);
         when(metadata.getImportedKeys(eq("app"), eq("public"), eq("order_items"))).thenReturn(childKey);
+        when(metadata.getExportedKeys(eq("app"), eq("public"), eq("orders")))
+                .thenReturn(noParentExportedKeys);
+        when(metadata.getExportedKeys(eq("app"), eq("public"), eq("order_items")))
+                .thenReturn(noChildExportedKeys);
         return new ProjectDependencyPlanner().inspect(connection, "POSTGRESQL",
                 Arrays.asList(parent, child), new HashSet<>(Arrays.asList(parent.getId(), child.getId())));
     }
@@ -603,14 +742,22 @@ class TaskControllerDependencySchedulingTest {
         MigrationProject project = new MigrationProject();
         project.setId(10L);
         project.setSrcSourceId(20L);
+        project.setDestSourceId(21L);
         MigrationProjectMapper projectMapper = mock(MigrationProjectMapper.class);
         when(projectMapper.selectById(10L)).thenReturn(project);
 
         DataSource source = new DataSource();
         source.setId(20L);
         source.setDbType("POSTGRESQL");
+        DataSource destination = new DataSource();
+        destination.setId(21L);
+        destination.setDbType("POSTGRESQL");
+        destination.setHost("db.example.test");
+        destination.setPort(5432);
+        destination.setDbName("application");
         DataSourceMapper dataSourceMapper = mock(DataSourceMapper.class);
         when(dataSourceMapper.selectById(20L)).thenReturn(source);
+        when(dataSourceMapper.selectById(21L)).thenReturn(destination);
 
         Connection connection = mock(Connection.class);
         JdbcConnectionFactory connectionFactory = mock(JdbcConnectionFactory.class);
@@ -645,5 +792,36 @@ class TaskControllerDependencySchedulingTest {
         task.setStatus(7);
         task.setTotalRows(1L);
         return task;
+    }
+
+    private MigrationTask targetTask(Long id, Long projectId, String schema, String table) {
+        MigrationTask task = task(id, "source_" + id);
+        task.setProjectId(projectId);
+        task.setDestSchema(schema);
+        task.setDestTable(table);
+        return task;
+    }
+
+    private static final class BlockingWorkerClaims extends ConcurrentHashMap<Long, Object> {
+        private final CountDownLatch removalEntered;
+        private final CountDownLatch allowRemoval;
+
+        private BlockingWorkerClaims(CountDownLatch removalEntered,
+                                     CountDownLatch allowRemoval) {
+            this.removalEntered = removalEntered;
+            this.allowRemoval = allowRemoval;
+        }
+
+        @Override
+        public boolean remove(Object key, Object value) {
+            removalEntered.countDown();
+            try {
+                assertTrue(allowRemoval.await(2, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            }
+            return super.remove(key, value);
+        }
     }
 }

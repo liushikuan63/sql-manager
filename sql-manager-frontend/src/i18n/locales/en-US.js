@@ -142,6 +142,7 @@ export default {
     databaseRequired: 'Enter a database name',
     usernameRequired: 'Enter a username',
     passwordRequired: 'Enter a password',
+    connectionImmutable: 'This data source is referenced by {0} migration project(s). Only its name can be changed. Copy it and create a new project for different connection settings.',
     deleteConfirm: 'Delete data source “{name}”?',
     deleteTitle: 'Confirm deletion',
     connectionSuccess: 'Connection succeeded',
@@ -368,6 +369,12 @@ export default {
     batchActionTitle: 'Confirm batch action',
     actionSuccess: '{action} succeeded',
     noEligibleTask: 'None of the selected tasks supports this action in its current state',
+    queueFailed: 'The migration task could not be queued safely: {0}',
+    queueUnavailable: 'The migration queue is full or the task state changed. Refresh and try again later.',
+    commitReconciliation: {
+      startRequired: 'The destination state has not been reconciled. Starting is blocked; review the destination table and checkpoint first.',
+      retryRequired: 'The destination state has not been reconciled. Retry is blocked; review the destination table and checkpoint first.'
+    },
     batchActionSuccess: '{action} succeeded for {count} task(s)',
     batchActionSkipped: ', {count} skipped',
     validationCompleted: 'Validation completed: {result}',
@@ -377,12 +384,33 @@ export default {
     failureCategory: 'Failure category: {category}',
     recommendation: 'Recommendation: {advice}',
     rawDetails: 'Raw details: {details}',
+    manualReconciliation: 'Manual review required',
+    dependencyProjectWarning: 'Project {projectId}: {reason}',
+    dependencyPlan: {
+      sameProject: 'Strong-dependency analysis requires all tasks to belong to the same migration project',
+      manualReconciliation: 'Task {0} has unreconciled destination state. Start and automatic retry are blocked; reconcile the destination table and checkpoint first.',
+      projectMissing: 'The migration project was not found, so strong dependencies cannot be analyzed.',
+      sourceMissing: 'The source data source was not found, so strong dependencies cannot be analyzed.',
+      destinationMissing: 'The destination data source was not found, so destination write ownership cannot be established.',
+      targetConflict: 'Multiple tasks targeting the same physical destination write to the same table, so a safe strong-dependency barrier cannot be established: {0}',
+      inspectFailed: 'Foreign-key dependencies could not be analyzed safely: {0}',
+      cycle: 'A cyclic or self-referencing foreign key was found. The current task model cannot safely defer constraints or perform two-phase backfill, so execution was rejected: {0}',
+      unselectedParent: 'A parent task is incomplete and was not selected. Child-task execution was rejected: {0}',
+      partialParent: 'A strongly related parent must migrate all rows. Structure-only, WHERE-filtered, or time-windowed parents cannot guarantee referential completeness, so execution was rejected: {0}',
+      externalParent: 'A foreign-key parent table is outside this migration project, so destination parent data cannot be verified and execution was rejected: {0}',
+      queueFailed: 'The strongly related task group could not be queued atomically: {0}',
+      restoreFailed: 'The strongly related task group was rejected, but its previous state could not be restored atomically: {0}'
+    },
     failure: {
       restartInterrupted: 'The task was interrupted by a system restart. It has been reset to pending and retains its checkpoint; start it again to resume.',
-      dataIncomplete: 'Startup validation found incomplete migration data. The task has been marked failed; inspect it and retry.',
+      dataIncomplete: 'Migration data is incomplete. The task is failed with its checkpoint preserved; inspect the cause before resuming.',
       executionFailed: 'Migration execution failed. Review the raw error details.',
       typeMappingFailed: 'Type mapping could not build a safe destination structure. Review the raw details and add a verified custom mapping.',
-      targetRowMismatch: 'The target row count does not match the migrated row count. Inspect the target table and retry.'
+      targetRowMismatch: 'The target row count does not match the migrated row count. Direct retry is blocked; reconcile the target table, checkpoint, and committed data manually.',
+      checkpointReconciliationRequired: 'The durable checkpoint cannot prove that resume or reset is safe. It has been preserved and automatic retry is blocked; reconcile the target table and checkpoint, then rebuild or restore as appropriate.',
+      dependencyBlocked: 'A parent task did not complete, so this child task was not executed. Resolve the parent task and plan the run again.',
+      commitPending: 'The process may have stopped between destination commit and checkpoint confirmation. Reconcile the destination table and checkpoint manually.',
+      commitOutcomeUnknown: 'The destination commit outcome is unknown. Automatic resume, start, and retry are blocked to prevent duplicate writes; reconcile the destination table and checkpoint manually.'
     },
     status: {
       pending: 'Pending',
@@ -436,7 +464,7 @@ export default {
     deleteTitle: 'Confirm deletion',
     empty: 'No type mappings',
     loadFailed: 'Failed to load type mappings',
-    priorityHint: 'Lower values match first. Use a higher value for a new rule to avoid overriding built-in rules.'
+    priorityHint: 'Higher values match first. The default 400 overrides built-in rules; lower it to keep built-ins first.'
   },
   config: {
     title: 'System configuration',

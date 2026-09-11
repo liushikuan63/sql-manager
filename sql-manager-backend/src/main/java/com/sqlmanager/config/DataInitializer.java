@@ -159,9 +159,27 @@ public class DataInitializer implements CommandLineRunner {
             addColumnIfMissing(conn, "t_migration_task", "failure_code", "VARCHAR(64) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "failure_args", "TEXT DEFAULT NULL", null);
 
+            ensureShardCheckpointTable(conn);
             ensureTypeMappingUniqueRule(conn);
         } catch (Exception e) {
-            log.warn("数据库升级检查失败: {}", e.getMessage());
+            log.error("显式数据库升级失败，拒绝在未知 schema 状态下继续启动", e);
+            throw new IllegalStateException("APP_SCHEMA_MIGRATION_ENABLED=true，但数据库升级失败", e);
+        }
+    }
+
+    /** Creates the durable per-shard intent/checkpoint table for upgraded databases. */
+    static void ensureShardCheckpointTable(Connection conn) throws SQLException {
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS t_migration_shard_ckpt ("
+                    + "task_id BIGINT NOT NULL, "
+                    + "shard_no INTEGER NOT NULL, "
+                    + "lo_key VARCHAR(128) DEFAULT NULL, "
+                    + "hi_key VARCHAR(128) DEFAULT NULL, "
+                    + "last_pk_value VARCHAR(256) DEFAULT NULL, "
+                    + "migrated_rows BIGINT DEFAULT 0, "
+                    + "status INTEGER DEFAULT 1, "
+                    + "update_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+                    + "PRIMARY KEY (task_id, shard_no))");
         }
     }
 

@@ -98,32 +98,77 @@ public class DataSourceController {
 
     @ApiOperation("更新数据源")
     @PutMapping("/{id}")
+    @Transactional
     public Result<?> update(@PathVariable Long id, @RequestBody DataSource dataSource) {
-        DataSource existing = dataSourceMapper.selectById(id);
+        // Project creation and deletion use the same row lock. Once a project has
+        // captured this ID, keeping connection identity immutable prevents a task
+        // planned against one database from later running against another one.
+        DataSource existing = dataSourceMapper.selectActiveByIdForUpdate(id);
         if (existing == null) {
-            return Result.fail(404, "数据源不存在");
+            return Result.localizedFail(404, "数据源不存在", "error.source.notFound");
         }
         // 在密码仍为明文或脱敏占位时校验输入；加密后的密文长度不能按明文规则校验。
         DataSourceInputValidator.validate(dataSource, false);
+        if (dataSource.getCharset() == null || dataSource.getCharset().trim().isEmpty()) {
+            dataSource.setCharset(existing.getCharset());
+        } else {
+            dataSource.setCharset(dataSource.getCharset().trim());
+        }
+
+        String requestedPassword = dataSource.getPassword();
+        boolean replacesPassword = requestedPassword != null
+                && !requestedPassword.isEmpty()
+                && !"******".equals(requestedPassword);
+        long references = projectMapper.selectCount(new LambdaQueryWrapper<com.sqlmanager.entity.MigrationProject>()
+                .eq(com.sqlmanager.entity.MigrationProject::getSrcSourceId, id)
+                .or()
+                .eq(com.sqlmanager.entity.MigrationProject::getDestSourceId, id));
+        if (references > 0 && (replacesPassword || connectionIdentityChanged(existing, dataSource))) {
+            return Result.localizedFail(409,
+                    "该数据源已被 " + references
+                            + " 个迁移项目引用；只能修改名称。请复制数据源并为新连接创建新项目",
+                    "datasource.connectionImmutable", references);
+        }
+
         // 如果密码为空或脱敏值 "******"，则保留现有凭据；历史安装中无 v1: 前缀
         // 的明文凭据在此次安全更新中立即升级为 AES-GCM 密文，不再无限期保留。
-        String pwd = dataSource.getPassword();
-        if (pwd == null || pwd.isEmpty() || "******".equals(pwd)) {
+        String persistedPassword;
+        if (!replacesPassword) {
             String storedPassword = existing.getPassword();
             if (!passwordCipher.isEncrypted(storedPassword)) {
                 DataSourceInputValidator.validatePassword(storedPassword, true);
-                dataSource.setPassword(passwordCipher.encrypt(storedPassword));
+                persistedPassword = passwordCipher.encrypt(storedPassword);
                 log.info("已在数据源更新时升级历史明文密码: sourceId={}", id);
             } else {
-                dataSource.setPassword(storedPassword);
+                persistedPassword = storedPassword;
             }
         } else {
-            dataSource.setPassword(passwordCipher.encrypt(pwd));
+            persistedPassword = passwordCipher.encrypt(requestedPassword);
         }
-        dataSource.setId(id);
-        dataSource.setCreateBy(existing.getCreateBy());
-        dataSourceMapper.updateById(dataSource);
+
+        // Build the update explicitly so request-only fields cannot change logical
+        // deletion state or creation audit fields through mass assignment.
+        DataSource update = new DataSource();
+        update.setId(id);
+        update.setName(dataSource.getName());
+        update.setDbType(dataSource.getDbType());
+        update.setHost(dataSource.getHost());
+        update.setPort(dataSource.getPort());
+        update.setDbName(dataSource.getDbName());
+        update.setUsername(dataSource.getUsername());
+        update.setPassword(persistedPassword);
+        update.setCharset(dataSource.getCharset());
+        dataSourceMapper.updateById(update);
         return Result.success("更新成功");
+    }
+
+    private boolean connectionIdentityChanged(DataSource existing, DataSource requested) {
+        return !Objects.equals(existing.getDbType(), requested.getDbType())
+                || !Objects.equals(existing.getHost(), requested.getHost())
+                || !Objects.equals(existing.getPort(), requested.getPort())
+                || !Objects.equals(existing.getDbName(), requested.getDbName())
+                || !Objects.equals(existing.getUsername(), requested.getUsername())
+                || !Objects.equals(existing.getCharset(), requested.getCharset());
     }
 
     @ApiOperation("删除数据源")

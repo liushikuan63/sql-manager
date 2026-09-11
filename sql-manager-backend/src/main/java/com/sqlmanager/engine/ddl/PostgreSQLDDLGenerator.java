@@ -118,9 +118,11 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
                 // 故追加大写变体 DROP（仅在实际发生折叠时存在该变体）。DROP 均幂等（IF EXISTS），
                 // 不存在的变体静默跳过，不会误删其他表
                 String name = tableMeta.getTableName();
-                String dropSql = "DROP TABLE IF EXISTS " + qualifiedTableName(tableMeta) + " CASCADE;\n";
+                // Never cascade here. An unknown target-side FK, view, or other
+                // dependency must stop replacement instead of being deleted silently.
+                String dropSql = "DROP TABLE IF EXISTS " + qualifiedTableName(tableMeta) + ";\n";
                 if (!name.equals(SqlDialectUtil.foldPgCase(name))) {
-                    dropSql += "DROP TABLE IF EXISTS " + legacyUppercaseTableName(tableMeta) + " CASCADE;\n";
+                    dropSql += "DROP TABLE IF EXISTS " + legacyUppercaseTableName(tableMeta) + ";\n";
                 }
                 return dropSql + generateCreateTable(tableMeta);
             }

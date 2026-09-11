@@ -107,6 +107,7 @@ migration:
   lob-write-batch-size: 1500         # v3.18：BLOB/CLOB 大字段表专用写批聚合阈值（默认 1500）——避免大字段聚合成大批次造成单次 INSERT/commit 长事务与内存峰值；非 lob 表回退 batch_size(10000)
   migrate-secondary-indexes: true   # v3.17：是否迁移目标表二级索引（索引与建表解耦，此前 generateCreateIndexes 未被调用导致目标库二级索引从未迁移）
   index-create-timing: AFTER_DATA   # v3.17：索引创建时机 BEFORE_DATA=随建表(数据迁移前) / AFTER_DATA=数据迁移完成后 / NONE=不创建；AFTER_DATA 先导数据后建索引，提升大表装载速度
+  mysql-max-index-key-bytes: ${MIGRATION_MYSQL_MAX_INDEX_KEY_BYTES:3072} # 目标实例允许的 InnoDB 索引键字节预算；小页或旧行格式应调低
   # v3.18 源库读限流（分类型）：大字段表与普通表用独立并发/速率参数，互不影响。
   # LOB 并发降到 4 给大字段表更多源库带宽（普通表仍 8 不受影响）；0=不限；速率默认 0（不按 RPS 限）
   source-max-concurrent-lob-readers: 4       # 大字段表专用在途源读批并发上限（LOB 表共享此门，普通表隔离）
@@ -142,7 +143,9 @@ migration:
   write-io-retry-max: 2             # v3.25：写批连接重置(I/O/SSL Connection reset)最大重试次数（重试时重开目标连接重写同批）
   write-io-retry-delay-ms: 3000    # v3.25：写批连接重置重试前等待毫秒
   use-copy-load: false             # v3.19：目标库 COPY 协议装载开关（仅 PG/HIGHGO + 非 LOB 表；默认 false，开启后写入提速但需先压测）
-  table-shard-parallel: 0          # v3.19(P0, 预留)：单大表表内分片并行读分片数（0=关）。注：需配套分片级断点，当前仅设计预留，未启用
+  # opt-in 表内分片：0=关闭，>=2 时仅对可精确表示为 signed long 的整数单列主键生效。
+  # 固定边界持久化到 t_migration_shard_ckpt；存在可恢复分片时禁止修改分片数或降级单线程。
+  table-shard-parallel: 0
   # v3.31：时间列游标（大表提速核心）——源表时间列有索引时，读批以 (时间列,ROWID) 作游标走索引范围扫描，
   # 仅读时间窗口内行，避免 ROWID 游标在数亿行大表上按 ROWID 物理顺序全表扫描（单批 500~900s 根因）
   time-cursor-enabled: true        # true 且源表时间列有索引时启用时间列游标

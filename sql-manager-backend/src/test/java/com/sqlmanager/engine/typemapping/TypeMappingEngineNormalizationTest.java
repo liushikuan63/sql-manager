@@ -39,6 +39,18 @@ class TypeMappingEngineNormalizationTest {
     }
 
     @Test
+    void keepsUnconstrainedOracleFamilyNumberUnbounded() {
+        assertEquals("NUMBER", SourceTypeNormalizer.normalize("ORACLE",
+                column("NUMBER", Types.NUMERIC, 0, -127, null)));
+        assertEquals("NUMBER", SourceTypeNormalizer.normalize("ORACLE",
+                column("NUMBER", Types.NUMERIC, 38, -127, null)));
+        assertEquals("NUMBER", SourceTypeNormalizer.normalize("DAMENG",
+                column("NUMBER", Types.NUMERIC, null, null, null)));
+        assertEquals("NUMBER(38,10)", SourceTypeNormalizer.normalize("ORACLE",
+                column("NUMBER(38,10)", Types.NUMERIC, 0, -127, null)));
+    }
+
+    @Test
     void normalizesMySqlQualifiersAndDoesNotGuessTinyIntBooleanSemantics() {
         assertEquals("INT UNSIGNED", SourceTypeNormalizer.normalize("MYSQL",
                 column("int(11) unsigned zerofill", Types.INTEGER, 10, 0, null)));
@@ -46,6 +58,12 @@ class TypeMappingEngineNormalizationTest {
                 column("tinyint(1)", Types.TINYINT, 3, 0, null)));
         assertEquals("ENUM", SourceTypeNormalizer.normalize("MYSQL",
                 column("enum('a','b,c')", Types.VARCHAR, null, null, 3)));
+        assertEquals("FLOAT(23)", SourceTypeNormalizer.normalize("MYSQL",
+                column("float(23)", Types.FLOAT, 7, null, null)));
+        assertEquals("FLOAT(24)", SourceTypeNormalizer.normalize("MYSQL",
+                column("float(24)", Types.FLOAT, 7, null, null)));
+        assertEquals("FLOAT(25)", SourceTypeNormalizer.normalize("MYSQL",
+                column("float(25)", Types.DOUBLE, 15, null, null)));
     }
 
     @Test
@@ -74,6 +92,30 @@ class TypeMappingEngineNormalizationTest {
                 column("text", Types.LONGVARCHAR, null, null, null), "NVARCHAR(MAX)");
         assertMapped(engine, "POSTGRESQL", "SQLSERVER",
                 column("bytea", Types.BINARY, 1_000_000, null, null), "VARBINARY(MAX)");
+    }
+
+    @Test
+    void mapsMySqlFloatBinaryPrecisionAtTheDocumentedBoundary() {
+        TypeMappingEngineImpl engine = newEngine();
+
+        assertMapped(engine, "MYSQL", "POSTGRESQL",
+                column("float(23)", Types.FLOAT, 7, null, null), "REAL");
+        assertMapped(engine, "MYSQL", "POSTGRESQL",
+                column("float(24)", Types.FLOAT, 7, null, null), "REAL");
+        assertMapped(engine, "MYSQL", "POSTGRESQL",
+                column("float(25)", Types.DOUBLE, 15, null, null), "DOUBLE PRECISION");
+        assertMapped(engine, "MYSQL", "HIGHGO",
+                column("float(53)", Types.DOUBLE, 15, null, null), "DOUBLE PRECISION");
+        assertMapped(engine, "MYSQL", "SQLSERVER",
+                column("float(24)", Types.FLOAT, 7, null, null), "REAL");
+        assertMapped(engine, "MYSQL", "SQLSERVER",
+                column("float(25)", Types.DOUBLE, 15, null, null), "FLOAT(53)");
+        assertMapped(engine, "MYSQL", "ORACLE",
+                column("float(23)", Types.FLOAT, 7, null, null), "BINARY_FLOAT");
+        assertMapped(engine, "MYSQL", "ORACLE",
+                column("float(24)", Types.FLOAT, 7, null, null), "BINARY_FLOAT");
+        assertMapped(engine, "MYSQL", "ORACLE",
+                column("float(25)", Types.DOUBLE, 15, null, null), "BINARY_DOUBLE");
     }
 
     @Test

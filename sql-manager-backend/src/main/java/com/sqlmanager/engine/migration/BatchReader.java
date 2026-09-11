@@ -26,9 +26,10 @@ import java.util.List;
  * WHERE 中混用 ROWNUM 与 ORDER BY，会先截取任意子集再排序，导致主键游标
  * 跳行（丢数据），必须用子查询先排序再截行。
  *
- * 无主键降级策略：
- * 当表没有主键时，退化为 OFFSET 偏移分页（Oracle/达梦用 ROWNUM 包裹），
- * 游标位点复用 lastPkValue 字段存放已读偏移量，保证不重复、不遗漏。
+ * 稳定游标边界：
+ * - Oracle/达梦使用 ROWID 物理游标，允许无主键表迁移；
+ * - 其他源库必须存在稳定的单列或复合主键。无序 OFFSET 分页无法证明不重不漏，
+ *   因此数据迁移失败关闭，结构迁移仍可由上层单独执行。
  */
 @Slf4j
 public class BatchReader {
@@ -36,9 +37,9 @@ public class BatchReader {
     /**
      * 时间游标 v2：用 epochSecond + nanos 保存 JDBC Timestamp 的完整精度。
      *
-     * <p>旧格式 {@code TS|epochMillis|rowid} 仍可读取，但它本身只记录到毫秒，
-     * 因而恢复后只能保证旧断点已经持久化的精度；新生成的断点一律使用本格式，避免
-     * 微秒/纳秒相同毫秒值的记录在恢复时被跳过。</p>
+     * <p>旧格式 {@code TS|epochMillis|rowid} 已经丢失源值的微秒/纳秒部分，不能证明
+     * 恢复谓词不会重读同一毫秒内的记录，因此只识别为历史格式并失败关闭；新生成和
+     * 可恢复的断点一律使用本格式。</p>
      */
     private static final String TIME_CURSOR_V2_PREFIX = "TS2|";
     private static final String LEGACY_TIME_CURSOR_PREFIX = "TS|";
@@ -47,8 +48,8 @@ public class BatchReader {
      * 游标分批读取语句超时（秒，默认 3600）：由 MigrationExecutor 注入配置。
      *
      * ORA-01013 根因说明（v3.14 排查结论）：本值经 Statement.setQueryTimeout 落到 Oracle
-     * JDBC 驱动；对「无索引主键游标」(ORDER BY 全表排序) 或「无主键 OFFSET 分页」(每批
-     * 全表扫描+排序) 的超大表，单批 SELECT 可能耗时数十分钟。若该值过小（原 600s），
+     * JDBC 驱动；对「无索引主键游标」或 Oracle/达梦 ROWID 物理游标的超大表，
+     * 单批 SELECT 可能耗时数十分钟。若该值过小（原 600s），
      * 未完成查询会被驱动主动 perform cancel() 打断 server-side SQL，Oracle 即报
      * 「ORA-01013: 用户请求取消当前的操作」（日志异常栈顶部即 OraclePreparedStatement
      * .executeQuery -> readBatch(L85)）。该值应作为「兜底防挂死」保护而非「正常完成阈值」，
@@ -96,25 +97,26 @@ public class BatchReader {
      *
      * @param conn           源数据库连接
      * @param context        迁移上下文
-     * @param lastPkValue    上一批最后一条记录的主键值（null 表示从头开始；无主键时为已读偏移量）
+     * @param lastPkValue    上一批最后一条记录的主键或 ROWID 位点（null 表示从头开始）
      * @return 读取到的数据行列表（每行为 Object[]，按 columnMappings 顺序排列）
      * @throws SQLException 源库查询失败或游标超时
      */
     public BatchResult readBatch(Connection conn, MigrationContext context, Object lastPkValue) throws SQLException {
+        requireStableDataCursor(context, lastPkValue);
         boolean hasPk = context.getPrimaryKeyColumns() != null && !context.getPrimaryKeyColumns().isEmpty();
-        // SQL Server 的 OFFSET/FETCH 必须有确定的 ORDER BY；无主键时无法构造可续传的稳定顺序。
-        // 拒绝该组合，不能以常量排序伪装成可恢复迁移，否则并发写入/执行计划变化会重复或漏行。
-        if (!hasPk && isSqlServerSource(context)) {
-            throw new SQLException("SQL Server 无主键表不支持可断点续传的数据迁移，请先建立稳定主键");
-        }
-        // v3.31：时间列游标（大表提速核心）——任务配置了时间窗口(timeField)且时间列有索引时，
+        // v3.31：时间列游标（大表提速核心）——任务配置了实际时间边界且时间列有索引时，
         // 以时间列作游标（ORDER BY timeCol, ROWID），走索引范围扫描只读窗口内行，避免 ROWID 游标
         // 在数亿行大表上的全表物理扫描（此前每批 500~900s）。断点格式 "TS|<ts>|<rowid>"。
         // 兼容：旧断点（非 TS| 前缀）视为 ROWID 游标断点，继续走 ROWID 路径不丢数据。
         boolean timeCursor = isTimeCursorEligible(context, lastPkValue);
+        if (!timeCursor && isOracleFamilySource(context) && hasTimeCursorPrefix(lastPkValue)) {
+            // 时间排序断点不能安全降级成 ROWID 排序继续，否则可能跳过尚未读取的行。
+            // 正常执行器会在进入读批前安全重置；直接调用读取器时则失败关闭。
+            throw new SQLException("当前任务不能从时间游标断点安全切换为 ROWID，"
+                    + "请清除任务断点后从当前数据范围起点重试");
+        }
         // v3.18：源库 Oracle/达梦表（含主键/无主键）统一采用 ROWID 物理游标（O(1) 免排序）。
-        boolean rowidCursor = !timeCursor && isOracleFamilySource(context)
-                && (hasPk || !isLegacyNumericOffset(lastPkValue));
+        boolean rowidCursor = !timeCursor && isOracleFamilySource(context);
         String sql = buildReadSQL(context, lastPkValue, timeCursor);
         List<Object[]> rows = new ArrayList<>();
         Object newLastPk = null;
@@ -129,18 +131,11 @@ public class BatchReader {
                     throw new java.sql.SQLException("时间游标断点格式异常（无法解析）: " + lastPkValue
                             + "，请重置任务断点后重试");
                 }
-                if (isLegacyTimeCursor(lastPkValue.toString())) {
-                    log.warn("使用旧毫秒级时间游标断点恢复: taskId={}, checkpoint={}; 本批完成后将升级为 TS2 格式",
-                            context.getTaskId(), lastPkValue);
-                }
                 ps.setTimestamp(1, (Timestamp) tc[0]);
                 ps.setTimestamp(2, (Timestamp) tc[0]);
                 ps.setString(3, (String) tc[1]);
             } else if (rowidCursor && lastPkValue != null) {
-                // v3.31.1：兼容「时间游标断点(TS|ts|rowid) 但时间游标不可用(索引探测失败/关闭)」场景——
-                // 解包出其中的 rowid 作为 ROWID 游标位点，否则把整串 "TS|..." 绑给 ROWID> 会报
-                // ORA-01410(无效的 ROWID)。见 parseTimeCursor。
-                ps.setString(1, unwrapTimeCursorRowid(lastPkValue));
+                ps.setString(1, lastPkValue.toString());
             } else if (hasPk && lastPkValue != null) {
                 bindCursorParams(ps, lastPkValue, context);
             }
@@ -149,7 +144,6 @@ public class BatchReader {
 
             try (ResultSet rs = ps.executeQuery()) {
                 int columnCount = context.getColumnMappings().size();
-                long offset = parseOffset(lastPkValue);
                 // v3.18 ROWID 游标：结果集较 columnMappings 多一列 row_id__（位于 columnCount+1）
                 // v3.31 时间游标：多两列 time_val__（columnCount+1）与 row_id__（columnCount+2）
                 int ridCol = timeCursor ? columnCount + 2 : columnCount + 1;
@@ -158,7 +152,8 @@ public class BatchReader {
                 while (rs.next()) {
                     Object[] row = new Object[columnCount];
                     for (int i = 0; i < columnCount; i++) {
-                        row[i] = rs.getObject(i + 1);
+                        row[i] = readColumnValue(rs, i + 1,
+                                context.getColumnMappings().get(i), context.getSrcDbType());
                     }
                     rows.add(row);
 
@@ -176,16 +171,14 @@ public class BatchReader {
                     } else if (hasPk) {
                         List<String> pkCols = context.getPrimaryKeyColumns();
                         if (pkCols.size() == 1) {
-                            newLastPk = rs.getObject(pkCols.get(0));
+                            newLastPk = primaryKeyValueFromRow(row, context, 0);
                         } else {
                             Object[] pkVals = new Object[pkCols.size()];
                             for (int p = 0; p < pkCols.size(); p++) {
-                                pkVals[p] = rs.getObject(pkCols.get(p));
+                                pkVals[p] = primaryKeyValueFromRow(row, context, p);
                             }
                             newLastPk = pkVals;
                         }
-                    } else {
-                        newLastPk = offset + rows.size();
                     }
                 }
             }
@@ -195,10 +188,10 @@ public class BatchReader {
     }
 
     /**
-     * v3.31：时间列游标是否可用——任务配置了时间窗口(timeField 非空) + 源为 Oracle/达梦 +
+     * v3.31：时间列游标是否可用——任务配置了实际时间边界 + 源为 Oracle/达梦 +
      * 断点为时间游标格式（或首批无断点）。时间列是否有索引由上下文已探测结果决定（避免每批探测）。
-     * 完整校验断点格式（TS2|&lt;epochSecond&gt;|&lt;nanos&gt;|&lt;rowid&gt;，或旧
-     * TS|&lt;epochMillis&gt;|&lt;rowid&gt;），仅校验前缀会放过损坏断点，
+     * 完整校验断点格式（TS2|&lt;epochSecond&gt;|&lt;nanos&gt;|&lt;rowid&gt;）；旧
+     * TS|&lt;epochMillis&gt;|&lt;rowid&gt; 已丢失亚毫秒精度，不能安全续传。仅校验前缀会放过损坏断点，
      * 导致后续 parseTimeCursor 返回 null 强转 NPE；损坏断点交由 execute() 断点兼容逻辑清除。
      * 另：并行提示(PARALLEL)会破坏索引扫描的 (timeCol, ROWID) 顺序保证（时间游标依赖该顺序），
      * 启用并行时强制回退 ROWID 游标，避免并行执行结果乱序导致游标跳行丢数据。
@@ -207,6 +200,8 @@ public class BatchReader {
         if (!isOracleFamilySource(context)) return false;
         if (parallelHint > 0) return false;
         if (context.getTimeField() == null || context.getTimeField().isEmpty()) return false;
+        // 仅配置 timeField 不改变数据范围，必须走 ROWID 整表游标以包含时间列为 NULL 的行。
+        if (!hasTimeBoundary(context)) return false;
         if (!context.isTimeCursorIndexed() || context.getTimeCursorIndexName() == null) return false;
         if (lastPkValue == null) return true;
         // 断点格式兼容：TS| 前缀→时间游标；其他（rowid/主键）→ 继续原游标路径
@@ -214,7 +209,7 @@ public class BatchReader {
     }
 
     /**
-     * v3.31.3：校验时间游标断点是否为完整合法格式 "TS|<epochMillis>|<rowid>"。
+     * 校验时间游标断点是否为完整、可安全恢复的 TS2 格式。
      * 静态方法，供 MigrationExecutor 断点兼容逻辑复用（识别损坏断点并清除重迁）。
      */
     static boolean isValidTimeCursorFormat(String s) {
@@ -222,8 +217,8 @@ public class BatchReader {
     }
 
     /**
-     * 解析时间游标断点。TS2 完整恢复秒和纳秒；旧 TS 格式显式按毫秒兼容，
-     * 不会把一个已包含纳秒的 TS2 断点悄然截断为毫秒。
+     * 解析时间游标断点。仅 TS2 能完整恢复秒和纳秒；旧 TS 格式返回 null，
+     * 由执行器转入人工核对，不能用已截断的毫秒值构造恢复谓词。
      */
     static Object[] parseTimeCursor(Object v) {
         if (v == null) return null;
@@ -238,13 +233,6 @@ public class BatchReader {
                 if (nanos < 0 || nanos > 999_999_999) return null;
                 return new Object[]{java.sql.Timestamp.from(java.time.Instant.ofEpochSecond(epochSecond, nanos)), parts[3]};
             }
-            if (s.startsWith(LEGACY_TIME_CURSOR_PREFIX)) {
-                // 旧格式仅存 epochMillis，无法凭空恢复已丢失的微秒/纳秒；保留其原有语义以便升级。
-                String[] parts = s.split("\\|", 3);
-                if (parts.length != 3 || parts[2].isEmpty()) return null;
-                long millis = Long.parseLong(parts[1]);
-                return new Object[]{new java.sql.Timestamp(millis), parts[2]};
-            }
         } catch (NumberFormatException | java.time.DateTimeException e) {
             return null;
         }
@@ -258,20 +246,6 @@ public class BatchReader {
         }
         java.time.Instant instant = timestamp.toInstant();
         return TIME_CURSOR_V2_PREFIX + instant.getEpochSecond() + "|" + timestamp.getNanos() + "|" + rowid;
-    }
-
-    private static boolean isLegacyTimeCursor(String value) {
-        return value != null && value.startsWith(LEGACY_TIME_CURSOR_PREFIX);
-    }
-
-    /**
-     * 从 TS2 或旧 TS 时间游标断点中解包 rowid 段；非时间游标格式原样返回。
-     * 用于时间游标不可用（索引探测失败/功能关闭）时，ROWID 游标能复用同一位点续传，
-     * 避免把 "TS|..." 整串绑给 ROWID>? 触发 ORA-01410（无效的 ROWID）。
-     */
-    private String unwrapTimeCursorRowid(Object v) {
-        Object[] tc = parseTimeCursor(v);
-        return tc != null ? (String) tc[1] : v.toString();
     }
 
     /**
@@ -294,16 +268,6 @@ public class BatchReader {
         if (!timeCond.isEmpty()) {
             sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
         }
-        // v3.31.3：时间游标启用时，读集排除 NULL 时间行（见 buildTimeCursorReadSQL），
-        // COUNT 口径必须一致，否则仅配置时间字段（无边界）时统计含 NULL 行而迁移不含，
-        // 完成前完整性校验（migrated < total）会误报「迁移数据不完整」。
-        if (context.isTimeCursorIndexed()
-                && context.getTimeField() != null && !context.getTimeField().isEmpty()) {
-            String tcol = quoteIdentifier(context.getTimeField(), context.getSrcDbType());
-            sql.append(hasWhere || !timeCond.isEmpty() ? " AND " : " WHERE ")
-               .append(tcol).append(" IS NOT NULL");
-        }
-
         try (Statement stmt = conn.createStatement()) {
             applyQueryTimeout(stmt, countTimeoutSeconds);
             try (ResultSet rs = stmt.executeQuery(sql.toString())) {
@@ -344,16 +308,16 @@ public class BatchReader {
         String srcDbType = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
         boolean isOracleFamily = "ORACLE".equals(srcDbType) || "DAMENG".equals(srcDbType);
 
-        // v3.18 修复 Oracle 复合主键游标 ORDER BY 全表排序慢/卡（如 task486 GREEN_UNSATURATED_PHA）：
+        // v3.18 修复 Oracle 低基数复合主键游标 ORDER BY 反复全表排序慢/卡：
         // 源库 Oracle/达梦统一改用 ROWID 物理游标（每批 O(1) 免排序、ROWID 唯一每行只读一次），
-        // 无论有无主键均适用；仅无主键旧 OFFSET 数字位点（纯数字）兼容继续走 OFFSET。
-        if (isOracleFamily && (hasPk || !isLegacyNumericOffset(lastPkValue))) {
+        // 无论有无主键均适用。旧版无主键 OFFSET 数字断点由入口失败关闭，禁止混用排序语义。
+        if (isOracleFamily) {
             return buildRowidReadSQL(context, lastPkValue);
         }
 
-        // 非 Oracle 无主键：OFFSET 偏移分页（游标位点复用 lastPkValue 存放已读行数）
+        // 防御性保护：正常入口已调用 requireStableDataCursor；反射或未来调用也不能绕过该契约。
         if (!hasPk) {
-            return buildOffsetReadSQL(context, lastPkValue, isOracleFamily);
+            throw new IllegalStateException("源库无主键表没有已验证的稳定游标，禁止生成数据读取 SQL");
         }
 
         // 选择需要的列（按 columnMappings 顺序）
@@ -434,59 +398,9 @@ public class BatchReader {
     }
 
     /**
-     * 无主键表的降级读取：OFFSET 偏移分页，避免每批重复从头读取
-     * （游标位点复用 lastPkValue 字段存放已读行数）
-     *
-     * 取舍说明：OFFSET 方案在超大偏移时性能线性劣化（DataX 对无主键表同样如此），
-     * 但能保证不重复、不遗漏，是正确性优先的保守选择；
-     * 对无主键大表建议用户在源库建好主键/索引后再迁移。
-     *
-     * @param context      迁移上下文
-     * @param lastPkValue  已读偏移量（null/非数字视为 0）
-     * @param isOracleFamily 是否为 Oracle/达梦方言（需 ROWNUM 双层包裹实现偏移）
-     * @return 偏移分页 SQL
-     */
-    private String buildOffsetReadSQL(MigrationContext context, Object lastPkValue, boolean isOracleFamily) {
-        long offset = parseOffset(lastPkValue);
-        int limit = Math.max(context.effectiveReadBatchSize(), 1);
-
-        List<String> columns = new ArrayList<>();
-        for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
-            columns.add(quoteIdentifier(mapping.getSrcColumnName(), context.getSrcDbType()));
-        }
-        String columnList = String.join(", ", columns);
-
-        StringBuilder inner = new StringBuilder("SELECT ");
-        inner.append(hint()); // v3.31：并行提示
-        inner.append(columnList);
-        inner.append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
-        String timeCond = buildTimeCondition(context);
-        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
-            inner.append(" WHERE ").append(context.getWhereCondition());
-        }
-        if (!timeCond.isEmpty()) {
-            inner.append((context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()
-                    ? " AND " : " WHERE ")).append(timeCond);
-        }
-
-        if (isOracleFamily) {
-            // Oracle/达梦无 OFFSET 语法（12c 以下），用 ROWNUM 双层包裹实现偏移分页
-            return "SELECT " + columnList + " FROM (SELECT oracle_pg_.*, ROWNUM rn__ FROM ("
-                    + inner + ") oracle_pg_ WHERE ROWNUM <= " + (offset + limit) + ") WHERE rn__ > " + offset;
-        }
-        if (isSqlServerSource(context)) {
-            // 防御性保护：正常入口 readBatch 已明确拒绝 SQL Server 无主键续传。
-            throw new IllegalStateException("SQL Server 无主键表不支持稳定 OFFSET 续传");
-        }
-        // MySQL / PostgreSQL / HighGo 等标准偏移分页
-        return inner + " LIMIT " + limit + " OFFSET " + offset;
-    }
-
-    /**
      * 无主键表的 ROWID 游标读取（仅源库 Oracle/达梦，v3.18）：以 ROWID 作物理游标，每批 O(1)。
-     * 替代 OFFSET 深分页 O(n²)——OFFSET 每批从表头重扫到 offset；对无主键且含 BLOB/CLOB 的窄表
-     * 会出现「几万行却耗时数十分钟」的伪卡死（如 HICON.INTS_PARAMETER_HIST：4994 行、含 BLOB/CLOB，
-     * OFFSET 单批 78s+，逐批递增）。ROWID 为 Oracle 伪列（物理行标识），无主键表仍可稳定分页：
+     * 替代 OFFSET 深分页 O(n²)——OFFSET 每批从表头重扫到 offset；对无主键且含 BLOB/CLOB 的宽表
+     * 会出现「数据量不大却耗时持续增长」的伪卡死。ROWID 为 Oracle 伪列（物理行标识），无主键表仍可稳定分页：
      * WHERE rowid > ? ORDER BY rowid，默认内层先排序再 ROWNUM 截行（与主键游标截行逻辑一致）。
      * 注意：ROWID 排序按物理分布，非业务序，但作为迁移游标仅需稳定、不重不漏。
      *
@@ -519,7 +433,7 @@ public class BatchReader {
     }
 
     /**
-     * v3.31：时间列游标读取（大表提速核心，仅 Oracle/达梦）。任务配置了时间窗口(timeField 非空)且
+     * v3.31：时间列游标读取（大表提速核心，仅 Oracle/达梦）。任务配置了实际时间边界且
      * 时间列有索引时，以 (timeCol, ROWID) 作复合游标：ORDER BY timeCol, ROWID 走索引范围扫描，
      * 只读时间窗口内的行——避免 ROWID 游标在数亿行大表上"ROWID>? + 时间条件"被迫全表物理扫描。
      * 断点位点 = "TS|<epochMillis>|<rowid>"（见 readBatch），恢复时绑定 (lastTs, lastTs, lastRowid)。
@@ -540,8 +454,9 @@ public class BatchReader {
         // 时间窗口条件（与 buildTimeCondition 同口径：timeField >= timeStart AND timeField <= timeEnd）
         String windowCond = buildTimeCondition(context);
 
-        // v3.31：索引提示——强制走已探测到的时间列索引（LOCAL/全局均可），
-        // 避免 Oracle 对分区表仍选全表扫描（12M+ 行、耗时数百秒）
+        // v3.31：索引提示——优先使用已探测到的时间列索引缩小扫描范围。
+        // 索引本身不构成结果顺序契约（LOCAL 分区索引尤其不具备全局顺序），
+        // 下方仍必须显式 ORDER BY 后再由外层 ROWNUM 截取。
         String idxName = context.getTimeCursorIndexName();
         String indexHint = (idxName != null && !idxName.isEmpty())
                 ? "/*+ INDEX(t " + idxName + ") */ " : "";
@@ -556,10 +471,8 @@ public class BatchReader {
         if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
             conds.add("(" + context.getWhereCondition() + ")");
         }
-        // v3.31.3：时间游标读集必须排除 NULL 时间行——断点位点依赖 (timeCol, ROWID) 有序性，
-        // 末行时间为 NULL 时无法构造 "TS|ts|rowid" 断点（历史实现会静默退化为纯 ROWID 断点，
-        // 下一批回退 ROWID 全表扫描，且与 countTotalRows 口径不一致触发完成校验误报）。
-        // 时间窗口(>=start AND <=end)天然排除 NULL；此处保证仅配置字段无边界时口径一致。
+        // 时间游标只在至少存在一个时间边界时启用；比较谓词已排除 NULL。保留显式条件，
+        // 使断点依赖的非空约束在生成 SQL 中清晰可见。
         conds.add(timeCol + " IS NOT NULL");
         if (lastCursor != null) {
             // v3.31.1：游标条件改为 access 谓词（timeCol >= ? 作为索引范围扫描起点）：
@@ -567,12 +480,12 @@ public class BatchReader {
             // 深分页时优化器从时间窗口起点重新扫描全部已读行再过滤（数千万行每批重扫，
             // 越到后面越慢，实测窗口尾部单批 ORA-01013 超时）。
             // 改为：timeCol >= ?（access，索引直接跳到游标时间戳）+ NOT(timeCol = ? AND ROWID <= ?)
-            // （filter，仅排除同时间戳已读行），扫描范围 = 游标 → 窗口尾，稳定 O(batch)。
-            // 去掉 ORDER BY：LOCAL/全局时间索引扫描天然按 (timeCol, ROWID) 有序，无需排序；
-            // 保留 ORDER BY 会让优化器做全量 SORT ORDER BY（TempSpc GB 级，单批数十秒）。
+            // （filter，仅排除同时间戳已读行）。显式全序不能省略，否则分区拼接、并行扫描或
+            // 执行计划变化可能先返回较晚时间，并让下一批永久跳过尚未返回的较早记录。
             conds.add(timeCol + " >= ? AND NOT (" + timeCol + " = ? AND ROWID <= ?)");
         }
         if (!conds.isEmpty()) inner.append(" WHERE ").append(String.join(" AND ", conds));
+        inner.append(" ORDER BY ").append(timeCol).append(", ROWID");
 
         return "SELECT " + columnList + ", time_val__, row_id__ FROM (" + inner + ") WHERE ROWNUM <= " + limit;
     }
@@ -604,7 +517,9 @@ public class BatchReader {
                     : com.sqlmanager.engine.migration.CheckpointManager.splitPkValues((String) lastPkValue);
             values = new Object[parts.length];
             for (int i = 0; i < parts.length; i++) {
-                values[i] = restoreTypedValue(parts[i], lookupPkJdbcType(context, i));
+                PkColumnType columnType = lookupPkColumnType(context, i);
+                values[i] = restoreTypedValue(parts[i], columnType.jdbcType,
+                        columnType.originalTypeName, context.getSrcDbType());
             }
         } else {
             values = new Object[] { lastPkValue };
@@ -634,53 +549,98 @@ public class BatchReader {
                 || "SQLSERVER".equalsIgnoreCase(dbType);
     }
 
-    private static boolean isSqlServerSource(MigrationContext context) {
-        return context != null && "SQLSERVER".equalsIgnoreCase(context.getSrcDbType());
-    }
-
     /**
-     * 按源表元数据查询第 i 个主键列的 JDBC 类型码（用于断点字符串的类型感知还原）。
+     * 按源表元数据查询第 i 个主键列的 JDBC 类型码和原始类型名（用于断点字符串的类型感知还原）。
+     * 原始类型名用于区分 PostgreSQL/瀚高驱动统一报告为 Types.OTHER 的 UUID 等原生类型。
      * 找不到列定义时返回 Types.OTHER，由 restoreTypedValue 回退到字符串/数字启发式。
      *
      * @param context 迁移上下文（含源表元数据与主键列名列表）
      * @param index   主键列下标
-     * @return JDBC 类型码（java.sql.Types）
+     * @return 主键列类型信息
      */
-    private int lookupPkJdbcType(MigrationContext context, int index) {
+    private PkColumnType lookupPkColumnType(MigrationContext context, int index) {
         try {
             List<String> pkCols = context.getPrimaryKeyColumns();
             if (pkCols == null || index >= pkCols.size() || context.getSourceTableMeta() == null
                     || context.getSourceTableMeta().getColumns() == null) {
-                return java.sql.Types.OTHER;
+                return PkColumnType.UNKNOWN;
             }
             String target = pkCols.get(index);
             for (com.sqlmanager.engine.metadata.model.ColumnMeta col : context.getSourceTableMeta().getColumns()) {
-                if (col.getColumnName() != null && col.getColumnName().equalsIgnoreCase(target)
-                        && col.getJdbcType() != null) {
-                    return col.getJdbcType();
+                if (col.getColumnName() != null && col.getColumnName().equalsIgnoreCase(target)) {
+                    return new PkColumnType(
+                            col.getJdbcType() != null ? col.getJdbcType() : java.sql.Types.OTHER,
+                            col.getOriginalTypeName());
                 }
             }
         } catch (Exception e) {
             log.debug("主键列类型查找失败，回退启发式还原: {}", e.getMessage());
         }
-        return java.sql.Types.OTHER;
+        return PkColumnType.UNKNOWN;
+    }
+
+    private static final class PkColumnType {
+        private static final PkColumnType UNKNOWN = new PkColumnType(java.sql.Types.OTHER, null);
+
+        private final int jdbcType;
+        private final String originalTypeName;
+
+        private PkColumnType(int jdbcType, String originalTypeName) {
+            this.jdbcType = jdbcType;
+            this.originalTypeName = originalTypeName;
+        }
     }
 
     /**
      * 类型感知的断点标量还原：
      * - 日期/时间类列：解析回 java.sql.Timestamp（兼容 Timestamp.toString 的 .0 毫秒格式）；
      * - 整数类列：还原为 Long；定点/浮点类列：还原为 BigDecimal；
+     * - PostgreSQL/瀚高原生 UUID、带显式偏移量的时间类型：还原为 JDBC 可绑定的 Java 类型；
      * - 布尔类列：还原为 Boolean；其他：保持字符串（由驱动/数据库决定，比错误转换安全）。
-     * 解析失败一律回退原字符串，保证不因还原逻辑二次破坏位点。
+     * 已明确识别的原生类型解析失败时必须失败关闭，不能退化为 VARCHAR 绑定；字符主键的空字符串
+     * 是合法值，必须原样保留；其他非字符主键的空断点无法证明类型和值，同样失败关闭。
      *
-     * @param value    序列化片段（空串表示原值为 null）
-     * @param jdbcType 该主键列的 JDBC 类型码
+     * @param value            序列化片段
+     * @param jdbcType         该主键列的 JDBC 类型码
+     * @param originalTypeName 源库原始类型名
+     * @param sourceDbType     源数据库类型
      * @return 还原后的 Java 对象
      */
-    private Object restoreTypedValue(String value, int jdbcType) {
-        if (value == null || value.isEmpty()) {
-            return null; // 序列化时空值以空串存储，还原为 null 保持语义一致
+    private Object restoreTypedValue(String value, int jdbcType, String originalTypeName,
+                                     String sourceDbType) throws SQLException {
+        if (value == null) {
+            throw new SQLException("主键断点片段为 null，无法构造稳定游标");
         }
+        if (value.isEmpty()) {
+            if (isCharacterJdbcType(jdbcType)) {
+                return "";
+            }
+            throw new SQLException("非字符主键断点为空，无法安全还原 JDBC 类型 " + jdbcType
+                    + "；请人工核对并重建目标表或恢复有效断点");
+        }
+
+        String nativeType = normalizeNativeType(originalTypeName);
+        if (isPostgreSqlFamily(sourceDbType) && "UUID".equals(nativeType)) {
+            try {
+                String candidate = value.trim();
+                java.util.UUID restored = java.util.UUID.fromString(candidate);
+                if (!restored.toString().equalsIgnoreCase(candidate)) {
+                    throw new IllegalArgumentException("UUID 不是规范的 8-4-4-4-12 格式");
+                }
+                return restored;
+            } catch (IllegalArgumentException e) {
+                throw new SQLException("PostgreSQL/瀚高 UUID 主键断点格式无效，拒绝按 VARCHAR 恢复", e);
+            }
+        }
+        if (isPostgreSqlFamily(sourceDbType) && jdbcType == java.sql.Types.OTHER) {
+            if (isOffsetTimestampType(nativeType)) {
+                return restoreOffsetDateTime(value, originalTypeName);
+            }
+            if (isOffsetTimeType(nativeType)) {
+                return restoreOffsetTime(value, originalTypeName);
+            }
+        }
+
         switch (jdbcType) {
             case java.sql.Types.DATE:
             case java.sql.Types.TIME:
@@ -709,6 +669,10 @@ public class BatchReader {
             case java.sql.Types.BOOLEAN:
             case java.sql.Types.BIT:
                 return Boolean.parseBoolean(value);
+            case java.sql.Types.BINARY:
+            case java.sql.Types.VARBINARY:
+            case java.sql.Types.LONGVARBINARY:
+                return restoreBinaryCheckpoint(value);
             case java.sql.Types.VARCHAR:
             case java.sql.Types.CHAR:
             case java.sql.Types.LONGVARCHAR:
@@ -767,27 +731,6 @@ public class BatchReader {
         }
     }
 
-    /**
-     * 解析无主键降级游标（已读偏移量）；兼容断点恢复场景下的字符串形式
-     *
-     * @param lastPkValue 位点值（Number/数字字符串/其他）
-     * @return 已读偏移量，无法解析时返回 0（从头读取，安全优先）
-     */
-    private long parseOffset(Object lastPkValue) {
-        if (lastPkValue instanceof Number) {
-            return ((Number) lastPkValue).longValue();
-        }
-        if (lastPkValue instanceof String) {
-            try {
-                return Long.parseLong((String) lastPkValue);
-            } catch (NumberFormatException ignored) {
-                // 非数字位点无法恢复偏移，安全起见从头读取
-                return 0L;
-            }
-        }
-        return 0L;
-    }
-
     private String quoteTable(String schema, String table, String dbType) {
         return SqlDialectUtil.quoteTableName(schema, table, dbType);
     }
@@ -797,14 +740,236 @@ public class BatchReader {
     }
 
     /** v3.18：是否为 Oracle/达梦（支持 ROWID 游标的源库方言） */
-    private boolean isOracleFamilySource(MigrationContext context) {
+    private static boolean isOracleFamilySource(MigrationContext context) {
+        if (context == null) return false;
         String d = context.getSrcDbType() != null ? context.getSrcDbType().toUpperCase() : "";
         return "ORACLE".equals(d) || "DAMENG".equals(d);
     }
 
-    /** v3.18：是否旧版无主键 OFFSET 数字位点（纯数字字符串），是则继续走 OFFSET 而非 ROWID，兼容断点 */
-    private boolean isLegacyNumericOffset(Object v) {
+    /** 是否为旧版无主键 OFFSET 数字位点；该位点不能转换为 ROWID 后安全续传。 */
+    private static boolean isLegacyNumericOffset(Object v) {
         return v instanceof Number || (v != null && v.toString().matches("\\d+"));
+    }
+
+    /**
+     * 数据迁移必须在读取和写入前证明存在稳定游标。Oracle/达梦以 ROWID 作为已验证的
+     * 物理游标；其他方言只能使用元数据确认的单列或复合主键。普通列排序及 OFFSET
+     * 在并发写入、删除或执行计划变化时都可能静默重复/漏行，因此不作为降级方案。
+     */
+    static void requireStableDataCursor(MigrationContext context, Object checkpoint) throws SQLException {
+        if (context == null) {
+            throw new SQLException("缺少迁移上下文，无法验证数据读取游标");
+        }
+        boolean hasPk = context.getPrimaryKeyColumns() != null
+                && !context.getPrimaryKeyColumns().isEmpty();
+        if (hasPk) {
+            return;
+        }
+        if (!isOracleFamilySource(context)) {
+            String sourceType = context.getSrcDbType();
+            if (sourceType == null || sourceType.trim().isEmpty()) {
+                sourceType = "UNKNOWN";
+            }
+            throw new SQLException(sourceType + " 源库无主键表没有已验证的稳定物理游标，"
+                    + "已拒绝数据迁移；请先建立稳定主键（仍可单独执行结构迁移）");
+        }
+        if (isLegacyNumericOffset(checkpoint)) {
+            throw new SQLException("Oracle/达梦无主键任务检测到旧 OFFSET 数字断点（"
+                    + checkpoint + "），该位点无法安全转换为 ROWID；"
+                    + "请核对或重建目标表并清除任务断点后，从 ROWID 游标重新开始");
+        }
+    }
+
+    private static boolean isPostgreSqlFamily(String dbType) {
+        return "POSTGRESQL".equalsIgnoreCase(dbType) || "HIGHGO".equalsIgnoreCase(dbType);
+    }
+
+    /**
+     * Reads PostgreSQL-family zone-aware values through JDBC 4.2 types. A plain
+     * getObject() can expose timestamptz as Timestamp and make the converter
+     * format it as a zone-less string. The fallback for timestamptz deliberately
+     * uses UTC because PostgreSQL stores an instant rather than the input offset.
+     */
+    Object readColumnValue(ResultSet resultSet, int columnIndex,
+                           MigrationContext.ColumnMapping mapping, String sourceDbType)
+            throws SQLException {
+        if (!isPostgreSqlFamily(sourceDbType) || mapping == null) {
+            return resultSet.getObject(columnIndex);
+        }
+        String nativeType = normalizeNativeType(mapping.getSrcTypeName());
+        if (isOffsetTimestampType(nativeType)) {
+            try {
+                java.time.OffsetDateTime value = resultSet.getObject(
+                        columnIndex, java.time.OffsetDateTime.class);
+                if (value != null) {
+                    return value;
+                }
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                // Older/compatible drivers may not implement the typed JDBC 4.2 path.
+            }
+            Object raw = resultSet.getObject(columnIndex);
+            if (raw == null || raw instanceof java.time.OffsetDateTime) {
+                return raw;
+            }
+            if (raw instanceof java.time.ZonedDateTime) {
+                return ((java.time.ZonedDateTime) raw).toOffsetDateTime();
+            }
+            if (raw instanceof java.sql.Timestamp) {
+                return ((java.sql.Timestamp) raw).toInstant().atOffset(java.time.ZoneOffset.UTC);
+            }
+            if (raw instanceof CharSequence) {
+                return restoreOffsetDateTime(raw.toString(), mapping.getSrcTypeName());
+            }
+            throw new SQLException("PostgreSQL/瀚高 " + mapping.getSrcTypeName()
+                    + " 列未返回可保留时间点和偏移量的 JDBC 值，拒绝降级转换: "
+                    + raw.getClass().getName());
+        }
+        if (isOffsetTimeType(nativeType)) {
+            try {
+                java.time.OffsetTime value = resultSet.getObject(
+                        columnIndex, java.time.OffsetTime.class);
+                if (value != null) {
+                    return value;
+                }
+            } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+                // Fall through to the textual form, which still contains the offset.
+            }
+            Object raw = resultSet.getObject(columnIndex);
+            if (raw == null || raw instanceof java.time.OffsetTime) {
+                return raw;
+            }
+            String text = raw instanceof CharSequence ? raw.toString() : resultSet.getString(columnIndex);
+            if (text != null) {
+                return restoreOffsetTime(text, mapping.getSrcTypeName());
+            }
+            throw new SQLException("PostgreSQL/瀚高 " + mapping.getSrcTypeName()
+                    + " 列未返回可保留偏移量的 JDBC 值，拒绝降级转换");
+        }
+        return resultSet.getObject(columnIndex);
+    }
+
+    /**
+     * Reuses the already type-aware row value for a primary-key checkpoint.
+     * Reading the same column again by label can return a different Java type
+     * (notably PostgreSQL timestamptz as Timestamp instead of OffsetDateTime).
+     */
+    Object primaryKeyValueFromRow(Object[] row, MigrationContext context, int primaryKeyIndex)
+            throws SQLException {
+        if (row == null || context == null || context.getPrimaryKeyColumns() == null
+                || primaryKeyIndex < 0 || primaryKeyIndex >= context.getPrimaryKeyColumns().size()
+                || context.getColumnMappings() == null) {
+            throw new SQLException("缺少主键游标所需的已读取列值");
+        }
+        String primaryKey = context.getPrimaryKeyColumns().get(primaryKeyIndex);
+        int foldedIndex = -1;
+        for (int i = 0; i < context.getColumnMappings().size(); i++) {
+            MigrationContext.ColumnMapping mapping = context.getColumnMappings().get(i);
+            String sourceColumn = mapping != null ? mapping.getSrcColumnName() : null;
+            if (sourceColumn == null) {
+                continue;
+            }
+            if (sourceColumn.equals(primaryKey)) {
+                return requireRowValue(row, i, primaryKey);
+            }
+            if (sourceColumn.equalsIgnoreCase(primaryKey)) {
+                if (foldedIndex >= 0) {
+                    throw new SQLException("主键列 " + primaryKey
+                            + " 只能按大小写不敏感方式匹配多个已读取列，无法保存稳定断点");
+                }
+                foldedIndex = i;
+            }
+        }
+        if (foldedIndex >= 0) {
+            return requireRowValue(row, foldedIndex, primaryKey);
+        }
+        throw new SQLException("主键列 " + primaryKey + " 不在迁移读取列中，无法保存稳定断点");
+    }
+
+    private Object requireRowValue(Object[] row, int index, String primaryKey) throws SQLException {
+        if (index < 0 || index >= row.length) {
+            throw new SQLException("主键列 " + primaryKey + " 的读取位置超出结果行范围");
+        }
+        Object value = row[index];
+        if (value == null) {
+            throw new SQLException("主键列 " + primaryKey + " 返回 null，无法保存稳定断点");
+        }
+        return value;
+    }
+
+    private static String normalizeNativeType(String originalTypeName) {
+        if (originalTypeName == null) {
+            return "";
+        }
+        return originalTypeName.trim().toUpperCase(java.util.Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .replaceFirst("^(TIMESTAMP|TIME)\\s*\\(\\s*\\d+\\s*\\)", "$1");
+    }
+
+    private static boolean isOffsetTimestampType(String nativeType) {
+        return "TIMESTAMPTZ".equals(nativeType)
+                || "TIMESTAMP WITH TIME ZONE".equals(nativeType);
+    }
+
+    private static boolean isOffsetTimeType(String nativeType) {
+        return "TIMETZ".equals(nativeType)
+                || "TIME WITH TIME ZONE".equals(nativeType);
+    }
+
+    private static java.time.OffsetDateTime restoreOffsetDateTime(String value, String originalTypeName)
+            throws SQLException {
+        try {
+            String normalized = normalizeOffsetSuffix(value)
+                    .replaceFirst("^(\\d{4}-\\d{2}-\\d{2})\\s+", "$1T");
+            return java.time.OffsetDateTime.parse(normalized,
+                    java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new SQLException("原生 " + originalTypeName
+                    + " 主键断点缺少有效 UTC 偏移量，拒绝按 VARCHAR 恢复", e);
+        }
+    }
+
+    private static java.time.OffsetTime restoreOffsetTime(String value, String originalTypeName)
+            throws SQLException {
+        try {
+            return java.time.OffsetTime.parse(normalizeOffsetSuffix(value),
+                    java.time.format.DateTimeFormatter.ISO_OFFSET_TIME);
+        } catch (java.time.format.DateTimeParseException e) {
+            throw new SQLException("原生 " + originalTypeName
+                    + " 主键断点缺少有效 UTC 偏移量，拒绝按 VARCHAR 恢复", e);
+        }
+    }
+
+    private static String normalizeOffsetSuffix(String value) {
+        String normalized = value.trim()
+                .replaceFirst("\\s+([+-]\\d{2}(?::?\\d{2})?)$", "$1");
+        if (normalized.matches(".*[+-]\\d{2}$")) {
+            return normalized + ":00";
+        }
+        return normalized.replaceFirst("([+-]\\d{2})(\\d{2})$", "$1:$2");
+    }
+
+    private static boolean isCharacterJdbcType(int jdbcType) {
+        return jdbcType == java.sql.Types.VARCHAR
+                || jdbcType == java.sql.Types.CHAR
+                || jdbcType == java.sql.Types.LONGVARCHAR
+                || jdbcType == java.sql.Types.NVARCHAR
+                || jdbcType == java.sql.Types.NCHAR
+                || jdbcType == java.sql.Types.LONGNVARCHAR;
+    }
+
+    private static byte[] restoreBinaryCheckpoint(String value) throws SQLException {
+        if (!value.startsWith(CheckpointManager.BINARY_CHECKPOINT_PREFIX)) {
+            String kind = value.startsWith("[B@")
+                    ? "旧版 Java 对象标识" : "未识别格式";
+            throw new SQLException("二进制主键断点为" + kind
+                    + "，无法可逆还原；请人工核对并重建目标表或恢复 B64 格式断点");
+        }
+        String encoded = value.substring(CheckpointManager.BINARY_CHECKPOINT_PREFIX.length());
+        try {
+            return java.util.Base64.getUrlDecoder().decode(encoded);
+        } catch (IllegalArgumentException e) {
+            throw new SQLException("二进制主键断点 Base64 无效，拒绝构造恢复游标", e);
+        }
     }
 
     /**
@@ -813,7 +978,9 @@ public class BatchReader {
      */
     public long[] readPkMinMax(Connection conn, MigrationContext context, String pkCol) throws SQLException {
         String table = quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
-        StringBuilder sql = new StringBuilder("SELECT MIN(").append(pkCol).append("), MAX(").append(pkCol).append(") FROM ").append(table);
+        String quotedPk = quoteIdentifier(pkCol, context.getSrcDbType());
+        StringBuilder sql = new StringBuilder("SELECT MIN(").append(quotedPk)
+                .append("), MAX(").append(quotedPk).append(") FROM ").append(table);
         String where = context.getWhereCondition();
         String timeCond = buildTimeCondition(context);
         boolean hasWhere = where != null && !where.isEmpty();
@@ -821,10 +988,16 @@ public class BatchReader {
         if (!timeCond.isEmpty()) sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql.toString())) {
             if (rs.next()) {
-                long min = rs.getLong(1); boolean minNull = rs.wasNull();
-                long max = rs.getLong(2); boolean maxNull = rs.wasNull();
-                if (minNull || maxNull) return null;
-                return new long[]{min, max};
+                java.math.BigDecimal min = rs.getBigDecimal(1);
+                java.math.BigDecimal max = rs.getBigDecimal(2);
+                if (min == null || max == null) return null;
+                try {
+                    return new long[]{min.longValueExact(), max.longValueExact()};
+                } catch (ArithmeticException e) {
+                    log.warn("主键范围无法精确表示为 64 位整数，禁用表内分片: table={}, pk={}, min={}, max={}",
+                            table, pkCol, min, max);
+                    return null;
+                }
             }
         }
         return null;
@@ -885,9 +1058,12 @@ public class BatchReader {
                 int columnCount = context.getColumnMappings().size();
                 while (rs.next()) {
                     Object[] row = new Object[columnCount];
-                    for (int i = 0; i < columnCount; i++) row[i] = rs.getObject(i + 1);
+                    for (int i = 0; i < columnCount; i++) {
+                        row[i] = readColumnValue(rs, i + 1,
+                                context.getColumnMappings().get(i), context.getSrcDbType());
+                    }
                     rows.add(row);
-                    newLastPk = rs.getObject(pkCols.get(0));
+                    newLastPk = primaryKeyValueFromRow(row, context, 0);
                 }
             }
         }
@@ -900,12 +1076,28 @@ public class BatchReader {
      * v3.19 构建时间范围过滤条件（结构化、安全）：时间列名须为合法标识符（仅字母/数字/下划线/$，防注入），
      * timeStart/timeEnd 转义单引号后作为字面值内联（与现有 whereCondition 的内联策略一致）。
      * 返回 "(timeField >= 'start' AND timeField <= 'end')"；无时间窗口或列名非法时返回空串。
-     * 兼容 DATE/TIMESTAMP/排序字符串等类型列；与主键游标/ROWID 游标/OFFSET 的 WHERE 以 AND 叠加，不改变游标语义。
+     * 兼容 DATE/TIMESTAMP/排序字符串等类型列；与主键游标/ROWID 游标的 WHERE 以 AND 叠加，不改变游标语义。
      */
     private String buildTimeCondition(MigrationContext context) {
         // v3.23：委托统一方言工具（与行数预统计共用同一时间条件构建，避免口径漂移）
         return SqlDialectUtil.buildTimeRangeCondition(
                 context.getTimeField(), context.getTimeStart(), context.getTimeEnd(), context.getSrcDbType());
+    }
+
+    static boolean hasTimeBoundary(MigrationContext context) {
+        return hasText(context.getTimeStart()) || hasText(context.getTimeEnd());
+    }
+
+    private static boolean hasText(String value) {
+        return value != null && !value.trim().isEmpty();
+    }
+
+    private static boolean hasTimeCursorPrefix(Object checkpoint) {
+        if (!(checkpoint instanceof String)) {
+            return false;
+        }
+        String value = (String) checkpoint;
+        return value.startsWith(LEGACY_TIME_CURSOR_PREFIX) || value.startsWith(TIME_CURSOR_V2_PREFIX);
     }
 
     /**

@@ -158,7 +158,10 @@
         </el-table-column>
         <el-table-column :label="t('common.operation')" width="120" fixed="right" align="center">
           <template #default="{ row }">
-            <template v-if="row.status === 1 || row.status === 4">
+            <template v-if="requiresManualReconciliation(row)">
+              <span style="color: var(--el-color-warning); font-size: 12px">{{ t('task.manualReconciliation') }}</span>
+            </template>
+            <template v-else-if="row.status === 1 || row.status === 4">
               <el-button link type="success" size="small" :loading="actioningTaskId === row.id" :disabled="!!actioningTaskId || batchActioning" @click="taskAction(row.id, 'start')">{{ t('task.start') }}</el-button>
             </template>
             <template v-else-if="row.status === 2 || row.status === 7">
@@ -173,7 +176,7 @@
             <template v-else-if="row.status === 6 || row.status === 8">
               <span style="color: #999; font-size: 12px">-</span>
             </template>
-            <el-dropdown trigger="click" size="small" style="margin-left: 4px">
+            <el-dropdown v-if="!requiresManualReconciliation(row)" trigger="click" size="small" style="margin-left: 4px">
               <el-button link type="info" size="small">
                 <el-icon><ArrowDown /></el-icon>
               </el-button>
@@ -291,6 +294,13 @@ const batchActioning = ref(false)
 
 function onSelectionChange(selection) {
   selectedTasks.value = selection
+}
+
+function requiresManualReconciliation(task) {
+  return task?.failureCode === 'commitPending'
+    || task?.failureCode === 'commitOutcomeUnknown'
+    || task?.failureCode === 'targetRowMismatch'
+    || task?.failureCode === 'checkpointReconciliationRequired'
 }
 
 const srcSourceName = computed(() => {
@@ -452,7 +462,7 @@ async function taskAction(taskId, action) {
     cancel: t('task.cancel'),
     retry: t('task.retry')
   }
-  // 危险操作确认：取消会中断迁移；重试会清空断点重新迁移
+  // 取消会中断迁移；重试会重新进入执行流程，但保留已提交断点。
   if (action === 'cancel' || action === 'retry') {
     const confirmed = await confirmDanger(t('task.actionConfirm', { action: actionLabel[action] }), {
       title: t('task.actionTitle'),
@@ -490,7 +500,8 @@ async function handleBatchAction(action) {
     pause: [TASK_STATUS.RUNNING, TASK_STATUS.QUEUED],
     cancel: [TASK_STATUS.RUNNING, TASK_STATUS.PAUSED, TASK_STATUS.QUEUED]
   }[action]
-  const validTasks = selectedTasks.value.filter(t => statusRule.includes(t.status))
+  const validTasks = selectedTasks.value.filter(t => statusRule.includes(t.status)
+    && !(action === 'start' && requiresManualReconciliation(t)))
   if (validTasks.length === 0) {
     ElMessage.warning(t('task.noEligibleTask'))
     return
@@ -509,6 +520,21 @@ async function handleBatchAction(action) {
     const taskIds = validTasks.map(t => t.id)
     const res = await batchTaskAction(taskIds, action)
     ElMessage.success(t('task.batchActionSuccess', { action: actionLabel[action], count: res.successCount }) + (res.skipCount > 0 ? t('task.batchActionSkipped', { count: res.skipCount }) : ''))
+    if (Array.isArray(res.dependencyWarnings) && res.dependencyWarnings.length > 0) {
+      const message = res.dependencyWarnings.map((warning) => {
+        const params = warning?.messageArgs && typeof warning.messageArgs === 'object'
+          ? warning.messageArgs
+          : undefined
+        const reason = warning?.messageKey && te(warning.messageKey)
+          ? t(warning.messageKey, params)
+          : (warning?.message || t('common.unknownReason'))
+        return t('task.dependencyProjectWarning', {
+          projectId: warning?.projectId ?? '-',
+          reason
+        })
+      }).join('; ')
+      ElMessage.warning({ message, duration: 8000, showClose: true })
+    }
     loadTasks()
   } catch (err) {
     // request.js 已展示操作失败原因。

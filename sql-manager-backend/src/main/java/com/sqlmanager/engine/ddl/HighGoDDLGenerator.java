@@ -116,9 +116,11 @@ public class HighGoDDLGenerator implements DDLGenerator {
                 // 故追加大写变体 DROP（仅在实际发生折叠时存在该变体）。DROP 均幂等（IF EXISTS），
                 // 不存在的变体静默跳过，不会误删其他表
                 String name = tableMeta.getTableName();
-                String dropSql = "DROP TABLE IF EXISTS " + qualifiedTableName(tableMeta) + " CASCADE;\n";
+                // Keep target-side dependencies intact. Replacement must fail
+                // visibly when an FK, view, or another object still depends on the table.
+                String dropSql = "DROP TABLE IF EXISTS " + qualifiedTableName(tableMeta) + ";\n";
                 if (!name.equals(SqlDialectUtil.foldPgCase(name))) {
-                    dropSql += "DROP TABLE IF EXISTS " + legacyUppercaseTableName(tableMeta) + " CASCADE;\n";
+                    dropSql += "DROP TABLE IF EXISTS " + legacyUppercaseTableName(tableMeta) + ";\n";
                 }
                 return dropSql + generateCreateTable(tableMeta);
             }

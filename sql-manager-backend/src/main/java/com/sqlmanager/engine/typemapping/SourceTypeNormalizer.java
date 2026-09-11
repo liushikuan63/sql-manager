@@ -86,6 +86,13 @@ final class SourceTypeNormalizer {
         if ("BIT".equals(baseType)) {
             return lengthDeclaration(baseType, declaration, column);
         }
+        if ("FLOAT".equals(baseType)) {
+            // In MySQL FLOAT(p), p=0..24 selects single precision while
+            // p=25..53 selects double precision. Dropping p here can silently
+            // narrow FLOAT(25..53) values in cross-database mappings.
+            Integer binaryPrecision = firstParameter(declaration);
+            return binaryPrecision == null ? baseType : baseType + "(" + binaryPrecision + ")";
+        }
         if (MYSQL_TEMPORAL_TYPES.contains(baseType)) {
             Integer fractionalPrecision = firstParameter(declaration);
             return fractionalPrecision == null ? baseType : baseType + "(" + fractionalPrecision + ")";
@@ -172,12 +179,30 @@ final class SourceTypeNormalizer {
 
         String baseType = baseType(rawType);
         if (DECIMAL_TYPES.contains(baseType)) {
+            if (!hasNumericParameters(rawType) && isUnknownOracleNumberShape(column)) {
+                // Oracle reports an unconstrained NUMBER as precision 0 / scale -127.
+                // Some compatible drivers expose precision 38 with the same scale
+                // sentinel. Treating either shape as NUMBER(38,0) would silently
+                // discard fractional values and numbers outside a fixed scale.
+                return baseType;
+            }
             return decimalDeclaration(baseType, rawType, column);
         }
         if (CHARACTER_TYPES.contains(baseType) || BINARY_LENGTH_TYPES.contains(baseType)) {
             return lengthDeclaration(baseType, rawType, column);
         }
         return baseType;
+    }
+
+    private static boolean hasNumericParameters(String declaration) {
+        return NUMERIC_PARAMETERS.matcher(declaration).find();
+    }
+
+    private static boolean isUnknownOracleNumberShape(ColumnMeta column) {
+        Integer precision = column.getPrecision();
+        Integer scale = column.getScale();
+        return (scale != null && scale == -127)
+                || precision == null || precision <= 0;
     }
 
     private static String normalizeSqlServer(String rawType, ColumnMeta column) {

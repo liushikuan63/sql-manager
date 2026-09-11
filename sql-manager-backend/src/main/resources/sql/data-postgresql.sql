@@ -7,7 +7,7 @@
 INSERT INTO t_type_mapping (src_db_type, dest_db_type, src_type, dest_type, priority, is_system) VALUES
 ('ORACLE','MYSQL','VARCHAR2(n)','VARCHAR(n)',200,1),
 ('ORACLE','MYSQL','CLOB','LONGTEXT',100,1),
-('ORACLE','MYSQL','NUMBER','DECIMAL(38,0)',100,1),
+('ORACLE','MYSQL','NUMBER','LONGTEXT',100,1),
 ('ORACLE','MYSQL','NUMBER(p,s)','DECIMAL(p,s)',200,1),
 ('ORACLE','MYSQL','NUMBER(1)','TINYINT(1)',300,1),
 ('ORACLE','MYSQL','DATE','DATETIME',300,1),

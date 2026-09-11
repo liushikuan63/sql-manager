@@ -33,6 +33,17 @@ class CrossDialectDDLGeneratorTest {
         assertPostgresFamilyDdl(new HighGoDDLGenerator(), "HighGo");
     }
 
+    @Test
+    void postgresFamilyReplacementNeverCascadesUnknownTargetDependencies() {
+        String postgresql = new PostgreSQLDDLGenerator().handleConflict(tableWithExternalMetadata(), 2);
+        String highGo = new HighGoDDLGenerator().handleConflict(tableWithExternalMetadata(), 2);
+
+        assertTrue(postgresql.startsWith("DROP TABLE IF EXISTS \"app\".\"orders\";"));
+        assertTrue(highGo.startsWith("DROP TABLE IF EXISTS \"app\".\"orders\";"));
+        assertFalse(postgresql.toUpperCase().contains("CASCADE"));
+        assertFalse(highGo.toUpperCase().contains("CASCADE"));
+    }
+
     private void assertPostgresFamilyDdl(DDLGenerator generator, String ignoredName) {
         String ddl = generator.generateCreateTable(tableWithExternalMetadata());
         String index = generator.generateCreateIndexes(tableWithExternalMetadata()).get(0);

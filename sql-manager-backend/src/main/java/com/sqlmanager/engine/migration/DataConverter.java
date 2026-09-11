@@ -5,9 +5,19 @@ import com.sqlmanager.engine.typemapping.TypeExpressionParser;
 import lombok.extern.slf4j.Slf4j;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
+import java.lang.reflect.Method;
+import java.sql.Connection;
 import java.sql.Types;
 import java.text.SimpleDateFormat;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.Date;
+import java.util.Locale;
 
 /**
  * 内存数据转换器
@@ -89,9 +99,15 @@ public class DataConverter {
             // 根据目标类型进行转换
             String destUpper = destTypeName != null ? destTypeName.toUpperCase() : "";
 
+            // PostgreSQL/HighGo BIT(n) expects a bit-string value. MySQL returns
+            // BIT(n>1) as byte[], which must not be passed through as bytea.
+            if (isSizedBitStringType(destUpper)) {
+                return convertToBitString(value, destUpper);
+            }
+
             // ===== 数值类型转换 =====
             if (isNumericType(destUpper)) {
-                return convertToNumeric(value, destUpper);
+                return convertToNumeric(value, destUpper, destJdbcType);
             }
 
             // ===== 字符串类型转换 =====
@@ -101,7 +117,7 @@ public class DataConverter {
 
             // ===== 日期时间类型转换 =====
             if (isDateTimeType(destUpper)) {
-                return convertToDateTime(value);
+                return convertToDateTime(value, destUpper);
             }
 
             // ===== 布尔类型转换 =====
@@ -117,11 +133,11 @@ public class DataConverter {
             // 默认：返回转换后的标准 Java 类型值
             return value;
 
+        } catch (VendorTemporalConversionException | DataConversionException e) {
+            throw e;
         } catch (Exception e) {
-            // 转换失败保留原值（fail-safe，由目标库驱动再次尝试），但限流告警避免刷屏
-            warnThrottled("类型转换失败: " + value + " (srcJdbcType=" + srcJdbcType + ") → " + destTypeName
-                    + ", 保留原值. 原因: " + e.getMessage());
-            return value;
+            throw new DataConversionException("类型转换失败: srcJdbcType=" + srcJdbcType
+                    + ", destType=" + destTypeName + ", reason=" + e.getMessage(), e);
         }
     }
 
@@ -157,8 +173,31 @@ public class DataConverter {
         }
         String className = value.getClass().getName();
 
+        if (value instanceof OffsetDateTime || value instanceof OffsetTime) {
+            return value;
+        }
+        if (value instanceof ZonedDateTime) {
+            return ((ZonedDateTime) value).toOffsetDateTime();
+        }
+        if ("oracle.sql.TIMESTAMPLTZ".equals(className)) {
+            // The stored value is normalized to the database time zone and is
+            // materialized in the source session time zone. This converter has
+            // neither context, so even a driver method that accepts null must not
+            // be allowed to fall back to a JVM/default zone silently.
+            throw new VendorTemporalConversionException(
+                    "无法在不依赖源数据库和会话时区的情况下转换厂商时区值: " + className);
+        }
+        if (srcJdbcType == Types.TIMESTAMP_WITH_TIMEZONE
+                || "microsoft.sql.DateTimeOffset".equals(className)) {
+            return requireVendorOffsetDateTime(value, className);
+        }
+
         // Oracle 特有类型处理
         if (className.startsWith("oracle.sql.")) {
+            if (className.equals("oracle.sql.TIMESTAMPTZ")) {
+                return requireVendorOffsetDateTime(value, className);
+            }
+
             // oracle.sql.TIMESTAMP / oracle.sql.DATE → java.sql.Timestamp
             if (className.equals("oracle.sql.TIMESTAMP") || className.equals("oracle.sql.DATE")) {
                 try {
@@ -196,8 +235,8 @@ public class DataConverter {
 
             // 大对象列在「读取阶段」物料化为 byte[]/String（v3.18 暂不采用流式写）：
             // 早期流式写保留源库 LOB locator，BatchWriter 在其 getBinaryStream()/getCharacterStream()
-            // 时从源库 socket 边读边写，导致「目标写入耦合到源库慢速 LOB 读取」而被阻塞（如 task1233
-            // 卡在写入批次）。改为读取阶段整段物料化，写入阶段仅用内存值 setObject，写入不再依赖源库 socket。
+            // 时从源库 socket 边读边写，导致「目标写入耦合到源库慢速 LOB 读取」，表现为写入批次
+            // 长时间阻塞。改为读取阶段整段物料化，写入阶段仅用内存值 setObject，写入不再依赖源库 socket。
             // 内存峰仍由 MigrationExecutor 对 LOB 表「逐读批 flush」（阈值=读批次 300）控制在单读批规模。
             if (className.equals("oracle.sql.BLOB")) {
                 try {
@@ -273,6 +312,7 @@ public class DataConverter {
                 || typeName.startsWith("DECIMAL") || typeName.startsWith("NUMERIC")
                 || typeName.startsWith("NUMBER") || typeName.startsWith("FLOAT")
                 || typeName.startsWith("DOUBLE") || typeName.startsWith("REAL")
+                || typeName.startsWith("BINARY_DOUBLE") || typeName.startsWith("BINARY_FLOAT")
                 || "MONEY".equals(typeName) || typeName.startsWith("SERIAL");
     }
 
@@ -297,73 +337,309 @@ public class DataConverter {
                 || typeName.startsWith("BYTEA") || typeName.startsWith("RAW");
     }
 
+    private boolean isSizedBitStringType(String typeName) {
+        TypeExpression expression = parseBitExpression(typeName);
+        String baseType = expression.getBaseType();
+        return ("BIT".equals(baseType) && expression.getParam1() != null)
+                || "VARBIT".equals(baseType);
+    }
+
     // ===== 转换方法 =====
 
-    private Object convertToNumeric(Object value, String destType) {
+    private Object convertToNumeric(Object value, String destType, int destJdbcType) {
         if (value instanceof Number) {
             Number num = (Number) value;
 
             // 整数类型
             if (destType.startsWith("TINYINT")) {
-                return num.byteValue();
+                // SQL Server TINYINT is unsigned (0..255), while MySQL's default
+                // TINYINT is signed. A Short preserves both domains and lets the
+                // destination enforce its exact declaration without byte wraparound.
+                return exactDecimal(num).shortValueExact();
             }
             if (destType.startsWith("SMALLINT")) {
-                return num.shortValue();
+                return exactDecimal(num).shortValueExact();
             }
             if (destType.startsWith("INT") || destType.startsWith("INTEGER")) {
-                return num.intValue();
+                return exactDecimal(num).intValueExact();
             }
             if (destType.startsWith("BIGINT")) {
-                return num.longValue();
+                return exactDecimal(num).longValueExact();
             }
 
             // 浮点/精度类型
-            if (destType.startsWith("FLOAT") || destType.startsWith("REAL")) {
+            if (destType.startsWith("FLOAT") || destType.startsWith("REAL")
+                    || destType.startsWith("DOUBLE") || destType.startsWith("BINARY_FLOAT")
+                    || destType.startsWith("BINARY_DOUBLE")) {
+                if (usesDoublePrecision(destType, destJdbcType)) {
+                    return num.doubleValue();
+                }
                 return num.floatValue();
-            }
-            if (destType.startsWith("DOUBLE")) {
-                return num.doubleValue();
             }
             if (destType.startsWith("DECIMAL") || destType.startsWith("NUMERIC")
                     || destType.startsWith("NUMBER") || "MONEY".equals(destType)) {
-                if (value instanceof BigDecimal) {
-                    return value;
-                }
-                return new BigDecimal(num.toString());
+                return validateFixedPoint(exactDecimal(num), destType);
             }
         }
 
         // 字符串转数值
         if (value instanceof String) {
             String str = ((String) value).trim();
-            if (str.isEmpty()) return null;
+            if (str.isEmpty()) {
+                throw new DataConversionException("空字符串不能安全转换为数值类型 " + destType);
+            }
             try {
-                return new BigDecimal(str);
+                return convertToNumeric(new BigDecimal(str), destType, destJdbcType);
             } catch (NumberFormatException e) {
-                warnThrottled("字符串转数值失败: '" + str + "'，按 null 处理");
-                return null;
+                throw new DataConversionException("字符串不能安全转换为数值类型 " + destType, e);
             }
         }
 
         // 布尔转数值
         if (value instanceof Boolean) {
-            return ((Boolean) value) ? 1 : 0;
+            return convertToNumeric(((Boolean) value) ? BigDecimal.ONE : BigDecimal.ZERO,
+                    destType, destJdbcType);
         }
 
-        return value;
+        throw new DataConversionException("值类型 " + value.getClass().getName()
+                + " 不能安全转换为数值类型 " + destType);
+    }
+
+    private String convertToBitString(Object value, String destType) {
+        TypeExpression expression = parseBitExpression(destType);
+        Integer declaredLength = expression.getParam1();
+        boolean fixedLength = "BIT".equals(expression.getBaseType());
+        String bits;
+
+        if (value instanceof byte[]) {
+            if (!fixedLength || declaredLength == null) {
+                throw new DataConversionException("byte[] 不包含原始位数，无法安全转换为 " + destType);
+            }
+            byte[] bytes = (byte[]) value;
+            StringBuilder encoded = new StringBuilder(bytes.length * 8);
+            for (byte current : bytes) {
+                for (int bit = 7; bit >= 0; bit--) {
+                    encoded.append((current >>> bit) & 1);
+                }
+            }
+            bits = fitUnsignedBits(encoded.toString(), declaredLength, destType);
+        } else if (value instanceof Number) {
+            BigInteger integer;
+            try {
+                integer = exactDecimal((Number) value).toBigIntegerExact();
+            } catch (ArithmeticException e) {
+                throw new DataConversionException("非整数值不能安全转换为 " + destType, e);
+            }
+            if (integer.signum() < 0) {
+                throw new DataConversionException("负数不能安全转换为无符号位串 " + destType);
+            }
+            bits = integer.toString(2);
+            if (fixedLength && declaredLength != null) {
+                bits = fitUnsignedBits(bits, declaredLength, destType);
+            }
+        } else if (value instanceof Boolean) {
+            bits = (Boolean) value ? "1" : "0";
+            if (fixedLength && declaredLength != null) {
+                bits = fitUnsignedBits(bits, declaredLength, destType);
+            }
+        } else if (value instanceof String) {
+            bits = ((String) value).trim();
+            if (!bits.matches("[01]+")) {
+                throw new DataConversionException("字符串不是合法的 0/1 位串，无法转换为 " + destType);
+            }
+            if (fixedLength && declaredLength != null && bits.length() != declaredLength) {
+                throw new DataConversionException("位串长度 " + bits.length()
+                        + " 与目标类型 " + destType + " 不一致，拒绝由数据库静默补齐或截断");
+            }
+        } else {
+            throw new DataConversionException("值类型 " + value.getClass().getName()
+                    + " 不能安全转换为位串类型 " + destType);
+        }
+
+        if (!fixedLength && declaredLength != null && bits.length() > declaredLength) {
+            throw new DataConversionException("位串长度超过目标类型 " + destType + "，拒绝截断");
+        }
+        return bits;
+    }
+
+    private TypeExpression parseBitExpression(String typeName) {
+        String canonical = typeName == null ? "" : typeName.trim().toUpperCase(Locale.ROOT)
+                .replaceFirst("^BIT\\s+VARYING\\s*\\(", "VARBIT(");
+        return PARSER.parse(canonical);
+    }
+
+    private String fitUnsignedBits(String bits, int declaredLength, String destType) {
+        if (declaredLength <= 0) {
+            throw new DataConversionException("目标位串长度必须大于 0: " + destType);
+        }
+        if (bits.length() > declaredLength) {
+            String discarded = bits.substring(0, bits.length() - declaredLength);
+            if (discarded.indexOf('1') >= 0) {
+                throw new DataConversionException("源位值超过目标类型 " + destType + "，拒绝截断");
+            }
+            bits = bits.substring(bits.length() - declaredLength);
+        }
+        if (bits.length() < declaredLength) {
+            StringBuilder padded = new StringBuilder(declaredLength);
+            for (int i = bits.length(); i < declaredLength; i++) {
+                padded.append('0');
+            }
+            padded.append(bits);
+            return padded.toString();
+        }
+        return bits;
+    }
+
+    private BigDecimal exactDecimal(Number value) {
+        if (value instanceof BigDecimal) {
+            return (BigDecimal) value;
+        }
+        if (value instanceof BigInteger) {
+            return new BigDecimal((BigInteger) value);
+        }
+        if (value instanceof Byte || value instanceof Short
+                || value instanceof Integer || value instanceof Long) {
+            return BigDecimal.valueOf(value.longValue());
+        }
+        double doubleValue = value.doubleValue();
+        if (Double.isNaN(doubleValue) || Double.isInfinite(doubleValue)) {
+            throw new DataConversionException("非有限数值不能安全转换为精确数值");
+        }
+        try {
+            return new BigDecimal(value.toString());
+        } catch (NumberFormatException e) {
+            throw new DataConversionException("无法取得源数值的精确十进制表示", e);
+        }
+    }
+
+    private BigDecimal validateFixedPoint(BigDecimal value, String destType) {
+        TypeExpression expression = PARSER.parse(destType);
+        Integer precision = expression.getParam1();
+        if (precision == null || !(destType.startsWith("DECIMAL")
+                || destType.startsWith("NUMERIC") || destType.startsWith("NUMBER"))) {
+            return value;
+        }
+        int scale = expression.getParam2() != null ? expression.getParam2() : 0;
+        final BigDecimal scaled;
+        try {
+            scaled = value.setScale(scale, RoundingMode.UNNECESSARY);
+        } catch (ArithmeticException e) {
+            throw new DataConversionException("数值的小数位超过目标类型 " + destType
+                    + "，拒绝舍入或截断", e);
+        }
+        if (scaled.precision() > precision) {
+            throw new DataConversionException("数值精度超过目标类型 " + destType
+                    + "，拒绝溢出写入");
+        }
+        return scaled;
+    }
+
+    /**
+     * Converts vendor timestamp-with-zone values without linking the application
+     * to a particular JDBC driver at compile time. A vendor object that cannot be
+     * interpreted without its source connection is rejected instead of being
+     * passed to an unrelated destination driver or reduced to an opaque toString().
+     */
+    private Object requireVendorOffsetDateTime(Object value, String className) {
+        OffsetDateTime direct = toOffsetDateTime(invokeNoArg(value, "getOffsetDateTime"));
+        if (direct == null) {
+            direct = toOffsetDateTime(invokeNoArg(value, "offsetDateTimeValue"));
+        }
+        if (direct == null) {
+            direct = toOffsetDateTime(invokeWithNullConnection(value, "offsetDateTimeValue"));
+        }
+        if (direct != null) {
+            return direct;
+        }
+
+        // Older SQL Server drivers expose only the UTC timestamp and offset.
+        Object timestamp = invokeNoArg(value, "getTimestamp");
+        Object minutes = invokeNoArg(value, "getMinutesOffset");
+        if (timestamp instanceof java.sql.Timestamp && minutes instanceof Number) {
+            int offsetSeconds;
+            try {
+                offsetSeconds = Math.multiplyExact(((Number) minutes).intValue(), 60);
+                ZoneOffset offset = ZoneOffset.ofTotalSeconds(offsetSeconds);
+                return OffsetDateTime.ofInstant(((java.sql.Timestamp) timestamp).toInstant(), offset);
+            } catch (ArithmeticException | java.time.DateTimeException ignored) {
+                // Continue with the textual representation before failing closed.
+            }
+        }
+
+        OffsetDateTime parsed = parseOffsetDateTime(value.toString());
+        if (parsed != null) {
+            return parsed;
+        }
+        throw new VendorTemporalConversionException(
+                "无法在不依赖源连接的情况下保留厂商时区值: " + className);
+    }
+
+    private OffsetDateTime toOffsetDateTime(Object value) {
+        if (value instanceof OffsetDateTime) {
+            return (OffsetDateTime) value;
+        }
+        if (value instanceof ZonedDateTime) {
+            return ((ZonedDateTime) value).toOffsetDateTime();
+        }
+        return null;
+    }
+
+    private Object invokeNoArg(Object value, String methodName) {
+        try {
+            Method method = value.getClass().getMethod(methodName);
+            return method.invoke(value);
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private Object invokeWithNullConnection(Object value, String methodName) {
+        try {
+            Method method = value.getClass().getMethod(methodName, Connection.class);
+            return method.invoke(value, new Object[]{null});
+        } catch (ReflectiveOperationException | RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private OffsetDateTime parseOffsetDateTime(String text) {
+        if (text == null) {
+            return null;
+        }
+        String candidate = text.trim();
+        if (!candidate.matches(".*(?:Z|[+-][0-9]{2}:?[0-9]{2})$")) {
+            return null;
+        }
+        candidate = candidate.replaceFirst("^(\\d{4}-\\d{2}-\\d{2})\\s+", "$1T")
+                .replaceFirst("\\s+([+-][0-9]{2}:?[0-9]{2})$", "$1")
+                .replaceFirst("([+-][0-9]{2})([0-9]{2})$", "$1:$2");
+        try {
+            return OffsetDateTime.parse(candidate);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
+    }
+
+    private boolean usesDoublePrecision(String destType, int destJdbcType) {
+        if (destJdbcType == Types.DOUBLE || destType.startsWith("DOUBLE")
+                || destType.startsWith("BINARY_DOUBLE")) {
+            return true;
+        }
+        if (!destType.startsWith("FLOAT")) {
+            return false;
+        }
+        TypeExpression expression = PARSER.parse(destType);
+        return expression.getParam1() != null && expression.getParam1() >= 25;
     }
 
     private Object convertToString(Object value) {
         if (value instanceof String) {
-            // v3.13：剔除嵌入的 NUL 字符（\u0000）。Oracle 允许字符串内嵌 NUL 字节，
-            // 而瀚高/PG 的 UTF8 编码拒绝 0x00 字节，含 NUL 的字符串写入会报
-            // "无效的 UTF8 编码字节序列"（SQLState=22021）导致整批失败；
-            // NUL 无业务语义（多为历史脏数据残留），直接剔除保数据完整写入
-            String s = (String) value;
-            if (s.indexOf('\u0000') >= 0) {
-                return s.replace("\u0000", "");
-            }
+            // Never mutate source text. PostgreSQL-family targets reject NUL and
+            // will fail the batch; that is safer than silently deleting data.
             return value;
+        }
+        if (value instanceof OffsetDateTime || value instanceof OffsetTime) {
+            return value.toString();
         }
         if (value instanceof Date) {
             return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format((Date) value);
@@ -384,7 +660,16 @@ public class DataConverter {
         return value.toString();
     }
 
-    private Object convertToDateTime(Object value) {
+    private Object convertToDateTime(Object value, String destType) {
+        if (value instanceof OffsetDateTime) {
+            if (keepsTimeZone(destType)) {
+                return value;
+            }
+            return java.sql.Timestamp.valueOf(((OffsetDateTime) value).toLocalDateTime());
+        }
+        if (value instanceof OffsetTime) {
+            return keepsTimeZone(destType) ? value : java.sql.Time.valueOf(((OffsetTime) value).toLocalTime());
+        }
         if (value instanceof java.sql.Timestamp) {
             return value;
         }
@@ -399,11 +684,31 @@ public class DataConverter {
             try {
                 return java.sql.Timestamp.valueOf((String) value);
             } catch (Exception e) {
-                warnThrottled("字符串转时间戳失败: '" + value + "'，保留原值");
-                return value;
+                throw new DataConversionException("字符串不能安全转换为时间类型 " + destType, e);
             }
         }
-        return value;
+        throw new DataConversionException("值类型 " + value.getClass().getName()
+                + " 不能安全转换为时间类型 " + destType);
+    }
+
+    private boolean keepsTimeZone(String destType) {
+        return destType.contains("WITH TIME ZONE") || destType.startsWith("DATETIMEOFFSET");
+    }
+
+    private static final class VendorTemporalConversionException extends IllegalArgumentException {
+        private VendorTemporalConversionException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class DataConversionException extends IllegalArgumentException {
+        private DataConversionException(String message) {
+            super(message);
+        }
+
+        private DataConversionException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     private Object convertToBoolean(Object value) {
@@ -411,12 +716,32 @@ public class DataConverter {
             return value;
         }
         if (value instanceof Number) {
-            return ((Number) value).intValue() != 0;
+            BigDecimal numeric = exactDecimal((Number) value);
+            if (numeric.compareTo(BigDecimal.ZERO) == 0) {
+                return false;
+            }
+            if (numeric.compareTo(BigDecimal.ONE) == 0) {
+                return true;
+            }
+            throw new DataConversionException("仅数值 0 或 1 可安全转换为布尔值");
         }
         if (value instanceof String) {
-            String str = ((String) value).trim().toUpperCase();
-            return "TRUE".equals(str) || "1".equals(str) || "YES".equals(str) || "Y".equals(str);
+            String str = ((String) value).trim().toUpperCase(Locale.ROOT);
+            if ("TRUE".equals(str) || "1".equals(str) || "YES".equals(str) || "Y".equals(str)) {
+                return true;
+            }
+            if ("FALSE".equals(str) || "0".equals(str) || "NO".equals(str) || "N".equals(str)) {
+                return false;
+            }
+            throw new DataConversionException("字符串不能安全转换为布尔值");
         }
-        return value;
+        if (value instanceof byte[] && ((byte[]) value).length == 1) {
+            int bit = ((byte[]) value)[0] & 0xff;
+            if (bit == 0 || bit == 1) {
+                return bit == 1;
+            }
+        }
+        throw new DataConversionException("值类型 " + value.getClass().getName()
+                + " 不能安全转换为布尔值");
     }
 }

@@ -14,16 +14,19 @@ import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.TableMeta;
+import com.sqlmanager.engine.migration.MigrationMode;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationShardCkptMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
+import com.sqlmanager.service.DestinationIdentityGuard;
 import com.sqlmanager.service.TargetTablePlanner;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.transaction.annotation.Isolation;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -187,13 +190,92 @@ public class ProjectController {
 
     @ApiOperation("批量创建任务（项目创建后为每张表生成任务）")
     @PostMapping("/{projectId}/tasks")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result<?> batchCreateTasks(@PathVariable Long projectId,
                                       @RequestBody List<Map<String, Object>> taskList) {
-        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
-        if (project == null) {
+        if (taskList == null) {
+            return Result.localizedFail(400, "任务列表不能为空",
+                    "project.task.requestRequired");
+        }
+        MigrationProject observedProject = projectMapper.selectById(projectId);
+        if (observedProject == null) {
             return Result.fail(404, "项目不存在");
         }
+        DataSource observedDestination = dataSourceMapper.selectById(observedProject.getDestSourceId());
+        if (observedDestination == null) {
+            return Result.localizedFail(404, "目标数据源不存在",
+                    "project.task.destinationSourceMissing");
+        }
+        try (DestinationIdentityGuard.Lease destinationLease =
+                     DestinationIdentityGuard.acquire(observedDestination)) {
+            destinationLease.releaseAfterTransaction();
+            MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+            if (project == null) {
+                return Result.fail(404, "项目不存在");
+            }
+            DataSource destDs = dataSourceMapper.selectById(project.getDestSourceId());
+            if (destDs == null) {
+                return Result.localizedFail(404, "目标数据源不存在",
+                        "project.task.destinationSourceMissing");
+            }
+            if (!Objects.equals(observedProject.getDestSourceId(), project.getDestSourceId())
+                    || !DestinationIdentityGuard.isSameTarget(observedDestination, destDs)) {
+                return Result.localizedFail(409, "项目目标数据源在创建任务期间发生变化，请重试",
+                        "project.task.destinationChanged");
+            }
+        List<String> sourceTables = new ArrayList<>();
+        List<String> requestedSchemas = new ArrayList<>();
+        List<String> destinationTables = new ArrayList<>();
+        for (Map<String, Object> taskMap : taskList) {
+            if (taskMap == null) {
+                return Result.localizedFail(400, "任务配置不能为空",
+                        "project.task.requestRequired");
+            }
+            String srcTable = trimToNull(Objects.toString(taskMap.get("srcTable"), null));
+            if (srcTable == null) {
+                return Result.localizedFail(400, "源表不能为空",
+                        "project.task.sourceRequired");
+            }
+            String destTable = trimToNull(Objects.toString(taskMap.get("destTable"), null));
+            if (destTable == null) {
+                return Result.localizedFail(400, "目标表不能为空",
+                        "project.task.destinationRequired");
+            }
+            sourceTables.add(srcTable);
+            requestedSchemas.add(Objects.toString(taskMap.get("destSchema"), "").trim());
+            destinationTables.add(destTable);
+        }
+
+        List<Integer> migrationModes = new ArrayList<>();
+        try {
+            for (Map<String, Object> taskMap : taskList) {
+                int mode = Integer.parseInt(taskMap.getOrDefault("migrateMode", "3").toString());
+                migrationModes.add(MigrationMode.requireValid(mode));
+            }
+        } catch (RuntimeException e) {
+            return Result.fail(400, "迁移模式无效：仅支持 1（仅结构）、2（仅数据）或 3（结构和数据）");
+        }
+
+            DestinationScope destinationScope = loadDestinationScope(project, destDs);
+            Map<Long, String> defaultNamespaces = new HashMap<>();
+            Set<String> occupiedTargets = collectOccupiedTargets(destinationScope, defaultNamespaces);
+            String defaultNamespace = resolveDefaultTargetNamespace(project, destDs, defaultNamespaces);
+            if (defaultNamespace == null && containsBlank(requestedSchemas)) {
+                return Result.localizedFail(422, "无法确定目标库默认 Schema 或数据库名",
+                        "project.task.destinationNamespaceRequired");
+            }
+
+            List<String> destinationSchemas = new ArrayList<>();
+            for (int taskIndex = 0; taskIndex < destinationTables.size(); taskIndex++) {
+                String destSchema = effectiveTargetSchema(requestedSchemas.get(taskIndex), defaultNamespace);
+                String destTable = destinationTables.get(taskIndex);
+                if (!occupiedTargets.add(normalizedTargetKey(destSchema, destTable))) {
+                    String displayName = targetDisplayName(destSchema, destTable);
+                    return Result.localizedFail(409, "目标表已被其他迁移任务使用: " + displayName,
+                            "project.task.destinationConflict", displayName);
+                }
+                destinationSchemas.add(destSchema);
+            }
         // v3.24 列存在性校验/自动纠正：打开一次源连接，逐表按时间列探测（TimeFieldResolver）纠正 timeField，
         // 避免「批量把不存在的时间字段（如 DRUNSTART）套到所有表」→ ORA-00904 全量失败；单表元数据失败则降级保留原始配置不阻断
         Connection srcConn = null;
@@ -210,16 +292,17 @@ public class ProjectController {
 
         List<MigrationTask> created = new ArrayList<>();
         try {
-            for (Map<String, Object> taskMap : taskList) {
+            for (int taskIndex = 0; taskIndex < taskList.size(); taskIndex++) {
+                Map<String, Object> taskMap = taskList.get(taskIndex);
                 MigrationTask task = new MigrationTask();
                 task.setProjectId(projectId);
-                String srcSchema = taskMap.getOrDefault("srcSchema", "").toString();
-                String srcTable = taskMap.get("srcTable").toString();
+                String srcSchema = Objects.toString(taskMap.get("srcSchema"), "").trim();
+                String srcTable = sourceTables.get(taskIndex);
                 task.setSrcSchema(srcSchema);
                 task.setSrcTable(srcTable);
-                task.setDestSchema(taskMap.getOrDefault("destSchema", "").toString());
-                task.setDestTable(taskMap.getOrDefault("destTable", task.getSrcTable()).toString());
-                task.setMigrateMode(Integer.parseInt(taskMap.getOrDefault("migrateMode", "3").toString()));
+                task.setDestSchema(destinationSchemas.get(taskIndex));
+                task.setDestTable(destinationTables.get(taskIndex));
+                task.setMigrateMode(migrationModes.get(taskIndex));
                 task.setBatchSize(Integer.parseInt(taskMap.getOrDefault("batchSize", String.valueOf(defaultBatchSize)).toString()));
                 task.setTimeStart((String) taskMap.getOrDefault("timeStart", null));
                 task.setTimeEnd((String) taskMap.getOrDefault("timeEnd", null));
@@ -234,7 +317,182 @@ public class ProjectController {
         } finally {
             try { if (srcConn != null) srcConn.close(); } catch (Exception ignore) { }
         }
-        return Result.success(created);
+            return Result.success(created);
+        } catch (DestinationNamespaceException e) {
+            return Result.localizedFail(422, "无法确定目标库默认 Schema 或数据库名",
+                    "project.task.destinationNamespaceRequired");
+        }
+    }
+
+    private static String normalizedTargetKey(String schema, String table) {
+        String normalizedSchema = schema == null ? "" : schema.trim().toLowerCase(Locale.ROOT);
+        String normalizedTable = table == null ? "" : table.trim().toLowerCase(Locale.ROOT);
+        return normalizedSchema + '\0' + normalizedTable;
+    }
+
+    private static String targetDisplayName(String schema, String table) {
+        String trimmedSchema = schema == null ? "" : schema.trim();
+        String trimmedTable = table == null ? "" : table.trim();
+        return trimmedSchema.isEmpty() ? trimmedTable : trimmedSchema + "." + trimmedTable;
+    }
+
+    private String resolveDefaultTargetNamespace(MigrationProject project, DataSource destination) {
+        String configured = trimToNull(firstSchema(project.getDestSchema()));
+        if (configured != null) {
+            return configured;
+        }
+        String dbType = destination.getDbType() == null
+                ? "" : destination.getDbType().trim().toUpperCase(Locale.ROOT);
+        if ("MYSQL".equals(dbType)) {
+            String database = trimToNull(destination.getDbName());
+            if (database != null) {
+                return database;
+            }
+        }
+        if ("ORACLE".equals(dbType) || "DAMENG".equals(dbType)) {
+            String username = trimToNull(destination.getUsername());
+            if (username != null) {
+                return username;
+            }
+        }
+        try (Connection connection = jdbcConnectionFactory.getConnection(destination)) {
+            String namespace = trimToNull(connection.getSchema());
+            if (namespace == null) {
+                namespace = trimToNull(connection.getCatalog());
+            }
+            if (namespace == null && ("ORACLE".equals(dbType) || "DAMENG".equals(dbType))) {
+                namespace = trimToNull(connection.getMetaData().getUserName());
+            }
+            return namespace;
+        } catch (Exception e) {
+            log.warn("无法解析目标库默认命名空间: sourceId={}, dbType={}, reason={}",
+                    destination.getId(), dbType, e.getMessage());
+            return null;
+        }
+    }
+
+    private String resolveDefaultTargetNamespace(MigrationProject project, DataSource destination,
+                                                 Map<Long, String> resolvedNamespaces) {
+        Long projectId = project.getId();
+        if (projectId != null && resolvedNamespaces.containsKey(projectId)) {
+            return resolvedNamespaces.get(projectId);
+        }
+        String namespace = resolveDefaultTargetNamespace(project, destination);
+        if (projectId != null) {
+            resolvedNamespaces.put(projectId, namespace);
+        }
+        return namespace;
+    }
+
+    private DestinationScope loadDestinationScope(MigrationProject currentProject,
+                                                  DataSource currentDestination) {
+        Map<Long, DataSource> equivalentSources = new LinkedHashMap<>();
+        if (currentDestination.getId() != null) {
+            equivalentSources.put(currentDestination.getId(), currentDestination);
+        }
+        List<DataSource> allSources = dataSourceMapper.selectList(null);
+        if (allSources != null) {
+            for (DataSource candidate : allSources) {
+                if (candidate != null && candidate.getId() != null
+                        && DestinationIdentityGuard.isSameTarget(currentDestination, candidate)) {
+                    equivalentSources.put(candidate.getId(), candidate);
+                }
+            }
+        }
+
+        Map<Long, MigrationProject> projects = new LinkedHashMap<>();
+        if (currentProject.getId() != null) {
+            projects.put(currentProject.getId(), currentProject);
+        }
+        if (!equivalentSources.isEmpty()) {
+            List<MigrationProject> destinationProjects = projectMapper.selectList(
+                    new LambdaQueryWrapper<MigrationProject>()
+                            .in(MigrationProject::getDestSourceId, equivalentSources.keySet()));
+            if (destinationProjects != null) {
+                for (MigrationProject project : destinationProjects) {
+                    if (project != null && project.getId() != null) {
+                        projects.put(project.getId(), project);
+                    }
+                }
+            }
+        }
+
+        List<MigrationTask> tasks = Collections.emptyList();
+        if (!projects.isEmpty()) {
+            List<MigrationTask> selectedTasks = taskMapper.selectList(
+                    new LambdaQueryWrapper<MigrationTask>()
+                            .in(MigrationTask::getProjectId, projects.keySet()));
+            if (selectedTasks != null) {
+                tasks = selectedTasks;
+            }
+        }
+        return new DestinationScope(equivalentSources, projects, tasks);
+    }
+
+    private Set<String> collectOccupiedTargets(DestinationScope scope,
+                                               Map<Long, String> defaultNamespaces) {
+        Set<String> occupiedTargets = new HashSet<>();
+        for (MigrationTask task : scope.tasks) {
+            if (task == null || trimToNull(task.getDestTable()) == null) {
+                continue;
+            }
+            String schema = trimToNull(task.getDestSchema());
+            if (schema == null) {
+                MigrationProject owner = scope.projects.get(task.getProjectId());
+                if (owner == null) {
+                    throw new DestinationNamespaceException();
+                }
+                DataSource destination = scope.sources.get(owner.getDestSourceId());
+                if (destination == null) {
+                    throw new DestinationNamespaceException();
+                }
+                schema = resolveDefaultTargetNamespace(owner, destination, defaultNamespaces);
+                if (schema == null) {
+                    throw new DestinationNamespaceException();
+                }
+            }
+            occupiedTargets.add(normalizedTargetKey(schema, task.getDestTable()));
+        }
+        return occupiedTargets;
+    }
+
+    private static String effectiveTargetSchema(String requestedSchema, String defaultNamespace) {
+        String explicit = trimToNull(requestedSchema);
+        return explicit != null ? explicit : defaultNamespace;
+    }
+
+    private static boolean containsBlank(Collection<String> values) {
+        for (String value : values) {
+            if (trimToNull(value) == null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String trimToNull(String value) {
+        if (value == null) {
+            return null;
+        }
+        String trimmed = value.trim();
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+
+    private static final class DestinationScope {
+        private final Map<Long, DataSource> sources;
+        private final Map<Long, MigrationProject> projects;
+        private final List<MigrationTask> tasks;
+
+        private DestinationScope(Map<Long, DataSource> sources,
+                                 Map<Long, MigrationProject> projects,
+                                 List<MigrationTask> tasks) {
+            this.sources = sources;
+            this.projects = projects;
+            this.tasks = tasks;
+        }
+    }
+
+    private static final class DestinationNamespaceException extends RuntimeException {
     }
 
     @ApiOperation("删除迁移项目")
@@ -396,23 +654,58 @@ public class ProjectController {
 
     @ApiOperation("补齐缺失任务（v3.24：按源库表全集比对已存在任务，为缺失表自动创建任务，并逐表探测真实时间列）")
     @PostMapping("/{projectId}/fill-tasks")
-    @Transactional
+    @Transactional(isolation = Isolation.READ_COMMITTED)
     public Result<?> fillMissingTasks(@PathVariable Long projectId) {
-        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
-        if (project == null) {
+        MigrationProject observedProject = projectMapper.selectById(projectId);
+        if (observedProject == null) {
             return Result.fail(404, "项目不存在");
         }
-        DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
-        if (srcDs == null) {
-            return Result.fail(404, "源数据源不存在");
+        DataSource observedDestination = dataSourceMapper.selectById(observedProject.getDestSourceId());
+        if (observedDestination == null) {
+            return Result.localizedFail(404, "目标数据源不存在",
+                    "project.task.destinationSourceMissing");
         }
+        try (DestinationIdentityGuard.Lease destinationLease =
+                     DestinationIdentityGuard.acquire(observedDestination)) {
+            destinationLease.releaseAfterTransaction();
+            MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+            if (project == null) {
+                return Result.fail(404, "项目不存在");
+            }
+            DataSource destDs = dataSourceMapper.selectById(project.getDestSourceId());
+            if (destDs == null) {
+                return Result.localizedFail(404, "目标数据源不存在",
+                        "project.task.destinationSourceMissing");
+            }
+            if (!Objects.equals(observedProject.getDestSourceId(), project.getDestSourceId())
+                    || !DestinationIdentityGuard.isSameTarget(observedDestination, destDs)) {
+                return Result.localizedFail(409, "项目目标数据源在创建任务期间发生变化，请重试",
+                        "project.task.destinationChanged");
+            }
+            DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
+            if (srcDs == null) {
+                return Result.fail(404, "源数据源不存在");
+            }
+            DestinationScope destinationScope = loadDestinationScope(project, destDs);
+            List<MigrationTask> existingTasks = new ArrayList<>();
+            for (MigrationTask task : destinationScope.tasks) {
+                if (task != null && projectId.equals(task.getProjectId())) {
+                    existingTasks.add(task);
+                }
+            }
 
         // 已存在任务：以 srcSchema.srcTable 为键比对
         Set<String> existing = new HashSet<>();
-        for (MigrationTask t : taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
-                .eq(MigrationTask::getProjectId, projectId))) {
+        for (MigrationTask t : existingTasks) {
             existing.add(taskKey(t.getSrcSchema(), t.getSrcTable()));
         }
+        Map<Long, String> defaultNamespaces = new HashMap<>();
+        String defaultNamespace = resolveDefaultTargetNamespace(project, destDs, defaultNamespaces);
+        if (defaultNamespace == null) {
+            return Result.localizedFail(422, "无法确定目标库默认 Schema 或数据库名",
+                    "project.task.destinationNamespaceRequired");
+        }
+        Set<String> occupiedTargets = collectOccupiedTargets(destinationScope, defaultNamespaces);
 
         // 源库表全集（口径与 /sources/{id}/tables 一致）
         List<TableMeta> allTables;
@@ -424,22 +717,33 @@ public class ProjectController {
             return Result.fail(500, "获取源库表集失败，请检查数据源连接");
         }
 
+        List<TableMeta> missingTables = new ArrayList<>();
+        for (TableMeta tableMeta : allTables) {
+            String schema = tableMeta.getSchemaName() != null ? tableMeta.getSchemaName() : "";
+            String table = tableMeta.getTableName();
+            if (existing.contains(taskKey(schema, table))) {
+                continue;
+            }
+            if (!occupiedTargets.add(normalizedTargetKey(defaultNamespace, table))) {
+                String displayName = targetDisplayName(defaultNamespace, table);
+                return Result.localizedFail(409, "目标表已被其他迁移任务使用: " + displayName,
+                        "project.task.destinationConflict", displayName);
+            }
+            missingTables.add(tableMeta);
+        }
+
         int migrateMode = 3; // 结构+数据（与向导默认一致）
-        String destSchemaFirst = firstSchema(project.getDestSchema());
         List<MigrationTask> created = new ArrayList<>();
         try (Connection conn = jdbcConnectionFactory.getConnection(srcDs)) {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
-            for (TableMeta tm : allTables) {
+            for (TableMeta tm : missingTables) {
                 String schema = tm.getSchemaName() != null ? tm.getSchemaName() : "";
                 String table = tm.getTableName();
-                if (existing.contains(taskKey(schema, table))) {
-                    continue;
-                }
                 MigrationTask task = new MigrationTask();
                 task.setProjectId(projectId);
                 task.setSrcSchema(schema);
                 task.setSrcTable(table);
-                task.setDestSchema(destSchemaFirst);
+                task.setDestSchema(defaultNamespace);
                 task.setDestTable(table);
                 task.setMigrateMode(migrateMode);
                 task.setBatchSize(defaultBatchSize);
@@ -460,6 +764,10 @@ public class ProjectController {
         result.put("createdCount", created.size());
         result.put("created", created);
         return Result.success(result);
+        } catch (DestinationNamespaceException e) {
+            return Result.localizedFail(422, "无法确定目标库默认 Schema 或数据库名",
+                    "project.task.destinationNamespaceRequired");
+        }
     }
 
     @ApiOperation("批量修复时间列（v3.24：逐表校验任务 timeField 是否真实存在，自动纠正为真实时间列首列，无则清空回整表）")

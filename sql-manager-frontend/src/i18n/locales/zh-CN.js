@@ -142,6 +142,7 @@ export default {
     databaseRequired: '请输入数据库名',
     usernameRequired: '请输入用户名',
     passwordRequired: '请输入密码',
+    connectionImmutable: '该数据源已被 {0} 个迁移项目引用；只能修改名称。请复制数据源并为新连接创建新项目',
     deleteConfirm: '确认删除数据源“{name}”？',
     deleteTitle: '删除确认',
     connectionSuccess: '连接成功',
@@ -368,6 +369,12 @@ export default {
     batchActionTitle: '批量操作确认',
     actionSuccess: '{action}成功',
     noEligibleTask: '所选任务均不符合当前操作的状态条件',
+    queueFailed: '迁移任务无法安全排队：{0}',
+    queueUnavailable: '迁移执行队列已满或任务状态已变化，请稍后刷新并重试',
+    commitReconciliation: {
+      startRequired: '目标库状态尚未核对，禁止启动；请先人工核对目标表和断点',
+      retryRequired: '目标库状态尚未核对，禁止重试；请先人工核对目标表和断点'
+    },
     batchActionSuccess: '成功{action} {count} 个任务',
     batchActionSkipped: '，跳过 {count} 个',
     validationCompleted: '校验完成：{result}',
@@ -377,12 +384,33 @@ export default {
     failureCategory: '失败分类：{category}',
     recommendation: '建议：{advice}',
     rawDetails: '原始信息：{details}',
+    manualReconciliation: '待人工核对',
+    dependencyProjectWarning: '项目 {projectId}：{reason}',
+    dependencyPlan: {
+      sameProject: '强关联分析要求任务属于同一个迁移项目',
+      manualReconciliation: '任务 {0} 存在未核对的目标库状态，禁止启动或自动重试；请先人工核对目标表和断点',
+      projectMissing: '迁移项目不存在，无法分析强关联',
+      sourceMissing: '源数据源不存在，无法分析强关联',
+      destinationMissing: '目标数据源不存在，无法锁定目标写入身份',
+      targetConflict: '指向同一物理目标库的多个任务写入相同目标表，无法建立安全的强关联屏障：{0}',
+      inspectFailed: '无法安全分析表间外键依赖：{0}',
+      cycle: '检测到循环或自引用外键依赖，当前任务模型没有安全的延迟约束或两阶段回填能力，已拒绝执行：{0}',
+      unselectedParent: '存在尚未完成且未包含在本次执行中的父任务，已拒绝启动子任务：{0}',
+      partialParent: '强关联父任务必须迁移完整数据；仅结构或带 WHERE/时间窗口的父任务无法保证子表引用完整，已拒绝执行：{0}',
+      externalParent: '外键父表未纳入当前迁移项目，无法验证目标父数据，已拒绝执行：{0}',
+      queueFailed: '强关联任务组无法原子排队：{0}',
+      restoreFailed: '强关联任务组排队被拒绝，但无法原子恢复原状态：{0}'
+    },
     failure: {
       restartInterrupted: '系统重启导致任务中断；任务已重置为待执行，断点保留，可重新启动续传。',
-      dataIncomplete: '启动自检发现迁移数据不完整；任务已标记为失败，请核查并重试。',
+      dataIncomplete: '迁移数据不完整；任务已标记为失败并保留断点，请核查原因后从断点续传。',
       executionFailed: '迁移执行失败，请查看原始错误信息。',
       typeMappingFailed: '类型映射无法安全生成目标结构，请检查原始信息并配置经过验证的自定义映射。',
-      targetRowMismatch: '目标端行数与已迁移行数不一致，请核查目标表后重试。'
+      targetRowMismatch: '目标端行数与已迁移行数不一致，系统已禁止直接重试；请人工核对目标表、断点和已提交数据后处置。',
+      checkpointReconciliationRequired: '持久断点无法证明可以安全续传或重置，系统已保留断点并禁止自动重试；请人工核对目标表和断点后重建或恢复。',
+      dependencyBlocked: '父任务未完成，当前子任务未执行。请先处理父任务，再重新规划执行。',
+      commitPending: '目标库提交与断点确认之间可能发生中断，必须先人工核对目标表和断点。',
+      commitOutcomeUnknown: '目标库提交结果无法确认。为防止重复写入，系统已禁止自动续跑、启动和重试，请人工核对目标表和断点。'
     },
     status: {
       pending: '待执行',
@@ -436,7 +464,7 @@ export default {
     deleteTitle: '删除确认',
     empty: '暂无类型映射规则',
     loadFailed: '类型映射加载失败',
-    priorityHint: '数值越小越先匹配，建议新规则使用较大值避免覆盖系统规则。'
+    priorityHint: '数值越大越先匹配。默认 400 可覆盖内置规则；需要保留内置规则优先时请调低。'
   },
   config: {
     title: '系统配置',

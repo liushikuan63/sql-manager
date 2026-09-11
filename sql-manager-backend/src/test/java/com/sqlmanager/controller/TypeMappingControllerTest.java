@@ -8,6 +8,7 @@ import com.sqlmanager.entity.TypeMapping;
 import com.sqlmanager.mapper.TypeMappingMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Arrays;
@@ -15,6 +16,7 @@ import java.util.Arrays;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
@@ -55,6 +57,57 @@ class TypeMappingControllerTest {
         assertEquals("INTEGER", record.getDestType());
         assertEquals(Integer.valueOf(1), record.getIsSystem());
         verifyNoInteractions(mapper);
+    }
+
+    @Test
+    void createUsesAnOverrideCapableDefaultPriorityWhenClientOmitsIt() {
+        TypeMapping mapping = new TypeMapping();
+        mapping.setSrcDbType("MYSQL");
+        mapping.setDestDbType("SQLSERVER");
+        mapping.setSrcType("VARCHAR(n)");
+        mapping.setDestType("NVARCHAR(n)");
+
+        Result<?> result = controller.create(mapping);
+
+        assertEquals(0, result.getCode());
+        ArgumentCaptor<TypeMapping> saved = ArgumentCaptor.forClass(TypeMapping.class);
+        verify(mapper).insert(saved.capture());
+        assertEquals(Integer.valueOf(400), saved.getValue().getPriority());
+        assertEquals(Integer.valueOf(0), saved.getValue().getIsSystem());
+        verify(engine).reloadRules();
+    }
+
+    @Test
+    void createRejectsDialectInvalidTypeEvenAtOverridePriority() {
+        String[][] invalidDestinations = {
+                {"SQLSERVER", "FLOAT(54)"},
+                {"SQLSERVER", "TIME(8)"},
+                {"SQLSERVER", "INT NOT NULL UNIQUE"},
+                {"SQLSERVER", "INT GENERATED ALWAYS AS IDENTITY"},
+                {"MYSQL", "INT AUTO_INCREMENT"},
+                {"POSTGRESQL", "TIMESTAMP(7) WITH TIME ZONE"},
+                {"HIGHGO", "TIME(7)"},
+                {"MYSQL", "BOGUS(n)"},
+                {"MYSQL", "VARCHAR2(n)"},
+                {"POSTGRESQL", "NVARCHAR(n)"},
+                {"SQLSERVER", "JSONB"},
+                {"ORACLE", "BYTEA"},
+                {"DB2", "VARCHAR(n)"}
+        };
+
+        for (String[] invalidDestination : invalidDestinations) {
+            TypeMapping mapping = new TypeMapping();
+            mapping.setSrcDbType("MYSQL");
+            mapping.setDestDbType(invalidDestination[0]);
+            mapping.setSrcType("VARCHAR(n)");
+            mapping.setDestType(invalidDestination[1]);
+            mapping.setPriority(400);
+
+            Result<?> result = controller.create(mapping);
+
+            assertEquals(400, result.getCode(), invalidDestination[1] + " should not be persisted");
+        }
+        verifyNoInteractions(mapper, engine);
     }
 
     private TypeRuleSnapshot rule(Long id, String sourceDatabase, String destinationDatabase,

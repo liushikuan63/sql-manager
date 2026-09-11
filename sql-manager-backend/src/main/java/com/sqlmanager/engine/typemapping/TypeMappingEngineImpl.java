@@ -31,6 +31,9 @@ import java.util.*;
 @Component
 public class TypeMappingEngineImpl implements TypeMappingEngine {
 
+    private static final int DEFAULT_CUSTOM_PRIORITY = 400;
+    private static final int SQL_SERVER_MAX_UNICODE_LENGTH = 4000;
+
     @Resource
     private TypeExpressionParser expressionParser;
 
@@ -215,7 +218,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
                         .destDbType(mapping.getDestDbType())
                         .srcType(mapping.getSrcType())
                         .destType(validation.getNormalized())
-                        .priority(mapping.getPriority() != null ? mapping.getPriority() : 100)
+                        .priority(mapping.getPriority() != null
+                                ? mapping.getPriority() : DEFAULT_CUSTOM_PRIORITY)
                         .isSystem(mapping.getIsSystem() != null && mapping.getIsSystem() == 1)
                         .build());
                 loaded++;
@@ -274,6 +278,11 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     private String resolveDestType(TypeRule rule, ColumnMeta srcColumn, String srcTypeExpr) {
         String destTemplate = rule.getDestType().toUpperCase(Locale.ROOT);
 
+        String mysqlFloat = resolveBuiltInMySqlFloat(rule, srcTypeExpr);
+        if (mysqlFloat != null) {
+            return mysqlFloat;
+        }
+
         // Fixed declarations such as NVARCHAR(MAX), DECIMAL(38,0), and
         // INTERVAL DAY(2) TO SECOND(6) must be kept intact. Only templates
         // with n/p/s-style placeholders need expression parsing and rendering.
@@ -304,7 +313,52 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
             resolvedParam2 = actualParam2;
         }
 
+        if (isBuiltInSqlServerUnicodeTemplate(rule, destExpr) && resolvedParam1 != null) {
+            // Source VARCHAR/CHAR lengths are character counts. SQL Server's N-types use
+            // UTF-16 code units, so a supplementary character can consume two units.
+            long requiredCodeUnits = (long) resolvedParam1 * 2L;
+            if (requiredCodeUnits > SQL_SERVER_MAX_UNICODE_LENGTH) {
+                return "NVARCHAR(MAX)";
+            }
+            resolvedParam1 = (int) requiredCodeUnits;
+            if ("NCHAR".equals(destExpr.getBaseType())) {
+                // Expanding NCHAR changes fixed-width padding semantics. A source
+                // CHAR(10) becoming NCHAR(20) appends ten new spaces. NVARCHAR
+                // preserves the full UTF-16 capacity without inventing padding.
+                return "NVARCHAR(" + resolvedParam1 + ")";
+            }
+        }
         return destExpr.renderWith(resolvedParam1, resolvedParam2);
+    }
+
+    private String resolveBuiltInMySqlFloat(TypeRule rule, String sourceExpression) {
+        if (!Boolean.TRUE.equals(rule.getIsSystem())
+                || !"MYSQL".equalsIgnoreCase(rule.getSrcDbType())) {
+            return null;
+        }
+        TypeExpression source = expressionParser.parse(sourceExpression);
+        if (!"FLOAT".equals(source.getBaseType()) || source.getParam1() == null) {
+            return null;
+        }
+        boolean doublePrecision = source.getParam1() >= 25;
+        switch (rule.getDestDbType().toUpperCase(Locale.ROOT)) {
+            case "POSTGRESQL":
+            case "HIGHGO":
+                return doublePrecision ? "DOUBLE PRECISION" : "REAL";
+            case "SQLSERVER":
+                return doublePrecision ? "FLOAT(53)" : "REAL";
+            case "ORACLE":
+                return doublePrecision ? "BINARY_DOUBLE" : "BINARY_FLOAT";
+            default:
+                return null;
+        }
+    }
+
+    private boolean isBuiltInSqlServerUnicodeTemplate(TypeRule rule, TypeExpression destination) {
+        return Boolean.TRUE.equals(rule.getIsSystem())
+                && "SQLSERVER".equalsIgnoreCase(rule.getDestDbType())
+                && ("NVARCHAR".equals(destination.getBaseType())
+                || "NCHAR".equals(destination.getBaseType()));
     }
 
     private Integer getActualParam1(ColumnMeta column) {
@@ -350,12 +404,18 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "MYSQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
         addRule("ORACLE", "MYSQL", "CLOB", "LONGTEXT", 100);
         addRule("ORACLE", "MYSQL", "NCLOB", "LONGTEXT", 100);
-        addRule("ORACLE", "MYSQL", "NUMBER", "DECIMAL(38,0)", 100);
-        addRule("ORACLE", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 200);
+        // An unconstrained Oracle NUMBER has variable scale and exponent. MySQL
+        // DECIMAL cannot represent that complete domain, so preserve its canonical
+        // decimal text rather than silently forcing scale zero.
+        addRule("ORACLE", "MYSQL", "NUMBER", "LONGTEXT", 100);
+        addRule("ORACLE", "MYSQL", "NUMBER(p)", "DECIMAL(p,0)", 200);
+        addRule("ORACLE", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
         addRule("ORACLE", "MYSQL", "DATE", "DATETIME", 300);
         addRule("ORACLE", "MYSQL", "TIMESTAMP", "DATETIME(6)", 200);
         addRule("ORACLE", "MYSQL", "TIMESTAMP WITH TIME ZONE", "VARCHAR(35)", 300);
-        addRule("ORACLE", "MYSQL", "TIMESTAMP WITH LOCAL TIME ZONE", "DATETIME(6)", 300);
+        // TIMESTAMP WITH LOCAL TIME ZONE needs the source database/session time
+        // zones to reconstruct a value. No cross-database rule is advertised
+        // because DataConverter intentionally has no source Connection.
         addRule("ORACLE", "MYSQL", "BLOB", "LONGBLOB", 100);
 
         // ===== MySQL → PostgreSQL =====
@@ -370,6 +430,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "POSTGRESQL", "BIGINT", "BIGINT", 100);
         addRule("MYSQL", "POSTGRESQL", "BIGINT UNSIGNED", "NUMERIC(20,0)", 300);
         addRule("MYSQL", "POSTGRESQL", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "POSTGRESQL", "FLOAT(p)", "REAL", 210);
         addRule("MYSQL", "POSTGRESQL", "DOUBLE", "DOUBLE PRECISION", 200);
         addRule("MYSQL", "POSTGRESQL", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
         addRule("MYSQL", "POSTGRESQL", "NUMERIC(p,s)", "NUMERIC(p,s)", 200);
@@ -401,7 +462,9 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
 
         // ===== Oracle → 达梦 =====
         addRule("ORACLE", "DAMENG", "VARCHAR2(n)", "VARCHAR(n)", 200);
-        addRule("ORACLE", "DAMENG", "NUMBER(p,s)", "NUMBER(p,s)", 200);
+        addRule("ORACLE", "DAMENG", "NUMBER(p,s)", "NUMBER(p,s)", 300);
+        addRule("ORACLE", "DAMENG", "NUMBER(p)", "NUMBER(p,0)", 200);
+        addRule("ORACLE", "DAMENG", "NUMBER", "NUMBER", 100);
         addRule("ORACLE", "DAMENG", "DATE", "DATE", 300);
 
         // ===== SQL Server → MySQL =====
@@ -419,7 +482,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "HIGHGO", "DATE", "TIMESTAMP", 300);
         addRule("ORACLE", "HIGHGO", "TIMESTAMP", "TIMESTAMP", 300);
         addRule("ORACLE", "HIGHGO", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
-        addRule("ORACLE", "HIGHGO", "TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP", 300);
         addRule("ORACLE", "HIGHGO", "CLOB", "TEXT", 300);
         addRule("ORACLE", "HIGHGO", "NCLOB", "TEXT", 300);
         addRule("ORACLE", "HIGHGO", "BLOB", "BYTEA", 300);
@@ -450,7 +512,6 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("ORACLE", "POSTGRESQL", "DATE", "TIMESTAMP", 300);
         addRule("ORACLE", "POSTGRESQL", "TIMESTAMP", "TIMESTAMP", 300);
         addRule("ORACLE", "POSTGRESQL", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE", 300);
-        addRule("ORACLE", "POSTGRESQL", "TIMESTAMP WITH LOCAL TIME ZONE", "TIMESTAMP", 300);
         addRule("ORACLE", "POSTGRESQL", "CLOB", "TEXT", 300);
         addRule("ORACLE", "POSTGRESQL", "NCLOB", "TEXT", 300);
         addRule("ORACLE", "POSTGRESQL", "BLOB", "BYTEA", 300);
@@ -491,6 +552,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "HIGHGO", "BIGINT", "BIGINT", 100);
         addRule("MYSQL", "HIGHGO", "BIGINT UNSIGNED", "NUMERIC(20,0)", 300);
         addRule("MYSQL", "HIGHGO", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "HIGHGO", "FLOAT(p)", "REAL", 210);
         addRule("MYSQL", "HIGHGO", "DOUBLE", "DOUBLE PRECISION", 200);
         addRule("MYSQL", "HIGHGO", "DECIMAL(p,s)", "NUMERIC(p,s)", 200);
         addRule("MYSQL", "HIGHGO", "NUMERIC(p,s)", "NUMERIC(p,s)", 200);
@@ -514,7 +576,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "HIGHGO", "LONGBLOB", "BYTEA", 200);
         addRule("MYSQL", "HIGHGO", "JSON", "JSONB", 300);
         addRule("MYSQL", "HIGHGO", "ENUM", "VARCHAR(255)", 300);
-        addRule("MYSQL", "HIGHGO", "SET", "VARCHAR(255)", 300);
+        addRule("MYSQL", "HIGHGO", "SET", "TEXT", 300);
         addRule("MYSQL", "HIGHGO", "BINARY(n)", "BYTEA", 200);
         addRule("MYSQL", "HIGHGO", "VARBINARY(n)", "BYTEA", 200);
         addRule("MYSQL", "HIGHGO", "BIT(1)", "BOOLEAN", 300);
@@ -710,8 +772,9 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("DAMENG", "HIGHGO", "BIT", "BOOLEAN", 300);
         // 达梦 → MySQL
         addRule("DAMENG", "MYSQL", "VARCHAR2(n)", "VARCHAR(n)", 200);
-        addRule("DAMENG", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 200);
-        addRule("DAMENG", "MYSQL", "NUMBER", "DECIMAL(38,0)", 100);
+        addRule("DAMENG", "MYSQL", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
+        addRule("DAMENG", "MYSQL", "NUMBER(p)", "DECIMAL(p,0)", 200);
+        addRule("DAMENG", "MYSQL", "NUMBER", "LONGTEXT", 100);
         addRule("DAMENG", "MYSQL", "DATE", "DATETIME", 300);
         addRule("DAMENG", "MYSQL", "TIMESTAMP", "DATETIME(3)", 200);
         addRule("DAMENG", "MYSQL", "CLOB", "LONGTEXT", 100);
@@ -741,6 +804,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "ORACLE", "INT", "NUMBER(10)", 200);
         addRule("MYSQL", "ORACLE", "BIGINT", "NUMBER(19)", 200);
         addRule("MYSQL", "ORACLE", "FLOAT", "FLOAT", 200);
+        addRule("MYSQL", "ORACLE", "FLOAT(p)", "BINARY_FLOAT", 210);
         addRule("MYSQL", "ORACLE", "DOUBLE", "FLOAT", 200);
         addRule("MYSQL", "ORACLE", "DECIMAL(p,s)", "NUMBER(p,s)", 200);
         addRule("MYSQL", "ORACLE", "DATETIME", "DATE", 300);
@@ -759,7 +823,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "ORACLE", "LONGBLOB", "BLOB", 200);
         addRule("MYSQL", "ORACLE", "JSON", "CLOB", 200);
         addRule("MYSQL", "ORACLE", "ENUM", "VARCHAR(255)", 300);
-        addRule("MYSQL", "ORACLE", "SET", "VARCHAR(255)", 300);
+        addRule("MYSQL", "ORACLE", "SET", "CLOB", 300);
 
         // ===== HighGo → MySQL =====
         addRule("HIGHGO", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
@@ -795,8 +859,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("HIGHGO", "ORACLE", "BIGSERIAL", "NUMBER(19)", 300);
 
         // ===== PostgreSQL → SQL Server =====
-        addRule("POSTGRESQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
-        addRule("POSTGRESQL", "SQLSERVER", "CHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
+        addRule("POSTGRESQL", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
         addRule("POSTGRESQL", "SQLSERVER", "SMALLINT", "SMALLINT", 100);
         addRule("POSTGRESQL", "SQLSERVER", "INTEGER", "INT", 100);
@@ -840,6 +904,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "SQLSERVER", "BIGINT", "BIGINT", 100);
         addRule("MYSQL", "SQLSERVER", "BIGINT UNSIGNED", "DECIMAL(20,0)", 300);
         addRule("MYSQL", "SQLSERVER", "FLOAT", "REAL", 200);
+        addRule("MYSQL", "SQLSERVER", "FLOAT(p)", "REAL", 210);
         addRule("MYSQL", "SQLSERVER", "DOUBLE", "FLOAT(53)", 200);
         addRule("MYSQL", "SQLSERVER", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
         addRule("MYSQL", "SQLSERVER", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
@@ -852,8 +917,7 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("MYSQL", "SQLSERVER", "TIMESTAMP(p)", "DATETIME2(p)", 200);
         addRule("MYSQL", "SQLSERVER", "YEAR", "SMALLINT", 200);
         addRule("MYSQL", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
-        // MySQL VARCHAR may exceed SQL Server NVARCHAR(4000); MAX is the safe default.
-        addRule("MYSQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("MYSQL", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
         addRule("MYSQL", "SQLSERVER", "TINYTEXT", "NVARCHAR(255)", 200);
         addRule("MYSQL", "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
         addRule("MYSQL", "SQLSERVER", "MEDIUMTEXT", "NVARCHAR(MAX)", 200);
@@ -872,18 +936,17 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     private void addOracleToSqlServerRules() {
-        addRule("ORACLE", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(MAX)", 200);
-        addRule("ORACLE", "SQLSERVER", "NVARCHAR2(n)", "NVARCHAR(MAX)", 200);
+        addRule("ORACLE", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(n)", 200);
+        addRule("ORACLE", "SQLSERVER", "NVARCHAR2(n)", "NVARCHAR(n)", 200);
         addRule("ORACLE", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
         addRule("ORACLE", "SQLSERVER", "NCHAR(n)", "NCHAR(n)", 200);
         addRule("ORACLE", "SQLSERVER", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
         addRule("ORACLE", "SQLSERVER", "NUMBER(p)", "DECIMAL(p,0)", 200);
         // Unconstrained Oracle NUMBER has no exact fixed-precision SQL Server peer.
-        addRule("ORACLE", "SQLSERVER", "NUMBER", "NVARCHAR(64)", 100);
+        addRule("ORACLE", "SQLSERVER", "NUMBER", "NVARCHAR(MAX)", 100);
         addRule("ORACLE", "SQLSERVER", "DATE", "DATETIME2(0)", 300);
         addRule("ORACLE", "SQLSERVER", "TIMESTAMP", "DATETIME2(6)", 300);
         addRule("ORACLE", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", "DATETIMEOFFSET", 300);
-        addRule("ORACLE", "SQLSERVER", "TIMESTAMP WITH LOCAL TIME ZONE", "DATETIME2(6)", 300);
         addRule("ORACLE", "SQLSERVER", "CLOB", "NVARCHAR(MAX)", 300);
         addRule("ORACLE", "SQLSERVER", "NCLOB", "NVARCHAR(MAX)", 300);
         addRule("ORACLE", "SQLSERVER", "BLOB", "VARBINARY(MAX)", 300);
@@ -925,8 +988,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     private void addPostgreSqlFamilyToSqlServerRules(String source) {
-        addRule(source, "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
-        addRule(source, "SQLSERVER", "CHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule(source, "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
+        addRule(source, "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
         addRule(source, "SQLSERVER", "TEXT", "NVARCHAR(MAX)", 200);
         addRule(source, "SQLSERVER", "SMALLINT", "SMALLINT", 100);
         addRule(source, "SQLSERVER", "INTEGER", "INT", 100);
@@ -952,12 +1015,12 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
     }
 
     private void addDamengToSqlServerRules() {
-        addRule("DAMENG", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(MAX)", 200);
-        addRule("DAMENG", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(MAX)", 200);
+        addRule("DAMENG", "SQLSERVER", "VARCHAR2(n)", "NVARCHAR(n)", 200);
+        addRule("DAMENG", "SQLSERVER", "VARCHAR(n)", "NVARCHAR(n)", 200);
         addRule("DAMENG", "SQLSERVER", "CHAR(n)", "NCHAR(n)", 200);
         addRule("DAMENG", "SQLSERVER", "NUMBER(p,s)", "DECIMAL(p,s)", 300);
         addRule("DAMENG", "SQLSERVER", "NUMBER(p)", "DECIMAL(p,0)", 200);
-        addRule("DAMENG", "SQLSERVER", "NUMBER", "NVARCHAR(64)", 100);
+        addRule("DAMENG", "SQLSERVER", "NUMBER", "NVARCHAR(MAX)", 100);
         addRule("DAMENG", "SQLSERVER", "DECIMAL(p,s)", "DECIMAL(p,s)", 200);
         addRule("DAMENG", "SQLSERVER", "INT", "INT", 100);
         addRule("DAMENG", "SQLSERVER", "BIGINT", "BIGINT", 100);
@@ -1010,8 +1073,8 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         // 高优先级优先；同优先级时用户规则优先于系统规则；用户规则再按较新的 id 优先。
         target.get(key).sort((a, b) -> {
             int priorityCompare = Integer.compare(
-                    b.getPriority() != null ? b.getPriority() : 100,
-                    a.getPriority() != null ? a.getPriority() : 100);
+                    b.getPriority() != null ? b.getPriority() : DEFAULT_CUSTOM_PRIORITY,
+                    a.getPriority() != null ? a.getPriority() : DEFAULT_CUSTOM_PRIORITY);
             if (priorityCompare != 0) {
                 return priorityCompare;
             }

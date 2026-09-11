@@ -21,6 +21,7 @@ import java.util.Set;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
@@ -62,22 +63,29 @@ class TypeMappingDirectionCoverageTest {
                 Arguments.of("MYSQL", "POSTGRESQL", "datetime(6)", Types.TIMESTAMP, null, null, null, "TIMESTAMP(6)"),
                 Arguments.of("MYSQL", "HIGHGO", "smallint unsigned", Types.SMALLINT, 5, 0, null, "INTEGER"),
                 Arguments.of("MYSQL", "HIGHGO", "bit(1)", Types.BIT, null, null, null, "BOOLEAN"),
+                Arguments.of("MYSQL", "HIGHGO", "set('a','b')", Types.VARCHAR, null, null, null, "TEXT"),
+                Arguments.of("MYSQL", "ORACLE", "set('a','b')", Types.VARCHAR, null, null, null, "CLOB"),
                 Arguments.of("MYSQL", "SQLSERVER", "varchar(12000)", Types.VARCHAR, null, null, 12000, "NVARCHAR(MAX)"),
                 Arguments.of("MYSQL", "SQLSERVER", "bigint unsigned", Types.BIGINT, 20, 0, null, "DECIMAL(20,0)"),
                 Arguments.of("MYSQL", "SQLSERVER", "longblob", Types.BLOB, null, null, null, "VARBINARY(MAX)"),
 
                 Arguments.of("ORACLE", "MYSQL", "NUMBER", Types.DECIMAL, 10, 0, null, "DECIMAL(10,0)"),
+                Arguments.of("ORACLE", "MYSQL", "NUMBER", Types.DECIMAL, 12, 4, null, "DECIMAL(12,4)"),
+                Arguments.of("ORACLE", "MYSQL", "NUMBER", Types.DECIMAL, 0, -127, null, "LONGTEXT"),
                 Arguments.of("ORACLE", "POSTGRESQL", "NUMBER", Types.DECIMAL, 12, 4, null, "NUMERIC(12,4)"),
+                Arguments.of("ORACLE", "POSTGRESQL", "NUMBER", Types.DECIMAL, 38, -127, null, "NUMERIC"),
                 Arguments.of("ORACLE", "POSTGRESQL", "NUMBER", Types.DECIMAL, 4, 5, null, "NUMERIC(4,5)"),
                 Arguments.of("ORACLE", "POSTGRESQL", "DATE", Types.TIMESTAMP, null, null, null, "TIMESTAMP"),
                 Arguments.of("ORACLE", "POSTGRESQL", "CLOB", Types.CLOB, null, null, null, "TEXT"),
                 Arguments.of("ORACLE", "HIGHGO", "TIMESTAMP WITH TIME ZONE", Types.TIMESTAMP_WITH_TIMEZONE,
                         null, null, null, "TIMESTAMP WITH TIME ZONE"),
-                Arguments.of("ORACLE", "SQLSERVER", "NUMBER", Types.DECIMAL, null, null, null, "NVARCHAR(64)"),
+                Arguments.of("ORACLE", "SQLSERVER", "NUMBER", Types.DECIMAL, null, null, null, "NVARCHAR(MAX)"),
                 Arguments.of("ORACLE", "SQLSERVER", "NUMBER", Types.DECIMAL, 10, null, null, "DECIMAL(10,0)"),
                 Arguments.of("ORACLE", "SQLSERVER", "TIMESTAMP WITH TIME ZONE", Types.TIMESTAMP_WITH_TIMEZONE,
                         null, null, null, "DATETIMEOFFSET"),
                 Arguments.of("ORACLE", "SQLSERVER", "BLOB", Types.BLOB, null, null, null, "VARBINARY(MAX)"),
+                Arguments.of("ORACLE", "SQLSERVER", "BINARY_DOUBLE", Types.DOUBLE,
+                        null, null, null, "FLOAT(53)"),
 
                 Arguments.of("POSTGRESQL", "MYSQL", "bytea", Types.BINARY, 1_000_000, null, null, "LONGBLOB"),
                 Arguments.of("POSTGRESQL", "HIGHGO", "float8", Types.DOUBLE, null, null, null, "DOUBLE PRECISION"),
@@ -98,11 +106,40 @@ class TypeMappingDirectionCoverageTest {
                 Arguments.of("HIGHGO", "SQLSERVER", "jsonb", Types.OTHER, null, null, null, "NVARCHAR(MAX)"),
 
                 Arguments.of("DAMENG", "MYSQL", "NUMBER", Types.DECIMAL, 9, 0, null, "DECIMAL(9,0)"),
+                Arguments.of("DAMENG", "MYSQL", "NUMBER", Types.DECIMAL, 12, 4, null, "DECIMAL(12,4)"),
+                Arguments.of("DAMENG", "MYSQL", "NUMBER", Types.DECIMAL, null, null, null, "LONGTEXT"),
                 Arguments.of("DAMENG", "POSTGRESQL", "VARCHAR2(64)", Types.VARCHAR, null, null, 64, "VARCHAR(64)"),
                 Arguments.of("DAMENG", "HIGHGO", "BLOB", Types.BLOB, null, null, null, "BYTEA"),
                 Arguments.of("DAMENG", "SQLSERVER", "NUMBER", Types.DECIMAL, 18, 2, null, "DECIMAL(18,2)"),
                 Arguments.of("DAMENG", "SQLSERVER", "NUMBER", Types.DECIMAL, 10, null, null, "DECIMAL(10,0)"),
+                Arguments.of("DAMENG", "SQLSERVER", "NUMBER", Types.DECIMAL, null, null, null, "NVARCHAR(MAX)"),
                 Arguments.of("DAMENG", "SQLSERVER", "CLOB", Types.CLOB, null, null, null, "NVARCHAR(MAX)")
+        );
+    }
+
+    @ParameterizedTest(name = "{0} -> SQLSERVER: {1} => {5}")
+    @MethodSource("sqlServerCharacterMappings")
+    void preservesBoundedSqlServerCharacterLengths(String source, String originalType, int jdbcType,
+                                                     Integer length, boolean fixedLength, String expected) {
+        TypeMatchResult result = engine.mapType(source, "SQLSERVER",
+                column(originalType, jdbcType, null, null, length, false));
+
+        assertTrue(result.isSuccess(), result.getFailReason());
+        assertEquals(expected, result.getDestType());
+        assertEquals(fixedLength, result.getDestType().startsWith("NCHAR("));
+    }
+
+    static Stream<Arguments> sqlServerCharacterMappings() {
+        return Stream.of(
+                Arguments.of("MYSQL", "varchar(64)", Types.VARCHAR, 64, false, "NVARCHAR(128)"),
+                Arguments.of("MYSQL", "varchar(2000)", Types.VARCHAR, 2000, false, "NVARCHAR(4000)"),
+                Arguments.of("MYSQL", "varchar(2001)", Types.VARCHAR, 2001, false, "NVARCHAR(MAX)"),
+                Arguments.of("POSTGRESQL", "varchar(64)", Types.VARCHAR, 64, false, "NVARCHAR(128)"),
+                Arguments.of("POSTGRESQL", "char(64)", Types.CHAR, 64, false, "NVARCHAR(128)"),
+                Arguments.of("POSTGRESQL", "char(2001)", Types.CHAR, 2001, false, "NVARCHAR(MAX)"),
+                Arguments.of("HIGHGO", "character varying(64)", Types.VARCHAR, 64, false, "NVARCHAR(128)"),
+                Arguments.of("ORACLE", "VARCHAR2(64)", Types.VARCHAR, 64, false, "NVARCHAR(128)"),
+                Arguments.of("DAMENG", "VARCHAR(64)", Types.VARCHAR, 64, false, "NVARCHAR(128)")
         );
     }
 
@@ -124,6 +161,20 @@ class TypeMappingDirectionCoverageTest {
         String ddl = new MySQLDDLGenerator().generateCreateTable(table);
 
         assertEquals(1, occurrences(ddl, "AUTO_INCREMENT"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("crossDatabaseTargets")
+    void doesNotAdvertiseOracleLocalTimeZoneWithoutSourceSessionContext(String target) {
+        TypeMatchResult result = engine.mapType("ORACLE", target,
+                column("TIMESTAMP WITH LOCAL TIME ZONE", Types.TIMESTAMP_WITH_TIMEZONE,
+                        null, null, null, false));
+
+        assertFalse(result.isSuccess());
+    }
+
+    static Stream<String> crossDatabaseTargets() {
+        return Stream.of("MYSQL", "POSTGRESQL", "HIGHGO", "SQLSERVER");
     }
 
     @Test

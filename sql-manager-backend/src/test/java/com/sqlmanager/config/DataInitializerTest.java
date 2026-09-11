@@ -2,8 +2,11 @@ package com.sqlmanager.config;
 
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.Test;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import javax.sql.DataSource;
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -11,8 +14,39 @@ import java.sql.Statement;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class DataInitializerTest {
+
+    @Test
+    void explicitSchemaMigrationFailureStopsStartup() throws Exception {
+        DataInitializer initializer = new DataInitializer();
+        DataSource dataSource = mock(DataSource.class);
+        when(dataSource.getConnection()).thenThrow(new SQLException("management unavailable"));
+        ReflectionTestUtils.setField(initializer, "dataSource", dataSource);
+        ReflectionTestUtils.setField(initializer, "schemaMigrationEnabled", true);
+
+        IllegalStateException failure = assertThrows(IllegalStateException.class,
+                () -> initializer.run());
+
+        assertTrue(failure.getMessage().contains("数据库升级失败"), failure.getMessage());
+        assertTrue(failure.getCause() instanceof SQLException);
+    }
+
+    @Test
+    void shardCheckpointUpgradeIsIdempotent() throws Exception {
+        try (Connection connection = DriverManager.getConnection("jdbc:h2:mem:shard-upgrade;DB_CLOSE_DELAY=-1")) {
+            DataInitializer.ensureShardCheckpointTable(connection);
+            DataInitializer.ensureShardCheckpointTable(connection);
+
+            try (java.sql.ResultSet tables = connection.getMetaData().getTables(
+                    null, null, "T_MIGRATION_SHARD_CKPT", new String[]{"TABLE"})) {
+                assertTrue(tables.next());
+            }
+        }
+    }
 
     @Test
     void acceptsCredentialsThatFitBothBootstrapAndLoginBoundaries() {
