@@ -340,9 +340,26 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
         }
     }
 
+    /**
+     * Reads a nullable integer metadata column.
+     *
+     * <p>JDBC catalogs can report sizes larger than {@code Integer.MAX_VALUE}
+     * (for example unbounded large-object columns); a plain {@code getInt} throws
+     * and aborts the whole column extraction. Values outside the range are clamped
+     * so one unusual declaration cannot drop every column of the table.</p>
+     */
     private Integer getIntOrNull(ResultSet rs, String column) throws SQLException {
-        int value = rs.getInt(column);
-        return rs.wasNull() ? null : value;
+        long value = rs.getLong(column);
+        if (rs.wasNull()) {
+            return null;
+        }
+        if (value > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (value < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) value;
     }
 
     private String firstNonBlank(String value, String fallback) {

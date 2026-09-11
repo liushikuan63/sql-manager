@@ -293,9 +293,26 @@ public class HighGoMetadataExtractor implements MetadataExtractor {
         return upper.contains("NEXTVAL") || upper.contains("SERIAL");
     }
 
+    /**
+     * Reads a nullable integer metadata column.
+     *
+     * <p>PostgreSQL-family catalogs report very large or unbounded sizes that can
+     * exceed the {@code int} range; a plain {@code getInt} throws and aborts the
+     * whole column extraction. Values outside the range are clamped so one unusual
+     * declaration cannot drop every column of the table.</p>
+     */
     private Integer getIntOrNull(ResultSet rs, String column) throws SQLException {
-        int val = rs.getInt(column);
-        return rs.wasNull() ? null : val;
+        long val = rs.getLong(column);
+        if (rs.wasNull()) {
+            return null;
+        }
+        if (val > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (val < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) val;
     }
 
     private String trimOrNull(String value) {

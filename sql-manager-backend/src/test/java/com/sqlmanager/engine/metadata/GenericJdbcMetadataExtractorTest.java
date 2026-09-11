@@ -205,6 +205,13 @@ class GenericJdbcMetadataExtractorTest {
                     return value instanceof Number ? ((Number) value).intValue()
                             : value == null ? 0 : Integer.parseInt(String.valueOf(value));
                 }
+                if ("getLong".equals(name)) {
+                    // 生产代码用 getLong 读取元数据数值（避免超过 int 范围的声明长度抛错），
+                    // 桩必须同样实现该方法，否则会返回原始类型默认值 0 而让排序断言失真
+                    Object value = value(args[0]);
+                    return value instanceof Number ? ((Number) value).longValue()
+                            : value == null ? 0L : Long.parseLong(String.valueOf(value));
+                }
                 if ("getBoolean".equals(name)) {
                     Object value = value(args[0]);
                     if (value instanceof Boolean) {

@@ -283,8 +283,26 @@ public class MySQLMetadataExtractor implements MetadataExtractor {
         return values;
     }
 
+    /**
+     * Reads a nullable integer metadata column.
+     *
+     * <p>MySQL reports {@code CHARACTER_MAXIMUM_LENGTH = 4294967295} for LONGTEXT/LONGBLOB.
+     * That value overflows {@code int}, and Connector/J throws {@link java.sql.SQLDataException}
+     * for a plain {@code getInt}. Reading the value as a long and clamping to
+     * {@code Integer.MAX_VALUE} keeps the whole column list intact instead of silently
+     * dropping every column of a table that has one large-text or large-binary field.</p>
+     */
     private Integer getIntOrNull(ResultSet rs, String column) throws SQLException {
-        int val = rs.getInt(column);
-        return rs.wasNull() ? null : val;
+        long val = rs.getLong(column);
+        if (rs.wasNull()) {
+            return null;
+        }
+        if (val > Integer.MAX_VALUE) {
+            return Integer.MAX_VALUE;
+        }
+        if (val < Integer.MIN_VALUE) {
+            return Integer.MIN_VALUE;
+        }
+        return (int) val;
     }
 }
