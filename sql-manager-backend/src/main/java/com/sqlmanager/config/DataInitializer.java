@@ -158,6 +158,8 @@ public class DataInitializer implements CommandLineRunner {
             addColumnIfMissing(conn, "t_migration_task", "checkpoint_time", "TIMESTAMP DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "failure_code", "VARCHAR(64) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "failure_args", "TEXT DEFAULT NULL", null);
+            addColumnIfMissing(conn, "t_migration_task", "execution_generation",
+                    "BIGINT NOT NULL DEFAULT 0", "执行代次: 每次排队认领自增");
 
             ensureShardCheckpointTable(conn);
             ensureTypeMappingUniqueRule(conn);

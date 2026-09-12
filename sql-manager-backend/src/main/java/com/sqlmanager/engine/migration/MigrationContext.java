@@ -35,6 +35,9 @@ public class MigrationContext {
     /** 项目 ID */
     private Long projectId;
 
+    /** 本次执行认领的代次，对应 t_migration_task.execution_generation */
+    private Long executionGeneration;
+
     // ===== 数据源连接 =====
     /** 源数据库 JDBC 连接 */
     private Connection sourceConnection;

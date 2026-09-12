@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS t_migration_task (
     migrated_rows BIGINT DEFAULT 0,
     last_pk_value VARCHAR(256) DEFAULT NULL,
     checkpoint_time TIMESTAMP DEFAULT NULL,
+    execution_generation BIGINT NOT NULL DEFAULT 0,
     last_error VARCHAR(1024) DEFAULT NULL,
     failure_code VARCHAR(64) DEFAULT NULL,
     failure_args TEXT DEFAULT NULL,
@@ -208,6 +209,7 @@ COMMENT ON COLUMN t_migration_task.total_rows IS '总行数';
 COMMENT ON COLUMN t_migration_task.migrated_rows IS '已迁移行数';
 COMMENT ON COLUMN t_migration_task.last_pk_value IS '断点续传: 最后一行主键值';
 COMMENT ON COLUMN t_migration_task.checkpoint_time IS '最近断点更新时间';
+COMMENT ON COLUMN t_migration_task.execution_generation IS '执行代次: 每次排队认领自增';
 COMMENT ON COLUMN t_migration_task.last_error IS '错误信息';
 COMMENT ON COLUMN t_migration_task.failure_code IS '机器可读失败代码';
 COMMENT ON COLUMN t_migration_task.failure_args IS '失败消息参数JSON';

@@ -56,6 +56,10 @@ public class MigrationTask {
     /** 最近断点更新时间 */
     private LocalDateTime checkpointTime;
 
+    /** 执行代次：每次排队认领自增。旧 worker 用它识别自己是否已被新一代执行取代，
+     *  避免暂停→继续后同一任务被两个 worker 并发迁移。 */
+    private Long executionGeneration;
+
     /** Stable failure category for localized clients; null for legacy records or non-failed tasks. */
     private String failureCode;
 

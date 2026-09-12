@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS `t_migration_task` (
     `migrated_rows` BIGINT DEFAULT 0 COMMENT '已迁移行数(断点位点)',
     `last_pk_value` VARCHAR(256) DEFAULT NULL COMMENT '断点续传的最后主键值',
     `checkpoint_time` TIMESTAMP DEFAULT NULL COMMENT '最近断点更新时间',
+    `execution_generation` BIGINT NOT NULL DEFAULT 0 COMMENT '执行代次: 每次排队认领自增',
     `last_error` VARCHAR(1024) DEFAULT NULL COMMENT '最近错误信息',
     `failure_code` VARCHAR(64) DEFAULT NULL COMMENT '机器可读失败代码',
     `failure_args` TEXT DEFAULT NULL COMMENT '失败消息参数JSON',
