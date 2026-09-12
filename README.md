@@ -12,13 +12,13 @@ SQL Manager 是一个部署在受控网络中的数据库迁移管理应用。�
 | 前端运行时 | Node.js 20、Vue 3、Vite | `npm run check:i18n` 和生产构建验证词条与打包。 |
 | 应用管理数据库 | PostgreSQL、MySQL 8.3、H2 本地冒烟 | 运行时按 `APP_MANAGEMENT_DATABASE_PLATFORM` 选取对应 schema/data；H2 不代表真实数据库验收。 |
 | 源库元数据 | MySQL、Oracle、HighGo 专用采集；PostgreSQL、SQL Server 标准 JDBC 采集 | 数据库特有分区、表达式索引、方言注释等仍需按实际版本验证。 |
-| 目标 DDL | MySQL、PostgreSQL、HighGo、SQL Server、达梦；生成字段、主键以及受支持的唯一/非唯一二级索引 | 当前不重建外键、`CHECK` 或触发器；默认值只转换受控的安全表达式，未知跨方言表达式不会原样注入 DDL。达梦需确认 `CREATE TABLE IF NOT EXISTS` 的版本前提（DM 8.1.2.70+）以及实例 `LENGTH_IN_CHAR` 与页大小。 |
+| 目标 DDL | MySQL、PostgreSQL、HighGo、SQL Server、达梦；生成字段、主键、受支持的唯一/非唯一二级索引，并在强关联任务组完成后按目标方言延迟补建外键 | `CHECK` 与触发器仍不重建；外键补建失败会写 `deferredConstraintFailed` 告警码而不改变任务完成态。默认值只转换受控的安全表达式，未知跨方言表达式不会原样注入 DDL。达梦需确认 `CREATE TABLE IF NOT EXISTS` 的版本前提（DM 8.1.2.70+）以及实例 `LENGTH_IN_CHAR` 与页大小。 |
 | 类型与容量规划 | 类型声明按目标方言校验；六类源库到五类可执行目标库的 30 个方向均有规则；SQL Server Unicode 内置规则按 UTF-16 最坏情况扩容；MySQL/SQL Server 在建表前校验索引键预算，MySQL 超行宽的非索引字符列可回退大文本 | 自定义映射不会被静默扩容；进入主键、唯一约束或索引的列不能通过大文本回退绕过目标库限制。 |
-| 项目级依赖调度 | 根据源库物理外键建立项目内 DAG，依赖组原子排队并按拓扑顺序执行；子表等待所选父表完成 | 数据型子任务要求父任务覆盖完整源数据；未选且未完成的父表、项目外父表、循环依赖和自引用均失败关闭。不推断逻辑关系，也不提供循环 staging 或跨表原子事务。 |
+| 项目级依赖调度 | 根据源库物理外键建立项目内 DAG，依赖组原子排队并按拓扑顺序执行；子表等待所选父表完成，组结束后统一补建外键 | 数据型子任务要求父任务覆盖完整源数据；未选且未完成的父表、项目外父表仍失败关闭。循环依赖与自引用仅在环内成员全部重建目标结构时可延迟补建执行，环内出现仅数据任务时仍失败关闭。不推断逻辑关系。 |
 | 数据源配置一致性 | 数据源被迁移项目引用后，连接身份字段冻结，只允许修改显示名称 | 库类型、主机、端口、库名、用户名、字符集或密码需要变化时，复制数据源并创建新项目，避免依赖规划与实际执行连接到不同数据库。 |
 | 达梦 | 可选 JDBC 元数据适配；可作为可执行目标库（列、主键、受支持二级索引、`IDENTITY(1,1)` 身份列、`COMMENT ON`、达梦方言默认值） | 仅当运行环境另行提供 `dm.jdbc.driver.DmDriver`；当前不随构建分发驱动，也不作端到端承诺。目标端要求 DM 8.1.2.70+（`CREATE TABLE IF NOT EXISTS`）并确认实例 `LENGTH_IN_CHAR` 与页大小；写入身份列时使用单连接 `SET IDENTITY_INSERT`。 |
 | 数据写入与校验 | 通用 JDBC 写入、主键分片校验和抽样校验；批次提交前持久化提交意图；仅观察到源端明确耗尽后才允许完成 | Oracle/达梦无主键数据迁移使用 `ROWID`；其他源库无主键时只允许结构迁移。`commit()` 异常不自动重试；重启发现未确认提交会标记 `commitOutcomeUnknown`。旧毫秒时间断点等不可证明安全的位点会标记 `checkpointReconciliationRequired`；两类状态均拒绝启动/继续/重试并要求人工核对。Oracle、达梦、SQL Server 等真实驱动、权限、LOB、性能与恢复场景必须在隔离环境验收。 |
-| 部署拓扑 | 当前仅支持一个后端实例独占同一应用管理库 | 尚无跨实例任务 owner/lease；禁止多实例、滚动部署或多个进程同时消费同一任务库。 |
+| 部署拓扑 | 当前仅支持一个后端实例独占同一应用管理库；`/health` 为存活探针，`/health/ready` 反映管理库可应答性并返回 200/503 | 尚无跨实例任务 owner/lease；禁止多实例、滚动部署或多个进程同时消费同一任务库。仓库提供后端 `Dockerfile`，但镜像构建依赖 Docker，未在本机验证。 |
 
 完整约束见 [兼容性矩阵](docs/wiki/兼容性矩阵.md)。UI 选项、JDBC 依赖或单条类型规则都不能单独证明某个源到目标组合已经验收。
 
@@ -158,3 +158,7 @@ SQL_INIT_MODE=always
 
 - 提交规范、测试命令和文档同步要求见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 - 不要在公开 Issue、PR、日志或 Wiki 中提交漏洞细节、密钥、数据库连接信息或真实数据。安全问题请按 [SECURITY.md](SECURITY.md) 的私密披露流程处理。
+
+## 许可证
+
+本项目以 [Apache License 2.0](LICENSE) 发布。分发或再发布时请保留 [LICENSE](LICENSE) 与版权声明。

@@ -17,6 +17,14 @@
 
 > **原始文件**：`init.sql` / `seed.sql` 为 MySQL 版本的早期文件，建议使用带数据库类型后缀的新版本。
 
+> **运行时权威模式不在本目录**：应用启动时加载的是
+> `sql-manager-backend/src/main/resources/sql/schema-{h2,mysql,postgresql}.sql`，
+> 并支持 `APP_SCHEMA_MIGRATION_ENABLED=true` 的列级升级。本目录的 `init-*.sql`
+> 是较早的精简基线，缺少 `checkpoint_time`、`last_pk_value`、`failure_code`、
+> `failure_args`、`batch_interval_ms`、`execution_generation` 等列，
+> 直接用作应用管理库会因缺列启动失败。部署应用管理库请以运行时模式脚本为准，
+> 本目录脚本仅作结构参考。
+
 ---
 
 ## 2. 通用部署步骤
