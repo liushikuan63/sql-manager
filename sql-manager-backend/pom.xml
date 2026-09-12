@@ -13,7 +13,7 @@
 
     <groupId>com.sqlmanager</groupId>
     <artifactId>sql-manager-backend</artifactId>
-    <version>1.0.0-SNAPSHOT</version>
+    <version>1.0.0</version>
     <name>SQL Manager Backend</name>
     <description>跨库迁移工具 - SQL管理系统后端服务</description>
 
