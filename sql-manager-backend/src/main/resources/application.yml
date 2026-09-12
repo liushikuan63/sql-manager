@@ -123,6 +123,10 @@ migration:
   # 原逻辑降到 min 后永不回升（升档需慢读率<20%），普通表任务全部在信号量上排队饿死（观察：6任务停滞20+小时）。
   # 修复：满慢读 + 已到最低并发并持续超过本阈值(毫秒，默认60s)后，一次性恢复到初始配置并发（避免 1↔3 震荡）。
   adaptive-concurrency-bottom-recover-min-ms: 60000
+  # v3.30：在线孤儿排队巡检——周期性检查 status=7 且已无内存归属的任务，
+  # 连续两个周期都无人认领才按可重试失败处置，避免入队窗口误判。
+  orphan-queued-scan-enabled: true
+  orphan-queued-scan-interval-ms: 60000
   # ===== v3.6 吞吐调优：迁移执行线程池（IO 密集，上限受源库连接数与目标库写入能力约束）=====
   executor-core-pool-size: 16        # 核心线程数（v3.6 由 10 提升为 16，缓解大表段排队积压）
   executor-max-pool-size: 32         # 最大线程数（v3.6 由 20 提升为 32；源库告警增多可回退）

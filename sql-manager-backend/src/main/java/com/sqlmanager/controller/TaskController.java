@@ -261,6 +261,16 @@ public class TaskController {
     @Value("${migration.sort-key-prefetch-timeout-ms:60000}")
     private long sortKeyPrefetchTimeoutMs;
 
+    /**
+     * v3.29：在线孤儿排队巡检。协调器进程消失或线程池拒绝后，仍可能有任务停留在
+     * QUEUED(7) 且无人认领；启动期恢复只能覆盖重启场景，因此需要一个在线巡检。
+     */
+    @Value("${migration.orphan-queued-scan-enabled:true}")
+    private boolean orphanQueuedScanEnabled;
+
+    @Value("${migration.orphan-queued-scan-interval-ms:60000}")
+    private long orphanQueuedScanIntervalMs;
+
     /** 迁移执行线程池（@PostConstruct 中按 application.yml 配置创建） */
     private ThreadPoolExecutor executorService;
     private ScheduledExecutorService dependencyRecoveryExecutor;
@@ -286,6 +296,13 @@ public class TaskController {
             t.setDaemon(true);
             return t;
         });
+        if (orphanQueuedScanEnabled && orphanQueuedScanIntervalMs > 0L) {
+            dependencyRecoveryExecutor.scheduleWithFixedDelay(
+                    this::sweepOrphanQueuedTasksSafely,
+                    orphanQueuedScanIntervalMs, orphanQueuedScanIntervalMs,
+                    TimeUnit.MILLISECONDS);
+            log.info("排队任务孤儿巡检已启用: intervalMs={}", orphanQueuedScanIntervalMs);
+        }
         log.info("迁移线程池已创建: 核心={}, 最大={}, 队列={}, 拒绝策略=AbortPolicy",
                 executorCorePoolSize, executorMaxPoolSize, executorQueueCapacity);
     }
@@ -315,6 +332,9 @@ public class TaskController {
     /** One owner per active/recovering dependency task; delayed recovery chains are deduplicated by plan. */
     private final Map<String, DependencyRecovery> pendingDependencyRecoveries = new ConcurrentHashMap<>();
     private final Map<Long, String> dependencyRecoveryTaskOwners = new ConcurrentHashMap<>();
+
+    /** 巡检候选：连续两个周期都无人认领才判定为孤儿，避免入队窗口误判。 */
+    private final Set<Long> unownedQueuedCandidates = ConcurrentHashMap.newKeySet();
 
     /**
      * 安全提交迁移任务到线程池
@@ -1059,6 +1079,69 @@ public class TaskController {
                 "迁移任务排队结果无法确认，未执行: ");
     }
 
+    /**
+     * Sweeps QUEUED(7) tasks that no in-memory owner claims. A task is only
+     * recovered after two consecutive scans observe the same unowned row, which
+     * removes the short window between the durable queue transition and the worker
+     * registering its claim without depending on clock accuracy.
+     */
+    void sweepOrphanQueuedTasks() {
+        List<MigrationTask> queued = taskMapper.selectList(
+                new LambdaQueryWrapper<MigrationTask>()
+                        .eq(MigrationTask::getStatus, 7));
+        if (queued == null || queued.isEmpty()) {
+            unownedQueuedCandidates.clear();
+            return;
+        }
+        Set<Long> unowned = new LinkedHashSet<>();
+        List<MigrationTask> orphans = new ArrayList<>();
+        for (MigrationTask task : queued) {
+            if (task == null || task.getId() == null) {
+                continue;
+            }
+            // 只信任查询条件不足以覆盖并发：识别前必须确认这一行确实仍在排队，
+            // 否则会把已被 worker 认领、正在运行的任务误判为孤儿。
+            if (task.getStatus() == null || task.getStatus() != 7) {
+                continue;
+            }
+            if (isQueuedTaskOwned(task.getId())) {
+                continue;
+            }
+            unowned.add(task.getId());
+            if (unownedQueuedCandidates.contains(task.getId())) {
+                orphans.add(task);
+            }
+        }
+        unownedQueuedCandidates.retainAll(unowned);
+        unownedQueuedCandidates.addAll(unowned);
+        for (MigrationTask orphan : orphans) {
+            unownedQueuedCandidates.remove(orphan.getId());
+            log.warn("排队任务连续两个巡检周期无人认领，按可重试失败处置: taskId={}, projectId={}",
+                    orphan.getId(), orphan.getProjectId());
+            registerQueueRecovery("orphan:" + orphan.getProjectId() + ":" + orphan.getId(),
+                    Collections.singletonList(orphan),
+                    new IllegalStateException("排队任务失去执行归属，无人认领"),
+                    "排队任务失去执行归属: ");
+        }
+    }
+
+    private void sweepOrphanQueuedTasksSafely() {
+        try {
+            sweepOrphanQueuedTasks();
+        } catch (RuntimeException e) {
+            log.warn("排队任务孤儿巡检失败，将在下个周期重试: {}", safeMessage(e));
+        }
+    }
+
+    /**
+     * In-memory ownership is authoritative for the supported single-instance
+     * deployment: a dependency-coordinator owner or a live worker protects the row.
+     */
+    boolean isQueuedTaskOwned(Long taskId) {
+        return taskId != null
+                && (hasLiveWorker(taskId) || dependencyRecoveryTaskOwners.containsKey(taskId));
+    }
+
     private void registerQueueRecovery(String key, Collection<MigrationTask> tasks,
                                        RuntimeException failure, String messagePrefix) {
         String reason = safeMessage(failure);
@@ -1387,6 +1470,16 @@ public class TaskController {
         MigrationTask current = taskMapper.selectById(taskId);
         if (current == null || current.getStatus() == null || current.getStatus() != 2) {
             throw new TaskStoppedException("任务状态已变化，停止执行");
+        }
+        Long claimedGeneration = context == null ? null : context.getExecutionGeneration();
+        if (claimedGeneration != null) {
+            Long durableGeneration = current.getExecutionGeneration();
+            long durableValue = durableGeneration == null ? 0L : durableGeneration;
+            if (claimedGeneration != durableValue) {
+                // pause→resume 会把状态重新置回 RUNNING(2)，仅比较状态无法识别
+                // “新一代认领”。代次不一致说明本 worker 已失去认领，必须停止。
+                throw new TaskStoppedException("任务已由新一代执行认领，停止失去认领的 worker");
+            }
         }
     }
 
@@ -1948,7 +2041,10 @@ public class TaskController {
                         .eq(MigrationTask::getId, taskId)
                         .eq(MigrationTask::getStatus, 7)
                         .set(MigrationTask::getStatus, 2)
-                        .set(MigrationTask::getStartTime, LocalDateTime.now()));
+                        .set(MigrationTask::getStartTime, LocalDateTime.now())
+                        // 每次成功认领都推进执行代次。状态可能被 pause→resume 重新置回
+                        // RUNNING(2)，只有代次能区分“同一次认领”与“新一代执行”。
+                        .setSql("execution_generation = execution_generation + 1"));
                 if (updated == 0) {
                     MigrationTask current = awaitTaskStateForWorkerClaim(taskId);
                     Integer currentStatus = current != null ? current.getStatus() : null;
@@ -2066,6 +2162,7 @@ public class TaskController {
         MigrationContext context = MigrationContext.builder()
                 .taskId(taskId)
                 .projectId(task.getProjectId())
+                .executionGeneration(task.getExecutionGeneration())
                 .build();
         // Register the minimal context before opening connections. Pause/cancel can
         // therefore interrupt even the setup phases rather than waiting for data IO.
@@ -2284,6 +2381,7 @@ public class TaskController {
             MigrationContext fullContext = MigrationContext.builder()
                     .taskId(taskId)
                     .projectId(task.getProjectId())
+                    .executionGeneration(context.getExecutionGeneration())
                     .sourceConnection(srcConn)
                     .targetConnection(destConn)
                     .srcDbType(srcDs.getDbType())
