@@ -135,6 +135,47 @@ public class TargetForeignKeyInspector {
         return unsafe;
     }
 
+    /**
+     * Reads the destination-side imported foreign keys of one table in the same
+     * canonical form used by the equivalence check. Callers use this both to
+     * verify semantics and to skip constraints that already exist, which keeps
+     * deferred constraint installation idempotent across re-runs.
+     */
+    public List<TargetForeignKey> readTargetForeignKeys(Connection connection, String dbType,
+                                                        String schema, String table)
+            throws SQLException {
+        if (connection == null) {
+            throw new SQLException("目标连接为空，无法读取目标外键");
+        }
+        String normalizedTable = trimToNull(table);
+        if (normalizedTable == null) {
+            return new ArrayList<>();
+        }
+        String normalizedType = normalizeDbType(dbType);
+        requireSupportedTargetType(normalizedType);
+        String effective = effectiveSchema(connection, normalizedType, schema);
+        if (effective == null) {
+            return new ArrayList<>();
+        }
+        TargetEndpoint child = new TargetEndpoint(
+                normalizeIdentifier(effective, normalizedType),
+                normalizeIdentifier(normalizedTable, normalizedType));
+        return readImportedRelations(connection, normalizedType, child);
+    }
+
+    /**
+     * Resolves the physical namespace used by target metadata and DDL for one
+     * destination schema, applying the same defaulting and PostgreSQL-family
+     * case folding as {@link #readTargetForeignKeys}.
+     */
+    public String resolveSchema(Connection connection, String dbType, String schema)
+            throws SQLException {
+        if (connection == null) {
+            throw new SQLException("目标连接为空，无法解析目标 schema");
+        }
+        return effectiveSchema(connection, normalizeDbType(dbType), schema);
+    }
+
     private Map<Long, MigrationTask> tasksById(Collection<MigrationTask> tasks)
             throws SQLException {
         Map<Long, MigrationTask> result = new HashMap<>();
@@ -441,13 +482,21 @@ public class TargetForeignKeyInspector {
         return value == null || value.trim().isEmpty();
     }
 
-    private static final class TargetEndpoint {
+    public static final class TargetEndpoint {
         private final String schema;
         private final String table;
 
         private TargetEndpoint(String schema, String table) {
             this.schema = schema;
             this.table = table;
+        }
+
+        public String getSchema() {
+            return schema;
+        }
+
+        public String getTable() {
+            return table;
         }
 
         private String qualifiedName() {
@@ -472,7 +521,7 @@ public class TargetForeignKeyInspector {
         }
     }
 
-    private static final class TargetForeignKey {
+    public static final class TargetForeignKey {
         private final String name;
         private final TargetEndpoint child;
         private final TargetEndpoint parent;
@@ -496,6 +545,38 @@ public class TargetForeignKeyInspector {
             this.updateRule = updateRule;
             this.deleteRule = deleteRule;
             this.deferrability = deferrability;
+        }
+
+        public String getName() {
+            return name;
+        }
+
+        public TargetEndpoint getChild() {
+            return child;
+        }
+
+        public TargetEndpoint getParent() {
+            return parent;
+        }
+
+        public List<String> getChildColumns() {
+            return childColumns;
+        }
+
+        public List<String> getParentColumns() {
+            return parentColumns;
+        }
+
+        public short getUpdateRule() {
+            return updateRule;
+        }
+
+        public short getDeleteRule() {
+            return deleteRule;
+        }
+
+        public short getDeferrability() {
+            return deferrability;
         }
     }
 
