@@ -394,10 +394,12 @@ export default {
       destinationMissing: '目标数据源不存在，无法锁定目标写入身份',
       targetConflict: '指向同一物理目标库的多个任务写入相同目标表，无法建立安全的强关联屏障：{0}',
       inspectFailed: '无法安全分析表间外键依赖：{0}',
-      cycle: '检测到循环或自引用外键依赖，当前任务模型没有安全的延迟约束或两阶段回填能力，已拒绝执行：{0}',
+      cycle: '检测到循环或自引用外键依赖，但环内存在不重建目标结构的纯数据任务，外键无法延迟补建，已拒绝执行：{0}',
       unselectedParent: '存在尚未完成且未包含在本次执行中的父任务，已拒绝启动子任务：{0}',
       partialParent: '强关联父任务必须迁移完整数据；仅结构或带 WHERE/时间窗口的父任务无法保证子表引用完整，已拒绝执行：{0}',
       externalParent: '外键父表未纳入当前迁移项目，无法验证目标父数据，已拒绝执行：{0}',
+      targetRelationMissing: '纯数据迁移要求目标表已存在等价且启用的外键约束，已拒绝执行：{0}',
+      targetRelationInspectFailed: '无法验证目标端外键等价性：{0}',
       queueFailed: '强关联任务组无法原子排队：{0}',
       restoreFailed: '强关联任务组排队被拒绝，但无法原子恢复原状态：{0}'
     },
@@ -410,7 +412,8 @@ export default {
       checkpointReconciliationRequired: '持久断点无法证明可以安全续传或重置，系统已保留断点并禁止自动重试；请人工核对目标表和断点后重建或恢复。',
       dependencyBlocked: '父任务未完成，当前子任务未执行。请先处理父任务，再重新规划执行。',
       commitPending: '目标库提交与断点确认之间可能发生中断，必须先人工核对目标表和断点。',
-      commitOutcomeUnknown: '目标库提交结果无法确认。为防止重复写入，系统已禁止自动续跑、启动和重试，请人工核对目标表和断点。'
+      commitOutcomeUnknown: '目标库提交结果无法确认。为防止重复写入，系统已禁止自动续跑、启动和重试，请人工核对目标表和断点。',
+      deferredConstraintFailed: '数据已迁移完成，但目标端外键约束补建失败；目标结构可能缺少源端外键，请核对原始信息后重建约束。'
     },
     status: {
       pending: '待执行',

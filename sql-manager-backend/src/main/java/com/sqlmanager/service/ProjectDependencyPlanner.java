@@ -202,8 +202,19 @@ public class ProjectDependencyPlanner {
 
         List<List<Long>> components = stronglyConnectedComponents(selectedEdges);
         List<List<MigrationTask>> cycles = cyclicComponents(components, selectedEdges, projectTasks);
-        List<MigrationTask> ordered = cycles.isEmpty()
-                ? topologicalOrder(selectedTasks, selectedEdges)
+        List<List<MigrationTask>> deferredCycles = new ArrayList<>();
+        List<List<MigrationTask>> blockingCycles = new ArrayList<>();
+        for (List<MigrationTask> cycle : cycles) {
+            if (canDeferConstraints(cycle)) {
+                deferredCycles.add(cycle);
+            } else {
+                blockingCycles.add(cycle);
+            }
+        }
+        Map<Long, Set<Long>> effectivePrerequisites =
+                effectivePrerequisites(prerequisites, deferredCycles);
+        List<MigrationTask> ordered = blockingCycles.isEmpty()
+                ? condensedOrder(selectedTasks, selectedEdges, components)
                 : Collections.emptyList();
 
         Set<Long> blockedByUnselected = new LinkedHashSet<>();
@@ -220,9 +231,9 @@ public class ProjectDependencyPlanner {
             }
         }
 
-        return new DependencyPlan(ordered, prerequisites, cycles, externalParents,
-                blockedByUnselected, partialParentTaskIds, physicalRelations.size(),
-                structureRelatedTaskIds, foreignKeyRelations);
+        return new DependencyPlan(ordered, effectivePrerequisites, blockingCycles,
+                deferredCycles, externalParents, blockedByUnselected, partialParentTaskIds,
+                physicalRelations.size(), structureRelatedTaskIds, foreignKeyRelations);
     }
 
     private MigrationTask resolveUniqueParentTask(List<MigrationTask> parents,
@@ -275,41 +286,138 @@ public class ProjectDependencyPlanner {
         return result;
     }
 
-    private List<MigrationTask> topologicalOrder(List<MigrationTask> selected,
-                                                 Map<Long, Set<Long>> edges) {
-        Map<Long, Integer> indegree = new HashMap<>();
-        Map<Long, MigrationTask> tasks = byId(selected);
-        for (Long id : edges.keySet()) {
-            indegree.put(id, 0);
+    /**
+     * Orders the selected tasks by topologically sorting the condensed graph, so a
+     * deferrable strongly connected component is emitted as one contiguous block.
+     * Members inside a block are ordered deterministically, and the block itself is
+     * released only after every component that references it has been emitted.
+     */
+    private List<MigrationTask> condensedOrder(List<MigrationTask> selected,
+                                               Map<Long, Set<Long>> edges,
+                                               List<List<Long>> components) {
+        Map<Long, Integer> componentOf = new HashMap<>();
+        for (int index = 0; index < components.size(); index++) {
+            for (Long node : components.get(index)) {
+                componentOf.put(node, index);
+            }
         }
-        for (Set<Long> children : edges.values()) {
-            for (Long child : children) {
-                indegree.put(child, indegree.get(child) + 1);
+        Map<Integer, Set<Integer>> componentEdges = new LinkedHashMap<>();
+        Map<Integer, Integer> indegree = new HashMap<>();
+        for (int index = 0; index < components.size(); index++) {
+            componentEdges.put(index, new LinkedHashSet<Integer>());
+            indegree.put(index, 0);
+        }
+        for (Map.Entry<Long, Set<Long>> entry : edges.entrySet()) {
+            Integer from = componentOf.get(entry.getKey());
+            if (from == null) {
+                continue;
+            }
+            for (Long child : entry.getValue()) {
+                Integer to = componentOf.get(child);
+                if (to == null || to.equals(from)) {
+                    continue;
+                }
+                if (componentEdges.get(from).add(to)) {
+                    indegree.put(to, indegree.get(to) + 1);
+                }
             }
         }
 
-        List<MigrationTask> ready = new ArrayList<>();
-        for (Map.Entry<Long, Integer> entry : indegree.entrySet()) {
+        Map<Long, MigrationTask> tasks = byId(selected);
+        Map<Integer, MigrationTask> componentHead = new HashMap<>();
+        for (int index = 0; index < components.size(); index++) {
+            MigrationTask head = null;
+            for (Long node : components.get(index)) {
+                MigrationTask member = tasks.get(node);
+                if (member == null) {
+                    continue;
+                }
+                if (head == null || TASK_ORDER.compare(member, head) < 0) {
+                    head = member;
+                }
+            }
+            componentHead.put(index, head);
+        }
+        List<Integer> ready = new ArrayList<>();
+        for (Map.Entry<Integer, Integer> entry : indegree.entrySet()) {
             if (entry.getValue() == 0) {
-                ready.add(tasks.get(entry.getKey()));
+                ready.add(entry.getKey());
             }
         }
-        ready.sort(TASK_ORDER);
         List<MigrationTask> result = new ArrayList<>();
         while (!ready.isEmpty()) {
-            MigrationTask current = ready.remove(0);
-            result.add(current);
-            for (Long child : edges.get(current.getId())) {
+            // Keep the historical "smallest table first" release policy: a component
+            // is released according to its own best member, which makes the
+            // acyclic case behave exactly as the previous task-level ordering.
+            ready.sort(Comparator.comparing(
+                    (Integer value) -> componentHead.get(value), TASK_ORDER));
+            Integer current = ready.remove(0);
+            List<MigrationTask> members = new ArrayList<>();
+            for (Long node : components.get(current)) {
+                MigrationTask task = tasks.get(node);
+                if (task != null) {
+                    members.add(task);
+                }
+            }
+            members.sort(TASK_ORDER);
+            result.addAll(members);
+            for (Integer child : componentEdges.get(current)) {
                 int remaining = indegree.get(child) - 1;
                 indegree.put(child, remaining);
                 if (remaining == 0) {
-                    ready.add(tasks.get(child));
-                    ready.sort(TASK_ORDER);
+                    ready.add(child);
                 }
             }
         }
         if (result.size() != selected.size()) {
-            throw new IllegalStateException("外键依赖图包含未压缩的循环");
+            throw new IllegalStateException("外键依赖图无法完成压缩拓扑排序");
+        }
+        return result;
+    }
+
+    /**
+     * A cyclic component is deferrable only when every member builds its own target
+     * structure. Foreign keys are then added after the whole component has been
+     * loaded and validated in one pass. A data-only member keeps a pre-existing
+     * target constraint that cannot be deferred, so such a cycle stays rejected.
+     */
+    private static boolean canDeferConstraints(List<MigrationTask> cycle) {
+        if (cycle == null || cycle.isEmpty()) {
+            return false;
+        }
+        for (MigrationTask task : cycle) {
+            if (task == null || !migratesStructure(task)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Drops intra-component prerequisite edges of deferrable cycles. The completion
+     * barrier cannot be satisfied for a cycle without self-deadlocking, and the
+     * deferred foreign key replaces it: every member may load independently because
+     * the constraint is absent until the whole group has finished.
+     */
+    private static Map<Long, Set<Long>> effectivePrerequisites(
+            Map<Long, Set<Long>> prerequisites, List<List<MigrationTask>> deferredCycles) {
+        Map<Long, Set<Long>> result = new LinkedHashMap<>();
+        for (Map.Entry<Long, Set<Long>> entry : prerequisites.entrySet()) {
+            result.put(entry.getKey(), new LinkedHashSet<>(entry.getValue()));
+        }
+        for (List<MigrationTask> cycle : deferredCycles) {
+            Set<Long> members = new LinkedHashSet<>();
+            for (MigrationTask task : cycle) {
+                if (task != null && task.getId() != null) {
+                    members.add(task.getId());
+                }
+            }
+            for (Long member : members) {
+                Set<Long> parents = result.get(member);
+                if (parents != null) {
+                    parents.removeAll(members);
+                }
+            }
         }
         return result;
     }
@@ -640,6 +748,7 @@ public class ProjectDependencyPlanner {
         private final List<MigrationTask> orderedTasks;
         private final Map<Long, Set<Long>> prerequisites;
         private final List<List<MigrationTask>> cyclicComponents;
+        private final List<List<MigrationTask>> deferredCyclicComponents;
         private final Set<String> externalParentTables;
         private final Set<Long> blockedUnselectedParentTaskIds;
         private final Set<Long> partialParentTaskIds;
@@ -650,6 +759,7 @@ public class ProjectDependencyPlanner {
         private DependencyPlan(List<MigrationTask> orderedTasks,
                                Map<Long, Set<Long>> prerequisites,
                                List<List<MigrationTask>> cyclicComponents,
+                               List<List<MigrationTask>> deferredCyclicComponents,
                                Set<String> externalParentTables,
                                Set<Long> blockedUnselectedParentTaskIds,
                                Set<Long> partialParentTaskIds,
@@ -663,6 +773,8 @@ public class ProjectDependencyPlanner {
             }
             this.prerequisites = Collections.unmodifiableMap(prerequisiteCopy);
             this.cyclicComponents = Collections.unmodifiableList(new ArrayList<>(cyclicComponents));
+            this.deferredCyclicComponents = Collections.unmodifiableList(
+                    new ArrayList<>(deferredCyclicComponents));
             this.externalParentTables = Collections.unmodifiableSet(new LinkedHashSet<>(externalParentTables));
             this.blockedUnselectedParentTaskIds = Collections.unmodifiableSet(
                     new LinkedHashSet<>(blockedUnselectedParentTaskIds));
@@ -677,8 +789,9 @@ public class ProjectDependencyPlanner {
 
         private static DependencyPlan empty() {
             return new DependencyPlan(Collections.emptyList(), Collections.emptyMap(),
-                    Collections.emptyList(), Collections.emptySet(), Collections.emptySet(),
-                    Collections.emptySet(), 0, Collections.emptySet(), Collections.emptyList());
+                    Collections.emptyList(), Collections.emptyList(), Collections.emptySet(),
+                    Collections.emptySet(), Collections.emptySet(), 0, Collections.emptySet(),
+                    Collections.emptyList());
         }
 
         public List<MigrationTask> getOrderedTasks() {
@@ -692,6 +805,15 @@ public class ProjectDependencyPlanner {
 
         public List<List<MigrationTask>> getCyclicComponents() {
             return cyclicComponents;
+        }
+
+        /**
+         * Cyclic components that are executed with deferred foreign-key installation.
+         * Their intra-component prerequisite edges are already removed from
+         * {@link #getPrerequisites(Long)}.
+         */
+        public List<List<MigrationTask>> getDeferredCyclicComponents() {
+            return deferredCyclicComponents;
         }
 
         public Set<String> getExternalParentTables() {

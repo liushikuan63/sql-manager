@@ -27,8 +27,9 @@ import com.sqlmanager.mapper.MigrationTaskMapper;
 import com.sqlmanager.mapper.ValidationReportMapper;
 import com.sqlmanager.service.DestinationIdentityGuard;
 import com.sqlmanager.service.ProjectDependencyPlanner;
-import com.sqlmanager.service.TargetTablePlanner;
+import com.sqlmanager.service.TargetConstraintInstaller;
 import com.sqlmanager.service.TargetForeignKeyInspector;
+import com.sqlmanager.service.TargetTablePlanner;
 import com.sqlmanager.service.TaskSchedulingService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
@@ -110,6 +111,9 @@ public class TaskController {
 
     @Autowired
     private TargetForeignKeyInspector targetForeignKeyInspector = new TargetForeignKeyInspector();
+
+    @Autowired
+    private TargetConstraintInstaller targetConstraintInstaller = new TargetConstraintInstaller();
 
     @Autowired
     private com.sqlmanager.service.RowCountPrefetchService rowCountPrefetchService;
@@ -517,6 +521,8 @@ public class TaskController {
                     parentTables);
         }
 
+        verifyDataOnlyTargetRelations(plan, projectTasks, destination);
+
         if (!plan.hasInternalDependencies()) {
             int submitted;
             if (requestedTasks.size() == 1) {
@@ -765,6 +771,219 @@ public class TaskController {
                 return;
             }
             dependencyRecoveryTaskOwners.remove(planned.getId(), planKey);
+        }
+        installDeferredForeignKeys(plan);
+    }
+
+    /**
+     * A data-only child never rebuilds target structure, so its pre-existing target
+     * constraint is the only thing preventing orphan rows. The target must already
+     * carry an equivalent, enabled and trusted foreign key; otherwise the run is
+     * rejected before any task changes state.
+     */
+    private void verifyDataOnlyTargetRelations(ProjectDependencyPlanner.DependencyPlan plan,
+                                               List<MigrationTask> projectTasks,
+                                               DataSource destination) {
+        Map<Long, MigrationTask> tasksById = new LinkedHashMap<>();
+        for (MigrationTask task : projectTasks) {
+            if (task != null && task.getId() != null) {
+                tasksById.put(task.getId(), task);
+            }
+        }
+        List<ProjectDependencyPlanner.ForeignKeyRelation> dataOnlyRelations = new ArrayList<>();
+        for (ProjectDependencyPlanner.ForeignKeyRelation relation : plan.getForeignKeyRelations()) {
+            if (relation == null) {
+                continue;
+            }
+            MigrationTask child = tasksById.get(relation.getChildTaskId());
+            if (child == null || migratesStructureSafely(child)) {
+                continue;
+            }
+            dataOnlyRelations.add(relation);
+        }
+        if (dataOnlyRelations.isEmpty()) {
+            return;
+        }
+        Set<String> unsafe;
+        try (Connection connection = jdbcConnectionFactory.getConnection(destination)) {
+            unsafe = targetForeignKeyInspector.findUnsafeEquivalentRelations(
+                    connection, destination.getDbType(), dataOnlyRelations, projectTasks);
+        } catch (Exception e) {
+            String reason = safeMessage(e);
+            throw new DependencyRejectedException(
+                    "task.dependencyPlan.targetRelationInspectFailed",
+                    "无法验证目标端外键等价性: " + reason, e, reason);
+        }
+        if (!unsafe.isEmpty()) {
+            String details = unsafe.toString();
+            throw new DependencyRejectedException(
+                    "task.dependencyPlan.targetRelationMissing",
+                    "纯数据迁移要求目标表已存在等价且启用的外键约束，已拒绝执行: " + details,
+                    details);
+        }
+    }
+
+    /**
+     * Restores the source foreign keys that a structure migration intentionally
+     * deferred. Every member of the group has finished loading by now, so the
+     * constraints can be added and validated in one pass, including cyclic and
+     * self-referencing relations that cannot be created in dependency order.
+     */
+    private void installDeferredForeignKeys(ProjectDependencyPlanner.DependencyPlan plan) {
+        List<ProjectDependencyPlanner.ForeignKeyRelation> relations;
+        try {
+            relations = deferredInstallRelations(plan);
+        } catch (RuntimeException e) {
+            log.error("解析延迟外键关系失败: {}", safeMessage(e), e);
+            return;
+        }
+        if (relations.isEmpty()) {
+            return;
+        }
+        try {
+            installResolvedDeferredForeignKeys(plan, relations);
+        } catch (RuntimeException e) {
+            // 数据已经装载完成，后置约束补建不能反向杀死协调器线程；失败必须持久化可见。
+            log.error("延迟外键补建发生未预期错误: {}", safeMessage(e), e);
+            try {
+                recordDeferredConstraintFailure(relations, safeMessage(e));
+            } catch (RuntimeException recordingFailure) {
+                log.warn("记录延迟外键补建异常时再次失败: {}", safeMessage(recordingFailure));
+            }
+        }
+    }
+
+    private void installResolvedDeferredForeignKeys(
+            ProjectDependencyPlanner.DependencyPlan plan,
+            List<ProjectDependencyPlanner.ForeignKeyRelation> relations) {
+        if (!allGroupMembersCompleted(plan)) {
+            log.warn("强关联任务组未全部完成，跳过延迟外键补建: relations={}", relations.size());
+            return;
+        }
+        MigrationTask anchor = plan.getOrderedTasks().get(0);
+        MigrationProject project = projectMapper.selectById(anchor.getProjectId());
+        if (project == null) {
+            recordDeferredConstraintFailure(relations, "迁移项目不存在，无法补建外键约束");
+            return;
+        }
+        DataSource destination = dataSourceMapper.selectById(project.getDestSourceId());
+        if (destination == null) {
+            recordDeferredConstraintFailure(relations, "目标数据源不存在，无法补建外键约束");
+            return;
+        }
+        try (Connection connection = jdbcConnectionFactory.getConnection(destination)) {
+            TargetConstraintInstaller.InstallResult result = targetConstraintInstaller.install(
+                    connection, destination.getDbType(), relations,
+                    deferredConstraintEndpoints(plan, relations));
+            log.info("强关联任务组延迟外键补建完成: created={}, alreadyPresent={}, duplicate={}",
+                    result.getCreatedCount(), result.getAlreadyPresent().size(),
+                    result.getDuplicateRelations().size());
+        } catch (Exception e) {
+            String reason = safeMessage(e);
+            log.error("强关联任务组延迟外键补建失败，目标结构可能缺少源端外键: {}", reason, e);
+            recordDeferredConstraintFailure(relations, reason);
+        }
+    }
+
+    private List<ProjectDependencyPlanner.ForeignKeyRelation> deferredInstallRelations(
+            ProjectDependencyPlanner.DependencyPlan plan) {
+        Set<Long> structureTaskIds = new LinkedHashSet<>();
+        for (MigrationTask task : plan.getOrderedTasks()) {
+            if (task != null && task.getId() != null && migratesStructureSafely(task)) {
+                structureTaskIds.add(task.getId());
+            }
+        }
+        List<ProjectDependencyPlanner.ForeignKeyRelation> result = new ArrayList<>();
+        for (ProjectDependencyPlanner.ForeignKeyRelation relation : plan.getForeignKeyRelations()) {
+            if (relation == null || relation.getParentTaskId() == null) {
+                continue;
+            }
+            if (structureTaskIds.contains(relation.getChildTaskId())) {
+                result.add(relation);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Relation endpoints can include a parent that already completed in an earlier
+     * run, so its destination table name is loaded from the management database
+     * instead of assuming every parent is part of this group.
+     */
+    private Collection<MigrationTask> deferredConstraintEndpoints(
+            ProjectDependencyPlanner.DependencyPlan plan,
+            List<ProjectDependencyPlanner.ForeignKeyRelation> relations) {
+        Map<Long, MigrationTask> endpoints = new LinkedHashMap<>();
+        for (MigrationTask task : plan.getOrderedTasks()) {
+            if (task != null && task.getId() != null) {
+                endpoints.put(task.getId(), task);
+            }
+        }
+        for (ProjectDependencyPlanner.ForeignKeyRelation relation : relations) {
+            Long[] taskIds = {relation.getChildTaskId(), relation.getParentTaskId()};
+            for (Long taskId : taskIds) {
+                if (taskId == null || endpoints.containsKey(taskId)) {
+                    continue;
+                }
+                MigrationTask endpoint = taskMapper.selectById(taskId);
+                if (endpoint != null) {
+                    endpoints.put(taskId, endpoint);
+                }
+            }
+        }
+        return endpoints.values();
+    }
+
+    private boolean allGroupMembersCompleted(ProjectDependencyPlanner.DependencyPlan plan) {
+        for (MigrationTask task : plan.getOrderedTasks()) {
+            MigrationTask current = taskMapper.selectById(task.getId());
+            if (current == null || current.getStatus() == null || current.getStatus() != 3) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * The data is already in the target, so the task stays completed rather than
+     * being reported as a failed migration. The missing constraint is recorded
+     * durably on every affected child task and broadcast to the UI, because a
+     * silently missing foreign key is exactly the failure mode being fixed.
+     */
+    private void recordDeferredConstraintFailure(
+            List<ProjectDependencyPlanner.ForeignKeyRelation> relations, String reason) {
+        String message = "延迟外键补建失败: " + reason;
+        if (message.length() > 500) {
+            message = message.substring(0, 500);
+        }
+        Set<Long> childTaskIds = new LinkedHashSet<>();
+        for (ProjectDependencyPlanner.ForeignKeyRelation relation : relations) {
+            if (relation.getChildTaskId() != null) {
+                childTaskIds.add(relation.getChildTaskId());
+            }
+        }
+        for (Long taskId : childTaskIds) {
+            try {
+                taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
+                        .eq(MigrationTask::getId, taskId)
+                        .set(MigrationTask::getFailureCode, "deferredConstraintFailed")
+                        .set(MigrationTask::getLastError, message));
+                MigrationTask current = taskMapper.selectById(taskId);
+                if (current != null) {
+                    publishStatus(current, current.getStatus() == null ? 3 : current.getStatus(),
+                            current.getMigratedRows(), current.getTotalRows(), message);
+                }
+            } catch (RuntimeException e) {
+                log.warn("记录延迟外键补建失败状态时出错: taskId={}, {}", taskId, safeMessage(e));
+            }
+        }
+    }
+
+    private static boolean migratesStructureSafely(MigrationTask task) {
+        try {
+            return MigrationMode.migratesStructure(task.getMigrateMode());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("任务 " + task.getId() + " 的" + e.getMessage(), e);
         }
     }
 

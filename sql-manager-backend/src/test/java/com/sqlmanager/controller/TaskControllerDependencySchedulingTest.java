@@ -143,7 +143,9 @@ class TaskControllerDependencySchedulingTest {
         controller.executeDependencyPlan(plan);
 
         assertEquals(Arrays.asList(11L, 12L), executionOrder);
-        verify(mapper, times(3)).selectById(11L);
+        // 2 次为协调器重试（瞬时失败 + 成功），1 次为子任务前置完成检查，
+        // 1 次为组执行结束后的延迟外键补建前置校验。
+        verify(mapper, times(4)).selectById(11L);
     }
 
     @Test

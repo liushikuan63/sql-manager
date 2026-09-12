@@ -394,10 +394,12 @@ export default {
       destinationMissing: 'The destination data source was not found, so destination write ownership cannot be established.',
       targetConflict: 'Multiple tasks targeting the same physical destination write to the same table, so a safe strong-dependency barrier cannot be established: {0}',
       inspectFailed: 'Foreign-key dependencies could not be analyzed safely: {0}',
-      cycle: 'A cyclic or self-referencing foreign key was found. The current task model cannot safely defer constraints or perform two-phase backfill, so execution was rejected: {0}',
+      cycle: 'A cyclic or self-referencing foreign key was found, but the cycle contains a data-only task that does not rebuild destination structure, so the constraint cannot be deferred and execution was rejected: {0}',
       unselectedParent: 'A parent task is incomplete and was not selected. Child-task execution was rejected: {0}',
       partialParent: 'A strongly related parent must migrate all rows. Structure-only, WHERE-filtered, or time-windowed parents cannot guarantee referential completeness, so execution was rejected: {0}',
       externalParent: 'A foreign-key parent table is outside this migration project, so destination parent data cannot be verified and execution was rejected: {0}',
+      targetRelationMissing: 'A data-only migration requires an equivalent, enabled foreign key on the destination table. Execution was rejected: {0}',
+      targetRelationInspectFailed: 'Destination foreign-key equivalence could not be verified: {0}',
       queueFailed: 'The strongly related task group could not be queued atomically: {0}',
       restoreFailed: 'The strongly related task group was rejected, but its previous state could not be restored atomically: {0}'
     },
@@ -410,7 +412,8 @@ export default {
       checkpointReconciliationRequired: 'The durable checkpoint cannot prove that resume or reset is safe. It has been preserved and automatic retry is blocked; reconcile the target table and checkpoint, then rebuild or restore as appropriate.',
       dependencyBlocked: 'A parent task did not complete, so this child task was not executed. Resolve the parent task and plan the run again.',
       commitPending: 'The process may have stopped between destination commit and checkpoint confirmation. Reconcile the destination table and checkpoint manually.',
-      commitOutcomeUnknown: 'The destination commit outcome is unknown. Automatic resume, start, and retry are blocked to prevent duplicate writes; reconcile the destination table and checkpoint manually.'
+      commitOutcomeUnknown: 'The destination commit outcome is unknown. Automatic resume, start, and retry are blocked to prevent duplicate writes; reconcile the destination table and checkpoint manually.',
+      deferredConstraintFailed: 'Data migration finished, but installing the destination foreign key failed. The destination structure may be missing source foreign keys; review the raw details and rebuild the constraint.'
     },
     status: {
       pending: 'Pending',

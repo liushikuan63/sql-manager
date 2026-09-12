@@ -52,7 +52,7 @@ class ProjectDependencyPlannerTest {
     }
 
     @Test
-    void reportsStronglyConnectedAndSelfReferencingComponents() throws Exception {
+    void defersStructureCyclesAndSelfReferencesInsteadOfRejectingThem() throws Exception {
         MigrationTask account = task(1L, "public", "account", 1L, 1);
         MigrationTask profile = task(2L, "public", "profile", 1L, 1);
         MigrationTask category = task(3L, "public", "category", 1L, 1);
@@ -71,10 +71,43 @@ class ProjectDependencyPlannerTest {
         ProjectDependencyPlanner.DependencyPlan plan = planner.inspect(connection, "POSTGRESQL",
                 Arrays.asList(account, profile, category), ids(1L, 2L, 3L));
 
-        assertEquals(2, plan.getCyclicComponents().size());
+        // 结构迁移下环内成员都自建目标结构，外键延迟到组结束统一补建，
+        // 因此不再作为阻塞循环，而是作为可延迟分量参与排序。
+        assertTrue(plan.getCyclicComponents().isEmpty());
+        assertEquals(2, plan.getDeferredCyclicComponents().size());
+        assertEquals(Arrays.asList(1L, 2L),
+                taskIds(plan.getDeferredCyclicComponents().get(0)));
+        assertEquals(Collections.singletonList(3L),
+                taskIds(plan.getDeferredCyclicComponents().get(1)));
+        assertEquals(3, plan.getOrderedTasks().size());
+        // 环内前置边必须被移除，否则完成屏障会自锁
+        assertTrue(plan.getPrerequisites(1L).isEmpty());
+        assertTrue(plan.getPrerequisites(2L).isEmpty());
+        assertTrue(plan.getPrerequisites(3L).isEmpty());
+    }
+
+    @Test
+    void rejectsCycleWhenAnyMemberMigratesDataWithoutStructure() throws Exception {
+        MigrationTask account = task(1L, "public", "account", 1L, 1);
+        account.setMigrateMode(2);
+        MigrationTask profile = task(2L, "public", "profile", 1L, 1);
+        Connection connection = sourceConnection("public");
+        DatabaseMetaData metadata = connection.getMetaData();
+        ResultSet accountRows = importedKeyRows("public", "profile");
+        ResultSet profileRows = importedKeyRows("public", "account");
+        when(metadata.getImportedKeys(eq("app"), eq("public"), eq("account")))
+                .thenReturn(accountRows);
+        when(metadata.getImportedKeys(eq("app"), eq("public"), eq("profile")))
+                .thenReturn(profileRows);
+
+        ProjectDependencyPlanner.DependencyPlan plan = planner.inspect(connection, "POSTGRESQL",
+                Arrays.asList(account, profile), ids(1L, 2L));
+
+        // 纯数据成员沿用既有目标外键、无法延迟，环必须继续失败关闭
+        assertEquals(1, plan.getCyclicComponents().size());
+        assertTrue(plan.getDeferredCyclicComponents().isEmpty());
         assertTrue(plan.getOrderedTasks().isEmpty());
         assertEquals(Arrays.asList(1L, 2L), taskIds(plan.getCyclicComponents().get(0)));
-        assertEquals(Collections.singletonList(3L), taskIds(plan.getCyclicComponents().get(1)));
     }
 
     @Test
