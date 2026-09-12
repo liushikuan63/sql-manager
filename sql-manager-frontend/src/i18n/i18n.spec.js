@@ -1,0 +1,43 @@
+import { describe, expect, it } from 'vitest'
+import zhCN from '@/i18n/locales/zh-CN'
+import enUS from '@/i18n/locales/en-US'
+import { hasTranslation, normalizeLocale, setLocale, translate } from '@/i18n'
+
+function flattenKeys(value, prefix = '') {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return [prefix]
+  }
+  return Object.keys(value).flatMap((key) =>
+    flattenKeys(value[key], prefix ? `${prefix}.${key}` : key))
+}
+
+describe('i18n', () => {
+  it('规范化语言别名与回退值', () => {
+    expect(normalizeLocale('en')).toBe('en-US')
+    expect(normalizeLocale('en_GB')).toBe('en-US')
+    expect(normalizeLocale('EN-us')).toBe('en-US')
+    expect(normalizeLocale('zh_CN')).toBe('zh-CN')
+    expect(normalizeLocale('')).toBe('zh-CN')
+    expect(normalizeLocale(undefined)).toBe('zh-CN')
+  })
+
+  it('中英文词条键集合完全一致', () => {
+    expect(flattenKeys(enUS).sort()).toEqual(flattenKeys(zhCN).sort())
+  })
+
+  it('可解析嵌套键并插值参数', () => {
+    setLocale('zh-CN')
+    expect(hasTranslation('task.dependencyPlan.targetRelationMissing')).toBe(true)
+    // 后端 messageArgs 为 Object[]，序列化成 JSON 数组后按列表插值
+    expect(translate('task.dependencyPlan.targetRelationMissing', ['public.order_items']))
+      .toContain('public.order_items')
+    expect(hasTranslation('not.existing.key')).toBe(false)
+  })
+
+  it('切换语言后返回对应文案', () => {
+    setLocale('en-US')
+    expect(translate('http.timeout')).toContain('timed out')
+    setLocale('zh-CN')
+    expect(translate('http.timeout')).toContain('超时')
+  })
+})

@@ -25,7 +25,13 @@ export default defineConfig(({ mode }) => {
     AutoImport({
       resolvers: [ElementPlusResolver()],
       imports: ['vue', 'vue-router', 'pinia'],
-      dts: 'src/auto-imports.d.ts'
+      dts: 'src/auto-imports.d.ts',
+      // 自动导入的 API 同时生成 ESLint 全局声明，避免 lint 对 ref/computed
+      // 等自动导入符号产生 no-undef 误报（也不需要用关闭规则来掩盖）。
+      eslintrc: {
+        enabled: true,
+        filepath: './.eslintrc-auto-import.json'
+      }
     }),
     Components({
       // directives: true 使 v-loading 等 Element Plus 指令也按需自动导入

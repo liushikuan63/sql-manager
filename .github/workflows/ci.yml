@@ -43,6 +43,12 @@ jobs:
       - name: 使用锁文件安装依赖
         working-directory: sql-manager-frontend
         run: npm ci
+      - name: 静态检查（ESLint）
+        working-directory: sql-manager-frontend
+        run: npm run lint
+      - name: 单元测试（Vitest）
+        working-directory: sql-manager-frontend
+        run: npm test
       - name: 构建前端
         working-directory: sql-manager-frontend
         run: npm run build
