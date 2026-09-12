@@ -13,11 +13,15 @@ class PublicEndpointPathsTest {
     void permitsOnlyExactEndpointsAndSegmentBoundedDocumentationPrefixes() {
         assertTrue(PublicEndpointPaths.isPublicPath("/auth/login"));
         assertTrue(PublicEndpointPaths.isPublicPath("/health/"));
+        assertTrue(PublicEndpointPaths.isPublicPath("/health/ready"));
         assertTrue(PublicEndpointPaths.isPublicPath("/swagger-resources/configuration/ui"));
         assertTrue(PublicEndpointPaths.isPublicPath("/webjars/springfox-swagger-ui/swagger-ui.css"));
 
         assertFalse(PublicEndpointPaths.isPublicPath("/orders/auth/login-copy"));
         assertFalse(PublicEndpointPaths.isPublicPath("/healthcheck"));
+        // 就绪探针只公开精确路径，不放开整个 /health 前缀
+        assertFalse(PublicEndpointPaths.isPublicPath("/health/ready/extra"));
+        assertFalse(PublicEndpointPaths.isPublicPath("/health/detail"));
         assertFalse(PublicEndpointPaths.isPublicPath("/swagger-resources-copy/index.html"));
         assertFalse(PublicEndpointPaths.isPublicPath("/private/doc.html"));
     }

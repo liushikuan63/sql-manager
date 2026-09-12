@@ -20,7 +20,8 @@ public final class PublicEndpointPaths {
     private static final UrlPathHelper PATH_HELPER = new UrlPathHelper();
 
     private static final Set<String> EXACT_PUBLIC_PATHS = Collections.unmodifiableSet(new HashSet<>(
-            Arrays.asList("/", "/auth/login", "/health", "/doc.html", "/swagger-ui.html", "/swagger-ui")));
+            Arrays.asList("/", "/auth/login", "/health", "/health/ready",
+                    "/doc.html", "/swagger-ui.html", "/swagger-ui")));
 
     private static final String[] PUBLIC_PREFIXES = {
             "/swagger-resources", "/swagger-ui", "/v2/api-docs", "/webjars", "/h2-console"
@@ -30,6 +31,7 @@ public final class PublicEndpointPaths {
             "/",
             "/auth/login",
             "/health",
+            "/health/ready",
             "/doc.html",
             "/swagger-ui.html",
             "/swagger-resources/**",

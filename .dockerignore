@@ -1,0 +1,25 @@
+# 镜像构建上下文排除项：只保留构建后端所需的源码与 POM
+.git
+.github
+.gitignore
+.gitattributes
+.eslintrc-auto-import.json
+
+# 前端与文档不参与后端镜像构建
+sql-manager-frontend/node_modules
+sql-manager-frontend/dist
+docs
+scripts
+需求.md
+
+# 本地配置与产物
+**/target
+**/.env
+**/.env.*
+**/application-local.*
+**/application-dev.*
+**/application-prod.*
+**/*.log
+**/logs
+deploy-package
+config
