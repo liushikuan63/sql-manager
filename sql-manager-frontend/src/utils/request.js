@@ -98,12 +98,29 @@ function responseMessage(payload, fallbackKey = 'common.operationFailed') {
     return translate('http.corsRejected')
   }
   if (payload?.messageKey && hasTranslation(payload.messageKey)) {
-    const messageArgs = payload.messageArgs && typeof payload.messageArgs === 'object'
-      ? payload.messageArgs
-      : undefined
-    return translate(payload.messageKey, messageArgs)
+    return translate(payload.messageKey, normalizedMessageArgs(payload.messageArgs))
   }
   return payload?.message || translate(fallbackKey)
+}
+
+/**
+ * 后端 messageArgs 是 Object[]，序列化为 JSON 数组，{0}/{1} 占位符按数组插值。
+ * 若中间层把数组转成 {"0":..,"1":..} 形式的对象，占位符会静默丢失细节，这里补齐。
+ */
+function normalizedMessageArgs(value) {
+  if (!value || typeof value !== 'object') {
+    return undefined
+  }
+  if (Array.isArray(value)) {
+    return value
+  }
+  const keys = Object.keys(value)
+  if (keys.length === 0 || !keys.every((key) => /^\d+$/.test(key))) {
+    return value
+  }
+  return keys
+    .sort((left, right) => Number(left) - Number(right))
+    .map((key) => value[key])
 }
 
 function apiError(payload, fallbackKey) {
