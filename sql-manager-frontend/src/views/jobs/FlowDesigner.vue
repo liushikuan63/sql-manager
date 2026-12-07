@@ -175,6 +175,13 @@
                       <el-input-number id="http-max-pages" :model-value="form.httpSource.maxPages ?? 1" :disabled="editorLocked" :min="1" :max="100" :precision="0" controls-position="right" :aria-label="t('jobs.http.maxPages')" aria-describedby="http-source-hint http-config-error" :aria-invalid="!!httpDraftError" @update:model-value="updateHttpSource('maxPages', $event)" />
                     </el-form-item>
                   </div>
+                  <el-form-item :label="t('jobs.http.retryEnabled')" for="http-retry-enabled">
+                    <el-switch id="http-retry-enabled" :model-value="httpRetryEnabled" :disabled="editorLocked" :aria-label="t('jobs.http.retryEnabled')" v-http-retry-aria="{ invalid: !!httpDraftError, describedBy: 'http-retry-hint http-config-error' }" @update:model-value="toggleHttpRetry" />
+                  </el-form-item>
+                  <el-form-item v-if="httpRetryEnabled" :label="t('jobs.http.maxRetries')" for="http-max-retries">
+                    <el-input-number id="http-max-retries" :model-value="form.httpSource.retry.maxRetries" :disabled="editorLocked" :min="0" :max="3" :precision="0" controls-position="right" :aria-label="t('jobs.http.maxRetries')" v-http-retry-aria="{ invalid: !!httpDraftError, describedBy: 'http-retry-hint http-config-error' }" @update:model-value="updateHttpRetry" />
+                  </el-form-item>
+                  <p id="http-retry-hint" class="field-hint">{{ t('jobs.http.retryHint') }}</p>
                   <p id="http-config-error" class="inline-error" :role="httpDraftError ? 'alert' : undefined">{{ httpDraftError }}</p>
                 </template>
                 <h3 class="file-schema-title">{{ t('jobs.file.fields') }}</h3>
@@ -631,7 +638,7 @@ import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } fr
 import FileDagEditor from './FileDagEditor.vue'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -812,6 +819,7 @@ const versionComparison = computed(() => {
 const editorLocked = computed(() => !userStore.canOperate || !loaded.value || !supported.value || loading.value || !!busy.value || !!pendingOperation.value || conflict.value || saveUnknown.value)
 const isFileSource = computed(() => form.sourceKind === 'FILE_SOURCE')
 const isHttpSource = computed(() => form.sourceKind === 'HTTP_SOURCE')
+const httpRetryEnabled = computed(() => 'retry' in form.httpSource)
 const chainEnabled = computed(() => form.chain.enabled)
 const isFileSink = computed(() => chainEnabled.value && form.sinkKind === 'FILE_SINK')
 const fileSinkError = computed(() => {
@@ -915,6 +923,7 @@ function syncChainRuleAria(element, { value }) {
 }
 const vStringRuleAria = { mounted: syncChainRuleAria, updated: syncChainRuleAria }
 const vNumberRuleAria = vStringRuleAria
+const vHttpRetryAria = vStringRuleAria
 function chainField(stepIndex, name) {
   return chainInputFields(stepIndex).find(field => field.name === name)
 }
@@ -963,6 +972,7 @@ const fileSchemaError = computed(() => isFileSource.value && !dagEnabled.value &
 const sourceSchemaError = computed(() => !supported.value || dagEnabled.value || !isExplicitSource.value ? '' : schemaError(explicitSource.value.fields, isHttpSource.value))
 const httpDraftError = computed(() => {
   if (!isHttpSource.value || !supported.value) return ''
+  if (httpRetryEnabled.value && !validHttpRetry(form.httpSource.retry)) return t('jobs.http.retryInvalid')
   if (!draftBody.value) return t('jobs.http.schemaShapeInvalid')
   if (form.httpSource.url.length > 4096) return t('jobs.http.urlInvalid')
   if (!Number.isSafeInteger(form.httpSource.maxBytes) || form.httpSource.maxBytes < 1 || form.httpSource.maxBytes > maxFileBytes) return t('jobs.http.maxBytesInvalid')
@@ -1618,6 +1628,22 @@ function updateHttpSource(key, value) {
     if (!Number.isSafeInteger(value) || value < 1 || value > 100) { operationError.value = t('jobs.http.maxPagesInvalid'); return }
   } else return
   form.httpSource[key] = value
+  operationError.value = ''
+}
+function toggleHttpRetry(enabled) {
+  if (!isHttpSource.value || editorLocked.value || typeof enabled !== 'boolean') return
+  if (enabled) {
+    if (!httpRetryEnabled.value) form.httpSource.retry = { policyId: httpRetryPolicyId, maxRetries: 1 }
+  } else delete form.httpSource.retry
+  operationError.value = ''
+}
+function updateHttpRetry(maxRetries) {
+  if (!isHttpSource.value || editorLocked.value || !httpRetryEnabled.value) return
+  if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 3) {
+    operationError.value = t('jobs.http.retryInvalid')
+    return
+  }
+  form.httpSource.retry.maxRetries = maxRetries
   operationError.value = ''
 }
 function changeFileFormat(format) {

@@ -551,6 +551,87 @@ describe('HTTP_SOURCE exact draft contract', () => {
   })
 })
 
+describe('HTTP status retry draft contract', () => {
+  const routes = [
+    [1, 'JDBC_SINK', 'CSV'],
+    [2, 'JDBC_SINK', 'CSV'],
+    [2, 'FILE_SINK', 'CSV'],
+    [2, 'FILE_SINK', 'JSON_ARRAY'],
+    [2, 'FILE_SINK', 'NDJSON']
+  ]
+  function retryDraft(protocolVersion, sinkKind, format) {
+    const draft = httpDraft()
+    if (protocolVersion === 2) draft.chain = { enabled: true, steps: [emptyChainStep()] }
+    draft.sinkKind = sinkKind
+    draft.fileSink.format = format
+    return draft
+  }
+
+  it.each(routes)('preserves absent retry in protocol %s with %s / %s', (protocolVersion, sinkKind, format) => {
+    const payload = draftPayload(retryDraft(protocolVersion, sinkKind, format))
+    expect(payload.definition.nodes[0].config).not.toHaveProperty('retry')
+    expect(readDraft(payload).httpSource).not.toHaveProperty('retry')
+    expect(draftPayload(readDraft(payload))).toEqual(payload)
+  })
+
+  it.each(routes.flatMap(route => [0, 1, 2, 3].map(maxRetries => [...route, maxRetries])))(
+    'round-trips protocol %s with %s / %s and explicit retry %s',
+    (protocolVersion, sinkKind, format, maxRetries) => {
+      const draft = retryDraft(protocolVersion, sinkKind, format)
+      draft.httpSource.retry = { policyId: 'http-status-retry-v1', maxRetries }
+      const payload = draftPayload(draft)
+      expect(canEditDefinition(payload.definition)).toBe(true)
+      expect(payload.definition.nodes[0].config.retry).toEqual(draft.httpSource.retry)
+      const restored = readDraft(payload)
+      expect(restored.httpSource.retry).toEqual(draft.httpSource.retry)
+      expect(draftPayload(restored)).toEqual(payload)
+      expect(Object.keys(payload)).toEqual(['name', 'description', 'definition'])
+      expect(payload).not.toHaveProperty('capabilityVersion')
+      restored.httpSource.retry.maxRetries = (maxRetries + 1) % 4
+      expect(payload.definition.nodes[0].config.retry.maxRetries).toBe(maxRetries)
+      expect(draft.httpSource.retry.maxRetries).toBe(maxRetries)
+    }
+  )
+
+  it.each([
+    ['null', null], ['array', []], ['string', 'retry'], ['boolean', false], ['number', 0],
+    ['empty object', {}], ['missing policy', { maxRetries: 0 }],
+    ['missing count', { policyId: 'http-status-retry-v1' }],
+    ['unknown policy', { policyId: 'http-status-retry-v2', maxRetries: 0 }],
+    ['extra field', { policyId: 'http-status-retry-v1', maxRetries: 0, delayMs: 1 }],
+    ...[-1, 4, 0.5, '0', true, null, Number.MAX_SAFE_INTEGER + 1].map(maxRetries => [
+      `invalid count ${String(maxRetries)}`, { policyId: 'http-status-retry-v1', maxRetries }
+    ])
+  ])('keeps %s retry read-only and refuses serialization without changing it', (_label, retry) => {
+    for (const protocolVersion of [1, 2]) {
+      const draft = retryDraft(protocolVersion, 'JDBC_SINK', 'CSV')
+      const definition = draftPayload(draft).definition
+      definition.nodes[0].config.retry = cloneJson(retry)
+      const original = cloneJson(definition)
+      expect(canEditDefinition(definition)).toBe(false)
+      expect(() => readDraft({ definition })).toThrow(TypeError)
+      draft.httpSource.retry = retry
+      expect(() => draftPayload(draft)).toThrow(TypeError)
+      expect(definition).toEqual(original)
+    }
+  })
+
+  it.each([1, 2])('rejects retry on non-HTTP protocol %s definitions and excludes inactive retry', protocolVersion => {
+    const draft = retryDraft(protocolVersion, 'JDBC_SINK', 'CSV')
+    draft.httpSource.retry = { policyId: 'http-status-retry-v1', maxRetries: 0 }
+    for (const sourceKind of ['FILE_SOURCE', 'JDBC_SOURCE']) {
+      draft.sourceKind = sourceKind
+      const payload = draftPayload(draft)
+      expect(payload.definition.nodes[0].config).not.toHaveProperty('retry')
+      payload.definition.nodes[0].config.retry = cloneJson(draft.httpSource.retry)
+      expect(canEditDefinition(payload.definition)).toBe(false)
+      expect(() => readDraft(payload)).toThrow(TypeError)
+    }
+    draft.sourceKind = 'HTTP_SOURCE'
+    expect(draftPayload(draft).definition.nodes[0].config.retry.maxRetries).toBe(0)
+  })
+})
+
 describe('protocol-2 source definitions', () => {
   it.each(['JDBC_SOURCE', 'HTTP_SOURCE'])('round-trips %s without losing transform IDs or predicates', sourceKind => {
     const draft = chainDraft()

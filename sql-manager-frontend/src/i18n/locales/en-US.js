@@ -301,11 +301,15 @@ export default {
       size: '{size} bytes · {rows} rows'
     },
     http: {
-      hint: 'Only the server reads the URL using fixed GET, an identity body and status 200. An operator configures the origin allowlist; the server validates public DNS and binds a pinned IP. Same-origin HTTP Link rel=next pagination is supported within shared page, body-byte, row and deadline budgets. Redirects, retries, proxies and dynamic authentication are not allowed. The server is the final authority on URL validity; the browser neither visits the source URL nor performs DNS checks. No headers/auth or security-policy bypass controls are provided.',
+      hint: 'Only the server reads the URL using fixed GET, an identity body and status 200. An operator configures the origin allowlist; the server validates public DNS and binds a pinned IP. Same-origin HTTP Link rel=next pagination is supported within shared page, body-byte, row and deadline budgets. Redirects, proxies and dynamic authentication are not allowed. The server is the final authority on URL validity; the browser neither visits the source URL nor performs DNS checks. No headers/auth or security-policy bypass controls are provided.',
       url: 'Source URL (up to 4096 characters)',
       format: 'HTTP body format',
       maxBytes: 'Total body limit (1–67108864 bytes)',
       maxPages: 'Maximum pages (1–100)',
+      retryEnabled: 'Enable status retries',
+      maxRetries: 'Maximum retries per page (0–3)',
+      retryHint: 'Retries only HTTP 429 and 503 responses, up to the configured count for each page. All requests share the original run timeout. A count of 0 makes no retry attempts. A 200 response body is never requested again if reading or parsing it fails.',
+      retryInvalid: 'Invalid retry settings. The maximum retries per page must be an integer between 0 and 3.',
       urlRequired: 'Enter a source URL before preflight and publication. An empty URL may be saved as a draft. The server is the final authority on URL validity and network safety.',
       urlInvalid: 'The source URL must be text of at most 4096 characters. The server is the final authority on validity and network safety.',
       maxBytesInvalid: 'The total body limit must be a safe integer between 1 and 67108864.',

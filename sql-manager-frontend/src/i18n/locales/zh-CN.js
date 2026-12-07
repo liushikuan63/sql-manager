@@ -301,11 +301,15 @@ export default {
       size: '{size} 字节 · {rows} 行'
     },
     http: {
-      hint: '仅由服务端以固定 GET 读取 URL：接受 identity 正文和 200 状态。操作员配置 origin allowlist；服务端执行公网 DNS 校验并绑定 pinned IP。可按同源 HTTP Link rel=next 分页，受页数、总正文、总行数和总时限约束；不允许重定向、重试、代理或动态认证。URL 校验以服务端为最终权威；浏览器不访问来源 URL，也不做 DNS 查询。不提供 headers/auth 或关闭安全策略的控件。',
+      hint: '仅由服务端以固定 GET 读取 URL：接受 identity 正文和 200 状态。操作员配置 origin allowlist；服务端执行公网 DNS 校验并绑定 pinned IP。可按同源 HTTP Link rel=next 分页，受页数、总正文、总行数和总时限约束；不允许重定向、代理或动态认证。URL 校验以服务端为最终权威；浏览器不访问来源 URL，也不做 DNS 查询。不提供 headers/auth 或关闭安全策略的控件。',
       url: '来源 URL（最多 4096 字符）',
       format: 'HTTP 正文格式',
       maxBytes: '总正文上限（1–67108864 字节）',
       maxPages: '最大页数（1–100）',
+      retryEnabled: '启用状态重试',
+      maxRetries: '每页最多重试次数（0–3）',
+      retryHint: '每页仅在收到 HTTP 429 或 503 时按设定次数重试，所有请求共用原有运行总时限。0 次表示不重试。收到 200 后读取或解析正文失败时不会重新请求该页。',
+      retryInvalid: '重试设置无效。每页最多重试次数须为 0–3 的整数。',
       urlRequired: '预检与发布前必须填写来源 URL；空 URL 仍可保存草稿。URL 的合法性及网络安全由服务端最终判定。',
       urlInvalid: '来源 URL 必须为不超过 4096 字符的文本；合法性及网络安全由服务端最终判定。',
       maxBytesInvalid: '总正文上限必须为 1–67108864 之间的安全整数。',
