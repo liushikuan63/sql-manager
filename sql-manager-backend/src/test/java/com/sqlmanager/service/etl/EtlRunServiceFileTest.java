@@ -157,6 +157,33 @@ class EtlRunServiceFileTest {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"WARN", "DROP"})
+    void qualityFileChainStartUsesTheBoundFileRouteAndExactPolicy(String action) throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.useFileChain("MAP");
+            ObjectNode definition = (ObjectNode) fixture.snapshot.get("definition");
+            ObjectNode config = ((ObjectNode) definition.at("/nodes/1")).put("kind", "ASSERT").putObject("config");
+            config.putObject("predicate").put("op", "IS_NOT_NULL").put("field", "id");
+            config.putObject("quality").put("action", action).put("maxFailures", 0).put("maxFailureRatioBps", 0);
+            ObjectNode derived = EtlChainPlanner.compile(EtlChainContract.validate(definition));
+            fixture.plan().set("steps", derived.get("steps"));
+            fixture.plan().set("outputFields", derived.get("outputFields"));
+            fixture.plan().set("mappings", EtlChainPlanner.identityMappings(derived.get("outputFields")));
+            fixture.snapshot.put("capabilityVersion", EtlChainPlanner.capability(definition));
+            EtlChainPlanner.validateSnapshot(fixture.snapshot);
+            fixture.launch();
+            fixture.await("SUCCEEDED");
+            ObjectNode start = fixture.child.get().start;
+            assertEquals("file-chain-v4-quality-v1", start.at("/snapshot/capabilityVersion").asText());
+            assertEquals(config.get("quality"), start.at("/snapshot/plan/steps/0/config/quality"));
+            assertEquals(ROOT, start.at("/file/root").asText());
+            assertEquals(1, start.path("connections").size());
+            verify(fixture.files).bootstrap(ASSET, 16L, SHA256, STORAGE);
+            verifyNoMoreInteractions(fixture.files);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(strings = {"DOWNGRADE", "EMPTY_V2", "UNKNOWN_CAPABILITY", "ACTION", "SCHEMA", "BUDGET"})
     void rehashedFileChainTamperingFailsBeforeBootstrapCredentialsOrWorker(String mutation) throws Exception {
         try (Fixture fixture = new Fixture()) {

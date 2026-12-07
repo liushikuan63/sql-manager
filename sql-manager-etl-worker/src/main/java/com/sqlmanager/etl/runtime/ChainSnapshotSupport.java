@@ -17,9 +17,11 @@ import java.util.Set;
 final class ChainSnapshotSupport {
     private ChainSnapshotSupport() { }
 
-    record Graph(Map<String, JsonNode> nodes, JsonNode source, JsonNode sink, List<String> stepIds) { }
+    record Graph(Map<String, JsonNode> nodes, JsonNode source, JsonNode sink, List<String> stepIds,
+                 boolean qualityEnabled) { }
 
     static boolean fileChain(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return "file-chain-v1".equals(capability) || "file-chain-v2".equals(capability)
                 || "file-chain-v3".equals(capability) || "file-chain-v4".equals(capability);
     }
@@ -30,6 +32,7 @@ final class ChainSnapshotSupport {
     }
 
     static boolean jdbcChain(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability) || "jdbc-chain-v3".equals(capability);
     }
 
@@ -66,6 +69,7 @@ final class ChainSnapshotSupport {
         if (WorkerJson.integer(snapshot, "protocolVersion", 2, 2) != 2
                 || !capability.equals(WorkerJson.text(snapshot, "capabilityVersion", 64, false))) throw WorkerJson.invalid();
         JsonNode definition = WorkerJson.object(snapshot, "definition");
+        QualityCapability.bind(capability, definition);
         WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
         if (WorkerJson.integer(definition, "protocolVersion", 2, 2) != 2) throw WorkerJson.invalid();
         WorkerJson.fields(WorkerJson.object(snapshot, "plan"), "source", "sink", "steps", "outputFields", "mappings", "budgets");
@@ -188,7 +192,7 @@ final class ChainSnapshotSupport {
             current = following;
         }
         if (!visited.add(current) || visited.size() != nodes.size() || ordered.isEmpty() || ordered.size() > 16) throw WorkerJson.invalid();
-        return new Graph(Map.copyOf(nodes), source, sink, List.copyOf(ordered));
+        return new Graph(Map.copyOf(nodes), source, sink, List.copyOf(ordered), QualityCapability.enabled(capability));
     }
 
     static TransformChain transform(Graph graph, JsonNode plan, ArrayNode sourceFields) throws IOException {
@@ -203,7 +207,8 @@ final class ChainSnapshotSupport {
                     || !stage.get("config").equals(step.get("config"))) throw WorkerJson.invalid();
         }
         int maxValueBytes = (int) SnapshotPlan.optionalInteger(graph.sink().get("config"), "maxValueBytes", 65_536, 1024, 1_048_576);
-        TransformChain transform = TransformChain.compile(sourceFields, steps, maxValueBytes);
+        TransformChain transform = graph.qualityEnabled() ? TransformChain.compileQuality(sourceFields, steps, maxValueBytes)
+                : TransformChain.compile(sourceFields, steps, maxValueBytes);
         ArrayNode outputFields = WorkerJson.array(plan, "outputFields", 1, 256);
         if (!transform.outputFields().equals(outputFields)) throw WorkerJson.invalid();
         ArrayNode mappings = WorkerJson.array(plan, "mappings", 1, 256);

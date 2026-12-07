@@ -166,6 +166,10 @@ final class EtlChainPlanner {
 
     // Both publication and replay select from the same validated linear graph.
     static String capability(JsonNode graph) {
+        return EtlQualityContract.capability(baseCapability(graph), graph);
+    }
+
+    private static String baseCapability(JsonNode graph) {
         String sourceKind = null;
         boolean hasString = false;
         boolean hasNumber = false;

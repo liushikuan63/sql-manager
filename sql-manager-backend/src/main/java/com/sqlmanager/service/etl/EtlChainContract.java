@@ -169,9 +169,13 @@ public final class EtlChainContract {
                 nullPolicy(config);
                 return;
             case "FILTER":
-            case "ASSERT":
                 fields(config, "predicate");
                 predicate(config.get("predicate"), 1, new int[1]);
+                return;
+            case "ASSERT":
+                fields(config, "predicate", "quality");
+                predicate(config.get("predicate"), 1, new int[1]);
+                if (config.has("quality")) EtlQualityContract.validate(config.get("quality"));
                 return;
             default:
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");

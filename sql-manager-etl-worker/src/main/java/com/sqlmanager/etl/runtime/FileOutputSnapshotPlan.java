@@ -39,6 +39,7 @@ final class FileOutputSnapshotPlan {
     private final HttpSourcePlan httpInput;
 
     static boolean supports(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return "file-output-v1".equals(capability) || "file-output-v2".equals(capability)
                 || "file-output-v3".equals(capability) || "file-output-v4".equals(capability)
                 || "file-output-v5".equals(capability) || "file-output-v6".equals(capability)

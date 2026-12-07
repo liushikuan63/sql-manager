@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-当前阶段 B1 实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。**尚未开放快照 capability、后端定义、正式 UI 或拒绝文件交付；EXP06B 未完成。** 生产入口仍使用旧 `TransformChain.compile`，该入口拒绝所有新增质量字段。后续激活必须使用新 capability，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP；**正式 UI、新实体包与拒绝文件交付尚未验收，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -17,7 +17,9 @@
 }
 ```
 
-缺少 `quality` 保持旧严格 ASSERT：仅 TRUE 通过，FALSE 和 UNKNOWN 立即失败。显式 null、未知字段、未知 action、字符串/小数阈值均拒绝，不静默回填。`action` 必填，取 WARN、DROP、REJECT。两个阈值均可省略；`maxFailures` 为 0～Long.MAX_VALUE 的整数，`maxFailureRatioBps` 为 0～10000 的整数，10000 表示 100%。0 是有效的零容忍值。
+缺少 `quality` 保持旧严格 ASSERT：仅 TRUE 通过，FALSE 和 UNKNOWN 立即失败。显式 null、未知字段、未知 action、字符串/小数阈值均拒绝，不静默回填。`action` 必填：内部计划支持 WARN、DROP、REJECT，B2 外部合同仅开放 WARN/DROP，REJECT 必须等待独立拒绝产物合同。两个阈值均可省略；`maxFailures` 为 0～Long.MAX_VALUE 的整数，`maxFailureRatioBps` 为 0～10000 的整数，10000 表示 100%。0 是有效的零容忍值。
+
+B2 的版本选择为精确列表：`file-chain-v4`、`http-chain-v3`、`jdbc-chain-v3`，以及三种来源各自的 `file-output-v5/v6/v9` 基础能力增加 `-quality-v1`。HTTP 可组合为 `base-retry-v1-quality-v1`；倒序后缀、未知基础版本和未来质量版本均拒绝。有质量配置才选择新版本，新版本必须存在质量 ASSERT。HTTP retry 的零值、必需字段与双端相等约束不变。定义、plan、snapshot hash、凭据 seal 和输出 artifact ID 继续绑定同一配置；旧版本改标签不能绕过验证。
 
 ## 每次运行、节点输入与完成
 
@@ -41,4 +43,6 @@
 
 有效首红保留旧配置拒绝新语义，以及真实 JDBC 终态将阈值误归为读取失败的反例。最终受影响 worker 门 762 总/758 实际执行、0 失败/错误、4 个宿主文件身份条件跳过。包含最终比例、零阈值、空输入、跨运行隔离、整数极值、拒绝回调失败、事件上限、旧入口拒绝和真实 H2 批写后回滚/提交确认顺序。H2 fixture 只对方言元数据做广告适配，不称真实 PostgreSQL 验收。
 
-后续 B2 必须完成显式 capability 和双端一致验证，再接拒绝产物独立提交/恢复及正式 UI。实际新包、FILE/HTTP/JDBC 正反例、主目标与拒绝产物独立读回、未知结果和真实浏览器验收仍待执行。EXP06C 跨记录规则继续依赖 EXP10。
+B2 合同门：backend 361 项、worker START 722 项、worker 实际图执行及受影响门 457 项、backend 启动/存储及编译门 371 项，均实际执行且 0 失败/错误/跳过。各门分别记录，存在覆盖交集，不相加冒充独立用例数。新测试验证 12 种端点及 HTTP 组合的 plain/sealed START、过期 seal、完整 EOF 后零阈值、定义/plan 不一致及旧版拒绝；后端 FILE 启动仍绑定原文件引导与唯一 sink 凭据。首轮新增服务 fixture 未同步输出 schema/mappings 的 2 失败已保留，修成合法快照并显式预校验后通过，不记作产品首红。所有门冻结输入不变、限定构建根 sweeper 退出 0。
+
+下一步完成正式 UI、新包 WARN/DROP 实装，以及拒绝产物独立提交/恢复。实际新包 FILE/HTTP/JDBC 正反例、主目标与拒绝产物独立读回、未知结果和真实浏览器验收仍待执行。EXP06C 跨记录规则继续依赖 EXP10。

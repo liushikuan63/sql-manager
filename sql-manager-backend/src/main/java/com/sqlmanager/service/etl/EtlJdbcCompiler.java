@@ -57,8 +57,14 @@ public class EtlJdbcCompiler {
     }
 
     static boolean jdbcChainCapability(String capability) {
+        capability = EtlQualityContract.baseCapability(capability);
         return JDBC_CHAIN_CAPABILITY_VERSION.equals(capability) || JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(capability)
                 || JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability);
+    }
+    static boolean fileChainCapability(String capability) {
+        capability = EtlQualityContract.baseCapability(capability);
+        return CHAIN_CAPABILITY_VERSION.equals(capability) || STRING_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || NUMBER_CHAIN_CAPABILITY_VERSION.equals(capability) || ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability);
     }
     private static final ObjectMapper JSON = new ObjectMapper();
     private final DataSourceMapper dataSources;

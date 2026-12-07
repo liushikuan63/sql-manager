@@ -60,6 +60,7 @@ final class JdbcFileOutputSnapshotPlan {
     }
 
     static boolean supports(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return "jdbc-file-output-v1".equals(capability) || "jdbc-file-output-v2".equals(capability)
                 || "jdbc-file-output-v5".equals(capability) || "jdbc-file-output-v6".equals(capability)
                 || "jdbc-file-output-v7".equals(capability) || "jdbc-file-output-v9".equals(capability)
@@ -67,11 +68,13 @@ final class JdbcFileOutputSnapshotPlan {
     }
 
     static boolean valueTransforms(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return "jdbc-file-output-v3".equals(capability) || "jdbc-file-output-v4".equals(capability)
                 || "jdbc-file-output-v8".equals(capability);
     }
 
     static FileOutputFormat outputFormat(String capability, String format) throws IOException {
+        capability = QualityCapability.baseCapability(capability);
         if (("jdbc-file-output-v1".equals(capability) || "jdbc-file-output-v3".equals(capability)
                 || "jdbc-file-output-v5".equals(capability)) && "CSV".equals(format)) return FileOutputFormat.CSV;
         if (("jdbc-file-output-v2".equals(capability) || "jdbc-file-output-v4".equals(capability)

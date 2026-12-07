@@ -191,6 +191,8 @@ EXP-06A 先定义 node/rule/field 归属、input/output/dropped/rejected、版�
 
 EXP-06B1 已实现并验证 worker 内部每次运行独立的质量状态及 EOF 阈值门：受影响 762 总/758 执行/0 失败错误/4 宿主文件身份跳过，真实 H2 批写后阈值失败回滚且未发送提交确认。旧入口仍严格拒绝质量配置；新 capability、拒绝产物、正式 UI 与同包实装尚未激活，不计作 EXP-06B 完成。[分阶段合同与边界](docs/research/etl-expansion-matrix/quality-policy.md)。
 
+EXP-06B2 已完成双端显式 WARN/DROP capability 与启动接线，旧版本仍拒绝质量字段，外部 REJECT 等待独立拒绝产物合同。backend 合同361、worker START722、worker执行/受影响457、backend服务/存储/编译371分别全执行通过，失败/错误/跳过均0，存在交集不相加；冻结输入未变、限定清扫退出0。正式 UI、新包实装与拒绝产物仍待，不能计作 EXP-06B 或整体完成。
+
 写入范围为 worker 转换/协议、后端结果持久化和详情 UI。验收逐项核对 MAP/FILTER/UNION_ALL 与状态算子计数、旧帧兼容、零阈值、阈值边界/比例、空输入、样本脱敏及计数溢出。系统、批写、提交错误均保留真实失败，主目标与拒绝产物分别读回。回退保留原始新帧/结果身份，旧客户端对未知指标显示能力缺口。
 
 ### EXP-07 节点样本预览

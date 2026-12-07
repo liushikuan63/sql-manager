@@ -271,10 +271,7 @@ public class EtlRunService {
         JsonNode capability = snapshot.get("capabilityVersion");
         if (capability == null || !capability.isTextual()) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         boolean fileOutput = EtlFileOutputContract.supports(capability.textValue());
-        boolean fileChain = EtlJdbcCompiler.CHAIN_CAPABILITY_VERSION.equals(capability.textValue())
-                || EtlJdbcCompiler.STRING_CHAIN_CAPABILITY_VERSION.equals(capability.textValue())
-                || EtlJdbcCompiler.NUMBER_CHAIN_CAPABILITY_VERSION.equals(capability.textValue())
-                || EtlJdbcCompiler.ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability.textValue());
+        boolean fileChain = EtlJdbcCompiler.fileChainCapability(capability.textValue());
         boolean httpChain = EtlJdbcCompiler.httpChainCapability(capability.textValue());
         boolean jdbcChain = EtlJdbcCompiler.jdbcChainCapability(capability.textValue());
         if (fileOutput) {

@@ -32,10 +32,11 @@ final class EtlHttpRetryContract {
     }
 
     static boolean requiresRetry(String capability) {
-        return BASE_CAPABILITIES.containsKey(capability);
+        return BASE_CAPABILITIES.containsKey(EtlQualityContract.baseCapability(capability));
     }
 
     static String baseCapability(String capability) {
+        capability = EtlQualityContract.baseCapability(capability);
         String base = BASE_CAPABILITIES.get(capability);
         return base == null ? capability : base;
     }

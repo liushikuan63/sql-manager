@@ -156,6 +156,16 @@ class AdvancedCapabilityStartTest {
         return tests.stream();
     }
 
+    /** Share valid frozen START fixtures with the isolated quality-contract tests. */
+    static ObjectNode frameForQualityContract(String sourceKind, String format) {
+        for (Endpoint endpoint : Endpoint.values()) {
+            if (endpoint.source.kind.equals(sourceKind) && java.util.Objects.equals(endpoint.format, format)) {
+                return frame(endpoint, Mode.ASSERT_ONLY, true);
+            }
+        }
+        throw new AssertionError("Missing quality endpoint");
+    }
+
     private static ObjectNode frame(Endpoint endpoint, Mode mode, boolean advanced) {
         ObjectNode frame = endpoint.baseline();
         ObjectNode plan = object(frame, "/snapshot/plan");

@@ -25,6 +25,7 @@ final class HttpRetryContract {
     private HttpRetryContract() { }
 
     static String baseCapability(String capability) {
+        capability = QualityCapability.baseCapability(capability);
         return BASE_CAPABILITIES.getOrDefault(capability, capability);
     }
 
@@ -33,7 +34,7 @@ final class HttpRetryContract {
     }
 
     static int maxRetries(JsonNode source, String capability) throws IOException {
-        boolean required = BASE_CAPABILITIES.containsKey(capability);
+        boolean required = BASE_CAPABILITIES.containsKey(QualityCapability.baseCapability(capability));
         if (source.has("retry") != required) throw WorkerJson.invalid();
         if (!required) return 0;
         JsonNode retry = WorkerJson.object(source, "retry");
