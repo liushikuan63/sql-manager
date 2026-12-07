@@ -39,6 +39,21 @@ class HttpSnapshotPlanTest {
     private static final String URL = "https://api.example.test/rows";
     private static final String ORIGIN = "https://api.example.test/";
 
+    @Test void sourceMetricsRetainFrozenNodeIdentityWithoutReadingOrResolvingHttp() throws Exception {
+        ObjectNode frame = httpFrame();
+        object(frame, "/snapshot/definition/nodes/0").put("id", "actual_http_source");
+        object(frame, "/snapshot/definition/edges/0").put("source", "actual_http_source");
+        object(frame, "/snapshot/plan/source").put("nodeId", "actual_http_source");
+        HttpSnapshotPlan plan = parse(rehash(frame));
+        NodeMetrics metrics = new NodeMetrics();
+        try (RecordSource source = plan.source(plan.policy(frame.get("http")), countingHooks(new AtomicInteger()), System.nanoTime(), metrics)) {
+            var observed = metrics.snapshots().getFirst();
+            assertEquals("actual_http_source", observed.nodeId());
+            assertEquals("HTTP_SOURCE", observed.kind());
+            assertEquals(0, observed.input()); assertEquals(0, observed.output());
+        }
+    }
+
     @Test void parsesAllFormatsFromInMemoryFramesWithOnlySinkConnectionsAndTargetKeys() throws Exception {
         for (FileRecordSource.Format format : FileRecordSource.Format.values()) {
             ObjectNode frame = httpFrame();

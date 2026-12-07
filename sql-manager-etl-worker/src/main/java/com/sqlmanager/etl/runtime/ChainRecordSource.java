@@ -35,10 +35,16 @@ final class ChainRecordSource implements RecordSource {
     private Throwable closeFailure;
 
     ChainRecordSource(RecordSource source, TransformChain chain, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
+        this(source, chain, hooks, startedNanos, timeoutSeconds, null);
+    }
+
+    ChainRecordSource(RecordSource source, TransformChain chain, ExecutionHooks hooks, long startedNanos, int timeoutSeconds,
+                      NodeMetrics metrics) {
         this(source, chain == null ? null : (row, consumer) -> {
-            TypedRecord transformed = chain.apply(row);
+            TypedRecord transformed = chain.apply(row, metrics);
             if (transformed != null) consumer.accept(transformed);
         }, hooks, startedNanos, timeoutSeconds);
+        if (chain != null && metrics != null) chain.registerMetrics(metrics);
     }
 
     static ChainRecordSource route(RecordSource source, Routing routing, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {

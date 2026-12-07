@@ -165,6 +165,11 @@ final class JdbcFileOutputSnapshotPlan {
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos,
                          FileOutputSnapshotPlan.Metrics metrics) {
+        return source(connection, hooks, startedNanos, metrics, null);
+    }
+
+    RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos,
+                         FileOutputSnapshotPlan.Metrics metrics, NodeMetrics nodeMetrics) {
         if (connection == null || hooks == null || metrics == null) {
             throw new IllegalArgumentException("INVALID_SOURCE_BOOTSTRAP");
         }
@@ -172,10 +177,12 @@ final class JdbcFileOutputSnapshotPlan {
                 JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
         RecordSource records = new JdbcRecordSource(connection, source.jdbc, predicate, jdbcBudgets, hooks);
         RecordSource owned = owningSource(records, connection);
+        owned = ObservedRecordSource.wrap(owned, nodeMetrics, source.nodeId, "JDBC_SOURCE");
+        if (nodeMetrics != null) transform.registerMetrics(nodeMetrics);
         return ChainRecordSource.route(owned, (row, consumer) -> {
             metrics.readRows = Math.addExact(metrics.readRows, 1);
             RecordSnapshotSupport.checkRow(sourceSchema, sourceFields, row, "JDBC_FIELD_LIMIT");
-            TypedRecord transformed = transform.apply(row);
+            TypedRecord transformed = transform.apply(row, nodeMetrics);
             if (transformed != null) {
                 RecordSnapshotSupport.checkRow(outputSchema, outputFields, transformed, "FILE_FIELD_LIMIT");
                 long valueBytes = TransformChain.check(outputSchema, outputFields, transformed, maxValueBytes);

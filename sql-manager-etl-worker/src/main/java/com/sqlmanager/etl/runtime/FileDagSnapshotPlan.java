@@ -79,11 +79,15 @@ final class FileDagSnapshotPlan {
     }
 
     RecordSource source(Map<String, String> roots, ExecutionHooks hooks, long started) {
+        return source(roots, hooks, started, null);
+    }
+
+    RecordSource source(Map<String, String> roots, ExecutionHooks hooks, long started, NodeMetrics metrics) {
         if (roots == null || !roots.keySet().equals(inputs.keySet())) throw new IllegalArgumentException("DAG_SOURCE_ARGUMENT");
         Map<String, RecordSource> sources = new LinkedHashMap<>();
         for (Map.Entry<String, FileSnapshotPlan> entry : inputs.entrySet()) {
             sources.put(entry.getKey(), entry.getValue().source(roots.get(entry.getKey()), hooks, started));
         }
-        return new FileDagRecordSource(program, sources, records.budgets(), hooks, started);
+        return new FileDagRecordSource(program, sources, records.budgets(), hooks, started, metrics);
     }
 }

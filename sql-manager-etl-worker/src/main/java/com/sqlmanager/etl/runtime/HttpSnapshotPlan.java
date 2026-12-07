@@ -100,10 +100,15 @@ final class HttpSnapshotPlan {
     }
 
     RecordSource source(HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos) {
+        return source(policy, hooks, startedNanos, null);
+    }
+
+    RecordSource source(HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
         RecordSource source = input.source(policy, hooks, startedNanos, records.budgets().maxRows(),
                 records.budgets().maxValueBytes(), records.budgets().timeoutSeconds());
+        source = ObservedRecordSource.wrap(source, metrics, input.nodeId, "HTTP_SOURCE");
         return transform == null ? source
-                : new ChainRecordSource(source, transform, hooks, startedNanos, records.budgets().timeoutSeconds());
+                : new ChainRecordSource(source, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }
 
     private RecordSource checkedSource(RecordSource delegate) {

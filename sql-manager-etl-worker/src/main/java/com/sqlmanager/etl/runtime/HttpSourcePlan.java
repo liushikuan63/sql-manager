@@ -20,6 +20,7 @@ import java.util.concurrent.TimeUnit;
 
 /** One immutable HTTP input contract shared by JDBC and file-output capabilities. */
 final class HttpSourcePlan {
+    final String nodeId;
     final String url;
     final String origin;
     final String policyId;
@@ -32,6 +33,7 @@ final class HttpSourcePlan {
     final RecordSchema schema;
 
     private HttpSourcePlan(JsonNode source, int maxRetries) throws IOException {
+        nodeId = SnapshotPlan.nodeId(source, "nodeId");
         url = WorkerJson.text(source, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false);
         origin = WorkerJson.text(source, "origin", HttpEndpointPolicy.MAX_URL_LENGTH, false);
         policyId = WorkerJson.text(source, "policyId", 64, false);

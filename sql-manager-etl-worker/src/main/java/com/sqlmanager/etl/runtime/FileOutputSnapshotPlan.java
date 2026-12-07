@@ -32,6 +32,7 @@ final class FileOutputSnapshotPlan {
     final int maxValueBytes;
     final long maxBytes;
     final String nodeId;
+    final String sourceNodeId;
     final String outputStorageIdentity;
     final FileOutputFormat outputFormat;
     private final TransformChain transform;
@@ -81,6 +82,7 @@ final class FileOutputSnapshotPlan {
                                   TransformChain transform, JsonNode sink, JsonNode budgets,
                                   FileOutputFormat outputFormat, HttpSourcePlan httpInput) throws IOException {
         this.httpInput = httpInput;
+        sourceNodeId = SnapshotPlan.nodeId(source, "nodeId");
         assetId = httpInput == null ? assetId(source) : null;
         sizeBytes = httpInput == null ? WorkerJson.integer(source, "sizeBytes", 1, RecordFileLimits.MAX_BYTES) : 0;
         sha256 = httpInput == null ? lowerHash(source, "sha256") : null;
@@ -198,6 +200,11 @@ final class FileOutputSnapshotPlan {
     }
 
     RecordSource source(String root, HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, Metrics metrics) {
+        return source(root, policy, hooks, startedNanos, metrics, null);
+    }
+
+    RecordSource source(String root, HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, Metrics metrics,
+                        NodeMetrics nodeMetrics) {
         if (isHttpSource() ? root != null || policy == null : root == null || policy != null) {
             throw new IllegalArgumentException("INVALID_SOURCE_BOOTSTRAP");
         }
@@ -207,10 +214,12 @@ final class FileOutputSnapshotPlan {
                 ? httpInput.source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds)
                 : new FileRecordSource(root, assetId, sizeBytes, sha256, sourceStorageIdentity,
                         sourceSchema, limits, sourceFormat);
+        checked = ObservedRecordSource.wrap(checked, nodeMetrics, sourceNodeId, isHttpSource() ? "HTTP_SOURCE" : "FILE_SOURCE");
+        if (nodeMetrics != null) transform.registerMetrics(nodeMetrics);
         return ChainRecordSource.route(checked, (row, consumer) -> {
             metrics.readRows = Math.addExact(metrics.readRows, 1);
             if (httpInput == null) RecordSnapshotSupport.checkRow(sourceSchema, sourceFields, row, "FILE_FIELD_LIMIT");
-            TypedRecord transformed = transform.apply(row);
+            TypedRecord transformed = transform.apply(row, nodeMetrics);
             if (transformed != null) {
                 RecordSnapshotSupport.checkRow(outputSchema, outputFields, transformed, "FILE_FIELD_LIMIT");
                 long valueBytes = TransformChain.check(outputSchema, outputFields, transformed, maxValueBytes);

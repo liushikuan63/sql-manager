@@ -20,6 +20,7 @@ import java.util.Map;
 import java.util.Set;
 
 final class FileSnapshotPlan {
+    final String nodeId;
     final String assetId;
     final long sizeBytes;
     final String sha256;
@@ -35,6 +36,7 @@ final class FileSnapshotPlan {
     private FileSnapshotPlan(JsonNode source, List<FieldSpec> sourceFields, List<FieldSpec> outputFields,
                              SnapshotPlan.FrozenTable sink, List<JdbcBatchPlan.Mapping> mappings,
                              JdbcBudgets budgets, TransformChain transform) throws IOException {
+        this.nodeId = SnapshotPlan.nodeId(source, "nodeId");
         this.assetId = assetId(source);
         this.sizeBytes = WorkerJson.integer(source, "sizeBytes", 1, RecordFileLimits.MAX_BYTES);
         this.sha256 = lowerHash(source, "sha256");
@@ -155,6 +157,10 @@ final class FileSnapshotPlan {
     }
 
     RecordSource source(String root, ExecutionHooks hooks, long startedNanos) {
+        return source(root, hooks, startedNanos, null);
+    }
+
+    RecordSource source(String root, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
         RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, records.budgets().maxRows(),
                 records.budgets().maxValueBytes(), RecordFileLimits.MAX_RECORD_BYTES);
         FileRecordSource delegate = new FileRecordSource(root, assetId, sizeBytes, sha256, storageIdentity, schema, limits, format);
@@ -167,8 +173,9 @@ final class FileSnapshotPlan {
             }
             @Override public void close() throws Exception { delegate.close(); }
         };
-        if (transform == null) return checkedSource;
-        return new ChainRecordSource(checkedSource, transform, hooks, startedNanos, records.budgets().timeoutSeconds());
+        RecordSource observed = ObservedRecordSource.wrap(checkedSource, metrics, nodeId, "FILE_SOURCE");
+        if (transform == null) return observed;
+        return new ChainRecordSource(observed, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }
 
     private static Map<String, JsonNode> definition(JsonNode definition) throws IOException {

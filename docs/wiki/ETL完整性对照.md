@@ -173,3 +173,8 @@ NiFi 的生命周期与诊断、Airbyte 的配置发现与目标确认 state、M
 官方资料支持开发、资源管理和监控分区，以及运行列表向步骤详情下钻。运行运维入口需要真实跨作业查询，结果摘要、步骤状态和产物沿已有数据契约展示。`batchedRows` 使用批写行含义，UNKNOWN 与 COMMIT_OUTCOME_UNKNOWN 沿既有状态和目标保护。调度、告警、项目 ACL 等能力按相应任务卡交付。官方事实、当前源码映射和短引记录见补充研究索引。[扩展矩阵](../research/etl-expansion-matrix/research.md#6-ndjson-与专业-etl-ui-状态更新2026-12-08) · [来源与证据索引](../research/etl-expansion-matrix/sources.json)
 
 本节证据根为本机 `C:/Users/Admin/.codex/visualizations/2026/12/07/01a24e52-2694-74f3-a4f9-9e90555b6dac/etl-expansion-next/`。NDJSON 记录为 `ndjson-api-independent-green/result.json` 与 `ndjson-browser-independent-green/result.json`，取证索引为 `professional-ui-research/sources.json`，短映射为 `professional-ui-research/current-ui-mapping.md`。来源索引的 `nextIterationAcceptanceEvidence` 和 `professionalUiResearch` 保存逐文件 SHA256 与状态。当前 UI 的最终源码、包、浏览器与视觉验收仍待补齐。
+
+
+### 2026-12-08 EXP-06A A3a source/chain/DAG 采集（阶段）
+
+真实 FILE/HTTP/JDBC source 的 typed delivery、TransformChain 与 DAG UNION_ALL 实际到达已接入可选 run 内采集器，HTTP nodeId 来自已验证的冻结 source。source read/close 错误与下游 callback 错误分开，独立 late close 错误保留安全事件；不伪造逐行 rejected。零行、过滤后的下游零、fanout 重复到达和跨 run 隔离均有有效回归。首红依次保留缺 nodeId 编译错误及 late close 归属断言失败；修复后受影响 worker 352 项、343 实际执行、0 失败/错误、9 平台 skip，冻结输入未变，限定 sweeper 退出 0。此阶段 sink 仍未确认真实写入，生产协商/RESULT 持久化后 ACK、正式 UI 及新包验收仍待接续，不称 EXP06 完成。证据沿 etl-metrics-collection/r1/；接管聊天 01a251f7-d440-7291-b9a1-de7e11ef4489，初始压缩实查 0/0，goal active。

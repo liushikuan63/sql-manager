@@ -266,3 +266,8 @@ EXP-16A 先交付只读证据包和目标证据适配器，EXP-16B 再实现受�
 | UI-04 验收 | 相关回归、完整前端、后端测试及隔离真实浏览器流程，三主题与手机、矮屏 | 待执行 |
 
 改动前备份与逐文件 SHA256 位于外部 `etl-expansion-next/professional-ui-baseline/`。本轮实际 index SHA256 为 `4d4e5216173e4581c6e6499ac697f31607603ee09226b32075ccf61292c835ce`，与此前阶段记录不同，当前阶段以此新基线保护，不对 index 做写入。2026-12-07T15:59Z 附近检查聊天 `01a24e52-2694-74f3-a4f9-9e90555b6dac`，count_known=true，成功压缩 44 次，rotation_due=true。原生轮转入口此前缺失，未宣称完成轮转或归档。
+
+
+### 2026-12-08 EXP-06A A3a source/chain/DAG 采集（阶段）
+
+真实 FILE/HTTP/JDBC source 的 typed delivery、TransformChain 与 DAG UNION_ALL 实际到达已接入可选 run 内采集器，HTTP nodeId 来自已验证的冻结 source。source read/close 错误与下游 callback 错误分开，独立 late close 错误保留安全事件；不伪造逐行 rejected。零行、过滤后的下游零、fanout 重复到达和跨 run 隔离均有有效回归。首红依次保留缺 nodeId 编译错误及 late close 归属断言失败；修复后受影响 worker 352 项、343 实际执行、0 失败/错误、9 平台 skip，冻结输入未变，限定 sweeper 退出 0。此阶段 sink 仍未确认真实写入，生产协商/RESULT 持久化后 ACK、正式 UI 及新包验收仍待接续，不称 EXP06 完成。证据沿 etl-metrics-collection/r1/；接管聊天 01a251f7-d440-7291-b9a1-de7e11ef4489，初始压缩实查 0/0，goal active。
