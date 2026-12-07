@@ -9,14 +9,16 @@ describe.each([
     outputSafety: ['NDJSON', '可信根', '路径', '文件名', '覆盖', '权限', '成功运行', '已确认'],
     frozenDownload: ['该次运行的已确认产物', '不随当前草稿改变'],
     pageBudgets: ['同源', '页数', '总正文', '总行数', '总时限'],
-    httpRestrictions: ['不允许重定向、重试、代理或动态认证', '浏览器不访问来源 URL', '不做 DNS 查询']
+    httpRestrictions: ['不允许重定向、代理或动态认证', '浏览器不访问来源 URL', '不做 DNS 查询'],
+    retryBoundaries: ['每页', '429', '503', '原有运行总时限', '0 次表示不重试', '收到 200 后读取或解析正文失败时不会重新请求该页']
   }],
   ['en-US', enUS.jobs, {
     fileSource: 'file',
     outputSafety: ['NDJSON', 'trusted root', 'paths', 'filenames', 'overwrite', 'Authorized users', 'successful runs', 'confirmed artifacts'],
     frozenDownload: ['that run’s confirmed format', 'current draft'],
     pageBudgets: ['Same-origin', 'page', 'body-byte', 'row', 'deadline'],
-    httpRestrictions: ['Redirects, retries, proxies and dynamic authentication are not allowed', 'browser neither visits the source URL nor performs DNS checks']
+    httpRestrictions: ['Redirects, proxies and dynamic authentication are not allowed', 'browser neither visits the source URL nor performs DNS checks'],
+    retryBoundaries: ['only HTTP 429 and 503', 'each page', 'original run timeout', '0 makes no retry attempts', '200 response body is never requested again']
   }]
 ])('%s file-output guidance', (_locale, jobs, copy) => {
   it('describes the three source choices and three export formats', () => {
@@ -59,5 +61,12 @@ describe.each([
     }
     expect(jobs.http.maxPages).toContain('1–100')
     expect(jobs.http.maxBytes).toContain('1–67108864')
+  })
+
+  it('explains bounded status retries without replaying a successful response body', () => {
+    for (const detail of copy.retryBoundaries) {
+      expect(jobs.http.retryHint).toContain(detail)
+    }
+    expect(jobs.http.maxRetries).toContain('0–3')
   })
 })

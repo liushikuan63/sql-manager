@@ -25,6 +25,10 @@ vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: api.confirm } }))
 
+// Load the real widget fixture during collection. Its cold module transform can
+// exceed the interaction timeout when the full suite starts workers together.
+const realElementPlus = await vi.importActual('element-plus')
+
 const Slot = defineComponent({ setup(_props, { slots }) { return () => h('div', [slots.header?.(), slots.default?.()]) } })
 const Alert = defineComponent({ props: ['title', 'type'], setup(props) { return () => h('div', { 'data-type': props.type }, props.title) } })
 const Button = defineComponent({ props: ['disabled', 'loading'], emits: ['click'], setup(props, { slots, emit }) { return () => h('button', { disabled: props.disabled || props.loading, onClick: () => emit('click') }, slots.default?.()) } })
@@ -136,7 +140,7 @@ function setupState() { return wrapper.vm.$.setupState }
 async function render(Component = FlowDesigner, { fresh = false, viewer = false, realWidgets = false, locale = 'zh-CN' } = {}) {
   if (fresh) { api.route.name = 'FlowCreate'; api.route.params = {}; api.route.fullPath = '/jobs/new' }
   if (viewer) { api.user.userRole = 'VIEWER'; api.user.canOperate = false }
-  const elementPlus = realWidgets ? await vi.importActual('element-plus') : null
+  const elementPlus = realWidgets ? realElementPlus : null
   wrapper = (realWidgets ? mount : shallowMount)(Component, { attachTo: realWidgets ? document.body : undefined, global: {
     plugins: [createI18n({ legacy: false, locale, messages: { 'zh-CN': zh, 'en-US': en } }), ...(elementPlus ? [elementPlus.default] : [])],
     stubs: realWidgets ? { RouterLink: Slot } : widgets,
