@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置；**新质量实体包与拒绝文件交付尚未验收，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；**新质量实体包与拒绝文件交付尚未验收，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -37,6 +37,8 @@ B2 的版本选择为精确列表：`file-chain-v4`、`http-chain-v3`、`jdbc-ch
 
 阈值失败为安全 `QUALITY_THRESHOLD_EXCEEDED` 值错误，进入现有 INVALID_VALUE/回滚路径。源关闭仍由原 executor 执行；源尾部失败、取消、关闭失败和提交未知继续保留原边界。阈值通过不代表关闭成功或目标已提交。
 
+FILE/HTTP/JDBC 到文件的正式 `plan.source(...)` 包装也为每次创建保留独立 `Execution`，逐行调用该状态，而非直接调用不接受质量规则的旧 `transform.apply`。输出字段及字节预算检查继续包围实际交付；质量完成回调只在正常 EOF 后由 `ChainRecordSource` 调用。关闭未读取或未完成的源、尾部错误、下游回调失败（包括源吞掉该错误）、取消或超时都不能触发完成回调。DAG 继续沿原无质量完成回调的路由合同，不因本修复开放 ASSERT 或 FILE_SINK。
+
 ## 行结果、诊断与拒绝目的地
 
 - WARN：违规行继续下游，节点只计 output；额外安全事件不增加 rejected，也不保存行值或原异常。
@@ -54,5 +56,7 @@ B2 的版本选择为精确列表：`file-chain-v4`、`http-chain-v3`、`jdbc-ch
 B2 合同门：backend 361 项、worker START 722 项、worker 实际图执行及受影响门 457 项、backend 启动/存储及编译门 371 项，均实际执行且 0 失败/错误/跳过。各门分别记录，存在覆盖交集，不相加冒充独立用例数。新测试验证 12 种端点及 HTTP 组合的 plain/sealed START、过期 seal、完整 EOF 后零阈值、定义/plan 不一致及旧版拒绝；后端 FILE 启动仍绑定原文件引导与唯一 sink 凭据。首轮新增服务 fixture 未同步输出 schema/mappings 的 2 失败已保留，修成合法快照并显式预校验后通过，不记作产品首红。所有门冻结输入不变、限定构建根 sweeper 退出 0。
 
 B3 正式 UI 已完成本阶段验证：完整前端 1060 项实际通过、0 失败/跳过，lint/i18n/build 退出 0；最后的滚动取整修复另验质量聚焦 20 项、0 失败（570 项按筛选跳过）、lint/build 退出 0。正式新 dist 的 14 项浏览器检查通过，包含 Long.MAX_VALUE/0 的实际草稿保存读回、中间态和非法输入阻断、双语窄屏/矮屏、键盘和未知策略只读，最终 7 张截图逐张目检。原始英文裁切、响应式侧栏时序、非焦点误滚几何及半像素裁切失败证据均保留。此阶段浏览器使用已有 metrics 后端保存草稿，未执行新质量运行，不能替代后续新包实装。
+
+B4 的有效首红直接调用解析后的正式 JDBC→FILE 包装：18 个实际用例在首行错误进入旧转换入口，另 18 个 FILE 用例在 Windows 按 POSIX 条件跳过。修复后的 Linux/POSIX 受影响门 689 项全部实际执行，0 失败/错误/跳过，包含真实文件输入、H2 JDBC 游标到三种文件格式的 WARN/DROP、EOF 比例等界/越界、空输入与数值 0；源包装测试不自行替换转换链，也不冒充文件发布验收。Windows 生产/生命周期门 88 总、70 执行、18 平台跳过，其他受影响门 601 总、595 执行、6 平台跳过，均 0 失败/错误。三门输入保持冻结、限定清扫退出 0。最初两次 Linux 离线仓库配置失败没有执行测试，原证保留；使用专属离线配置后才执行上述 Linux 门，没有修改宿主配置或共享缓存。
 
 下一步完成新包 WARN/DROP 实装，以及拒绝产物独立提交/恢复。实际新包 FILE/HTTP/JDBC 正反例、主目标与拒绝产物独立读回、未知结果仍待执行。EXP06C 跨记录规则继续依赖 EXP10。

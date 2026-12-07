@@ -216,11 +216,11 @@ final class FileOutputSnapshotPlan {
                 : new FileRecordSource(root, assetId, sizeBytes, sha256, sourceStorageIdentity,
                         sourceSchema, limits, sourceFormat);
         checked = ObservedRecordSource.wrap(checked, nodeMetrics, sourceNodeId, isHttpSource() ? "HTTP_SOURCE" : "FILE_SOURCE");
-        if (nodeMetrics != null) transform.registerMetrics(nodeMetrics);
+        TransformChain.Execution execution = transform.execution(nodeMetrics);
         return ChainRecordSource.route(checked, (row, consumer) -> {
             metrics.readRows = Math.addExact(metrics.readRows, 1);
             if (httpInput == null) RecordSnapshotSupport.checkRow(sourceSchema, sourceFields, row, "FILE_FIELD_LIMIT");
-            TypedRecord transformed = transform.apply(row, nodeMetrics);
+            TypedRecord transformed = execution.apply(row);
             if (transformed != null) {
                 RecordSnapshotSupport.checkRow(outputSchema, outputFields, transformed, "FILE_FIELD_LIMIT");
                 long valueBytes = TransformChain.check(outputSchema, outputFields, transformed, maxValueBytes);
@@ -228,7 +228,7 @@ final class FileOutputSnapshotPlan {
                 consumer.accept(transformed);
                 metrics.outputRows = Math.addExact(metrics.outputRows, 1);
             }
-        }, hooks, startedNanos, timeoutSeconds);
+        }, execution::finish, hooks, startedNanos, timeoutSeconds);
     }
 
     static final class Metrics {

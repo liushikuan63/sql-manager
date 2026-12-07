@@ -17,7 +17,7 @@ final class ChainRecordSource implements RecordSource {
     @FunctionalInterface
     interface Routing { void accept(TypedRecord row, RowConsumer consumer) throws Exception; }
     @FunctionalInterface
-    private interface Completion { void finish() throws Exception; }
+    interface Completion { void finish() throws Exception; }
 
     private final Routing routing;
     private final Completion completion;
@@ -55,12 +55,19 @@ final class ChainRecordSource implements RecordSource {
     }
 
     static ChainRecordSource route(RecordSource source, Routing routing, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
-        return new ChainRecordSource(source, routing, () -> { }, hooks, startedNanos, timeoutSeconds);
+        return route(source, routing, () -> { }, hooks, startedNanos, timeoutSeconds);
+    }
+
+    static ChainRecordSource route(RecordSource source, Routing routing, Completion completion,
+                                   ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
+        // Completion belongs to normal EOF, behind the same failure/cancellation gate as routing.
+        // Closing or abandoning a partial input must never evaluate a final quality denominator.
+        return new ChainRecordSource(source, routing, completion, hooks, startedNanos, timeoutSeconds);
     }
 
     private ChainRecordSource(RecordSource source, Routing routing, Completion completion, ExecutionHooks hooks,
                               long startedNanos, int timeoutSeconds) {
-        if (source == null || routing == null || hooks == null || timeoutSeconds < 1) {
+        if (source == null || routing == null || completion == null || hooks == null || timeoutSeconds < 1) {
             throw new IllegalArgumentException("CHAIN_SOURCE_ARGUMENT");
         }
         this.source = source;

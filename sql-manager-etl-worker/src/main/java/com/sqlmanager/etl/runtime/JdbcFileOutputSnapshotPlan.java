@@ -181,11 +181,11 @@ final class JdbcFileOutputSnapshotPlan {
         RecordSource records = new JdbcRecordSource(connection, source.jdbc, predicate, jdbcBudgets, hooks);
         RecordSource owned = owningSource(records, connection);
         owned = ObservedRecordSource.wrap(owned, nodeMetrics, source.nodeId, "JDBC_SOURCE");
-        if (nodeMetrics != null) transform.registerMetrics(nodeMetrics);
+        TransformChain.Execution execution = transform.execution(nodeMetrics);
         return ChainRecordSource.route(owned, (row, consumer) -> {
             metrics.readRows = Math.addExact(metrics.readRows, 1);
             RecordSnapshotSupport.checkRow(sourceSchema, sourceFields, row, "JDBC_FIELD_LIMIT");
-            TypedRecord transformed = transform.apply(row, nodeMetrics);
+            TypedRecord transformed = execution.apply(row);
             if (transformed != null) {
                 RecordSnapshotSupport.checkRow(outputSchema, outputFields, transformed, "FILE_FIELD_LIMIT");
                 long valueBytes = TransformChain.check(outputSchema, outputFields, transformed, maxValueBytes);
@@ -193,7 +193,7 @@ final class JdbcFileOutputSnapshotPlan {
                 consumer.accept(transformed);
                 metrics.outputRows = Math.addExact(metrics.outputRows, 1);
             }
-        }, hooks, startedNanos, timeoutSeconds);
+        }, execution::finish, hooks, startedNanos, timeoutSeconds);
     }
 
     static RecordSource owningSource(RecordSource delegate, Connection connection) {
