@@ -1,0 +1,203 @@
+package com.sqlmanager.service.etl;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.SecureRandom;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.RSAKeyGenParameterSpec;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
+import javax.crypto.spec.SecretKeySpec;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class EtlWorkerProtocolTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String RUN = "10000000-0000-0000-0000-000000000001";
+    private static final String HASH = repeat('a', 64);
+    private static final String NONCE = repeat('b', 64);
+
+    @Test
+    void fileOutputAllowsArtifactOnlyOnAfterCommit() throws Exception {
+        EtlWorkerProtocol file = new EtlWorkerProtocol(RUN, 2L, HASH, NONCE, true);
+        ObjectNode artifact = EtlFileOutputTestSupport.descriptor(EtlFileOutputTestSupport.snapshot());
+        ObjectNode after = frame(1).put("type", "AFTER_COMMIT").set("artifact", artifact);
+        assertEquals("AFTER_COMMIT", file.read(input(after.toString())).path("type").asText());
+        assertThrows(IOException.class, () -> new EtlWorkerProtocol(RUN, 2L, HASH, NONCE, true)
+                .read(input(frame(1).put("type", "MAY_WRITE").set("artifact", artifact).toString())));
+        assertThrows(IOException.class, () -> new EtlWorkerProtocol(RUN, 2L, HASH, NONCE)
+                .read(input(after.toString())));
+    }
+
+    @Test void identityBoundFramesAndAcknowledgementsKeepExactSequence() throws Exception {
+        EtlWorkerProtocol protocol = protocol();
+        ObjectNode frame = protocol.read(input(frame(1).toString()));
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        protocol.acknowledge(frame, "ACKNOWLEDGED", output);
+        ObjectNode ack = (ObjectNode) JSON.readTree(output.toByteArray());
+        assertEquals("ACK", ack.path("type").textValue());
+        assertEquals(NONCE, ack.path("nonce").textValue());
+        assertEquals(HASH, ack.path("snapshotHash").textValue());
+        assertEquals(1, ack.path("seq").intValue());
+        assertEquals(2, protocol.read(input(frame(2).toString())).path("seq").intValue());
+        assertThrows(IOException.class, () -> protocol.read(input(frame(2).toString())));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"runId", "snapshotHash", "nonce", "type"})
+    void rejectsWrongIdentityOrEventType(String field) {
+        assertThrows(IOException.class, () -> protocol().read(input(frame(1).put(field, "other").toString())));
+    }
+
+    @ParameterizedTest @ValueSource(strings = {"generation", "protocolVersion", "seq"})
+    void rejectsWrongOrNonIntegralControlNumbers(String field) {
+        assertThrows(IOException.class, () -> protocol().read(input(frame(1).put(field, 99).toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(frame(1).put(field, "1").toString())));
+    }
+
+    @Test void rejectsDuplicateKeysUnknownFieldsInvalidUtf8AndTrailingRoots() {
+        String valid = frame(1).toString();
+        assertThrows(IOException.class, () -> protocol().read(input(valid.substring(0, valid.length() - 1) + ",\"seq\":1}")));
+        assertThrows(IOException.class, () -> protocol().read(input(frame(1).put("password", "never-accepted").toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(valid + " {}")));
+        assertThrows(IOException.class, () -> protocol().read(new ByteArrayInputStream(new byte[]{'{', (byte) 0xc3, (byte) 0x28, '}', '\n'})));
+    }
+
+    @Test void eofIsNotACompleteFrameAndTheByteLimitIsEnforced() {
+        assertThrows(IOException.class, () -> protocol().read(new ByteArrayInputStream(frame(1).toString().getBytes(StandardCharsets.UTF_8))));
+        assertThrows(IOException.class, () -> protocol().read(input(repeat(' ', EtlWorkerProtocol.FRAME_BYTES + 1))));
+        assertNull(assertDoesNotThrow(() -> protocol().read(new ByteArrayInputStream(new byte[0]))));
+    }
+
+    @Test void validatesResultStatusCodeTargetAndCountersTogether() throws Exception {
+        ObjectNode success = result("SUCCEEDED", "NONE", "COMMITTED");
+        assertNotNull(protocol().read(input(success.toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(success.deepCopy().put("targetState", "NOT_STARTED").toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(success.deepCopy().put("code", "UNKNOWN_ENUM").toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(success.deepCopy().put("batchedRows", 4).toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(success.deepCopy().put("valueBytes", -1).toString())));
+        assertNotNull(protocol().read(input(result("FAILED", "INVALID_CONNECTION", "NOT_STARTED").toString())));
+        assertNotNull(protocol().read(input(result("COMMIT_OUTCOME_UNKNOWN", "COMMIT_FAILED", "UNKNOWN").toString())));
+        assertThrows(IOException.class, () -> protocol().read(input(result("FAILED", "COMMIT_FAILED", "UNKNOWN").toString())));
+    }
+
+    @Test void sealsCredentialsWithFreshKeysAndAuthenticatedExecutionIdentity() throws Exception {
+        KeyPair worker = keyPair(2048, RSAKeyGenParameterSpec.F4);
+        ObjectNode start = frame(1).put("type", "START");
+        start.remove("seq");
+        start.set("snapshot", JSON.createObjectNode());
+        start.putArray("connections").addObject().put("id", 7L).put("url", "jdbc:mysql://fixture/etl")
+                .put("username", "synthetic-user").put("password", "synthetic-control-password");
+        ObjectNode sealed = EtlWorkerProtocol.sealStart(start,
+                EtlWorkerProtocol.readHello(input(hello(worker).toString())), new SecureRandom());
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        EtlWorkerProtocol.write(sealed, EtlWorkerProtocol.START_BYTES, output);
+        String wire = new String(output.toByteArray(), StandardCharsets.UTF_8);
+        assertFalse(wire.contains("synthetic-control-password"));
+        assertFalse(wire.contains("synthetic-user"));
+        assertFalse(wire.contains("jdbc:mysql:"));
+        assertFalse(sealed.has("connections"));
+        assertTrue(sealed.has("sealedConnections"));
+        assertEquals(JSON.readTree(JSON.writeValueAsBytes(start.get("connections"))),
+                decrypt(sealed, worker.getPrivate()).get("connections"));
+        assertTrue(start.has("connections"));
+        ObjectNode again = EtlWorkerProtocol.sealStart(start, worker.getPublic(), new SecureRandom());
+        assertNotEquals(sealed.path("sealedConnections").path("iv"), again.path("sealedConnections").path("iv"));
+        assertNotEquals(sealed.path("sealedConnections").path("wrappedKey"), again.path("sealedConnections").path("wrappedKey"));
+        assertNotEquals(sealed.path("sealedConnections").path("ciphertext"), again.path("sealedConnections").path("ciphertext"));
+        assertThrows(javax.crypto.AEADBadTagException.class,
+                () -> decrypt(sealed.deepCopy().put("generation", 3L), worker.getPrivate()));
+    }
+
+    @Test void helloRejectsDowngradeMixedFieldsMalformedAndNonconformingKeys() throws Exception {
+        ObjectNode valid = hello(keyPair(2048, RSAKeyGenParameterSpec.F4));
+        assertNotNull(EtlWorkerProtocol.readHello(input(valid.toString())));
+        List<ObjectNode> invalid = new ArrayList<>();
+        invalid.add(valid.deepCopy().put("protocolVersion", 2));
+        invalid.add(valid.deepCopy().put("protocolVersion", "1"));
+        invalid.add(valid.deepCopy().put("type", "START"));
+        invalid.add(valid.deepCopy().put("keyAlgorithm", "RSA"));
+        invalid.add(valid.deepCopy().put("keyBits", 1024));
+        invalid.add(valid.deepCopy().put("publicKey", "not-base64"));
+        invalid.add(valid.deepCopy().put("publicKey", valid.path("publicKey").asText() + "="));
+        invalid.add(valid.deepCopy().put("password", "must-not-accept"));
+        invalid.add(hello(keyPair(1024, RSAKeyGenParameterSpec.F4)));
+        invalid.add(hello(keyPair(2048, java.math.BigInteger.valueOf(3))));
+        ObjectNode missing = valid.deepCopy();
+        missing.remove("publicKey");
+        invalid.add(missing);
+        for (ObjectNode candidate : invalid) {
+            assertThrows(IOException.class, () -> EtlWorkerProtocol.readHello(input(candidate.toString())));
+        }
+        String text = valid.toString();
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.readHello(new ByteArrayInputStream(text.getBytes(StandardCharsets.UTF_8))));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.readHello(input(text + " {}")));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.readHello(input(text.substring(0, text.length() - 1) + ",\"type\":\"HELLO\"}")));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.readHello(input(repeat(' ', EtlWorkerProtocol.FRAME_BYTES + 1))));
+    }
+
+    private static KeyPair keyPair(int bits, java.math.BigInteger exponent) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(new RSAKeyGenParameterSpec(bits, exponent));
+        return generator.generateKeyPair();
+    }
+
+    private static ObjectNode hello(KeyPair key) {
+        return JSON.createObjectNode().put("protocolVersion", 1).put("type", "HELLO")
+                .put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256").put("keyBits", 2048)
+                .put("publicKey", Base64.getEncoder().encodeToString(key.getPublic().getEncoded()));
+    }
+
+    private static ObjectNode decrypt(ObjectNode frame, PrivateKey key) throws Exception {
+        Cipher wrapping = Cipher.getInstance("RSA/ECB/OAEPPadding");
+        wrapping.init(Cipher.DECRYPT_MODE, key,
+                new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT));
+        byte[] contentKey = wrapping.doFinal(Base64.getDecoder().decode(frame.path("sealedConnections").path("wrappedKey").asText()));
+        try {
+            Cipher content = Cipher.getInstance("AES/GCM/NoPadding");
+            content.init(Cipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"),
+                    new GCMParameterSpec(128, Base64.getDecoder().decode(frame.path("sealedConnections").path("iv").asText())));
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream output = new DataOutputStream(bytes)) {
+                for (String name : new String[]{"runId", "generation", "snapshotHash", "nonce"}) {
+                    byte[] field = frame.path(name).asText().getBytes(StandardCharsets.UTF_8);
+                    output.writeInt(field.length);
+                    output.write(field);
+                }
+            }
+            content.updateAAD(bytes.toByteArray());
+            return (ObjectNode) JSON.readTree(content.doFinal(Base64.getDecoder().decode(frame.path("sealedConnections").path("ciphertext").asText())));
+        } finally {
+            java.util.Arrays.fill(contentKey, (byte) 0);
+        }
+    }
+
+    static ObjectNode frame(long sequence) {
+        return JSON.createObjectNode().put("protocolVersion", 1).put("type", "MAY_WRITE").put("runId", RUN)
+                .put("generation", 2).put("snapshotHash", HASH).put("nonce", NONCE).put("seq", sequence);
+    }
+    private static ObjectNode result(String status, String code, String target) {
+        return frame(1).put("type", "RESULT").put("status", status).put("code", code).put("targetState", target)
+                .put("readRows", 3).put("batchedRows", 3).put("valueBytes", 10).put("elapsedMillis", 5);
+    }
+    private static EtlWorkerProtocol protocol() { return new EtlWorkerProtocol(RUN, 2, HASH, NONCE); }
+    private static ByteArrayInputStream input(String text) { return new ByteArrayInputStream((text + "\n").getBytes(StandardCharsets.UTF_8)); }
+    private static String repeat(char value, int count) { char[] chars = new char[count]; java.util.Arrays.fill(chars, value); return new String(chars); }
+}

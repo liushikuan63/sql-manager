@@ -1,0 +1,276 @@
+package com.sqlmanager.etl.runtime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.etl.connector.http.HttpEndpointPolicy;
+import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.MGF1ParameterSpec;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
+
+/** No generated toString: a START contains short-lived credentials and a private nonce. */
+final class WorkerStart {
+    final String runId;
+    final long generation;
+    final String snapshotHash;
+    final String nonce;
+    final SnapshotPlan plan;
+    final FileSnapshotPlan filePlan;
+    final String fileRoot;
+    final HttpSnapshotPlan httpPlan;
+    final HttpEndpointPolicy httpPolicy;
+    final JdbcChainSnapshotPlan jdbcChainPlan;
+    final FileDagSnapshotPlan fileDagPlan;
+    final Map<String, String> fileDagRoots;
+    final FileOutputSnapshotPlan fileOutputPlan;
+    final String fileOutputRoot;
+    final String fileOutputArtifactId;
+    final JdbcFileOutputSnapshotPlan jdbcFileOutputPlan;
+    final String jdbcFileOutputRoot;
+    final String jdbcFileOutputArtifactId;
+    final Map<Long, Credentials> connections;
+
+    private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
+                        SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
+                        HttpSnapshotPlan httpPlan, HttpEndpointPolicy httpPolicy, JdbcChainSnapshotPlan jdbcChainPlan,
+                        FileDagSnapshotPlan fileDagPlan, Map<String, String> fileDagRoots,
+                        FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
+                        JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
+                        String jdbcFileOutputArtifactId,
+                        Map<Long, Credentials> connections) {
+        this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
+        this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
+        this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
+        this.fileDagPlan = fileDagPlan; this.fileDagRoots = fileDagRoots;
+        this.fileOutputPlan = fileOutputPlan; this.fileOutputRoot = fileOutputRoot; this.fileOutputArtifactId = fileOutputArtifactId;
+        this.jdbcFileOutputPlan = jdbcFileOutputPlan; this.jdbcFileOutputRoot = jdbcFileOutputRoot;
+        this.jdbcFileOutputArtifactId = jdbcFileOutputArtifactId;
+        this.connections = Map.copyOf(connections);
+    }
+
+    static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
+        generator.initialize(2048);
+        return generator.generateKeyPair();
+    }
+
+    static ObjectNode hello(PublicKey key) throws IOException {
+        if (!(key instanceof RSAPublicKey)) throw WorkerJson.invalid();
+        RSAPublicKey rsa = (RSAPublicKey) key;
+        if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) {
+            throw WorkerJson.invalid();
+        }
+        return WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", "HELLO")
+                .put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256").put("keyBits", 2048)
+                .put("publicKey", Base64.getEncoder().encodeToString(key.getEncoded()));
+    }
+
+    static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey) throws IOException {
+        JsonNode snapshot = WorkerJson.object(frame, "snapshot");
+        String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        boolean file = FileSnapshotPlan.supports(capability);
+        boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
+        boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
+        boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
+        boolean fileDag = FileDagProgram.supports(capability);
+        boolean http = "http-jdbc-v1".equals(capability) || ChainSnapshotSupport.httpChain(capability);
+        if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
+        else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "output");
+        else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http", "output");
+        else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "file", "output");
+        else if (file) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "file");
+        else if (http) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http");
+        else WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections");
+        if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
+                || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
+        String runId = WorkerJson.text(frame, "runId", 36, false);
+        if (!runId.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")) throw WorkerJson.invalid();
+        try { UUID.fromString(runId); } catch (IllegalArgumentException failure) { throw WorkerJson.invalid(); }
+        long generation = WorkerJson.integer(frame, "generation", 1, Long.MAX_VALUE);
+        String hash = WorkerJson.hex(frame, "snapshotHash");
+        String nonce = WorkerJson.hex(frame, "nonce");
+        if (!WorkerJson.sameHash(hash, WorkerJson.snapshotHash(snapshot))) throw WorkerJson.invalid();
+        JsonNode envelope = WorkerJson.object(frame, "sealedConnections");
+        WorkerJson.fields(envelope, "keyAlgorithm", "contentAlgorithm", "wrappedKey", "iv", "ciphertext");
+        if (!"RSA-OAEP-SHA256-MGF1-SHA256".equals(WorkerJson.text(envelope, "keyAlgorithm", 64, false))
+                || !"AES-128-GCM".equals(WorkerJson.text(envelope, "contentAlgorithm", 32, false))) throw WorkerJson.invalid();
+        byte[] wrapped = base64(envelope, "wrappedKey", 512);
+        byte[] iv = base64(envelope, "iv", 12);
+        byte[] encrypted = base64(envelope, "ciphertext", WorkerJson.START_BYTES);
+        byte[] contentKey = null;
+        byte[] clear = null;
+        try {
+            if (wrapped.length != 256 || iv.length != 12 || encrypted.length < 16) throw WorkerJson.invalid();
+            Cipher wrapping = Cipher.getInstance("RSA/ECB/OAEPPadding");
+            wrapping.init(Cipher.DECRYPT_MODE, workerKey,
+                    new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT));
+            contentKey = wrapping.doFinal(wrapped);
+            if (contentKey.length != 16) throw WorkerJson.invalid();
+            Cipher content = Cipher.getInstance("AES/GCM/NoPadding");
+            content.init(Cipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"), new GCMParameterSpec(128, iv));
+            content.updateAAD(aad(runId, generation, hash, nonce));
+            clear = content.doFinal(encrypted);
+            if (clear.length > WorkerJson.START_BYTES) throw WorkerJson.invalid();
+            ObjectNode payload = WorkerJson.parse(clear);
+            WorkerJson.fields(payload, "connections");
+            if (!payload.path("connections").isArray()) throw WorkerJson.invalid();
+            ObjectNode internal = frame.deepCopy();
+            internal.remove("sealedConnections");
+            internal.set("connections", payload.get("connections").deepCopy());
+            return parse(internal);
+        } catch (GeneralSecurityException | RuntimeException unsafe) {
+            throw WorkerJson.invalid();
+        } finally {
+            Arrays.fill(wrapped, (byte) 0);
+            Arrays.fill(iv, (byte) 0);
+            Arrays.fill(encrypted, (byte) 0);
+            if (contentKey != null) Arrays.fill(contentKey, (byte) 0);
+            if (clear != null) Arrays.fill(clear, (byte) 0);
+        }
+    }
+
+    private static byte[] base64(JsonNode frame, String name, int maximum) throws IOException {
+        String value = WorkerJson.text(frame, name, WorkerJson.START_BYTES, false);
+        try {
+            byte[] decoded = Base64.getDecoder().decode(value);
+            if (decoded.length > maximum || !Base64.getEncoder().encodeToString(decoded).equals(value)) throw WorkerJson.invalid();
+            return decoded;
+        } catch (IllegalArgumentException unsafe) {
+            throw WorkerJson.invalid();
+        }
+    }
+
+    private static byte[] aad(String runId, long generation, String hash, String nonce) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream output = new DataOutputStream(bytes)) {
+            for (String field : new String[]{runId, Long.toString(generation), hash, nonce}) {
+                byte[] value = field.getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    static WorkerStart parse(ObjectNode frame) throws IOException {
+        JsonNode snapshot = WorkerJson.object(frame, "snapshot");
+        String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        boolean file = FileSnapshotPlan.supports(capability);
+        boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
+        boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
+        boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
+        boolean fileDag = FileDagProgram.supports(capability);
+        boolean http = "http-jdbc-v1".equals(capability) || ChainSnapshotSupport.httpChain(capability);
+        if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "files");
+        else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "output");
+        else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http", "output");
+        else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file", "output");
+        else if (file) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file");
+        else if (http) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http");
+        else WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections");
+        if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
+                || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
+        String runId = WorkerJson.text(frame, "runId", 36, false);
+        if (!runId.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")) throw WorkerJson.invalid();
+        try { UUID.fromString(runId); } catch (IllegalArgumentException failure) { throw WorkerJson.invalid(); }
+        long generation = WorkerJson.integer(frame, "generation", 1, Long.MAX_VALUE);
+        String hash = WorkerJson.hex(frame, "snapshotHash");
+        String nonce = WorkerJson.hex(frame, "nonce");
+        if (!WorkerJson.sameHash(hash, WorkerJson.snapshotHash(snapshot))) throw WorkerJson.invalid();
+        boolean jdbcChain = ChainSnapshotSupport.jdbcChain(capability);
+        if (!file && !fileOutput && !jdbcFileOutput && !fileDag && !http && !jdbcChain && !"jdbc-batch-v1".equals(capability)) throw WorkerJson.invalid();
+        SnapshotPlan plan = file || fileOutput || jdbcFileOutput || fileDag || http || jdbcChain ? null : SnapshotPlan.parse(snapshot);
+        FileSnapshotPlan filePlan = file ? FileSnapshotPlan.parse(snapshot) : null;
+        FileDagSnapshotPlan fileDagPlan = fileDag ? FileDagSnapshotPlan.parse(snapshot) : null;
+        HttpSnapshotPlan httpPlan = http ? HttpSnapshotPlan.parse(snapshot) : null;
+        JdbcChainSnapshotPlan jdbcChainPlan = jdbcChain ? JdbcChainSnapshotPlan.parse(snapshot) : null;
+        FileOutputSnapshotPlan fileOutputPlan = fileOutput ? FileOutputSnapshotPlan.parse(snapshot) : null;
+        JdbcFileOutputSnapshotPlan jdbcFileOutputPlan = jdbcFileOutput ? JdbcFileOutputSnapshotPlan.parse(snapshot) : null;
+        String fileRoot = file ? filePlan.fileRoot(WorkerJson.object(frame, "file")) : null;
+        Map<String, String> fileDagRoots = fileDag ? fileDagPlan.roots(frame.get("files")) : null;
+        String fileOutputRoot = fileOutput ? fileOutputPlan.outputRoot(
+                WorkerJson.object(frame, "output"), runId, generation, hash) : null;
+        String fileOutputArtifactId = fileOutput ? WorkerJson.text(
+                WorkerJson.object(frame, "output"), "artifactId", 64, false) : null;
+        String jdbcFileOutputRoot = jdbcFileOutput ? jdbcFileOutputPlan.outputRoot(
+                WorkerJson.object(frame, "output"), runId, generation, hash) : null;
+        String jdbcFileOutputArtifactId = jdbcFileOutput ? WorkerJson.text(
+                WorkerJson.object(frame, "output"), "artifactId", 64, false) : null;
+        if (fileOutput && !httpOutput) fileRoot = fileOutputPlan.fileRoot(WorkerJson.object(frame, "file"));
+        HttpEndpointPolicy httpPolicy = httpOutput ? fileOutputPlan.policy(WorkerJson.object(frame, "http"))
+                : http ? httpPlan.policy(WorkerJson.object(frame, "http")) : null;
+        Map<Long, String> connectionHashes = file ? filePlan.connectionHashes : fileDag ? fileDagPlan.connectionHashes
+                : http ? httpPlan.connectionHashes : jdbcChain ? jdbcChainPlan.connectionHashes
+                : jdbcFileOutput ? jdbcFileOutputPlan.connectionHashes : fileOutput ? Map.of() : plan.connectionHashes;
+        Map<Long, Credentials> connections = new HashMap<>();
+        int minimumConnections = fileOutput ? 0 : 1;
+        int maximumConnections = fileOutput ? 0 : file || fileDag || http || jdbcFileOutput ? 1 : 2;
+        for (JsonNode connection : WorkerJson.array(frame, "connections", minimumConnections, maximumConnections)) {
+            WorkerJson.fields(connection, "id", "url", "username", "password");
+            long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
+            JdbcDialect dialect;
+            if (http) {
+                if (id != httpPlan.sink.connectionId) throw WorkerJson.invalid();
+                dialect = httpPlan.sink.jdbc.dialect();
+            } else if (jdbcFileOutput) {
+                if (id != jdbcFileOutputPlan.source.connectionId) throw WorkerJson.invalid();
+                dialect = jdbcFileOutputPlan.source.jdbc.dialect();
+            } else if (file) {
+                if (id != filePlan.sink.connectionId) throw WorkerJson.invalid();
+                dialect = filePlan.sink.jdbc.dialect();
+            } else if (fileDag) {
+                if (id != fileDagPlan.sink.connectionId) throw WorkerJson.invalid();
+                dialect = fileDagPlan.sink.jdbc.dialect();
+            } else if (jdbcChain) {
+                if (id == jdbcChainPlan.source.connectionId) dialect = jdbcChainPlan.source.jdbc.dialect();
+                else if (id == jdbcChainPlan.sink.connectionId) dialect = jdbcChainPlan.sink.jdbc.dialect();
+                else throw WorkerJson.invalid();
+            } else if (id == plan.source.connectionId) dialect = plan.source.jdbc.dialect();
+            else if (id == plan.sink.connectionId) dialect = plan.sink.jdbc.dialect();
+            else throw WorkerJson.invalid();
+            String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
+            String prefix = dialect == JdbcDialect.MYSQL8 ? "jdbc:mysql:" : "jdbc:postgresql:";
+            if (!url.startsWith(prefix) || url.length() == prefix.length()) throw WorkerJson.invalid();
+            for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
+            Credentials credentials = new Credentials(id, url,
+                    WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
+                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true), dialect);
+            if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
+        }
+        if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();
+        return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
+                httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
+                fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
+                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections);
+    }
+
+    static final class Credentials {
+        final long id;
+        final String url;
+        final String username;
+        final String password;
+        final JdbcDialect dialect;
+        private Credentials(long id, String url, String username, String password, JdbcDialect dialect) {
+            this.id = id; this.url = url; this.username = username; this.password = password; this.dialect = dialect;
+        }
+    }
+}

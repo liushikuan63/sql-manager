@@ -1,0 +1,3591 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createHash, webcrypto } from 'node:crypto'
+import { defineComponent, h, nextTick, reactive } from 'vue'
+import { flushPromises, mount, shallowMount } from '@vue/test-utils'
+import { createI18n } from 'vue-i18n'
+import FlowDesigner from './FlowDesigner.vue'
+import FlowList from './FlowList.vue'
+import FileDagEditor from './FileDagEditor.vue'
+import { cloneJson, createFileDagDefinition, draftPayload, emptyDraft, fileOutputFormat } from './flowDefinition'
+import { isEtlExactNumber, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
+import zh from '@/i18n/locales/zh-CN'
+import en from '@/i18n/locales/en-US'
+
+const api = vi.hoisted(() => ({
+  getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), publishFlow: vi.fn(),
+  cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
+  getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
+  uploadEtlFile: vi.fn(), getEtlFileUpload: vi.fn(), getEtlFile: vi.fn(),
+  getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
+  push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
+}))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
+vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
+vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
+vi.mock('element-plus', () => ({ ElMessageBox: { confirm: api.confirm } }))
+
+const Slot = defineComponent({ setup(_props, { slots }) { return () => h('div', [slots.header?.(), slots.default?.()]) } })
+const Alert = defineComponent({ props: ['title', 'type'], setup(props) { return () => h('div', { 'data-type': props.type }, props.title) } })
+const Button = defineComponent({ props: ['disabled', 'loading'], emits: ['click'], setup(props, { slots, emit }) { return () => h('button', { disabled: props.disabled || props.loading, onClick: () => emit('click') }, slots.default?.()) } })
+const Table = defineComponent({ props: ['data'], setup(props) { return () => h('div', (props.data || []).map(row => h('div', JSON.stringify(row)))) } })
+const widgets = { ElForm: Slot, ElFormItem: Slot, ElDialog: true, ElCard: Slot, ElAlert: Alert, ElButton: Button, ElTag: Slot, ElSwitch: Slot, ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: Table, ElTableColumn: true, ElPagination: true, RouterLink: Slot }
+const deferred = () => {
+  let resolve, reject
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no })
+  return { promise, resolve, reject }
+}
+const flowId = 'f0b9850b-1101-435d-8cd2-94e7ca0bfe01'
+const otherId = 'f0b9850b-1101-435d-8cd2-94e7ca0bfe02'
+const versionId = '6ac2e052-98f4-4f6f-904f-d662f2c9197a'
+const otherVersionId = '6ac2e052-98f4-4f6f-904f-d662f2c9197b'
+const runId = '0d161abc-6641-452f-9f7b-fc62ed84ee39'
+const publishedVersion = (overrides = {}) => ({ id: versionId, flowId, versionNo: 1, draftRevision: 3, protocolVersion: 1, ...overrides })
+const serverRun = (status = 'QUEUED', overrides = {}) => ({ id: runId, flowId, versionId, versionNo: 1, status, executionGeneration: 1, steps: [], ...overrides })
+const page = records => ({ page: 1, pageSize: 20, total: records.length, records })
+function savedFlow(overrides = {}) {
+  const draft = emptyDraft()
+  draft.name = 'Orders job'
+  draft.source = { dataSourceId: 1, schema: 'mysql_catalog', table: 'orders', whereCondition: 'id > 10' }
+  draft.sink = { ...draft.sink, dataSourceId: 3, schema: 'archive', table: 'orders_copy' }
+  draft.mappings = [{ source: 'id', target: 'order_id' }]
+  return { id: flowId, revision: 3, definitionHash: 'hash', ...draftPayload(draft), ...overrides }
+}
+const columns = [{ columnName: 'id', dataType: 4, typeName: 'INTEGER', primaryKey: true, nullable: false }, { columnName: 'name', dataType: 12, primaryKey: false, nullable: true }]
+const targetColumns = [{ columnName: 'order_id', dataType: 4, primaryKey: true, nullable: false }, { columnName: 'name', dataType: 12, primaryKey: false, nullable: true }]
+const assetId = '8c494b30-0c0f-8a72-aeca-8edfa007bd83'
+const otherAssetId = '8c494b30-0c0f-8a72-aeca-8edfa007bd84'
+const fileText = 'id\n1\n'
+const fileSha = createHash('sha256').update(fileText).digest('hex')
+const asset = (overrides = {}) => ({ assetId, sizeBytes: fileText.length, sha256: fileSha, storageIdentity: 'server-storage-id', ...overrides })
+function sourceFile(text = fileText, name = 'rows.csv') {
+  const file = new File([text], name, { type: 'text/csv' })
+  const buffer = new TextEncoder().encode(text).buffer
+  Object.defineProperty(file, 'arrayBuffer', { value: vi.fn().mockImplementation(() => Promise.resolve(buffer.slice(0))) })
+  return file
+}
+function savedFileFlow(overrides = {}) {
+  const result = savedFlow()
+  result.definition.nodes[0] = { id: 'source', kind: 'FILE_SOURCE', config: { assetId, format: 'CSV', fields: [
+    { name: 'record_id', type: 'INT64', nullable: false }, { name: 'label', type: 'STRING', nullable: true, maxLength: 255 }
+  ] } }
+  result.definition.nodes[1].config.mappings = [{ source: 'record_id', target: 'order_id' }]
+  return { ...result, ...overrides }
+}
+function savedChainFlow(overrides = {}) {
+  const result = savedFileFlow()
+  const source = cloneJson(result.definition.nodes[0].config)
+  const sink = cloneJson(result.definition.nodes[2].config)
+  result.definition = {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'source', kind: 'FILE_SOURCE', config: source },
+      { id: 'map_first', kind: 'MAP', config: { mappings: [{ source: 'record_id', target: 'order_id' }] } },
+      { id: 'filter_second', kind: 'FILTER', config: { predicate: { op: 'GT', field: 'order_id', value: 0 } } },
+      { id: 'sink', kind: 'JDBC_SINK', config: sink }
+    ],
+    edges: [
+      { id: 'edge_1', source: 'source', sourcePort: 'out', target: 'map_first', targetPort: 'in' },
+      { id: 'edge_2', source: 'map_first', sourcePort: 'out', target: 'filter_second', targetPort: 'in' },
+      { id: 'edge_3', source: 'filter_second', sourcePort: 'out', target: 'sink', targetPort: 'in' }
+    ]
+  }
+  return { ...result, ...overrides }
+}
+function savedFileOutputFlow(overrides = {}) {
+  const result = savedChainFlow(overrides)
+  const sink = result.definition.nodes.find(node => node.id === 'sink')
+  sink.kind = 'FILE_SINK'
+  sink.config = { format: 'CSV', maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536, maxBytes: 67108864 }
+  return result
+}
+const artifactRun = (overrides = {}) => serverRun('SUCCEEDED', { snapshotHash: 'e'.repeat(64), ...overrides })
+function rawArtifactBlob(text, format = 'CSV') {
+  const blob = new Blob([text], { type: `${fileOutputFormat(format).mime};charset=UTF-8` })
+  const bytes = new TextEncoder().encode(text).buffer
+  Object.defineProperty(blob, 'arrayBuffer', { value: vi.fn().mockImplementation(() => Promise.resolve(bytes.slice(0))) })
+  return blob
+}
+function savedDagFlow(overrides = {}) {
+  const result = savedFileFlow()
+  const definition = createFileDagDefinition(result.definition.nodes[0].config, result.definition.nodes[2].config)
+  definition.nodes[1].config.assetId = otherAssetId
+  definition.nodes.push({ id: 'project', kind: 'MAP', config: { mappings: [{ source: 'record_id', target: 'order_id' }] } })
+  definition.edges.find(edge => edge.target === 'sink').target = 'project'
+  definition.edges.push({ id: 'project_to_sink', source: 'project', sourcePort: 'out', target: 'sink', targetPort: 'in' })
+  return { ...result, definition, ...overrides }
+}
+const httpUrl = 'https://example.invalid/rows?token=sample-marker'
+function savedHttpFlow(overrides = {}) {
+  const result = savedFlow()
+  result.definition.nodes[0] = { id: 'source', kind: 'HTTP_SOURCE', config: {
+    url: httpUrl, format: 'JSON_ARRAY', maxBytes: 67108864, fields: cloneJson(savedFileFlow().definition.nodes[0].config.fields)
+  } }
+  result.definition.nodes[1].config.mappings = [{ source: 'record_id', target: 'order_id' }]
+  return { ...result, ...overrides }
+}
+function chooseFile(vm, file = sourceFile()) {
+  vm.changeSourceKind('FILE_SOURCE')
+  const target = { files: [file], value: 'local-selection' }
+  vm.selectFile({ target })
+  expect(target.value).toBe('')
+  return file
+}
+let wrapper
+function setupState() { return wrapper.vm.$.setupState }
+async function render(Component = FlowDesigner, { fresh = false, viewer = false, realWidgets = false, locale = 'zh-CN' } = {}) {
+  if (fresh) { api.route.name = 'FlowCreate'; api.route.params = {}; api.route.fullPath = '/jobs/new' }
+  if (viewer) { api.user.userRole = 'VIEWER'; api.user.canOperate = false }
+  const elementPlus = realWidgets ? await vi.importActual('element-plus') : null
+  wrapper = (realWidgets ? mount : shallowMount)(Component, { attachTo: realWidgets ? document.body : undefined, global: {
+    plugins: [createI18n({ legacy: false, locale, messages: { 'zh-CN': zh, 'en-US': en } }), ...(elementPlus ? [elementPlus.default] : [])],
+    stubs: realWidgets ? { RouterLink: Slot } : widgets,
+    directives: realWidgets ? {} : { loading: {} }
+  } })
+  await flushPromises()
+  return setupState()
+}
+function httpFailure(status, message = `HTTP ${status}`) { return Object.assign(new Error(message), { response: { status, data: { message } } }) }
+
+beforeEach(() => {
+  Object.values(api).forEach(value => { if (vi.isMockFunction(value)) value.mockReset() })
+  localStorage.clear()
+  localStorage.setItem('token', 'session-A')
+  api.user = reactive({ token: 'session-A', sessionRevision: 1, userInfo: { id: 7 }, userRole: 'DBA', canOperate: true, isIdentityReady: true })
+  api.route = reactive({ name: 'FlowDesigner', params: { id: flowId }, fullPath: `/jobs/${flowId}` })
+  api.getFlow.mockResolvedValue(savedFlow())
+  api.getFlows.mockResolvedValue(page([savedFlow()]))
+  api.getFlowVersions.mockResolvedValue(page([]))
+  api.getFlowRuns.mockResolvedValue(page([]))
+  api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle unsupported', dbType: 'ORACLE' }], total: 4 })
+  api.getSourceSchemas.mockImplementation(id => Promise.resolve(id === 3 ? ['archive', 'public'] : id === 2 ? ['catalog_b'] : ['mysql_catalog']))
+  api.getSourceTables.mockImplementation((_id, schema) => Promise.resolve([{ tableName: schema === 'archive' ? 'orders_copy' : 'orders', schema }]))
+  api.getSourceColumns.mockImplementation(id => Promise.resolve(cloneJson(id === 3 ? targetColumns : columns)))
+  api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 3, protocolVersion: 1, capabilityVersion: 'jdbc-batch-v1', plan: { source: {}, sink: {}, mappings: [], budgets: {} } })
+  api.saveFlowDraft.mockImplementation((id, body) => Promise.resolve(savedFlow({ ...body, id, revision: body.expectedRevision + 1 })))
+  api.createFlow.mockImplementation(body => Promise.resolve({ ...cloneJson(body), id: flowId, revision: 0 }))
+  api.publishFlow.mockResolvedValue({ id: 'version-1', flowId, versionNo: 1, draftRevision: 3, protocolVersion: 1, snapshotHash: 'immutable-hash' })
+  api.startFlowRun.mockResolvedValue(serverRun('QUEUED'))
+  api.getEtlRun.mockResolvedValue(serverRun('RUNNING'))
+  api.getEtlRunArtifacts.mockResolvedValue([])
+  api.downloadEtlArtifact.mockResolvedValue(new Blob(['id\r\n1\r\n'], { type: 'text/csv' }))
+  api.cancelEtlRun.mockResolvedValue(serverRun('CANCEL_REQUESTED'))
+  api.uploadEtlFile.mockResolvedValue(asset())
+  api.getEtlFileUpload.mockRejectedValue(httpFailure(404, 'ETL_FILE_NOT_FOUND'))
+  api.getEtlFile.mockImplementation(id => Promise.resolve(asset({ assetId: id })))
+  api.push.mockResolvedValue(undefined)
+  api.replace.mockResolvedValue(undefined)
+  api.confirm.mockRejectedValue('cancel')
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+})
+afterEach(() => { wrapper?.unmount(); wrapper = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = '' })
+
+describe('job workspace navigation and linked run selection', () => {
+  it.each(['runs', 'versions'])('opens new jobs with a %s query on the available settings panel', async tab => {
+    api.route.query = { tab }
+    const vm = await render(FlowDesigner, { fresh: true })
+    expect(vm.activeTab).toBe('settings')
+    expect(wrapper.get('#job-panel-settings').isVisible()).toBe(true)
+    expect(wrapper.get(`[data-testid="job-tab-${tab}"]`).element.disabled).toBe(true)
+    expect(wrapper.get('[role="tab"][aria-selected="true"]').attributes('data-testid')).toBe('job-tab-settings')
+  })
+
+  it('uses arrow, Home and End keys with one focusable tab and skips unavailable history', async () => {
+    await render(FlowDesigner, { fresh: true, realWidgets: true })
+    const settings = wrapper.get('[data-testid="job-tab-settings"]')
+    settings.element.focus()
+    await settings.trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="job-tab-definition"]').element)
+    expect(wrapper.findAll('[role="tab"][tabindex="0"]')).toHaveLength(1)
+    await wrapper.get('[data-testid="job-tab-definition"]').trigger('keydown', { key: 'Home' })
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="job-tab-design"]').element)
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('keydown', { key: 'End' })
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="job-tab-definition"]').element)
+  })
+
+  it('preserves the mounted editor and keyboard focus when tab navigation replaces equivalent route params', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const originalTab = wrapper.get('[data-testid="job-tab-design"]').element
+    vm.form.name = 'Unsaved workspace title'
+    vm.updateChainPredicateJson(1, '{ invalid predicate')
+    const file = chooseFile(vm)
+    api.replace.mockImplementation(async ({ query }) => {
+      // Vue Router creates a fresh params object for the same job when only the query changes.
+      api.route.params = { id: flowId }
+      api.route.query = query
+      await nextTick()
+    })
+    originalTab.focus()
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('keydown', { key: 'ArrowRight' })
+    await flushPromises()
+    expect(api.getFlow).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-testid="job-tab-design"]').element).toBe(originalTab)
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="job-tab-settings"]').element)
+    expect(vm.form.name).toBe('Unsaved workspace title')
+    expect(vm.predicateJsonDrafts.filter_second.text).toBe('{ invalid predicate')
+    expect(vm.selectedFile).toBe(file)
+  })
+
+  it('returns an empty-name save to the settings field without losing the mounted source input', async () => {
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    expect(wrapper.get('#source-where').isVisible()).toBe(true)
+    await wrapper.get('#source-where').setValue('id > 7')
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#flow-name').isVisible()).toBe(true)
+    expect(document.activeElement).toBe(wrapper.get('#flow-name').element)
+    expect(vm.form.source.whereCondition).toBe('id > 7')
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+
+  it('preserves invalid predicate input, selected upload and node identity across workspace tabs', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    vm.updateChainPredicateJson(1, '{')
+    const file = chooseFile(vm)
+    await wrapper.get('[data-testid="job-tab-settings"]').trigger('click')
+    await wrapper.get('[data-testid="job-tab-definition"]').trigger('click')
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    expect(vm.predicateJsonDrafts.filter_second.text).toBe('{')
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.selectedStage).toBe('chain:filter_second')
+    expect(vm.dirty).toBe(true)
+    const before = vm.form.chain.steps.map(step => step.id)
+    vm.moveChainStep(1, -1)
+    expect(vm.selectedStage).toBe('chain:filter_second')
+    expect(vm.form.chain.steps.map(step => step.id)).toEqual(before.reverse())
+    vm.removeChainStep(0)
+    expect(vm.selectedStage).toBe('source')
+  })
+
+  it.each([false, true])('clears a linked run and invalidates its late response when the query becomes invalid (resolved=%s)', async resolved => {
+    const delayed = deferred()
+    api.route.query = { tab: 'runs', run: runId }
+    api.getEtlRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    if (resolved) { delayed.resolve(serverRun()); await flushPromises() }
+    api.route.query.run = 'invalid-id'
+    await flushPromises()
+    delayed.resolve(serverRun())
+    await flushPromises()
+    expect(vm.details.runs).toBeNull()
+    expect(vm.detailLoading.runs).toBe(false)
+    expect(vm.detailErrors.runs).toBe(zh.jobs.invalidResponse)
+    expect(vm.artifactRecords).toEqual([])
+    expect(api.getEtlRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a run linked from a different flow', async () => {
+    api.route.query = { tab: 'runs', run: runId }
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { flowId: otherId }))
+    const vm = await render()
+    expect(vm.details.runs).toBeNull()
+    expect(vm.detailErrors.runs).toBe(zh.jobs.invalidResponse)
+  })
+
+  it('loads the current linked run after a runtime refresh releases selection', async () => {
+    const delayed = deferred()
+    const nextRunId = '0d161abc-6641-452f-9f7b-fc62ed84ee40'
+    api.route.query = { tab: 'runs', run: runId }
+    const vm = await render()
+    vm.runtimeRun = serverRun('RUNNING')
+    api.getEtlRun.mockReturnValueOnce(delayed.promise).mockResolvedValue(serverRun('SUCCEEDED', { id: nextRunId }))
+    const refreshing = vm.refreshRuntimeRun()
+    api.route.query.run = nextRunId
+    await flushPromises()
+    delayed.resolve(serverRun('RUNNING'))
+    await refreshing
+    await flushPromises()
+    expect(api.getEtlRun).toHaveBeenLastCalledWith(nextRunId)
+    expect(vm.details.runs.id).toBe(nextRunId)
+    expect(vm.runtimeRun.id).toBe(runId)
+  })
+
+  it('keeps future definitions in their selected panel while preserving readable history', async () => {
+    const future = savedFlow()
+    future.definition.protocolVersion = 999
+    api.getFlow.mockResolvedValue(future)
+    await render()
+    expect(wrapper.get('[data-testid="job-tab-design"]').element.disabled).toBe(true)
+    expect(wrapper.get('[data-testid="job-tab-settings"]').element.disabled).toBe(true)
+    expect(wrapper.get('#job-panel-definition').isVisible()).toBe(true)
+    await wrapper.get('[data-testid="job-tab-runs"]').trigger('click')
+    expect(wrapper.get('#job-panel-runs').isVisible()).toBe(true)
+    expect(wrapper.get('#job-panel-definition').element.style.display).toBe('none')
+    expect(wrapper.findAll('[role="tab"][aria-selected="true"]')).toHaveLength(1)
+  })
+})
+
+describe('file DAG designer integration', () => {
+  it('loads and saves the original DAG without flattening, reordering or altering IDs and ports', async () => {
+    const original = savedDagFlow()
+    original.definition.nodes.reverse()
+    original.definition.edges.reverse()
+    api.getFlow.mockResolvedValue(cloneJson(original))
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.dagEnabled).toBe(true)
+    expect(vm.dirty).toBe(false)
+    expect(wrapper.findComponent(FileDagEditor).exists()).toBe(true)
+    vm.setField('description', 'DAG note')
+    await vm.saveDraft()
+    const [id, body] = api.saveFlowDraft.mock.calls[0]
+    expect(id).toBe(flowId)
+    expect(body).toEqual({ expectedRevision: 3, name: original.name, description: 'DAG note', definition: original.definition })
+    expect(Object.isFrozen(body.definition.nodes[0].config)).toBe(true)
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+  })
+  it('blocks save, preflight and publication while a real child contains invalid JSON', async () => {
+    api.getFlow.mockResolvedValue(savedDagFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.preflight()
+    expect(vm.canPublish).toBe(true)
+    const child = wrapper.findComponent(FileDagEditor)
+    await child.get('[data-testid="dag-selected-node"]').setValue('project')
+    await child.get('[data-testid="dag-config-json"]').setValue('{')
+    await wrapper.get('[data-testid="job-tab-settings"]').trigger('click')
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    expect(wrapper.findComponent(FileDagEditor).element).toBe(child.element)
+    expect(child.get('[data-testid="dag-config-json"]').element.value).toBe('{')
+    expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(true)
+    expect(vm.fileDraftBlocked).toBe(true)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).toHaveBeenCalledTimes(1)
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    await child.get('[data-testid="dag-config-json"]').setValue(JSON.stringify(savedDagFlow().definition.nodes.find(node => node.id === 'project').config))
+    expect(vm.fileDraftBlocked).toBe(false)
+    expect(vm.canPublish).toBe(true)
+    expect(vm.validation?.valid).toBe(true)
+  })
+  it('protects invalid child JSON on route leave, route update and refresh without marking the saved graph dirty', async () => {
+    api.getFlow.mockResolvedValue(savedDagFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const child = wrapper.findComponent(FileDagEditor)
+    await child.get('[data-testid="dag-selected-node"]').setValue('project')
+    expect(api.leave()).toBe(true)
+    expect(api.update()).toBe(true)
+    const clean = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(clean)
+    expect(clean.defaultPrevented).toBe(false)
+    await child.get('[data-testid="dag-config-json"]').setValue('{')
+    expect(vm.dirty).toBe(false)
+    expect(await api.leave()).toBe(false)
+    expect(await api.update()).toBe(false)
+    expect(child.get('[data-testid="dag-config-json"]').element.value).toBe('{')
+    const invalid = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(invalid)
+    expect(invalid.defaultPrevented).toBe(true)
+    api.confirm.mockResolvedValueOnce('confirm')
+    expect(await api.leave()).toBe(true)
+    await child.get('[data-testid="dag-config-json"]').setValue(JSON.stringify(savedDagFlow().definition.nodes.find(node => node.id === 'project').config))
+    expect(api.leave()).toBe(true)
+    expect(api.update()).toBe(true)
+    const restored = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(restored)
+    expect(restored.defaultPrevented).toBe(false)
+    api.user.isIdentityReady = false
+    expect(api.leave()).toBe(true)
+  })
+  it('invalidates preflight on graph changes and refuses publication until the changed graph is saved', async () => {
+    api.getFlow.mockResolvedValue(savedDagFlow())
+    const vm = await render()
+    await vm.preflight()
+    expect(vm.canPublish).toBe(true)
+    const graph = cloneJson(vm.form.dag.definition)
+    graph.nodes.find(node => node.kind === 'JDBC_SINK').config.table = 'other_rows'
+    vm.updateDagDefinition(graph)
+    await nextTick()
+    expect(vm.dirty).toBe(true)
+    expect(vm.validation).toBeNull()
+    await vm.publish()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition).toEqual(graph)
+  })
+  it('keeps viewer DAGs inspectable while blocking metadata and all mutations', async () => {
+    const flow = savedDagFlow()
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render(FlowDesigner, { viewer: true })
+    expect(wrapper.findComponent(FileDagEditor).props('disabled')).toBe(true)
+    const changed = cloneJson(flow.definition)
+    changed.nodes[0].config.assetId = otherAssetId
+    vm.updateDagDefinition(changed)
+    vm.createFileDag()
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.form.dag.definition).toEqual(flow.definition)
+    for (const key of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns', 'saveFlowDraft', 'createFlow', 'validateFlow', 'publishFlow', 'startFlowRun']) expect(api[key]).not.toHaveBeenCalled()
+  })
+  it.each(['future protocol', 'unknown node', 'unknown config'])('preserves %s DAG read-only without mounting the editable child', async variant => {
+    const flow = savedDagFlow()
+    if (variant === 'future protocol') flow.definition.protocolVersion = 3
+    if (variant === 'unknown node') flow.definition.nodes[0].kind = 'FUTURE_SOURCE'
+    if (variant === 'unknown config') flow.definition.nodes[0].config.future = true
+    api.getFlow.mockResolvedValue(cloneJson(flow))
+    const vm = await render()
+    expect(vm.supported).toBe(false)
+    expect(vm.rawDefinition).toEqual(flow.definition)
+    expect(wrapper.findComponent(FileDagEditor).exists()).toBe(false)
+    await vm.saveDraft()
+    expect(api.getSourceList).not.toHaveBeenCalled()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+  })
+  it('creates a new explicit FILE DAG without uploading files, publishing or executing it', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.changeSourceKind('FILE_SOURCE')
+    vm.setField('name', 'New file DAG')
+    vm.createFileDag()
+    await nextTick()
+    expect(vm.dagEnabled).toBe(true)
+    await vm.saveDraft()
+    const [body] = api.createFlow.mock.calls[0]
+    expect(body.definition.protocolVersion).toBe(2)
+    expect(body.definition.nodes.filter(node => node.kind === 'FILE_SOURCE')).toHaveLength(2)
+    expect(body.definition.nodes.filter(node => node.kind === 'UNION_ALL')).toHaveLength(1)
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+  })
+  it('locks DAG edits during upload, permits clearing selection and preserves upload undo after saving', async () => {
+    const original = savedDagFlow()
+    api.getFlow.mockResolvedValue(original)
+    api.saveFlowDraft.mockImplementation((id, body) => Promise.resolve({ ...body, id, revision: 4 }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const child = wrapper.findComponent(FileDagEditor)
+    const file = sourceFile()
+    vm.selectFile({ target: { files: [file], value: 'local-selection' } }, 'read_a')
+    await nextTick()
+    expect(vm.fileTargetId).toBe('read_a')
+    expect(child.props('disabled')).toBe(true)
+    vm.clearSelectedFile()
+    await nextTick()
+    expect(vm.selectedFile).toBeNull()
+    expect(child.props('disabled')).toBe(false)
+
+    vm.selectFile({ target: { files: [file], value: 'local-selection' } }, 'read_a')
+    const delayed = deferred()
+    api.uploadEtlFile.mockReturnValueOnce(delayed.promise)
+    const upload = vm.uploadFile()
+    await flushPromises()
+    expect(vm.fileBusy).toBe('uploading')
+    expect(child.props('disabled')).toBe(true)
+    const attemptedEdit = cloneJson(vm.form.dag.definition)
+    attemptedEdit.nodes.find(node => node.kind === 'JDBC_SINK').config.table = 'blocked_edit'
+    vm.updateDagDefinition(attemptedEdit)
+    expect(vm.form.dag.definition).toEqual(original.definition)
+
+    delayed.resolve(asset({ assetId: otherAssetId }))
+    await upload
+    await nextTick()
+    expect(vm.fileBusy).toBe('')
+    expect(child.props('disabled')).toBe(false)
+    expect(vm.form.dag.definition.nodes.find(node => node.id === 'read_a').config.assetId).toBe(otherAssetId)
+    expect(child.get('[data-testid="dag-undo"]').element.disabled).toBe(false)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes.find(node => node.id === 'read_a').config.assetId).toBe(otherAssetId)
+    await child.get('[data-testid="dag-undo"]').trigger('click')
+    expect(vm.form.dag.definition).toEqual(original.definition)
+    await child.get('[data-testid="dag-redo"]').trigger('click')
+    expect(vm.form.dag.definition.nodes.find(node => node.id === 'read_a').config.assetId).toBe(otherAssetId)
+  })
+  it('keeps an unknown DAG upload bound to its original file, key and node until reconciliation', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    const original = savedDagFlow()
+    const uploadedAssetId = '8c494b30-0c0f-8a72-aeca-8edfa007bd85'
+    api.getFlow.mockResolvedValue(cloneJson(original))
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'upload response lost'))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const child = wrapper.findComponent(FileDagEditor)
+    await vm.preflight()
+    expect(vm.canValidate).toBe(true)
+    expect(vm.canPublish).toBe(true)
+    expect(api.validateFlow).toHaveBeenCalledTimes(1)
+    api.validateFlow.mockClear()
+
+    const file = sourceFile()
+    vm.selectFile({ target: { files: [file], value: 'local-selection' } }, 'read_a')
+    await vm.uploadFile()
+    await nextTick()
+    const pending = vm.pendingUpload
+    const originalCall = api.uploadEtlFile.mock.calls[0]
+    expect(Object.isFrozen(pending)).toBe(true)
+    expect(pending.file).toBe(file)
+    expect(pending).toMatchObject({ key: originalCall[1], sizeBytes: file.size, sha256: fileSha, nodeId: 'read_a' })
+    expect(pending.key).toMatch(/^etl-[0-9a-f]{32}$/)
+    expect(originalCall.slice(0, 4)).toEqual([file, pending.key, file.size, fileSha])
+    expect(api.getEtlFileUpload).toHaveBeenCalledTimes(1)
+    expect(api.getEtlFileUpload).toHaveBeenNthCalledWith(1, pending.key, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(vm.fileBusy).toBe('')
+    expect(vm.editorLocked).toBe(false)
+    expect(vm.pendingOperation).toBeNull()
+    expect(vm.fileDraftBlocked).toBe(true)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    expect(child.props('disabled')).toBe(true)
+
+    vm.selectFile({ target: { files: [sourceFile('id\n2\n', 'replacement.csv')], value: 'replacement-selection' } }, 'read_b')
+    vm.clearSelectedFile()
+    const attemptedEdit = cloneJson(original.definition)
+    attemptedEdit.nodes.find(node => node.id === 'read_b').config.assetId = uploadedAssetId
+    vm.updateDagDefinition(attemptedEdit)
+    await vm.uploadFile(); await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.fileTargetId).toBe('read_a')
+    expect(vm.pendingUpload).toBe(pending)
+    expect(vm.form.dag.definition).toEqual(original.definition)
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+
+    const reconciled = deferred()
+    api.getEtlFileUpload.mockReturnValueOnce(reconciled.promise)
+    const retry = vm.retryUpload()
+    await flushPromises()
+    expect(vm.fileBusy).toBe('reconciling')
+    expect(vm.pendingUpload).toBe(pending)
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.fileTargetId).toBe('read_a')
+    expect(child.props('disabled')).toBe(true)
+    expect(vm.form.dag.definition).toEqual(original.definition)
+    expect(api.getEtlFileUpload).toHaveBeenCalledTimes(2)
+    expect(api.getEtlFileUpload).toHaveBeenNthCalledWith(2, pending.key, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+
+    reconciled.resolve(asset({ assetId: uploadedAssetId }))
+    await retry
+    await nextTick()
+    const expected = cloneJson(original.definition)
+    expected.nodes.find(node => node.id === 'read_a').config.assetId = uploadedAssetId
+    expect(vm.form.dag.definition).toEqual(expected)
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.selectedFile).toBeNull()
+    expect(vm.fileBusy).toBe('')
+    expect(vm.fileDraftBlocked).toBe(false)
+    expect(vm.fileError).toBe('')
+    expect(vm.fileNotice).toBe(zh.jobs.file.uploaded)
+    expect(child.props('disabled')).toBe(false)
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+    await child.get('[data-testid="dag-undo"]').trigger('click')
+    expect(vm.form.dag.definition).toEqual(original.definition)
+    await child.get('[data-testid="dag-redo"]').trigger('click')
+    expect(vm.form.dag.definition).toEqual(expected)
+  })
+})
+
+describe('P1 designer role and exact draft contract', () => {
+  it('loads real namespaces, tables and columns without inventing public or accepting unsupported source types', async () => {
+    const vm = await render()
+    expect(api.getSourceList).toHaveBeenCalledWith({ page: 1, size: 100 }, { silent: true })
+    expect(vm.sources.map(source => source.id)).toEqual([1, 2, 3])
+    expect(api.getSourceTables).toHaveBeenCalledWith(1, 'mysql_catalog')
+    expect(api.getSourceColumns).toHaveBeenCalledWith(3, 'archive', 'orders_copy')
+    expect(vm.metadata.source.columns).toEqual(columns)
+    expect(vm.form.source.schema).toBe('mysql_catalog')
+    expect(vm.dirty).toBe(false)
+  })
+  it('VIEWER reads drafts, paginated snapshots and runs without a single sources request or mutation', async () => {
+    const vm = await render(FlowDesigner, { viewer: true })
+    expect(api.getFlow).toHaveBeenCalledWith(flowId)
+    expect(api.getFlowVersions).toHaveBeenCalledWith(flowId, { page: 1, pageSize: 20 })
+    expect(api.getFlowRuns).toHaveBeenCalledWith(flowId, { page: 1, pageSize: 20 })
+    for (const key of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns']) expect(api[key]).not.toHaveBeenCalled()
+    vm.setField('name', 'forbidden')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.form.name).toBe('Orders job')
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="save-flow"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain(zh.jobs.readOnly)
+  })
+  it('creates an incomplete named draft with an immutable exact body and caller-owned idempotency key', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    await vm.saveDraft()
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(vm.operationError).toBe(zh.jobs.nameRequired)
+    vm.setField('name', '新草稿')
+    await vm.saveDraft()
+    const [body, key] = api.createFlow.mock.calls[0]
+    expect(body).toEqual(draftPayload({ ...emptyDraft(), name: '新草稿' }))
+    expect(Object.isFrozen(body.definition.nodes[0].config)).toBe(true)
+    expect(key).toMatch(/^[A-Za-z0-9_.:-]{1,128}$/)
+    expect(api.replace).toHaveBeenCalledWith({ name: 'FlowDesigner', params: { id: flowId } })
+    expect(api.validateFlow).not.toHaveBeenCalled()
+  })
+  it('preserves unsupported future definitions read-only rather than flattening them', async () => {
+    const definition = { protocolVersion: 1, nodes: [{ id: 'sql', kind: 'SQL', config: { sql: 'select 1' } }], edges: [] }
+    api.getFlow.mockResolvedValue(savedFlow({ definition }))
+    const vm = await render()
+    expect(vm.supported).toBe(false)
+    expect(vm.rawDefinition).toEqual(definition)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.getSourceList).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(zh.jobs.unsupportedDefinition)
+  })
+  it.each(['saved', 'published', 'runAccepted', 'cancelResponse', 'cancelConflict'])('retranslates %s notices after a locale change without replaying a mutation', async action => {
+    const vm = await render()
+    if (action === 'saved') await vm.saveDraft()
+    if (action === 'published') { await vm.preflight(); await vm.publish() }
+    if (action === 'runAccepted') await vm.runVersion(publishedVersion())
+    if (action === 'cancelResponse' || action === 'cancelConflict') {
+      if (action === 'cancelConflict') api.cancelEtlRun.mockRejectedValue(httpFailure(409))
+      await vm.cancelRun(serverRun('RUNNING'))
+    }
+    const chinese = vm.notice
+    expect(chinese).toBeTruthy()
+    const mutations = ['saveFlowDraft', 'publishFlow', 'startFlowRun', 'cancelEtlRun'].map(key => api[key].mock.calls.length)
+    wrapper.vm.$i18n.locale = 'en-US'
+    await nextTick()
+    const english = vm.notice
+    expect(english).not.toBe(chinese)
+    expect(wrapper.text()).toContain(english)
+    if (action === 'runAccepted') expect(english).toContain(runId)
+    expect(['saveFlowDraft', 'publishFlow', 'startFlowRun', 'cancelEtlRun'].map(key => api[key].mock.calls.length)).toEqual(mutations)
+    wrapper.vm.$i18n.locale = 'zh-CN'
+    await nextTick()
+    expect(vm.notice).toBe(chinese)
+    vm.setField('name', 'Changed after notice')
+    expect(vm.notice).toBe('')
+  })
+  it('real Element Plus renders named, disabled read-only controls and translated English text', async () => {
+    const vm = await render(FlowDesigner, { viewer: true, realWidgets: true, locale: 'en-US' })
+    expect(wrapper.find('h1').text()).toBe('Orders job')
+    await wrapper.get('[data-testid="job-tab-settings"]').trigger('click')
+    expect(wrapper.get('#flow-name').isVisible()).toBe(true)
+    expect(wrapper.get('#flow-name').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#flow-name').attributes('aria-label')).toBe('Name')
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    expect(wrapper.get('#source-where').isVisible()).toBe(true)
+    expect(wrapper.get('#source-where').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('JDBC_SOURCE')
+    expect(wrapper.text()).toContain('MAP')
+    expect(wrapper.text()).toContain('JDBC_SINK')
+    expect(vm.editorLocked).toBe(true)
+    expect(api.getSourceList).not.toHaveBeenCalled()
+  })
+})
+
+describe('metadata identity, mapping targets and stale response guards', () => {
+  it('saves and reloads one source mapped to two distinct legacy targets', async () => {
+    api.getSourceColumns.mockImplementation(id => Promise.resolve(cloneJson(id === 3
+      ? [...targetColumns, { columnName: 'order_id_copy', dataType: 4, primaryKey: false, nullable: false }]
+      : columns)))
+    const vm = await render()
+    vm.addMapping()
+    vm.updateMapping(1, 'source', 'id')
+    vm.updateMapping(1, 'target', 'order_id_copy')
+    expect(vm.columnUsed(1, 'source', 'id')).toBe(false)
+    expect(vm.columnUsed(1, 'target', 'order_id')).toBe(true)
+    await vm.saveDraft()
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    const expected = [{ source: 'id', target: 'order_id' }, { source: 'id', target: 'order_id_copy' }]
+    expect(body.definition.nodes.find(node => node.kind === 'MAP').config.mappings).toEqual(expected)
+    api.getFlow.mockResolvedValue(savedFlow({ ...body, revision: 4 }))
+    await vm.initialize()
+    expect(vm.form.mappings).toEqual(expected)
+    expect(vm.dirty).toBe(false)
+  })
+  it('preserves custom protocol-one IDs and graph ordering through save and reload', async () => {
+    const original = savedFlow()
+    const ids = { source: 'custom_input', mapping: 'custom_projection', sink: 'custom_output' }
+    original.definition.nodes.forEach(node => { node.id = ids[node.id] })
+    original.definition.edges.forEach((edge, index) => {
+      edge.id = `custom_connection_${index}`
+      edge.source = ids[edge.source]
+      edge.target = ids[edge.target]
+    })
+    original.definition.nodes.reverse()
+    original.definition.edges.reverse()
+    api.getFlow.mockResolvedValue(cloneJson(original))
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.dirty).toBe(false)
+    vm.setField('name', 'Custom graph renamed')
+    await vm.saveDraft()
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition).toEqual(original.definition)
+    expect(body.name).toBe('Custom graph renamed')
+    api.getFlow.mockResolvedValue({ ...original, ...body, revision: 4 })
+    await vm.initialize()
+    expect(vm.form.name).toBe('Custom graph renamed')
+    expect(vm.dirty).toBe(false)
+    vm.setField('description', 'Reloaded graph')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls.at(-1)[1].definition).toEqual(original.definition)
+  })
+  it('source/table identity changes clear old mappings, filters and preflight without selecting a fake namespace', async () => {
+    const vm = await render()
+    await vm.preflight()
+    expect(vm.validation.valid).toBe(true)
+    vm.changeDataSource('source', 2)
+    expect(vm.form.mappings).toEqual([])
+    expect(vm.form.source.whereCondition).toBe('')
+    expect(vm.form.source.schema).toBe('')
+    expect(vm.form.source.table).toBe('')
+    expect(vm.validation).toBeNull()
+    await flushPromises()
+    expect(vm.metadata.source.schemas).toEqual(['catalog_b'])
+    expect(vm.form.source.schema).toBe('')
+    vm.changeSchema('source', 'catalog_b')
+    await flushPromises()
+    vm.changeTable('source', 'orders')
+    await flushPromises()
+    vm.addMapping()
+    vm.updateMapping(0, 'source', 'id')
+    vm.updateMapping(0, 'target', 'order_id')
+    vm.addMapping()
+    vm.updateMapping(1, 'source', 'id')
+    expect(vm.form.mappings[1].source).toBe('id')
+    vm.updateMapping(1, 'target', 'order_id')
+    expect(vm.form.mappings[1].target).toBe('')
+    vm.updateMapping(1, 'source', 'name')
+    vm.updateMapping(1, 'target', 'invented-column')
+    expect(vm.form.mappings[1]).toEqual({ source: 'name', target: '' })
+    vm.changeTable('sink', 'new_target')
+    expect(vm.form.mappings).toEqual([])
+  })
+  it('ignores a previous data-source metadata response after a connection switch', async () => {
+    const old = deferred()
+    api.getSourceSchemas.mockImplementation(id => id === 1 ? old.promise : Promise.resolve(id === 2 ? ['catalog_b'] : ['archive']))
+    const vm = await render()
+    vm.changeDataSource('source', 2)
+    await flushPromises()
+    old.resolve(['old_catalog'])
+    await flushPromises()
+    expect(vm.metadata.source.schemas).toEqual(['catalog_b'])
+    expect(vm.metadata.source.columns).toEqual([])
+    expect(vm.form.source.dataSourceId).toBe(2)
+  })
+  it('ignores an old same-connection column response after a table switch', async () => {
+    const old = deferred()
+    api.getSourceColumns.mockImplementation((id, _schema, table) => id === 1 && table === 'orders' ? old.promise : Promise.resolve(id === 1 ? [{ columnName: 'new_id', primaryKey: true }] : targetColumns))
+    const vm = await render()
+    vm.changeTable('source', 'new_orders')
+    await flushPromises()
+    old.resolve(columns)
+    await flushPromises()
+    expect(vm.metadata.source.columns).toEqual([{ columnName: 'new_id', primaryKey: true }])
+    expect(vm.form.source.table).toBe('new_orders')
+  })
+  it('shows metadata failures and never synthesizes columns or enables mapping', async () => {
+    api.getSourceColumns.mockRejectedValue(httpFailure(403, 'metadata denied'))
+    const vm = await render()
+    expect(vm.metadata.source.columns).toEqual([])
+    expect(vm.metadata.source.error).toBe('metadata denied')
+    expect(vm.mappingLocked).toBe(true)
+    vm.addMapping()
+    expect(vm.form.mappings).toHaveLength(1)
+  })
+})
+
+describe('revision-bound validation, publishing and safe uncertain writes', () => {
+  it('requires saved revision preflight, invalidates on edits, and saves with expectedRevision', async () => {
+    const vm = await render()
+    vm.setField('name', 'edited')
+    expect(vm.canValidate).toBe(false)
+    await vm.preflight()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledWith(flowId, expect.objectContaining({ expectedRevision: 3, name: 'edited' }))
+    expect(vm.flow.revision).toBe(4)
+    api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 4, protocolVersion: 1, plan: {} })
+    await vm.preflight()
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4)
+    expect(vm.canPublish).toBe(true)
+    vm.setConfig('sink', 'batchSize', 50)
+    expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+    await vm.publish()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+  it('locks relevant edits during preflight and cannot accidentally publish a late stale result', async () => {
+    const delayed = deferred()
+    api.validateFlow.mockReturnValue(delayed.promise)
+    const vm = await render()
+    const pending = vm.preflight()
+    expect(vm.busy).toBe('validate')
+    vm.setField('name', 'blocked')
+    vm.changeTable('source', 'blocked')
+    expect(vm.form.name).toBe('Orders job')
+    expect(vm.form.source.table).toBe('orders')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.validateFlow).toHaveBeenCalledTimes(1)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    // A programmatic mutation is also detected even though real UI handlers are locked.
+    vm.form.name = 'external edit'
+    delayed.resolve({ valid: true, draftRevision: 3 })
+    await pending
+    expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+  })
+  it('renders exact semantic validation failures without claiming execution success', async () => {
+    api.validateFlow.mockRejectedValue(httpFailure(422, 'ETL_PRIMARY_KEY_REQUIRED'))
+    const vm = await render()
+    await vm.preflight()
+    expect(wrapper.text()).toContain('ETL_PRIMARY_KEY_REQUIRED')
+    expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+    expect(vm.notice).toBe('')
+  })
+  it('does not overwrite a 409 draft, and reload requires explicit discard confirmation', async () => {
+    api.saveFlowDraft.mockRejectedValue(httpFailure(409, 'ETL_DRAFT_CONFLICT'))
+    const vm = await render()
+    vm.setField('name', 'my edit')
+    await vm.saveDraft()
+    expect(vm.conflict).toBe(true)
+    expect(vm.flow.revision).toBe(3)
+    expect(vm.form.name).toBe('my edit')
+    await vm.reloadDraft()
+    expect(api.getFlow).toHaveBeenCalledTimes(1)
+    api.confirm.mockResolvedValueOnce('confirm')
+    api.getFlow.mockResolvedValueOnce(savedFlow({ name: 'server edit', revision: 5 }))
+    await vm.reloadDraft()
+    expect(vm.form.name).toBe('server edit')
+    expect(vm.flow.revision).toBe(5)
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+  })
+  it('retains the same immutable create body/key across an indeterminate failure and safe retry', async () => {
+    api.createFlow.mockRejectedValueOnce(new Error('Network Error'))
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.setField('name', 'only once')
+    await vm.saveDraft()
+    const original = api.createFlow.mock.calls[0]
+    expect(vm.pendingOperation.kind).toBe('create')
+    expect(vm.editorLocked).toBe(true)
+    vm.setField('name', 'must not change')
+    await vm.saveDraft()
+    expect(api.createFlow).toHaveBeenCalledTimes(1)
+    expect(vm.form.name).toBe('only once')
+    await vm.retryPending()
+    expect(api.createFlow.mock.calls[1][0]).toBe(original[0])
+    expect(api.createFlow.mock.calls[1][1]).toBe(original[1])
+    expect(api.replace).toHaveBeenCalledTimes(1)
+    expect(vm.pendingOperation).toBeNull()
+  })
+  it('retains publish expectedRevision/key after 503, and does not describe publication as a run', async () => {
+    api.publishFlow.mockRejectedValueOnce(httpFailure(503, 'response lost'))
+    const vm = await render()
+    await vm.preflight()
+    await vm.publish()
+    const original = api.publishFlow.mock.calls[0]
+    expect(original[1]).toEqual({ expectedRevision: 3 })
+    expect(vm.pendingOperation.kind).toBe('publish')
+    await vm.retryPending()
+    expect(api.publishFlow.mock.calls[1]).toEqual(original)
+    expect(api.publishFlow.mock.calls[1][1]).toBe(original[1])
+    expect(vm.notice).toContain('发布不代表已执行')
+    expect(vm.pendingOperation).toBeNull()
+    expect(api.getFlowRuns).toHaveBeenCalledTimes(1)
+  })
+  it('treats a lost PUT response as uncertain, requiring reconciliation rather than automatic resubmission', async () => {
+    api.saveFlowDraft.mockRejectedValue(new Error('timeout'))
+    const vm = await render()
+    vm.setField('description', 'local copy')
+    await vm.saveDraft()
+    expect(vm.saveUnknown).toBe(true)
+    expect(vm.editorLocked).toBe(true)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    expect(vm.form.description).toBe('local copy')
+  })
+  it('shows a current-session 401 without publication success or a fabricated version', async () => {
+    api.publishFlow.mockRejectedValue(httpFailure(401, 'expired'))
+    const vm = await render()
+    await vm.preflight()
+    await vm.publish()
+    expect(vm.operationError).toBe('expired')
+    expect(vm.notice).toBe('')
+    expect(vm.history.versions.records).toEqual([])
+    expect(vm.pendingOperation).toBeNull()
+  })
+})
+
+describe('read-only history, identity changes and leave safety', () => {
+  it('loads immutable snapshots and real run steps, showing UNKNOWN manual reconciliation and never a retry button', async () => {
+    api.getFlowRuns.mockResolvedValue(page([{ id: 'run-1', flowId, status: 'UNKNOWN', executionGeneration: 2 }]))
+    api.getFlowVersion.mockResolvedValue({ id: 'v-1', flowId, snapshot: { plan: { source: 'snapshot-only' } } })
+    api.getEtlRun.mockResolvedValue({ id: 'run-1', flowId, status: 'UNKNOWN', executionGeneration: 2, steps: [{ id: 'sink', status: 'UNKNOWN' }] })
+    const vm = await render(FlowDesigner, { viewer: true })
+    await vm.loadDetail('versions', 'v-1')
+    await vm.loadDetail('runs', 'run-1')
+    expect(vm.details.versions.snapshot.plan.source).toBe('snapshot-only')
+    expect(vm.details.runs.executionGeneration).toBe(2)
+    expect(vm.hasUnknownRun).toBe(true)
+    expect(vm.statusType('UNKNOWN')).toBe('warning')
+    expect(vm.statusType('RUNNING')).not.toBe('success')
+    expect(wrapper.text()).toContain(zh.jobs.unknownRun)
+    expect(wrapper.find('[data-testid="retry-operation"]').exists()).toBe(false)
+    await vm.loadHistory('runs', 2)
+    expect(api.getFlowRuns).toHaveBeenLastCalledWith(flowId, { page: 2, pageSize: 20 })
+  })
+  it('ignores a create response after an A→B→A session revision change', async () => {
+    const delayed = deferred()
+    api.createFlow.mockReturnValue(delayed.promise)
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.setField('name', 'old-session')
+    const pending = vm.saveDraft()
+    api.user.sessionRevision += 2
+    await nextTick()
+    delayed.resolve({ ...draftPayload({ ...emptyDraft(), name: 'old-session' }), id: flowId, revision: 0 })
+    await pending
+    expect(vm.form.name).toBe('')
+    expect(vm.flow).toBeNull()
+    expect(api.replace).not.toHaveBeenCalled()
+  })
+  it('does not let a previous flow detail load overwrite a newly opened route', async () => {
+    const old = deferred()
+    api.getFlow.mockReturnValueOnce(old.promise).mockResolvedValueOnce(savedFlow({ id: otherId, name: 'new route' }))
+    const vm = await render()
+    api.route.params.id = otherId
+    api.route.fullPath = `/jobs/${otherId}`
+    await flushPromises()
+    old.resolve(savedFlow({ name: 'late old route' }))
+    await flushPromises()
+    expect(vm.flow.id).toBe(otherId)
+    expect(vm.form.name).toBe('new route')
+  })
+  it('does not strand a valid pending load when only an unrelated route query changes', async () => {
+    const delayed = deferred()
+    api.getFlow.mockReturnValue(delayed.promise)
+    const vm = await render()
+    api.route.fullPath = `/jobs/${flowId}?tab=versions`
+    delayed.resolve(savedFlow())
+    await flushPromises()
+    expect(vm.flow.id).toBe(flowId)
+    expect(vm.loaded).toBe(true)
+    expect(vm.loading).toBe(false)
+  })
+  it('does not bind a write to a localStorage identity different from the rendered store', async () => {
+    const vm = await render()
+    localStorage.setItem('token', 'session-B')
+    vm.form.name = 'changed'
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+  it('prompts on unsaved route leave and beforeunload, but never blocks identity recovery', async () => {
+    const vm = await render()
+    expect(api.leave()).toBe(true)
+    vm.setField('name', 'unsaved')
+    expect(await api.leave()).toBe(false)
+    const event = new Event('beforeunload', { cancelable: true })
+    window.dispatchEvent(event)
+    expect(event.defaultPrevented).toBe(true)
+    api.confirm.mockResolvedValueOnce('confirm')
+    expect(await api.update()).toBe(true)
+    api.user.isIdentityReady = false
+    expect(api.leave()).toBe(true)
+  })
+})
+
+describe('frozen run acceptance and status-idempotent cancellation', () => {
+  it.each(['ADMIN', 'DBA'])('%s runs only an explicit published version, never implicitly saving/publishing a dirty draft', async role => {
+    api.user.userRole = role
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED'))
+    const vm = await render()
+    vm.setField('name', 'unsaved draft is not the runtime input')
+    await vm.runVersion(publishedVersion())
+    expect(api.startFlowRun).toHaveBeenCalledWith(flowId, { versionId }, expect.stringMatching(/^[A-Za-z0-9_.:-]{1,128}$/))
+    expect(Object.isFrozen(api.startFlowRun.mock.calls[0][1])).toBe(true)
+    expect(api.getEtlRun).toHaveBeenCalledWith(runId)
+    expect(vm.runtimeRun.status).toBe('SUCCEEDED')
+    expect(vm.runtimeReconciled).toBe(true)
+    expect(vm.notice).toContain('受理不代表已执行或成功')
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(vm.form.name).toBe('unsaved draft is not the runtime input')
+    expect(vm.dirty).toBe(true)
+  })
+
+  it('prevents duplicate submission and selection changes while retaining the captured original version body', async () => {
+    const delayed = deferred()
+    api.startFlowRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    const selected = publishedVersion()
+    const pending = vm.runVersion(selected)
+    const [, body] = api.startFlowRun.mock.calls[0]
+    selected.id = otherVersionId
+    await vm.runVersion(publishedVersion({ id: otherVersionId }))
+    await vm.loadDetail('versions', otherVersionId)
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(api.getFlowVersion).not.toHaveBeenCalled()
+    expect(body).toEqual({ versionId })
+    expect(vm.editorLocked).toBe(true)
+    delayed.resolve(serverRun('QUEUED'))
+    await pending
+    expect(vm.runtimeRun.status).toBe('RUNNING')
+    expect(vm.canStartRun).toBe(false)
+    expect(vm.pendingOperation).toBeNull()
+  })
+
+  it('replays an indeterminate acceptance with the same version/body/key, then GETs current UNKNOWN rather than trusting frozen QUEUED', async () => {
+    api.startFlowRun.mockRejectedValueOnce(new Error('response lost'))
+    api.getEtlRun.mockResolvedValue(serverRun('UNKNOWN'))
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    const original = api.startFlowRun.mock.calls[0]
+    expect(vm.pendingOperation.kind).toBe('run')
+    await vm.runVersion(publishedVersion({ id: otherVersionId }))
+    vm.setField('name', 'blocked')
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(vm.form.name).toBe('Orders job')
+    await vm.retryPending()
+    expect(api.startFlowRun.mock.calls[1][1]).toBe(original[1])
+    expect(api.startFlowRun.mock.calls[1][2]).toBe(original[2])
+    expect(vm.runtimeRun.status).toBe('UNKNOWN')
+    expect(vm.runtimeReconciled).toBe(true)
+    expect(vm.canStartRun).toBe(false)
+    expect(vm.cancellableRun(vm.runtimeRun)).toBe(false)
+    expect(wrapper.text()).toContain(zh.jobs.unknownRun)
+    expect(wrapper.find('[data-testid="retry-operation"]').exists()).toBe(false)
+    await vm.runVersion(publishedVersion())
+    expect(api.startFlowRun).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([false, true])('retains a clean conflicted draft’s unresolved run until reload is explicitly confirmed (blocked=%s)', async blocked => {
+    api.validateFlow.mockRejectedValue(httpFailure(409, 'ETL_DRAFT_CONFLICT'))
+    api.startFlowRun.mockRejectedValueOnce(blocked ? httpFailure(409, 'ETL_IDEMPOTENCY_CONFLICT') : new Error('response lost'))
+    const vm = await render()
+    await vm.preflight()
+    expect(vm.dirty).toBe(false)
+    expect(vm.conflict).toBe(true)
+    await vm.runVersion(publishedVersion())
+    const original = vm.pendingOperation
+    expect(original.kind).toBe('run')
+    await vm.reloadDraft()
+    expect(api.confirm).toHaveBeenCalledWith(zh.jobs.leaveUncertain, zh.jobs.leaveTitle, expect.any(Object))
+    expect(api.getFlow).toHaveBeenCalledTimes(1)
+    expect(vm.pendingOperation).toBe(original)
+    expect(vm.canStartRun).toBe(false)
+    if (blocked) {
+      await vm.retryPending()
+      expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    } else {
+      await vm.retryPending()
+      expect(api.startFlowRun.mock.calls[1][1]).toBe(original.body)
+      expect(api.startFlowRun.mock.calls[1][2]).toBe(original.key)
+    }
+  })
+
+  it('requires explicit confirmation before reloading an accepted run whose current state is unavailable', async () => {
+    api.getEtlRun.mockRejectedValue(httpFailure(503, 'state unavailable'))
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    const original = vm.runtimeRun
+    expect(vm.dirty).toBe(false)
+    expect(vm.runtimeReconciled).toBe(false)
+    await vm.reloadDraft()
+    expect(api.confirm).toHaveBeenCalledWith(zh.jobs.leaveUncertain, zh.jobs.leaveTitle, expect.any(Object))
+    expect(api.getFlow).toHaveBeenCalledTimes(1)
+    expect(vm.runtimeRun).toBe(original)
+    expect(vm.runtimeReconciled).toBe(false)
+    api.confirm.mockResolvedValueOnce('confirm')
+    await vm.reloadDraft()
+    expect(api.getFlow).toHaveBeenCalledTimes(2)
+    expect(vm.runtimeRun).toBeNull()
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a run 409 locked with the original key/body and offers neither a new key nor an automatic retry', async () => {
+    api.startFlowRun.mockRejectedValue(httpFailure(409, 'ETL_IDEMPOTENCY_CONFLICT'))
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    const original = api.startFlowRun.mock.calls[0]
+    expect(vm.pendingOperation.blocked).toBe(true)
+    expect(vm.pendingOperation.body).toBe(original[1])
+    expect(vm.pendingOperation.key).toBe(original[2])
+    expect(vm.conflict).toBe(false)
+    expect(wrapper.text()).toContain(zh.jobs.runConflict)
+    expect(wrapper.find('[data-testid="retry-operation"]').exists()).toBe(false)
+    await vm.retryPending()
+    await vm.runVersion(publishedVersion({ id: otherVersionId }))
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(api.getEtlRun).not.toHaveBeenCalled()
+  })
+
+  it('locks a known acceptance until current-state GET succeeds, without showing frozen state as current', async () => {
+    api.getEtlRun.mockRejectedValueOnce(httpFailure(503, 'state unavailable')).mockResolvedValueOnce(serverRun('COMMITTING'))
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    expect(vm.runtimeReconciled).toBe(false)
+    expect(vm.runtimeError).toBe('state unavailable')
+    expect(wrapper.text()).toContain(zh.jobs.awaitRunState)
+    expect(vm.canStartRun).toBe(false)
+    expect(vm.cancellableRun(vm.runtimeRun)).toBe(false)
+    await vm.refreshRuntimeRun()
+    expect(vm.runtimeRun.status).toBe('COMMITTING')
+    expect(vm.runtimeReconciled).toBe(true)
+    expect(vm.statusType('COMMITTING')).toBe('warning')
+    expect(vm.canStartRun).toBe(false)
+    expect(vm.cancellableRun(vm.runtimeRun)).toBe(false)
+    await vm.cancelRun(serverRun('RUNNING'))
+    expect(api.cancelEtlRun).not.toHaveBeenCalled()
+  })
+
+  it.each(['QUEUED', 'STARTING', 'RUNNING'])('requests cancellation once for %s and reads back CANCEL_REQUESTED without claiming cancellation completion', async status => {
+    const delayed = deferred()
+    api.cancelEtlRun.mockReturnValue(delayed.promise)
+    api.getFlowRuns.mockResolvedValue(page([serverRun(status)]))
+    api.getEtlRun.mockResolvedValue(serverRun('CANCEL_REQUESTED'))
+    const vm = await render()
+    const pending = vm.cancelRun(serverRun(status))
+    await vm.cancelRun(serverRun(status))
+    expect(api.cancelEtlRun).toHaveBeenCalledTimes(1)
+    expect(api.cancelEtlRun).toHaveBeenCalledWith(runId)
+    delayed.resolve(serverRun('CANCEL_REQUESTED'))
+    await pending
+    expect(vm.runtimeRun.status).toBe('CANCEL_REQUESTED')
+    expect(vm.notice).toBe(zh.jobs.cancelResponse)
+    expect(vm.cancellableRun(vm.runtimeRun)).toBe(false)
+    expect(vm.canStartRun).toBe(false)
+    expect(api.getEtlRun).toHaveBeenCalledWith(runId)
+  })
+
+  it.each(['CANCEL_REQUESTED', 'COMMITTING', 'UNKNOWN', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'])('does not offer forced cancellation for %s', async status => {
+    api.getFlowRuns.mockResolvedValue(page([serverRun(status)]))
+    const vm = await render()
+    await vm.cancelRun(serverRun(status))
+    expect(vm.cancellableRun(serverRun(status))).toBe(false)
+    expect(api.cancelEtlRun).not.toHaveBeenCalled()
+    if (['CANCEL_REQUESTED', 'COMMITTING', 'UNKNOWN', 'COMMIT_OUTCOME_UNKNOWN'].includes(status)) {
+      await vm.runVersion(publishedVersion())
+      expect(api.startFlowRun).not.toHaveBeenCalled()
+    }
+  })
+
+  it('reconciles a lost cancellation response before permitting any manual repeat', async () => {
+    api.cancelEtlRun.mockRejectedValue(new Error('cancel response lost'))
+    api.getEtlRun.mockResolvedValue(serverRun('CANCEL_REQUESTED'))
+    const vm = await render()
+    await vm.cancelRun(serverRun('RUNNING'))
+    expect(vm.operationError).toBe('cancel response lost')
+    expect(vm.notice).toBe('')
+    expect(vm.runtimeRun.status).toBe('CANCEL_REQUESTED')
+    await vm.cancelRun(serverRun('RUNNING'))
+    expect(api.cancelEtlRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores a current-state read that completes after the acceptance session has changed', async () => {
+    const delayed = deferred()
+    api.getEtlRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    const pending = vm.runVersion(publishedVersion())
+    await flushPromises()
+    expect(vm.runtimeRefreshing).toBe(true)
+    api.user.sessionRevision += 2
+    await flushPromises()
+    delayed.resolve(serverRun('SUCCEEDED'))
+    await pending
+    expect(vm.runtimeRun).toBeNull()
+    expect(vm.details.runs).toBeNull()
+    expect(vm.notice).toBe('')
+  })
+
+  it('does not let a late snapshot selection replace the version captured by an in-flight run', async () => {
+    const old = deferred()
+    api.getFlowVersion.mockReturnValue(old.promise)
+    const vm = await render()
+    const preview = vm.loadDetail('versions', otherVersionId)
+    await vm.runVersion(publishedVersion())
+    old.resolve({ ...publishedVersion({ id: otherVersionId }), snapshot: { plan: {} } })
+    await preview
+    expect(vm.details.versions).toBeNull()
+    expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId })
+    expect(vm.runtimeRun.versionId).toBe(versionId)
+  })
+
+  it('preserves cancellation 409, refreshes COMMIT_OUTCOME_UNKNOWN, and never force-cancels or reruns', async () => {
+    api.getFlowRuns.mockResolvedValue(page([serverRun('RUNNING')]))
+    api.cancelEtlRun.mockRejectedValue(httpFailure(409, 'ETL_CANCEL_COMMITTING'))
+    api.getEtlRun.mockResolvedValue(serverRun('COMMIT_OUTCOME_UNKNOWN'))
+    const vm = await render()
+    await vm.cancelRun(serverRun('RUNNING'))
+    expect(vm.operationError).toBe('ETL_CANCEL_COMMITTING')
+    expect(vm.notice).toBe(zh.jobs.cancelConflict)
+    expect(api.getEtlRun).toHaveBeenCalledWith(runId)
+    expect(vm.runtimeRun.status).toBe('COMMIT_OUTCOME_UNKNOWN')
+    await vm.cancelRun(serverRun('RUNNING'))
+    await vm.runVersion(publishedVersion())
+    expect(api.cancelEtlRun).toHaveBeenCalledTimes(1)
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+  })
+
+  it('VIEWER invokes neither runtime writes nor sources even via handlers, and real controls are absent', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.getFlowRuns.mockResolvedValue(page([serverRun('RUNNING')]))
+    const vm = await render(FlowDesigner, { viewer: true, realWidgets: true })
+    await vm.runVersion(publishedVersion())
+    await vm.cancelRun(serverRun('RUNNING'))
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+    expect(api.cancelEtlRun).not.toHaveBeenCalled()
+    expect(api.getSourceList).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="run-version"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="cancel-run"]').exists()).toBe(false)
+  })
+
+  it('real Element Plus version-row action accepts the selected version and exposes only a safe cancel request', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion(), publishedVersion({ id: otherVersionId, versionNo: 2 })]))
+    const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
+    await wrapper.get('[data-testid="job-tab-versions"]').trigger('click')
+    const controls = wrapper.findAll('[data-testid="run-version"]')
+    expect(controls).toHaveLength(2)
+    expect(controls[0].text()).toBe(en.jobs.runVersion)
+    expect(controls[0].isVisible()).toBe(true)
+    await controls[0].trigger('click')
+    await flushPromises()
+    expect(api.startFlowRun).toHaveBeenCalledWith(flowId, { versionId }, expect.any(String))
+    expect(vm.runtimeRun.status).toBe('RUNNING')
+    expect(wrapper.text()).toContain(en.jobs.requestCancel)
+    expect(wrapper.findAll('[data-testid="run-version"]').every(button => button.attributes('disabled') !== undefined)).toBe(true)
+  })
+
+  it('ignores old run acceptance after session A→B→A without fetching or painting it into the new session', async () => {
+    const delayed = deferred()
+    api.startFlowRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    const pending = vm.runVersion(publishedVersion())
+    api.user.sessionRevision += 2
+    await flushPromises()
+    delayed.resolve(serverRun('QUEUED'))
+    await pending
+    expect(vm.runtimeRun).toBeNull()
+    expect(vm.notice).toBe('')
+    expect(api.getEtlRun).not.toHaveBeenCalled()
+  })
+
+  it('does not bind a late run acceptance or cancellation to a different flow route', async () => {
+    const delayed = deferred()
+    api.startFlowRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    const pending = vm.runVersion(publishedVersion())
+    api.getFlow.mockResolvedValue(savedFlow({ id: otherId, name: 'other job' }))
+    api.route.params.id = otherId
+    api.route.fullPath = `/jobs/${otherId}`
+    await flushPromises()
+    delayed.resolve(serverRun('QUEUED'))
+    await pending
+    expect(vm.flow.id).toBe(otherId)
+    expect(vm.runtimeRun).toBeNull()
+    expect(api.getEtlRun).not.toHaveBeenCalled()
+  })
+
+  it('ignores late cancellation responses after identity change and never reports success on run 401', async () => {
+    api.startFlowRun.mockRejectedValueOnce(httpFailure(401, 'expired'))
+    const delayed = deferred()
+    api.cancelEtlRun.mockReturnValue(delayed.promise)
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    expect(vm.operationError).toBe('expired')
+    expect(vm.notice).toBe('')
+    expect(vm.runtimeRun).toBeNull()
+    const pending = vm.cancelRun(serverRun('RUNNING'))
+    api.user.sessionRevision++
+    await flushPromises()
+    delayed.resolve(serverRun('CANCEL_REQUESTED'))
+    await pending
+    expect(vm.runtimeRun).toBeNull()
+    expect(vm.notice).toBe('')
+    expect(api.getEtlRun).not.toHaveBeenCalled()
+  })
+})
+
+describe('FILE_SOURCE declaration, upload identity and generation guards', () => {
+  beforeEach(() => {
+    vi.stubGlobal('crypto', {
+      getRandomValues: bytes => webcrypto.getRandomValues(bytes),
+      subtle: { digest: vi.fn((algorithm, buffer) => {
+        expect(algorithm).toBe('SHA-256')
+        return Promise.resolve(Uint8Array.from(createHash('sha256').update(new Uint8Array(buffer)).digest()).buffer)
+      }) }
+    })
+  })
+
+  it('reads and saves an exact FILE_SOURCE schema with CAS, then reads it back without local upload state', async () => {
+    api.getFlow.mockResolvedValue(savedFileFlow())
+    let vm = await render()
+    expect(vm.form.sourceKind).toBe('FILE_SOURCE')
+    expect(vm.fileAsset).toEqual({ assetId, sizeBytes: fileText.length, sha256: fileSha })
+    expect(api.getSourceSchemas.mock.calls.map(call => call[0])).toEqual([3])
+    expect(api.getSourceColumns.mock.calls.map(call => call[0])).toEqual([3])
+    expect(vm.sourceColumns.map(column => column.columnName)).toEqual(['record_id', 'label'])
+    vm.changeFileFormat('NDJSON')
+    vm.addFileField()
+    vm.updateFileField(2, 'name', 'amount')
+    vm.updateFileField(2, 'type', 'DECIMAL')
+    vm.updateFileField(2, 'precision', 1000)
+    vm.updateFileField(2, 'scale', 999)
+    vm.updateFileField(2, 'nullable', false)
+    vm.addMapping()
+    vm.updateMapping(0, 'source', 'record_id')
+    vm.updateMapping(0, 'target', 'order_id')
+    await vm.saveDraft()
+    const [id, body] = api.saveFlowDraft.mock.calls[0]
+    expect(id).toBe(flowId)
+    expect(body.expectedRevision).toBe(3)
+    expect(body.definition.nodes[0]).toEqual({ id: 'source', kind: 'FILE_SOURCE', config: {
+      assetId, format: 'NDJSON', fields: [
+        { name: 'record_id', type: 'INT64', nullable: false }, { name: 'label', type: 'STRING', nullable: true, maxLength: 255 },
+        { name: 'amount', type: 'DECIMAL', nullable: false, precision: 1000, scale: 999 }
+      ]
+    } })
+    expect(Object.keys(body.definition.nodes[0].config)).toEqual(['assetId', 'format', 'fields'])
+    expect(Object.isFrozen(body.definition.nodes[0].config.fields[2])).toBe(true)
+    expect(vm.flow.revision).toBe(4)
+    expect(vm.dirty).toBe(false)
+    const saved = cloneJson(vm.flow)
+    wrapper.unmount()
+    api.getFlow.mockResolvedValue(saved)
+    vm = await render()
+    expect(draftPayload(vm.form)).toEqual({ name: body.name, description: body.description, definition: body.definition })
+    expect(vm.selectedFile).toBeNull()
+    expect(vm.pendingUpload).toBeNull()
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+  })
+
+  it('maps only declared file fields, rejects JDBC ghosts and clears mappings on schema/source identity changes', async () => {
+    api.getFlow.mockResolvedValue(savedFileFlow())
+    const vm = await render()
+    vm.form.mappings = []
+    vm.addMapping()
+    vm.updateMapping(0, 'source', 'id')
+    expect(vm.form.mappings[0].source).toBe('')
+    vm.updateMapping(0, 'source', 'record_id')
+    vm.updateMapping(0, 'target', 'order_id')
+    vm.addMapping()
+    vm.updateMapping(1, 'source', 'record_id')
+    expect(vm.form.mappings[1].source).toBe('record_id')
+    vm.updateFileField(0, 'name', 'new_id')
+    expect(vm.form.mappings).toEqual([])
+    expect(vm.sourceColumns[0].columnName).toBe('new_id')
+    vm.addMapping()
+    vm.updateMapping(0, 'source', 'new_id')
+    vm.removeFileField(0)
+    expect(vm.form.mappings).toEqual([])
+    vm.changeSourceKind('JDBC_SOURCE')
+    await flushPromises()
+    expect(vm.sourceColumns).toEqual([])
+    expect(vm.form.sourceKind).toBe('JDBC_SOURCE')
+    vm.changeDataSource('source', 1)
+    vm.changeSchema('source', 'mysql_catalog')
+    vm.changeTable('source', 'orders')
+    await flushPromises()
+    expect(vm.sourceColumns).toEqual(columns)
+    expect(api.getSourceColumns).toHaveBeenCalledWith(1, 'mysql_catalog', 'orders')
+  })
+
+  it('edits all nine logical types with only their bounded type-specific keys and explicit nullability', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.changeSourceKind('FILE_SOURCE')
+    vm.addFileField()
+    vm.updateFileField(0, 'name', 'value')
+    const defaults = { BOOLEAN: {}, INT64: {}, DECIMAL: { precision: 38, scale: 0 }, STRING: { maxLength: 255 }, BINARY: { maxLength: 255 }, DATE: {}, TIME: { fractionalSecondPrecision: 0 }, LOCAL_DATETIME: { fractionalSecondPrecision: 0 }, INSTANT: { fractionalSecondPrecision: 0 } }
+    for (const [type, constraints] of Object.entries(defaults)) {
+      vm.updateFileField(0, 'type', type)
+      expect(vm.form.fileSource.fields[0]).toEqual({ name: 'value', type, nullable: true, ...constraints })
+    }
+    vm.updateFileField(0, 'type', 'DECIMAL')
+    vm.updateFileField(0, 'precision', 1000)
+    vm.updateFileField(0, 'scale', 1000)
+    vm.updateFileField(0, 'scale', 1001)
+    vm.updateFileField(0, 'precision', 1001)
+    expect(vm.form.fileSource.fields[0]).toMatchObject({ precision: 1000, scale: 1000 })
+    vm.updateFileField(0, 'precision', 1)
+    expect(vm.form.fileSource.fields[0]).toMatchObject({ precision: 1, scale: 1 })
+    vm.updateFileField(0, 'precision', 0)
+    vm.updateFileField(0, 'scale', 0)
+    expect(vm.form.fileSource.fields[0]).toMatchObject({ precision: 1, scale: 0 })
+    for (const type of ['STRING', 'BINARY']) {
+      vm.updateFileField(0, 'type', type)
+      vm.updateFileField(0, 'maxLength', 1048576)
+      vm.updateFileField(0, 'maxLength', 1048577)
+      expect(vm.form.fileSource.fields[0].maxLength).toBe(1048576)
+      vm.updateFileField(0, 'maxLength', 1)
+      vm.updateFileField(0, 'maxLength', 0)
+      expect(vm.form.fileSource.fields[0].maxLength).toBe(1)
+    }
+    for (const type of ['TIME', 'LOCAL_DATETIME', 'INSTANT']) {
+      vm.updateFileField(0, 'type', type)
+      vm.updateFileField(0, 'fractionalSecondPrecision', 9)
+      vm.updateFileField(0, 'fractionalSecondPrecision', 10)
+      vm.updateFileField(0, 'fractionalSecondPrecision', -1)
+      vm.updateFileField(0, 'fractionalSecondPrecision', 1.5)
+      expect(vm.form.fileSource.fields[0].fractionalSecondPrecision).toBe(9)
+      vm.updateFileField(0, 'fractionalSecondPrecision', 0)
+      expect(vm.form.fileSource.fields[0].fractionalSecondPrecision).toBe(0)
+    }
+    vm.updateFileField(0, 'nullable', false)
+    vm.updateFileField(0, 'type', 'FUTURE')
+    expect(vm.form.fileSource.fields[0]).toEqual({ name: 'value', type: 'INSTANT', nullable: false, fractionalSecondPrecision: 0 })
+    vm.addFileField()
+    vm.updateFileField(1, 'name', 'value')
+    expect(vm.fileSchemaError).toBe(zh.jobs.file.fieldNamesInvalid)
+    expect(vm.mappingLocked).toBe(true)
+    vm.setField('name', 'invalid duplicate schema')
+    await vm.saveDraft()
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+
+  it.each(['CSV', 'JSON_ARRAY', 'NDJSON'])('selects %s explicitly and persists only assetId/format/fields after raw byte upload', async format => {
+    const vm = await render()
+    const file = chooseFile(vm)
+    vm.changeFileFormat(format)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    await vm.uploadFile()
+    const [bytes, key, size, hash, options] = api.uploadEtlFile.mock.calls[0]
+    expect(bytes).toBe(file)
+    expect(size).toBe(file.size)
+    expect(hash).toBe(fileSha)
+    expect(key).toMatch(/^etl-[0-9a-f]{32}$/)
+    expect(options.signal).toBeInstanceOf(AbortSignal)
+    const [algorithm, buffer] = globalThis.crypto.subtle.digest.mock.calls[0]
+    expect(algorithm).toBe('SHA-256')
+    expect(Array.from(new Uint8Array(buffer))).toEqual(Array.from(new TextEncoder().encode(fileText)))
+    expect(api.getEtlFileUpload).not.toHaveBeenCalled()
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+    expect(vm.selectedFile).toBeNull()
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.fileNotice).toBe(zh.jobs.file.uploaded)
+    expect(wrapper.get('[data-testid="file-sha256"]').text()).toBe(fileSha)
+    await vm.saveDraft()
+    const config = api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config
+    expect(config).toEqual({ assetId, format, fields: [] })
+    expect(JSON.stringify(config)).not.toContain(file.name)
+    expect(JSON.stringify(config)).not.toContain(key)
+    expect(JSON.stringify(config)).not.toContain('storageIdentity')
+  })
+
+  it('reconciles a lost response with the original key before showing upload success, without reposting', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(new Error('upload timeout'))
+    api.getEtlFileUpload.mockResolvedValueOnce(asset())
+    const vm = await render()
+    chooseFile(vm)
+    await vm.uploadFile()
+    const key = api.uploadEtlFile.mock.calls[0][1]
+    expect(api.getEtlFileUpload).toHaveBeenCalledWith(key, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(vm.fileAsset.sha256).toBe(fileSha)
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+    expect(vm.fileError).toBe('')
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.pendingOperation).toBeNull()
+    expect(vm.conflict).toBe(false)
+    expect(vm.saveUnknown).toBe(false)
+  })
+
+  it('freezes bytes/key/size/hash on unknown outcome and reconciles again before an explicit same-operation retry', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'upload response lost'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    const original = api.uploadEtlFile.mock.calls[0]
+    const pending = vm.pendingUpload
+    expect(Object.isFrozen(pending)).toBe(true)
+    expect(pending.file).toBe(file)
+    expect(pending).toMatchObject({ key: original[1], sizeBytes: file.size, sha256: fileSha })
+    expect(vm.pendingOperation).toBeNull()
+    expect(vm.editorLocked).toBe(false)
+    expect(vm.canStartRun).toBe(true)
+    expect(vm.fileDraftBlocked).toBe(true)
+    chooseFile(vm, sourceFile('replacement', 'other.csv'))
+    vm.changeFileFormat('NDJSON')
+    vm.clearSelectedFile()
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.form.fileSource.format).toBe('CSV')
+    await vm.uploadFile(); await vm.saveDraft()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(await api.leave()).toBe(false)
+    expect(api.confirm).toHaveBeenCalledWith(zh.jobs.leaveUncertain, zh.jobs.leaveTitle, expect.any(Object))
+    await vm.retryUpload()
+    const retry = api.uploadEtlFile.mock.calls[1]
+    expect(retry.slice(0, 4)).toEqual(original.slice(0, 4))
+    expect(retry[0]).toBe(original[0])
+    expect(api.getEtlFileUpload).toHaveBeenCalledTimes(2)
+    expect(api.getEtlFileUpload.mock.invocationCallOrder[1]).toBeLessThan(api.uploadEtlFile.mock.invocationCallOrder[1])
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+  })
+
+  it('uses a newly visible reconciled asset on retry without a second POST and never accepts a mismatched digest', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(new Error('lost'))
+    api.getEtlFileUpload.mockResolvedValueOnce(asset({ sha256: 'a'.repeat(64) })).mockResolvedValueOnce(asset())
+    const vm = await render()
+    chooseFile(vm)
+    await vm.uploadFile()
+    expect(vm.form.fileSource.assetId).toBe('')
+    expect(vm.pendingUpload).not.toBeNull()
+    expect(vm.fileError).toBe(zh.jobs.invalidResponse)
+    await vm.retryUpload()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+  })
+
+  it.each([413, 422, 403])('renders definitive upload %s without claiming an asset or creating an uncertain flow operation', async status => {
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(status, 'ETL_FILE_REJECTED'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    expect(vm.fileError).toBe('ETL_FILE_REJECTED')
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.form.fileSource.assetId).toBe('')
+    expect(vm.fileNotice).toBe('')
+    expect(vm.fileBusy).toBe('')
+    expect(vm.pendingOperation).toBeNull()
+    expect(api.getEtlFileUpload).not.toHaveBeenCalled()
+    vm.clearSelectedFile()
+    expect(vm.fileDraftBlocked).toBe(false)
+  })
+
+  it('keeps file 409 separate from draft/run conflicts and offers read-only reconciliation, never a new-key POST', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(409, 'ETL_FILE_INCOMPLETE'))
+    api.getEtlFileUpload.mockRejectedValue(httpFailure(409, 'ETL_FILE_INCOMPLETE'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    const key = vm.pendingUpload.key
+    expect(vm.pendingUpload.blocked).toBe(true)
+    expect(vm.pendingUpload.file).toBe(file)
+    expect(vm.conflict).toBe(false)
+    expect(vm.saveUnknown).toBe(false)
+    expect(vm.pendingOperation).toBeNull()
+    expect(wrapper.find('[data-testid="retry-upload"]').exists()).toBe(false)
+    await vm.retryUpload(); await vm.uploadFile()
+    await vm.reconcileUpload()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(api.getEtlFileUpload.mock.calls.every(call => call[0] === key)).toBe(true)
+  })
+
+  it('does not POST through an authentication rejection during retry reconciliation', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(new Error('lost'))
+    const vm = await render()
+    chooseFile(vm)
+    await vm.uploadFile()
+    api.getEtlFileUpload.mockRejectedValueOnce(httpFailure(403, 'denied'))
+    await vm.retryUpload()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(vm.pendingUpload).not.toBeNull()
+    expect(vm.fileError).toBe('denied')
+  })
+
+  it('rejects empty, oversized and non-File selections before hashing or network I/O', async () => {
+    const vm = await render()
+    vm.changeSourceKind('FILE_SOURCE')
+    const oversized = sourceFile()
+    Object.defineProperty(oversized, 'size', { value: 64 * 1024 * 1024 + 1 })
+    for (const file of [sourceFile(''), oversized, new Blob(['not a File'])]) {
+      vm.selectFile({ target: { files: [file], value: '' } })
+      expect(vm.selectedFile).toBeNull()
+      expect(vm.fileError).toBe(zh.jobs.file.sizeInvalid)
+      await vm.uploadFile()
+    }
+    expect(globalThis.crypto.subtle.digest).not.toHaveBeenCalled()
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+  })
+
+  it('accepts the inclusive 1-byte and 64-MiB selection bounds without uploading during selection', async () => {
+    const vm = await render()
+    vm.changeSourceKind('FILE_SOURCE')
+    for (const size of [1, 64 * 1024 * 1024]) {
+      const file = sourceFile('x')
+      Object.defineProperty(file, 'size', { value: size })
+      vm.selectFile({ target: { files: [file], value: '' } })
+      expect(vm.selectedFile).toBe(file)
+      expect(vm.fileError).toBe('')
+    }
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+    expect(globalThis.crypto.subtle.digest).not.toHaveBeenCalled()
+  })
+
+  it('does not apply late JDBC source metadata after switching to declared file fields', async () => {
+    const delayed = deferred()
+    api.getSourceColumns.mockImplementation(id => id === 1 ? delayed.promise : Promise.resolve(targetColumns))
+    const vm = await render()
+    expect(vm.metadata.source.loading).toBe(true)
+    vm.changeSourceKind('FILE_SOURCE')
+    vm.addFileField()
+    vm.updateFileField(0, 'name', 'declared')
+    delayed.resolve(columns)
+    await flushPromises()
+    expect(vm.metadata.source.columns).toEqual([])
+    expect(vm.metadata.source.loading).toBe(false)
+    expect(vm.sourceColumns.map(column => column.columnName)).toEqual(['declared'])
+    const calls = api.getSourceColumns.mock.calls.length
+    await vm.loadMetadata('source')
+    vm.changeDataSource('source', 2)
+    expect(api.getSourceColumns).toHaveBeenCalledTimes(calls)
+  })
+
+  it('reports unavailable WebCrypto without a plaintext upload or a retained new key', async () => {
+    vi.stubGlobal('crypto', { getRandomValues: bytes => webcrypto.getRandomValues(bytes) })
+    const vm = await render()
+    chooseFile(vm)
+    await vm.uploadFile()
+    expect(vm.fileError).toBe(zh.jobs.file.cryptoUnavailable)
+    expect(vm.fileBusy).toBe('')
+    expect(vm.pendingUpload).toBeNull()
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+  })
+
+  it('ignores hashing after source A→B→A and retains the selected File without creating an upload key', async () => {
+    const delayed = deferred()
+    const file = sourceFile()
+    file.arrayBuffer.mockReturnValueOnce(delayed.promise)
+    const vm = await render()
+    chooseFile(vm, file)
+    const operation = vm.uploadFile()
+    expect(vm.fileBusy).toBe('hashing')
+    vm.changeSourceKind('JDBC_SOURCE')
+    vm.changeSourceKind('FILE_SOURCE')
+    delayed.resolve(new TextEncoder().encode(fileText).buffer)
+    await operation
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.selectedFile).toBe(file)
+    expect(vm.fileBusy).toBe('')
+  })
+
+  it('aborts and ignores late upload success after source A→B→A, then retries only the preserved bytes/key', async () => {
+    const delayed = deferred()
+    api.uploadEtlFile.mockReturnValueOnce(delayed.promise)
+    const vm = await render()
+    const file = chooseFile(vm)
+    const operation = vm.uploadFile()
+    await flushPromises()
+    const original = api.uploadEtlFile.mock.calls[0]
+    vm.changeSourceKind('JDBC_SOURCE')
+    expect(original[4].signal.aborted).toBe(true)
+    vm.changeSourceKind('FILE_SOURCE')
+    delayed.resolve(asset())
+    await operation
+    expect(vm.form.fileSource.assetId).toBe('')
+    expect(vm.pendingUpload.file).toBe(file)
+    expect(vm.pendingUpload.key).toBe(original[1])
+    expect(vm.fileBusy).toBe('')
+    await vm.retryUpload()
+    expect(api.uploadEtlFile.mock.calls[1].slice(0, 4)).toEqual(original.slice(0, 4))
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+  })
+
+  it.each(['upload', 'reconcile', 'metadata'])('ignores late %s results after navigating to another flow and aborts the old request', async phase => {
+    const delayed = deferred()
+    if (phase === 'metadata') {
+      api.getFlow.mockResolvedValueOnce(savedFileFlow()).mockResolvedValue(savedFileFlow({ id: otherId, definition: savedFileFlow().definition }))
+      api.getEtlFile.mockReturnValueOnce(delayed.promise)
+    } else if (phase === 'upload') api.uploadEtlFile.mockReturnValueOnce(delayed.promise)
+    else { api.uploadEtlFile.mockRejectedValueOnce(new Error('lost')); api.getEtlFileUpload.mockReturnValueOnce(delayed.promise) }
+    const vm = await render()
+    let operation
+    if (phase !== 'metadata') { chooseFile(vm); operation = vm.uploadFile(); await flushPromises() }
+    const request = phase === 'metadata' ? api.getEtlFile.mock.calls[0] : phase === 'upload' ? api.uploadEtlFile.mock.calls[0] : api.getEtlFileUpload.mock.calls[0]
+    const next = savedFileFlow({ id: otherId, name: 'new file route' })
+    next.definition.nodes[0].config.assetId = otherAssetId
+    api.getFlow.mockResolvedValue(next)
+    api.route.params.id = otherId
+    api.route.fullPath = `/jobs/${otherId}`
+    await flushPromises()
+    expect(request.at(-1).signal.aborted).toBe(true)
+    delayed.resolve(asset())
+    await operation
+    await flushPromises()
+    expect(vm.flow.id).toBe(otherId)
+    expect(vm.form.fileSource.assetId).toBe(otherAssetId)
+    expect(vm.fileAsset.assetId).toBe(otherAssetId)
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.selectedFile).toBeNull()
+    expect(vm.fileBusy).toBe('')
+    expect(vm.fileNotice).toBe('')
+  })
+
+  it('never paints an old upload into a new identity or invokes reconciliation after its scope expired', async () => {
+    const delayed = deferred()
+    api.uploadEtlFile.mockReturnValueOnce(delayed.promise)
+    const vm = await render()
+    chooseFile(vm)
+    const operation = vm.uploadFile()
+    await flushPromises()
+    api.user.sessionRevision += 2
+    await flushPromises()
+    delayed.reject(new Error('old upload lost'))
+    await operation
+    expect(vm.form.sourceKind).toBe('JDBC_SOURCE')
+    expect(vm.form.fileSource.assetId).toBe('')
+    expect(vm.pendingUpload).toBeNull()
+    expect(vm.fileError).toBe('')
+    expect(api.getEtlFileUpload).not.toHaveBeenCalled()
+  })
+
+  it('VIEWER displays a file definition with disabled real controls and invokes no file or JDBC operations', async () => {
+    api.getFlow.mockResolvedValue(savedFileFlow())
+    const vm = await render(FlowDesigner, { viewer: true, realWidgets: true, locale: 'en-US' })
+    expect(wrapper.get('#source-file').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#source-file').attributes('aria-label')).toBe(en.jobs.file.select)
+    expect(wrapper.get('[data-testid="file-asset-id"]').text()).toBe(assetId)
+    expect(wrapper.find('[data-testid="upload-file"]').exists()).toBe(false)
+    vm.selectFile({ target: { files: [sourceFile()], value: '' } })
+    vm.addFileField(); vm.removeFileField(0); vm.updateFileField(0, 'name', 'forbidden')
+    vm.changeSourceKind('JDBC_SOURCE')
+    await vm.uploadFile(); await vm.retryUpload(); await vm.reconcileUpload(); await vm.loadFileAsset()
+    await vm.loadMetadata('source'); await vm.loadMetadata('sink')
+    expect(vm.form.sourceKind).toBe('FILE_SOURCE')
+    expect(vm.form.fileSource.fields[0].name).toBe('record_id')
+    expect(vm.selectedFile).toBeNull()
+    for (const key of ['uploadEtlFile', 'getEtlFileUpload', 'getEtlFile', 'getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns']) expect(api[key]).not.toHaveBeenCalled()
+  })
+
+  it.each(['kind', 'fieldType', 'fieldProperty', 'graphProperty'])('preserves unknown file %s read-only without flattening it', async unknown => {
+    const result = savedFileFlow()
+    if (unknown === 'kind') result.definition.nodes[0].kind = 'FUTURE_SOURCE'
+    if (unknown === 'fieldType') result.definition.nodes[0].config.fields[0].type = 'JSON'
+    if (unknown === 'fieldProperty') result.definition.nodes[0].config.fields[0].futureConstraint = 1
+    if (unknown === 'graphProperty') result.definition.executionHints = { future: true }
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(false)
+    expect(vm.rawDefinition).toEqual(result.definition)
+    vm.changeSourceKind('FILE_SOURCE')
+    await vm.saveDraft(); await vm.uploadFile()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+    expect(api.getSourceList).not.toHaveBeenCalled()
+    expect(api.getEtlFile).not.toHaveBeenCalled()
+  })
+})
+
+describe('HTTP_SOURCE explicit configuration and server-owned transport', () => {
+  beforeEach(() => {
+    vi.stubGlobal('crypto', webcrypto)
+    vi.stubGlobal('fetch', vi.fn())
+    vi.stubGlobal('XMLHttpRequest', vi.fn())
+  })
+
+  async function pick(id, label) {
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    const stage = id.startsWith('sink-') ? 'sink' : id.startsWith('mapping-') ? 'mapping' : 'source'
+    await wrapper.get(`[data-stage="${stage}"]`).trigger('click')
+    expect(wrapper.get(`#${id}`).isVisible()).toBe(true)
+    await wrapper.get(`#${id}`).trigger('click')
+    await flushPromises()
+    const list = document.getElementById(wrapper.get(`#${id}`).attributes('aria-controls'))
+    expect(list).not.toBeNull()
+    const option = Array.from(list.querySelectorAll('[role="option"]')).find(item => item.textContent.trim() === label)
+    expect(option).toBeDefined()
+    option.click()
+    await flushPromises()
+  }
+  async function clickText(label) {
+    if ([zh.jobs.addMapping, en.jobs.addMapping].includes(label)) await wrapper.get('[data-stage="mapping"]').trigger('click')
+    const button = wrapper.findAll('button').find(item => item.text() === label && item.isVisible())
+    expect(button).toBeDefined()
+    await button.trigger('click')
+    await flushPromises()
+  }
+  async function enterNumber(id, value) {
+    await wrapper.get(`#${id}`).setValue(String(value))
+    await wrapper.get(`#${id}`).trigger('change')
+    await flushPromises()
+  }
+  function expectNoSourceTransport() {
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+    expect(globalThis.XMLHttpRequest).not.toHaveBeenCalled()
+    for (const key of ['uploadEtlFile', 'getEtlFileUpload', 'getEtlFile']) expect(api[key]).not.toHaveBeenCalled()
+  }
+
+  it('uses real DOM controls to select HTTP, declare a schema/map and save the exact body with sink-only metadata', async () => {
+    await render(FlowDesigner, { fresh: true, realWidgets: true })
+    await wrapper.get('#flow-name').setValue('HTTP body import')
+    await pick('source-kind', zh.jobs.httpSource)
+    expect(wrapper.find('#source-file').exists()).toBe(false)
+    expect(wrapper.find('#source-source').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="upload-file"]').exists()).toBe(false)
+    expect(wrapper.get('#http-url').attributes('maxlength')).toBe('4096')
+    await wrapper.get('#http-url').setValue(httpUrl)
+    await pick('http-format', 'NDJSON')
+    await enterNumber('http-max-bytes', 4096)
+    await enterNumber('http-max-pages', 3)
+    await wrapper.get('[data-testid="add-http-field"]').trigger('click')
+    await wrapper.get('#http-field-name-0').setValue('amount')
+    await pick('http-field-type-0', 'DECIMAL')
+    await pick('http-field-nullable-0', zh.jobs.file.nullableNo)
+    await enterNumber('http-field-precision-0', 20)
+    await enterNumber('http-field-scale-0', 4)
+    await pick('sink-source', 'PG target (POSTGRESQL)')
+    await pick('sink-schema', 'archive')
+    await pick('sink-table', 'orders_copy')
+    await clickText(zh.jobs.addMapping)
+    await pick('mapping-source-0', 'amount · DECIMAL')
+    await pick('mapping-target-0', `order_id · 4 · ${zh.jobs.primaryKey}`)
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    const [body, key] = api.createFlow.mock.calls[0]
+    expect(body.definition.nodes[0]).toEqual({ id: 'source', kind: 'HTTP_SOURCE', config: {
+      url: httpUrl, format: 'NDJSON', maxBytes: 4096, maxPages: 3, fields: [{ name: 'amount', type: 'DECIMAL', nullable: false, precision: 20, scale: 4 }]
+    } })
+    expect(Object.keys(body.definition.nodes[0].config)).toEqual(['url', 'format', 'maxBytes', 'maxPages', 'fields'])
+    expect(body.definition.nodes[1].config.mappings).toEqual([{ source: 'amount', target: 'order_id' }])
+    expect(body.definition.nodes[2].config).toMatchObject({ dataSourceId: 3, schema: 'archive', table: 'orders_copy', writeMode: 'INSERT' })
+    expect(Object.isFrozen(body.definition.nodes[0].config.fields[0])).toBe(true)
+    expect(key).toMatch(/^etl-[0-9a-f]{32}$/)
+    expect(api.getSourceSchemas).toHaveBeenCalled()
+    expect(api.getSourceTables).toHaveBeenCalled()
+    expect(api.getSourceColumns).toHaveBeenCalledWith(3, 'archive', 'orders_copy')
+    for (const name of ['getSourceSchemas', 'getSourceTables', 'getSourceColumns']) expect(api[name].mock.calls.every(call => call[0] === 3)).toBe(true)
+    expect(JSON.stringify(api.getSourceList.mock.calls)).not.toContain(httpUrl)
+    expect(api.replace).toHaveBeenCalledWith({ name: 'FlowDesigner', params: { id: flowId } })
+    expect(wrapper.text()).not.toContain(httpUrl)
+    expect(wrapper.text()).not.toContain('sample-marker')
+    expectNoSourceTransport()
+  })
+
+  it.each(['CSV', 'JSON_ARRAY', 'NDJSON'])('round-trips saved HTTP %s with CAS and without file assets or source JDBC metadata', async format => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    let vm = await render()
+    vm.updateHttpSource('format', format)
+    await vm.saveDraft()
+    const [id, body] = api.saveFlowDraft.mock.calls[0]
+    expect(id).toBe(flowId)
+    expect(body.expectedRevision).toBe(3)
+    expect(body.definition.nodes[0].config).toEqual({ ...savedHttpFlow().definition.nodes[0].config, format })
+    expect(Object.keys(body.definition.nodes[0].config)).toEqual(['url', 'format', 'maxBytes', 'fields'])
+    expect(vm.flow.revision).toBe(4)
+    expect(vm.dirty).toBe(false)
+    const saved = cloneJson(vm.flow)
+    wrapper.unmount()
+    api.getFlow.mockResolvedValue(saved)
+    vm = await render()
+    expect(draftPayload(vm.form)).toEqual({ name: body.name, description: body.description, definition: body.definition })
+    expect(vm.sourceColumns.map(column => column.columnName)).toEqual(['record_id', 'label'])
+    expect(vm.metadata.source.columns).toEqual([])
+    await vm.loadMetadata('source')
+    vm.changeDataSource('source', 2); vm.changeSchema('source', 'ghost'); vm.changeTable('source', 'ghost')
+    expect(vm.form.source).toEqual(emptyDraft().source)
+    for (const name of ['getSourceSchemas', 'getSourceTables', 'getSourceColumns']) expect(api[name].mock.calls.every(call => call[0] === 3)).toBe(true)
+    expectNoSourceTransport()
+  })
+
+  it('edits all nine HTTP logical types through real controls and persists only each type’s explicit constraints', async () => {
+    await render(FlowDesigner, { fresh: true, realWidgets: true, locale: 'en-US' })
+    await wrapper.get('#flow-name').setValue('Nine explicit types')
+    await pick('source-kind', en.jobs.httpSource)
+    await wrapper.get('#http-url').setValue(httpUrl)
+    const declarations = [
+      { name: 'enabled', type: 'BOOLEAN', nullable: false }, { name: 'id', type: 'INT64', nullable: false },
+      { name: 'amount', type: 'DECIMAL', nullable: false, precision: 20, scale: 4 },
+      { name: 'title', type: 'STRING', nullable: false, maxLength: 256 }, { name: 'bytes', type: 'BINARY', nullable: false, maxLength: 4096 },
+      { name: 'day', type: 'DATE', nullable: false }, { name: 'time', type: 'TIME', nullable: false, fractionalSecondPrecision: 3 },
+      { name: 'local', type: 'LOCAL_DATETIME', nullable: false, fractionalSecondPrecision: 6 }, { name: 'instant', type: 'INSTANT', nullable: false, fractionalSecondPrecision: 9 }
+    ]
+    for (const [index, field] of declarations.entries()) {
+      await wrapper.get('[data-testid="add-http-field"]').trigger('click')
+      await wrapper.get(`#http-field-name-${index}`).setValue(field.name)
+      await pick(`http-field-type-${index}`, field.type)
+      await pick(`http-field-nullable-${index}`, en.jobs.file.nullableNo)
+      for (const constraint of ['precision', 'scale', 'maxLength', 'fractionalSecondPrecision']) {
+        expect(wrapper.find(`#http-field-${constraint}-${index}`).exists()).toBe(constraint in field)
+        if (constraint in field) await enterNumber(`http-field-${constraint}-${index}`, field[constraint])
+      }
+    }
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config.fields).toEqual(declarations)
+    expectNoSourceTransport()
+  })
+
+  it('saves incomplete HTTP fields from real DOM but refuses duplicate names on preflight and publication', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('#http-url').setValue('')
+    await wrapper.get('#http-field-name-1').setValue('record_id')
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    const config = api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config
+    expect(config.url).toBe('')
+    expect(config.fields.map(field => field.name)).toEqual(['record_id', 'record_id'])
+    await wrapper.get('[data-testid="validate-flow"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(zh.jobs.http.urlRequired)
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    await wrapper.get('#http-url').setValue(httpUrl)
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="validate-flow"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain(zh.jobs.http.fieldNamesInvalid)
+    expect(wrapper.get('[data-testid="publish-flow"]').attributes('disabled')).toBeDefined()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['empty schema', [], 'fieldsRequired'],
+    ['empty field', [{}], 'fieldNamesInvalid'],
+    ['missing type', [{ name: 'id', nullable: false }], 'fieldConstraintsInvalid'],
+    ['missing nullability', [{ name: 'id', type: 'INT64' }], 'fieldConstraintsInvalid'],
+    ['duplicate names', [{ name: 'id', type: 'INT64', nullable: false }, { name: 'id', type: 'INT64', nullable: true }], 'fieldNamesInvalid'],
+    ['zero precision', [{ name: 'id', type: 'DECIMAL', nullable: false, precision: 0, scale: 0 }], 'fieldConstraintsInvalid'],
+    ['oversized precision', [{ name: 'id', type: 'DECIMAL', nullable: false, precision: 1001, scale: 0 }], 'fieldConstraintsInvalid'],
+    ['scale above precision', [{ name: 'id', type: 'DECIMAL', nullable: false, precision: 2, scale: 3 }], 'fieldConstraintsInvalid'],
+    ['zero length', [{ name: 'id', type: 'STRING', nullable: false, maxLength: 0 }], 'fieldConstraintsInvalid'],
+    ['oversized length', [{ name: 'id', type: 'BINARY', nullable: false, maxLength: 1048577 }], 'fieldConstraintsInvalid'],
+    ['negative fractional seconds', [{ name: 'id', type: 'TIME', nullable: false, fractionalSecondPrecision: -1 }], 'fieldConstraintsInvalid'],
+    ['oversized fractional seconds', [{ name: 'id', type: 'INSTANT', nullable: false, fractionalSecondPrecision: 10 }], 'fieldConstraintsInvalid']
+  ])('preserves a %s draft while clearly rejecting it for preflight/publish', async (_label, fields, message) => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.fields = fields
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config.fields).toEqual(fields)
+    await vm.preflight(); await vm.publish()
+    expect(vm.operationError).toBe(zh.jobs.http[message] || zh.jobs.file[message])
+    expect(vm.canPublish).toBe(false)
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('round-trips explicitly configured HTTP maxPages through draft save and reload', async () => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.maxPages = 4
+    api.getFlow.mockResolvedValue(result)
+    let vm = await render()
+    expect(vm.form.httpSource.maxPages).toBe(4)
+    await vm.saveDraft()
+    const [id, body] = api.saveFlowDraft.mock.calls[0]
+    expect(id).toBe(flowId)
+    expect(body.definition.nodes[0].config).toEqual({ ...result.definition.nodes[0].config, maxPages: 4 })
+    expect(Object.keys(body.definition.nodes[0].config)).toEqual(['url', 'format', 'maxBytes', 'maxPages', 'fields'])
+    const saved = cloneJson(vm.flow)
+    wrapper.unmount()
+    api.getFlow.mockResolvedValue(saved)
+    vm = await render()
+    expect(vm.form.httpSource.maxPages).toBe(4)
+    expect(draftPayload(vm.form).definition.nodes[0].config.maxPages).toBe(4)
+    expectNoSourceTransport()
+  })
+
+  it.each([0, -1, 101, Number.MAX_SAFE_INTEGER])('rejects the invalid HTTP maxPages=%s before save/preflight/publish', async maxPages => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.maxPages = maxPages
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.httpDraftError).toBe(zh.jobs.http.maxPagesInvalid)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.operationError).toBe(zh.jobs.http.maxPagesInvalid)
+    for (const name of ['saveFlowDraft', 'validateFlow', 'publishFlow']) expect(api[name]).not.toHaveBeenCalled()
+  })
+
+  it.each([0, -1, 67108865, Number.MAX_SAFE_INTEGER])('rejects the invalid HTTP maxBytes=%s before save/preflight/publish', async maxBytes => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.maxBytes = maxBytes
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.httpDraftError).toBe(zh.jobs.http.maxBytesInvalid)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.operationError).toBe(zh.jobs.http.maxBytesInvalid)
+    for (const name of ['saveFlowDraft', 'validateFlow', 'publishFlow']) expect(api[name]).not.toHaveBeenCalled()
+  })
+
+  it('rejects malformed numeric/format edits without coercion and accepts inclusive HTTP byte limits', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    const vm = await render()
+    vm.updateHttpSource('maxPages', 5)
+    for (const value of [0, -1, 101, 1.5, '7', null, undefined, true, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      vm.updateHttpSource('maxPages', value)
+      expect(vm.form.httpSource.maxPages).toBe(5)
+      expect(vm.operationError).toBe(zh.jobs.http.maxPagesInvalid)
+    }
+    for (const value of [1, 100]) {
+      vm.updateHttpSource('maxPages', value)
+      expect(vm.form.httpSource.maxPages).toBe(value)
+    }
+    for (const value of [0, -1, 67108865, 1.5, '1024', null, undefined, true, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      vm.updateHttpSource('maxBytes', value)
+      expect(vm.form.httpSource.maxBytes).toBe(67108864)
+      expect(vm.operationError).toBe(zh.jobs.http.maxBytesInvalid)
+    }
+    vm.updateHttpSource('format', 'XML')
+    vm.updateHttpSource('url', 'x'.repeat(4097))
+    expect(vm.form.httpSource.format).toBe('JSON_ARRAY')
+    expect(vm.form.httpSource.url).toBe(httpUrl)
+    expect(vm.operationError).toBe(zh.jobs.http.urlInvalid)
+    for (const value of [1, 67108864]) {
+      vm.updateHttpSource('maxBytes', value)
+      expect(vm.form.httpSource.maxBytes).toBe(value)
+    }
+    expectNoSourceTransport()
+  })
+
+  it.each(['headers', 'auth', 'assetId', 'dataSourceId', 'password', 'policyId', 'policyHash', 'allowedOrigins', 'futureOption', 'fieldType', 'fieldProperty', 'graphProperty'])('preserves HTTP %s read-only instead of flattening unknown content', async unknown => {
+    const result = savedHttpFlow()
+    const config = result.definition.nodes[0].config
+    if (unknown === 'fieldType') config.fields[0].type = 'UUID'
+    else if (unknown === 'fieldProperty') config.fields[0].futureConstraint = 1
+    else if (unknown === 'graphProperty') result.definition.executionHints = { future: true }
+    else config[unknown] = 'unknown-content'
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(false)
+    expect(vm.rawDefinition).toEqual(result.definition)
+    vm.updateHttpSource('url', 'must not replace the raw graph')
+    vm.changeSourceKind('JDBC_SOURCE')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.rawDefinition).toEqual(result.definition)
+    for (const name of ['saveFlowDraft', 'validateFlow', 'publishFlow', 'getSourceList', 'getSourceSchemas', 'getSourceColumns']) expect(api[name]).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="save-flow"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(httpUrl)
+    expectNoSourceTransport()
+  })
+
+  it('clears source metadata/mappings on JDBC→HTTP→FILE→HTTP and ignores a late JDBC response', async () => {
+    const delayed = deferred()
+    api.getSourceColumns.mockImplementation(id => id === 1 ? delayed.promise : Promise.resolve(targetColumns))
+    const vm = await render()
+    vm.changeSourceKind('HTTP_SOURCE')
+    vm.updateHttpSource('url', httpUrl)
+    vm.addFileField(); vm.updateFileField(0, 'name', 'declared')
+    delayed.resolve(columns)
+    await flushPromises()
+    expect(vm.metadata.source).toEqual({ schemas: [], tables: [], columns: [], loading: false, error: '' })
+    expect(vm.sourceColumns.map(column => column.columnName)).toEqual(['declared'])
+    expect(vm.form.mappings).toEqual([])
+    vm.addMapping(); vm.updateMapping(0, 'source', 'id')
+    expect(vm.form.mappings[0].source).toBe('')
+    vm.updateMapping(0, 'source', 'declared'); vm.updateMapping(0, 'target', 'order_id')
+    const metadataCalls = api.getSourceColumns.mock.calls.length
+    vm.changeSourceKind('FILE_SOURCE')
+    expect(vm.form.mappings).toEqual([])
+    expect(vm.form.fileSource).toEqual(emptyDraft().fileSource)
+    expect(vm.sourceColumns).toEqual([])
+    vm.changeSourceKind('HTTP_SOURCE')
+    expect(vm.form.httpSource.url).toBe(httpUrl)
+    expect(vm.form.httpSource.fields[0].name).toBe('declared')
+    expect(vm.form.mappings).toEqual([])
+    expect(vm.metadata.sink.columns).toEqual(targetColumns)
+    await vm.loadMetadata('source')
+    expect(api.getSourceColumns).toHaveBeenCalledTimes(metadataCalls)
+    expectNoSourceTransport()
+  })
+
+  it('keeps an unknown file upload blocked after switching to HTTP until the original key is reconciled', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'lost upload response'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    const pending = vm.pendingUpload
+    expect(pending.file).toBe(file)
+    vm.changeSourceKind('HTTP_SOURCE')
+    await nextTick()
+    expect(vm.pendingUpload).toBe(pending)
+    expect(vm.fileDraftBlocked).toBe(true)
+    expect(wrapper.text()).toContain(zh.jobs.http.uploadUnresolved)
+    expect(wrapper.find('#source-file').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="upload-file"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="reconcile-upload"]').exists()).toBe(false)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish(); await vm.retryUpload()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    vm.changeSourceKind('FILE_SOURCE')
+    api.getEtlFileUpload.mockResolvedValueOnce(asset())
+    await vm.reconcileUpload()
+    expect(api.getEtlFileUpload).toHaveBeenLastCalledWith(pending.key, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+    expect(vm.pendingUpload).toBeNull()
+    vm.changeSourceKind('HTTP_SOURCE')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config).toEqual(emptyDraft().httpSource)
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  it('aborts a file upload on FILE→HTTP→FILE without accepting late success or discarding its frozen bytes/key', async () => {
+    const delayed = deferred()
+    api.uploadEtlFile.mockReturnValueOnce(delayed.promise)
+    const vm = await render()
+    const file = chooseFile(vm)
+    const operation = vm.uploadFile()
+    await vi.waitFor(() => expect(api.uploadEtlFile).toHaveBeenCalledTimes(1))
+    const original = api.uploadEtlFile.mock.calls[0]
+    vm.changeSourceKind('HTTP_SOURCE')
+    expect(original[4].signal.aborted).toBe(true)
+    expect(vm.fileDraftBlocked).toBe(true)
+    vm.changeSourceKind('FILE_SOURCE')
+    delayed.resolve(asset())
+    await operation
+    expect(vm.form.fileSource.assetId).toBe('')
+    expect(vm.pendingUpload).toMatchObject({ file, key: original[1], sha256: original[3] })
+    await vm.retryUpload()
+    expect(api.uploadEtlFile.mock.calls[1].slice(0, 4)).toEqual(original.slice(0, 4))
+    expect(vm.form.fileSource.assetId).toBe(assetId)
+    expect(globalThis.fetch).not.toHaveBeenCalled()
+  })
+
+  it('retains the HTTP create body/key after an unknown result and refuses edits before same-operation reconciliation', async () => {
+    api.createFlow.mockRejectedValueOnce(httpFailure(503, 'response lost'))
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.setField('name', 'HTTP draft')
+    vm.changeSourceKind('HTTP_SOURCE')
+    vm.updateHttpSource('url', httpUrl)
+    await vm.saveDraft()
+    const original = api.createFlow.mock.calls[0]
+    expect(Object.isFrozen(original[0].definition.nodes[0].config)).toBe(true)
+    vm.updateHttpSource('url', 'https://example.invalid/changed')
+    vm.changeSourceKind('JDBC_SOURCE')
+    expect(vm.form.httpSource.url).toBe(httpUrl)
+    expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
+    await vm.retryPending()
+    expect(api.createFlow.mock.calls[1][0]).toBe(original[0])
+    expect(api.createFlow.mock.calls[1][1]).toBe(original[1])
+    expect(vm.pendingOperation).toBeNull()
+    expectNoSourceTransport()
+  })
+
+  it('keeps HTTP save→preflight→publish→explicit-version run→cancel on the existing APIs', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 4, protocolVersion: 1, plan: {} })
+    api.publishFlow.mockResolvedValue(publishedVersion({ draftRevision: 4 }))
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion({ draftRevision: 4 })]))
+    api.getEtlRun.mockResolvedValueOnce(serverRun('RUNNING')).mockResolvedValueOnce(serverRun('CANCEL_REQUESTED'))
+    const vm = await render()
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).toHaveBeenCalledWith(flowId, expect.objectContaining({ expectedRevision: 3 }))
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4)
+    expect(api.publishFlow).toHaveBeenCalledWith(flowId, { expectedRevision: 4 }, expect.any(String))
+    await vm.runVersion(publishedVersion({ draftRevision: 4 }))
+    expect(api.startFlowRun).toHaveBeenCalledWith(flowId, { versionId }, expect.any(String))
+    expect(vm.runtimeRun.status).toBe('RUNNING')
+    await vm.cancelRun(vm.runtimeRun)
+    expect(api.cancelEtlRun).toHaveBeenCalledWith(runId)
+    expect(vm.runtimeRun.status).toBe('CANCEL_REQUESTED')
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    expect(api.publishFlow).toHaveBeenCalledTimes(1)
+    expectNoSourceTransport()
+  })
+
+  it('leaves URL authority to server preflight, redacts diagnostics/snapshots and never fetches or puts the URL in queries', async () => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.url = 'http://127.0.0.1/rows?token=private-marker'
+    api.getFlow.mockResolvedValue(result)
+    api.validateFlow.mockRejectedValue(httpFailure(422, `ETL_HTTP_URL_REJECTED ${result.definition.nodes[0].config.url} ${encodeURIComponent(httpUrl)}`))
+    api.getFlowVersion.mockResolvedValue({ ...publishedVersion(), snapshot: { definition: savedHttpFlow().definition } })
+    const vm = await render()
+    await vm.preflight()
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 3)
+    expect(vm.operationError).toContain('ETL_HTTP_URL_REJECTED')
+    expect(vm.operationError).not.toContain('private-marker')
+    expect(vm.operationError).not.toContain('sample-marker')
+    await vm.loadDetail('versions', versionId)
+    expect(wrapper.text()).toContain(zh.jobs.http.urlRedacted)
+    expect(wrapper.text()).not.toMatch(/127\.0\.0\.1|private-marker|example\.invalid|sample-marker/)
+    for (const name of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns', 'getFlowVersions', 'getFlowRuns']) expect(JSON.stringify(api[name].mock.calls)).not.toContain(result.definition.nodes[0].config.url)
+    expectNoSourceTransport()
+  })
+
+  it('ignores a late HTTP preflight after an A→B→A identity revision and keeps the new draft untouched', async () => {
+    const delayed = deferred()
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    api.validateFlow.mockReturnValueOnce(delayed.promise)
+    const vm = await render()
+    const operation = vm.preflight()
+    vm.updateHttpSource('url', 'https://example.invalid/blocked')
+    expect(vm.form.httpSource.url).toBe(httpUrl)
+    api.user.sessionRevision += 2
+    await flushPromises()
+    delayed.resolve({ valid: true, draftRevision: 3, plan: {} })
+    await operation
+    expect(vm.validation).toBeNull()
+    expect(vm.form.httpSource.url).toBe(httpUrl)
+    expect(vm.canPublish).toBe(false)
+    expectNoSourceTransport()
+  })
+
+  it('VIEWER sees disabled HTTP fields but no mutators, uploads, run/save actions or source network access', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    const vm = await render(FlowDesigner, { viewer: true, realWidgets: true, locale: 'en-US' })
+    const original = cloneJson(vm.form)
+    for (const id of ['http-url', 'http-max-bytes', 'http-field-name-0', 'http-field-maxLength-1']) expect(wrapper.get(`#${id}`).attributes('disabled')).toBeDefined()
+    for (const id of ['source-kind', 'http-format', 'http-field-type-0', 'http-field-nullable-0']) expect(wrapper.get(`#${id}`).attributes('disabled')).toBeDefined()
+    for (const testId of ['save-flow', 'validate-flow', 'publish-flow', 'upload-file', 'add-http-field', 'remove-http-field', 'run-version', 'cancel-run']) expect(wrapper.find(`[data-testid="${testId}"]`).exists()).toBe(false)
+    expect(wrapper.find('#source-file').exists()).toBe(false)
+    expect(wrapper.findAll('button').some(button => [en.common.delete, en.jobs.addMapping].includes(button.text()))).toBe(false)
+    vm.updateHttpSource('url', 'https://example.invalid/forbidden')
+    vm.updateHttpSource('maxBytes', 1)
+    vm.changeSourceKind('FILE_SOURCE')
+    vm.addFileField(); vm.removeFileField(0); vm.updateFileField(0, 'name', 'forbidden')
+    vm.addMapping(); vm.removeMapping(0)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish(); await vm.runVersion(publishedVersion())
+    await vm.uploadFile(); await vm.loadMetadata('source'); await vm.loadMetadata('sink')
+    expect(vm.form).toEqual(original)
+    for (const name of ['createFlow', 'saveFlowDraft', 'validateFlow', 'publishFlow', 'startFlowRun', 'getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns']) expect(api[name]).not.toHaveBeenCalled()
+    expectNoSourceTransport()
+  })
+})
+
+describe('protocol-2 source designer', () => {
+  it.each(['JDBC_SOURCE', 'HTTP_SOURCE'])('loads and saves a %s chain with its original steps', async sourceKind => {
+    const flow = savedChainFlow()
+    flow.definition.nodes[0] = sourceKind === 'JDBC_SOURCE'
+      ? { id: 'source', kind: sourceKind, config: { dataSourceId: 1, schema: 'app', table: 'orders', whereCondition: 'id >= 2' } }
+      : { id: 'source', kind: sourceKind, config: { url: 'https://export.example/orders', format: 'NDJSON', maxBytes: 4096, fields: [
+        { name: 'id', type: 'INT64', nullable: false }
+      ] } }
+    flow.definition.nodes[1].config.mappings[0].source = 'id'
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.chainEnabled).toBe(true)
+    expect(vm.form.sourceKind).toBe(sourceKind)
+    expect(vm.chainInputFields(0)[0]).toEqual({ name: 'id', type: 'INT64', nullable: false })
+    expect(vm.chainOutputFields.map(field => field.name)).toEqual(['order_id'])
+    vm.setField('name', 'Edited source chain')
+    await vm.saveDraft()
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition.nodes).toEqual(flow.definition.nodes)
+    expect(body.definition.protocolVersion).toBe(2)
+    expect(Object.isFrozen(body.definition.nodes[1].config.mappings)).toBe(true)
+  })
+
+  it('keeps chain steps enabled when switching among all three source kinds', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    const steps = cloneJson(vm.form.chain.steps)
+    for (const kind of ['JDBC_SOURCE', 'HTTP_SOURCE', 'FILE_SOURCE']) {
+      vm.changeSourceKind(kind)
+      await flushPromises()
+      expect(vm.chainEnabled).toBe(true)
+      expect(vm.form.chain.steps).toEqual(steps)
+    }
+    vm.changeSourceKind('JDBC_SOURCE')
+    vm.toggleChain(false)
+    expect(vm.chainEnabled).toBe(false)
+    vm.toggleChain(true)
+    expect(vm.chainEnabled).toBe(true)
+    expect(vm.form.chain.steps).toEqual(steps)
+  })
+})
+
+describe('HTTP file output chain designer', () => {
+  function httpOutputFlow(format = 'CSV') {
+    const flow = savedFileOutputFlow()
+    flow.definition.nodes[0] = cloneJson(savedHttpFlow().definition.nodes[0])
+    flow.definition.nodes[0].config.fields = [{ name: 'record_id', type: 'INT64', nullable: false }]
+    flow.definition.nodes.at(-1).config.format = format
+    return flow
+  }
+
+  function jdbcOutputFlow(format = 'CSV') {
+    const flow = savedFileOutputFlow()
+    flow.definition.nodes[0] = {
+      id: 'source',
+      kind: 'JDBC_SOURCE',
+      config: { dataSourceId: 1, schema: 'mysql_catalog', table: 'orders', whereCondition: 'id > 10' }
+    }
+    flow.definition.nodes[1].config.mappings = [{ source: 'id', target: 'order_id' }]
+    flow.definition.nodes.at(-1).config.format = format
+    return flow
+  }
+
+  it.each(['CSV', 'JSON_ARRAY', 'NDJSON'])('loads and saves HTTP to %s without file or JDBC metadata requests', async format => {
+    const flow = httpOutputFlow(format)
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.fileSinkError).toBe('')
+    vm.setField('description', 'HTTP output chain')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition).toEqual(flow.definition)
+    expect(JSON.stringify(body)).not.toMatch(/filename|contentType|outputDirectory|localPath|assetId/i)
+    for (const name of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns', 'getEtlFile']) {
+      expect(api[name]).not.toHaveBeenCalled()
+    }
+  })
+
+  it.each(['CSV', 'JSON_ARRAY', 'NDJSON'])('loads and saves JDBC to %s with source metadata only', async format => {
+    const flow = jdbcOutputFlow(format)
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+
+    expect(vm.supported).toBe(true)
+    expect(vm.form.sourceKind).toBe('JDBC_SOURCE')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.chainInputFields(0).map(field => field.name)).toEqual(['id', 'name'])
+    expect(api.getSourceList).toHaveBeenCalledWith({ page: 1, size: 100 }, { silent: true })
+    expect(api.getSourceSchemas).toHaveBeenCalledWith(1)
+    expect(api.getSourceTables).toHaveBeenCalledWith(1, 'mysql_catalog')
+    expect(api.getSourceColumns).toHaveBeenCalledWith(1, 'mysql_catalog', 'orders')
+    expect(api.getSourceColumns).not.toHaveBeenCalledWith(3, 'archive', 'orders_copy')
+    expect(api.getEtlFile).not.toHaveBeenCalled()
+
+    vm.setField('description', 'JDBC file output chain')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition).toEqual(flow.definition)
+    expect(body.definition.nodes.at(-1).config.format).toBe(format)
+    expect(JSON.stringify(body)).not.toMatch(/filename|contentType|outputDirectory|localPath/i)
+  })
+
+  it('lets the current sink selector choose a file output for a JDBC chain', async () => {
+    const flow = savedChainFlow()
+    flow.definition.nodes[0] = {
+      id: 'source',
+      kind: 'JDBC_SOURCE',
+      config: { dataSourceId: 1, schema: 'mysql_catalog', table: 'orders', whereCondition: '' }
+    }
+    flow.definition.nodes[1].config.mappings = [{ source: 'id', target: 'order_id' }]
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const sinkHeading = () => wrapper.findAll('.pipeline-stage h2').at(-1).text()
+
+    expect(sinkHeading()).toContain(zh.jobs.stage.sink)
+
+    await wrapper.get('[data-stage="sink"]').trigger('click')
+    expect(wrapper.get('#sink-kind').isVisible()).toBe(true)
+    await wrapper.get('#sink-kind').trigger('click')
+    await flushPromises()
+    const controlsId = wrapper.get('#sink-kind').attributes('aria-controls')
+    const dropdown = document.getElementById(controlsId)
+    expect(dropdown).not.toBeNull()
+    const option = Array.from(dropdown.querySelectorAll('[role="option"]'))
+      .find(item => item.textContent.trim() === zh.jobs.fileSink)
+    expect(option).toBeDefined()
+    option.click()
+    await flushPromises()
+
+    expect(vm.form.sourceKind).toBe('JDBC_SOURCE')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.draftBody.definition.nodes.at(-1).kind).toBe('FILE_SINK')
+    expect(sinkHeading()).toContain(zh.jobs.stage.fileSink)
+
+    vm.changeSinkKind('JDBC_SINK')
+    await flushPromises()
+    expect(sinkHeading()).toContain(zh.jobs.stage.sink)
+  })
+
+  it('retains the file sink and steps when switching between JDBC, FILE and HTTP sources', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    const vm = await render()
+    const steps = cloneJson(vm.form.chain.steps)
+    const sink = cloneJson(vm.form.fileSink)
+    for (const kind of ['HTTP_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE', 'JDBC_SOURCE']) {
+      vm.changeSourceKind(kind)
+      await flushPromises()
+      expect(vm.form.sinkKind).toBe('FILE_SINK')
+      expect(vm.form.fileSink).toEqual(sink)
+      expect(vm.form.chain.steps).toEqual(steps)
+    }
+    expect(api.getSourceList).toHaveBeenCalled()
+    expect(vm.metadata.sink).toEqual({ schemas: [], tables: [], columns: [], loading: false, error: '' })
+    vm.changeSinkKind('JDBC_SINK')
+    expect(vm.form.sinkKind).toBe('JDBC_SINK')
+    vm.changeSinkKind('FILE_SINK')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.form.chain.steps).toEqual(steps)
+  })
+
+  it('does not bypass an uncertain upload by switching a file-output chain to HTTP', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'lost upload response'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    const pending = vm.pendingUpload
+    expect(pending.file).toBe(file)
+    vm.changeSourceKind('HTTP_SOURCE')
+    await nextTick()
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.pendingUpload).toBe(pending)
+    expect(vm.fileDraftBlocked).toBe(true)
+    expect(wrapper.text()).toContain(zh.jobs.http.uploadUnresolved)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish(); await vm.retryUpload()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('file-chain-v1 designer', () => {
+  it.each(['source', 'sink'])('saves an imported transform named %s without losing its identity', async id => {
+    const flow = savedChainFlow()
+    const renamed = new Map([['source', 'file_input'], ['sink', 'jdbc_output'], ['map_first', id]])
+    for (const node of flow.definition.nodes) node.id = renamed.get(node.id) || node.id
+    for (const edge of flow.definition.edges) {
+      edge.source = renamed.get(edge.source) || edge.source
+      edge.target = renamed.get(edge.target) || edge.target
+    }
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    vm.setField('name', 'Renamed chain')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition.nodes[1]).toEqual(flow.definition.nodes[1])
+    expect(new Set(body.definition.nodes.map(node => node.id)).size).toBe(body.definition.nodes.length)
+    expect(vm.form.chain.steps[0].id).toBe(id)
+    expect(vm.flow.revision).toBe(4)
+    expect(vm.dirty).toBe(false)
+  })
+
+  it('edits typed transforms and saves the ordered protocol-2 definition immutably', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.chainEnabled).toBe(true)
+    expect(vm.form.chain.steps.map(step => step.kind)).toEqual(['MAP', 'FILTER'])
+    expect(wrapper.text()).toContain(zh.jobs.chain.sinkPreview)
+    expect(vm.chainOutputFields.map(field => field.name)).toEqual(['order_id'])
+
+    vm.addChainStep('TYPE_CAST')
+    vm.updateTypeCastType(2, 0, 'DECIMAL')
+    vm.updateTypeCastConstraint(2, 0, 'precision', 18)
+    vm.addChainStep('NULL_POLICY')
+    vm.addNullPolicyField(3)
+    vm.updateNullPolicyField(3, 0, 'action', 'DEFAULT')
+    vm.updateNullPolicyField(3, 0, 'value', '0')
+    expect(vm.chainOutputFields[0].nullable).toBe(false)
+
+    await vm.saveDraft()
+    const [savedId, body] = api.saveFlowDraft.mock.calls[0]
+    expect(savedId).toBe(flowId)
+    expect(body.expectedRevision).toBe(3)
+    expect(body.definition.protocolVersion).toBe(2)
+    expect(body.definition.nodes.map(node => node.kind)).toEqual([
+      'FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'JDBC_SINK'
+    ])
+    expect(body.definition.nodes[4].config.fields[0]).toEqual({ name: 'order_id', action: 'DEFAULT', value: 0 })
+    expect(Object.isFrozen(body.definition.nodes[4].config.fields[0])).toBe(true)
+  })
+
+  it('does not flatten compound predicates or apply invalid indexes and directions', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    const before = cloneJson(vm.form.chain.steps)
+    vm.updateChainPredicate(1, 'op', 'AND')
+    vm.removeChainStep(-1)
+    vm.removeChainMapping(0, -1)
+    vm.moveChainStep(0, 2)
+    vm.moveChainStep(0, -1)
+    vm.updateTypeCastType(90, 0, 'STRING')
+    expect(vm.form.chain.steps).toEqual(before)
+
+    vm.form.chain.steps[1].config.predicate = { op: 'AND', args: [
+      { op: 'GT', field: 'order_id', value: 0 }, { op: 'LT', field: 'order_id', value: 100 }
+    ] }
+    const compound = cloneJson(vm.form.chain.steps[1].config.predicate)
+    vm.updateChainPredicate(1, 'field', 'record_id')
+    vm.updateChainPredicate(1, 'op', 'EQ')
+    vm.updateChainPredicate(1, 'value', '1')
+    expect(vm.form.chain.steps[1].config.predicate).toEqual(compound)
+  })
+
+  it('edits compound predicates precisely, blocks invalid expressions and resets their buffers on reload', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    const integer = (2n ** 53n + 1n).toString()
+    const expression = `{"op":"AND","args":[{"op":"GE","field":"order_id","value":${integer}},{"op":"NOT","arg":{"op":"IS_NULL","field":"order_id"}}]}`
+    vm.openPredicateJson(1)
+    await nextTick()
+    const input = wrapper.get('textarea[data-testid="chain-predicate-json"]')
+    expect(input.isVisible()).toBe(true)
+    expect(input.attributes('id')).toBe('chain:filter_second-expression')
+    expect(input.attributes('aria-describedby')).toBe('chain:filter_second-expression-help')
+    await input.setValue(expression)
+    expect(stringifyEtlJson(vm.form.chain.steps[1].config.predicate)).toBe(expression)
+    expect(vm.chainDraftError).toBe('')
+    expect(isEtlExactNumber(vm.form.chain.steps[1].config.predicate.args[0].value)).toBe(true)
+    vm.updateChainPredicateJson(1, '{"op":"AND","args":[]}')
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.predicateInvalid)
+    expect(vm.dirty).toBe(true)
+    expect(stringifyEtlJson(vm.form.chain.steps[1].config.predicate)).toBe(expression)
+    await nextTick()
+    expect(input.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('[id="chain:filter_second-expression-help"]').attributes('role')).toBe('alert')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    vm.updateChainPredicateJson(1, expression)
+    await vm.saveDraft()
+    expect(stringifyEtlJson(api.saveFlowDraft.mock.calls[0][1].definition.nodes[2].config.predicate)).toBe(expression)
+    vm.updateChainPredicateJson(1, '{')
+    await vm.initialize()
+    expect(vm.chainDraftError).toBe('')
+    expect(vm.predicateJsonVisible(1)).toBe(false)
+  })
+
+  it('accepts one source mapped to multiple unique targets and rejects duplicate target edits', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    vm.addChainMapping(0)
+    vm.updateChainMapping(0, 1, 'source', 'record_id')
+    vm.updateChainMapping(0, 1, 'target', 'order_id_copy')
+    expect(vm.chainOutputFields.map(field => field.name)).toEqual(['order_id', 'order_id_copy'])
+    vm.updateChainMapping(0, 1, 'target', 'order_id')
+    expect(vm.form.chain.steps[0].config.mappings[1].target).toBe('order_id_copy')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes[1].config.mappings).toEqual([
+      { source: 'record_id', target: 'order_id' }, { source: 'record_id', target: 'order_id_copy' }
+    ])
+  })
+
+  it('retains precise numeric constants while editing filters, defaults and only the flow name', async () => {
+    const integer = (2n ** 53n + 1n).toString()
+    const decimal = '0.10000000000000000500'
+    const flow = savedChainFlow()
+    flow.definition.nodes[0].config.fields.push({ name: 'amount', type: 'DECIMAL', nullable: true, precision: 38, scale: 20 })
+    flow.definition.nodes[1].config.mappings.push({ source: 'amount', target: 'total' })
+    flow.definition.nodes[2].config.predicate = parseEtlJson(`{"op":"EQ","field":"order_id","value":${integer}}`)
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    vm.setField('name', 'Renamed precisely')
+    await vm.saveDraft()
+    expect(stringifyEtlJson(api.saveFlowDraft.mock.calls[0][1].definition.nodes[2].config.predicate)).toContain(`"value":${integer}`)
+    vm.updateChainPredicate(1, 'value', integer)
+    vm.addChainStep('NULL_POLICY')
+    vm.addNullPolicyField(2)
+    vm.updateNullPolicyField(2, 0, 'name', 'total')
+    vm.updateNullPolicyField(2, 0, 'action', 'DEFAULT')
+    vm.updateNullPolicyField(2, 0, 'value', decimal)
+    await vm.saveDraft()
+    const body = api.saveFlowDraft.mock.calls.at(-1)[1]
+    expect(stringifyEtlJson(body.definition.nodes[2].config.predicate)).toContain(`"value":${integer}`)
+    expect(stringifyEtlJson(body.definition.nodes[3].config.fields[0])).toContain(`"value":${decimal}`)
+  })
+})
+
+describe('file-chain-v2 STRING designer', () => {
+  function stringFlow(action = 'TRIM') {
+    const flow = savedChainFlow()
+    flow.definition.nodes[1].config.mappings.push({ source: 'label', target: 'title' })
+    flow.definition.nodes[2] = { id: 'filter_second', kind: 'STRING', config: { fields: [{ name: 'title', action }] } }
+    return flow
+  }
+
+  it.each(['TRIM', 'LOWER', 'UPPER'])('loads and saves %s with string constraints and immutable rules', async action => {
+    const flow = stringFlow(action)
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.chainStringFields(1)).toEqual([{ name: 'title', type: 'STRING', nullable: true, maxLength: 255 }])
+    expect(vm.chainDraftError).toBe('')
+    vm.setField('description', 'Edited STRING chain')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition).toEqual(flow.definition)
+    expect(Object.isFrozen(body.definition.nodes[2].config.fields[0])).toBe(true)
+    expect(body).not.toHaveProperty('capabilityVersion')
+    expect(vm.dirty).toBe(false)
+  })
+
+  it('adds only current string fields and rejects invalid rule mutations', async () => {
+    const flow = stringFlow()
+    flow.definition.nodes[2] = { id: 'filter_second', kind: 'FILTER', config: { predicate: { op: 'GT', field: 'order_id', value: 0 } } }
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    vm.addChainStep('STRING')
+    expect(vm.form.chain.steps[2].kind).toBe('STRING')
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.stringEmpty)
+    vm.addStringField(2)
+    expect(vm.form.chain.steps[2].config.fields).toEqual([{ name: 'title', action: 'TRIM' }])
+    const before = cloneJson(vm.form.chain.steps)
+    vm.addStringField(2)
+    for (const index of [-1, 0.5, 99, '0']) {
+      vm.updateStringField(2, index, 'action', 'UPPER')
+      vm.removeStringField(2, index)
+      vm.addStringField(index)
+    }
+    for (const [key, value] of [['name', 'order_id'], ['name', 'missing'], ['name', ''], ['action', 'FAIL'], ['action', 'DEFAULT'], ['action', 'SCRIPT'], ['value', 'x'], ['locale', 'tr'], ['expression', 'x']]) vm.updateStringField(2, 0, key, value)
+    vm.updateStringField(0, 0, 'action', 'LOWER')
+    vm.removeStringField(0, 0)
+    expect(vm.form.chain.steps).toEqual(before)
+    vm.updateStringField(2, 0, 'action', 'UPPER')
+    expect(vm.form.chain.steps[2].config.fields[0]).toEqual({ name: 'title', action: 'UPPER' })
+    vm.removeStringField(2, 0)
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.stringEmpty)
+  })
+
+  it('retains STRING on endpoint changes and blocks writes until the new source fields are valid', async () => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    const vm = await render()
+    const before = cloneJson(vm.form.chain)
+    vm.changeSourceKind('JDBC_SOURCE')
+    vm.changeSourceKind('HTTP_SOURCE')
+    vm.changeSinkKind('FILE_SINK')
+    vm.toggleChain(false)
+    expect(vm.form.chain).toEqual(before)
+    expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.stringInvalid)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    vm.form.httpSource = { url: httpUrl, format: 'CSV', maxBytes: 1024, fields: cloneJson(vm.form.fileSource.fields) }
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledOnce()
+  })
+
+  it.each(['rename', 'drop', 'cast', 'move'])('retains an invalid rule and blocks every write after %s', async change => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    const vm = await render()
+    const rule = cloneJson(vm.form.chain.steps[1])
+    if (change === 'rename') vm.updateChainMapping(0, 1, 'target', 'renamed')
+    else if (change === 'drop') vm.removeChainMapping(0, 1)
+    else if (change === 'cast') {
+      vm.updateChainStepKind(0, 'TYPE_CAST')
+      vm.updateStringField(1, 0, 'name', 'label')
+      vm.updateTypeCastType(0, 1, 'INT64')
+      rule.config.fields[0].name = 'label'
+    } else vm.moveChainStep(1, -1)
+    const index = change === 'move' ? 0 : 1
+    expect(vm.form.chain.steps[index]).toEqual(rule)
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.stringInvalid)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    await nextTick()
+    expect(wrapper.get('[data-testid="save-flow"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get(`#chain-string-error-${index}`).attributes('role')).toBe('alert')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    if (change === 'rename') vm.updateStringField(1, 0, 'name', 'renamed')
+    else if (change === 'drop') { vm.addChainMapping(0); vm.updateChainMapping(0, 1, 'source', 'label'); vm.updateChainMapping(0, 1, 'target', 'title') }
+    else if (change === 'cast') vm.updateTypeCastType(0, 1, 'STRING')
+    else vm.moveChainStep(0, 1)
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { fields: [{ name: 'title', action: 'TRIM' }, { name: 'title', action: 'UPPER' }] },
+    { fields: [{ name: 'title', action: 'FAIL', value: 'x' }] },
+    { fields: [{ name: 'title', action: 'LOWER', locale: 'tr' }] },
+    { fields: [{ name: 'title', action: 'TRIM' }], expression: 'x' }
+  ])('does not normalize malformed STRING rules %j', async config => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    const vm = await render()
+    vm.form.chain.steps[1].config = cloneJson(config)
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.stringInvalid)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(vm.form.chain.steps[1].config).toEqual(config)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('shows empty candidates and prevents bypassing an uncertain upload', async () => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'lost upload response'))
+    const vm = await render()
+    chooseFile(vm)
+    await vm.uploadFile()
+    expect(vm.pendingUpload).not.toBeNull()
+    vm.changeSourceKind('HTTP_SOURCE')
+    expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
+    expect(vm.fileDraftBlocked).toBe(true)
+    vm.removeChainMapping(0, 1)
+    expect(vm.chainStringFields(1)).toEqual([])
+    await nextTick()
+    expect(wrapper.text()).toContain(zh.jobs.chain.stringNoFields)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('renders dedicated real STRING selectors with associated errors and no default-value input', async () => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
+    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    const field = wrapper.get('[data-testid="chain-string-field-1-0"] input')
+    expect(field.isVisible()).toBe(true)
+    const action = wrapper.get('[data-testid="chain-string-action-1-0"] input')
+    expect(field.attributes('aria-label')).toBe(en.jobs.chain.stringField)
+    expect(action.attributes('aria-label')).toBe(en.jobs.chain.stringAction)
+    expect(field.attributes('aria-describedby')).toBe('chain-string-error-1')
+    expect(wrapper.find('[id="chain:filter_second-value-0"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="chain-string-action-1-0"] .el-select__wrapper').trigger('click')
+    await flushPromises()
+    const upper = [...document.querySelectorAll('.el-select-dropdown__item')].find(item => item.textContent.trim() === 'UPPER')
+    expect(upper).toBeDefined()
+    upper.click()
+    await flushPromises()
+    expect(vm.form.chain.steps[1].config.fields[0].action).toBe('UPPER')
+    vm.updateChainMapping(0, 1, 'target', 'renamed')
+    await nextTick()
+    expect(field.attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('#chain-string-error-1').text()).toBe(en.jobs.chain.stringInvalid)
+    expect(wrapper.get('[data-testid="save-flow"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('keeps historical STRING definitions separate from later draft edits', async () => {
+    const historical = { id: versionId, flowId, protocolVersion: 2, capabilityVersion: 'file-chain-v2', snapshot: { definition: stringFlow('LOWER').definition } }
+    const frozen = cloneJson(historical)
+    api.getFlow.mockResolvedValue(stringFlow('TRIM'))
+    api.getFlowVersion.mockResolvedValue(historical)
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    vm.updateStringField(1, 0, 'action', 'UPPER')
+    expect(vm.form.chain.steps[1].config.fields[0].action).toBe('UPPER')
+    expect(vm.details.versions).toEqual(frozen)
+    expect(historical).toEqual(frozen)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('keeps STRING handlers read-only for viewers', async () => {
+    api.getFlow.mockResolvedValue(stringFlow())
+    const vm = await render(FlowDesigner, { viewer: true })
+    const before = cloneJson(vm.form)
+    vm.addStringField(1)
+    vm.updateStringField(1, 0, 'action', 'LOWER')
+    vm.removeStringField(1, 0)
+    vm.updateChainStepKind(0, 'STRING')
+    expect(vm.form).toEqual(before)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+  })
+})
+
+describe('file-chain-v3 NUMBER designer', () => {
+  function numberChain() {
+    const flow = savedChainFlow()
+    flow.definition.nodes[0].config.fields.push({ name: 'amount', type: 'DECIMAL', nullable: true, precision: 18, scale: 2 })
+    flow.definition.nodes[1].config.mappings.push({ source: 'amount', target: 'total' })
+    return flow
+  }
+
+  function savedNumberChain() {
+    const flow = numberChain()
+    flow.definition.nodes.splice(3, 0, { id: 'number_step', kind: 'NUMBER', config: { fields: [
+      { name: 'order_id', action: 'ADD', operand: '0', roundingMode: 'UNNECESSARY' }
+    ] } })
+    const sinkEdge = flow.definition.edges.find(edge => edge.target === 'sink')
+    sinkEdge.target = 'number_step'
+    flow.definition.edges.push({ id: 'number_to_sink', source: 'number_step', sourcePort: 'out', target: 'sink', targetPort: 'in' })
+    return flow
+  }
+
+  it('creates rules from current numeric fields and saves the ordered immutable definition', async () => {
+    api.getFlow.mockResolvedValue(numberChain())
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.form.chain.steps.map(step => step.kind)).toEqual(['MAP', 'FILTER'])
+
+    vm.addChainStep('NUMBER')
+    expect(vm.form.chain.steps[2].kind).toBe('NUMBER')
+    expect(vm.chainNumberFields(2)).toEqual([
+      { name: 'order_id', type: 'INT64', nullable: false },
+      { name: 'total', type: 'DECIMAL', nullable: true, precision: 18, scale: 2 }
+    ])
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.numberEmpty)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+
+    vm.addNumberField(2)
+    vm.addNumberField(2)
+    expect(vm.form.chain.steps[2].config.fields).toEqual([
+      { name: 'order_id', action: 'ADD', operand: '0', roundingMode: 'UNNECESSARY' },
+      { name: 'total', action: 'ADD', operand: '0', roundingMode: 'UNNECESSARY' }
+    ])
+    const initialRules = cloneJson(vm.form.chain.steps[2].config.fields)
+    vm.addNumberField(1)
+    vm.updateNumberField(2, -1, 'action', 'ABS')
+    vm.updateNumberField(2, 0, 'name', 'total')
+    vm.updateNumberField(2, 0, 'action', 'SCRIPT')
+    vm.updateNumberField(2, 0, 'roundingMode', 'DEFAULT')
+    vm.updateNumberField(2, 0, 'operand', 'x'.repeat(129))
+    vm.removeNumberField(2, 2)
+    expect(vm.form.chain.steps[2].config.fields).toEqual(initialRules)
+
+    vm.updateNumberField(2, 0, 'action', 'ABS')
+    expect(vm.form.chain.steps[2].config.fields[0]).toEqual({ name: 'order_id', action: 'ABS', roundingMode: 'UNNECESSARY' })
+    vm.updateNumberField(2, 0, 'action', 'DIVIDE')
+    expect(vm.form.chain.steps[2].config.fields[0].operand).toBe('')
+    vm.updateNumberField(2, 0, 'operand', '2.50')
+    vm.updateNumberField(2, 0, 'roundingMode', 'HALF_EVEN')
+    vm.setField('description', 'Edited NUMBER chain')
+    expect(vm.chainDraftError).toBe('')
+
+    await vm.saveDraft()
+    const [savedId, body] = api.saveFlowDraft.mock.calls[0]
+    expect(savedId).toBe(flowId)
+    expect(body.definition.protocolVersion).toBe(2)
+    expect(body.definition.nodes.map(node => node.kind)).toEqual([
+      'FILE_SOURCE', 'MAP', 'FILTER', 'NUMBER', 'JDBC_SINK'
+    ])
+    const numberNode = body.definition.nodes.find(node => node.kind === 'NUMBER')
+    expect(numberNode.config.fields).toEqual([
+      { name: 'order_id', action: 'DIVIDE', operand: '2.50', roundingMode: 'HALF_EVEN' },
+      { name: 'total', action: 'ADD', operand: '0', roundingMode: 'UNNECESSARY' }
+    ])
+    expect(Object.isFrozen(numberNode.config.fields[0])).toBe(true)
+    expect(body).not.toHaveProperty('capabilityVersion')
+    expect(vm.dirty).toBe(false)
+  })
+
+  it('retains a NUMBER rule and blocks writes after an upstream field changes', async () => {
+    api.getFlow.mockResolvedValue(savedNumberChain())
+    const vm = await render()
+    const rule = cloneJson(vm.form.chain.steps[2].config.fields[0])
+    vm.updateChainMapping(0, 0, 'target', 'renamed')
+    expect(vm.form.chain.steps[2].config.fields[0]).toEqual(rule)
+    expect(vm.chainNumberFields(2).map(field => field.name)).toEqual(['renamed', 'total'])
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.numberInvalid)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    await nextTick()
+    expect(wrapper.get('[data-testid="save-flow"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#chain-number-error-2').attributes('role')).toBe('alert')
+
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+
+    vm.updateNumberField(2, 0, 'name', 'renamed')
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+  })
+
+  it('retains NUMBER on endpoint changes and blocks writes until the new source fields are valid', async () => {
+    api.getFlow.mockResolvedValue(savedNumberChain())
+    const vm = await render()
+    const before = cloneJson(vm.form.chain)
+    vm.changeSourceKind('JDBC_SOURCE')
+    vm.changeSourceKind('HTTP_SOURCE')
+    vm.changeSinkKind('FILE_SINK')
+    vm.toggleChain(false)
+    expect(vm.form.chain).toEqual(before)
+    expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.numberInvalid)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    vm.form.httpSource = { url: httpUrl, format: 'CSV', maxBytes: 1024, fields: cloneJson(vm.form.fileSource.fields) }
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledOnce()
+  })
+
+  it('renders accessible NUMBER controls and applies action and rounding selections', async () => {
+    api.getFlow.mockResolvedValue(savedNumberChain())
+    const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
+    await wrapper.get('[data-stage="chain:number_step"]').trigger('click')
+    const fieldSelector = wrapper.get('[data-testid="chain-number-field-2-0"] input')
+    expect(fieldSelector.isVisible()).toBe(true)
+    const actionSelector = wrapper.get('[data-testid="chain-number-action-2-0"] input')
+    const roundingSelector = wrapper.get('[data-testid="chain-number-rounding-2-0"] input')
+    expect(fieldSelector.attributes('aria-label')).toBe(en.jobs.chain.numberField)
+    expect(actionSelector.attributes('aria-label')).toBe(en.jobs.chain.numberAction)
+    expect(roundingSelector.attributes('aria-label')).toBe(en.jobs.chain.numberRoundingMode)
+    expect(fieldSelector.attributes('aria-describedby')).toBe('chain-number-error-2')
+    expect(wrapper.get('[data-testid="chain-number-rounding-2-0"]').text()).toContain('UNNECESSARY')
+
+    const chooseOption = async (testId, label) => {
+      await wrapper.get(`[data-testid="${testId}"] .el-select__wrapper`).trigger('click')
+      await flushPromises()
+      const listId = wrapper.get(`[data-testid="${testId}"] input`).attributes('aria-controls')
+      const optionList = document.getElementById(listId)
+      expect(optionList).not.toBeNull()
+      const option = [...optionList.querySelectorAll('.el-select-dropdown__item')]
+        .find(item => item.textContent.trim() === label)
+      expect(option).toBeDefined()
+      option.click()
+      await flushPromises()
+      await nextTick()
+    }
+
+    await wrapper.get('[data-testid="chain-number-field-2-0"] .el-select__wrapper').trigger('click')
+    await flushPromises()
+    const fieldListId = fieldSelector.attributes('aria-controls')
+    const fieldOptionList = document.getElementById(fieldListId)
+    expect(fieldOptionList).not.toBeNull()
+    const fieldOptions = [...fieldOptionList.querySelectorAll('.el-select-dropdown__item')]
+      .map(item => item.textContent.trim())
+    expect(fieldOptions).toContain('order_id')
+    expect(fieldOptions).toContain('total')
+    expect(fieldOptions).not.toContain('label')
+    await chooseOption('chain-number-field-2-0', 'total')
+
+    await chooseOption('chain-number-action-2-0', 'ABS')
+    expect(vm.form.chain.steps[2].config.fields[0]).toEqual({ name: 'total', action: 'ABS', roundingMode: 'UNNECESSARY' })
+    expect(wrapper.find('[data-testid="chain-number-operand-2-0"]').exists()).toBe(false)
+    await chooseOption('chain-number-action-2-0', 'DIVIDE')
+    expect(vm.form.chain.steps[2].config.fields[0].action).toBe('DIVIDE')
+    expect(wrapper.get('[data-testid="chain-number-operand-2-0"]').element.value).toBe('')
+    await wrapper.get('[data-testid="chain-number-operand-2-0"]').setValue('2.50')
+    await chooseOption('chain-number-rounding-2-0', 'HALF_EVEN')
+    expect(vm.form.chain.steps[2].config.fields[0]).toEqual({
+      name: 'total', action: 'DIVIDE', operand: '2.50', roundingMode: 'HALF_EVEN'
+    })
+
+    vm.removeChainMapping(0, 1)
+    await nextTick()
+    expect(vm.chainDraftError).toBe(en.jobs.chain.numberInvalid)
+    expect(wrapper.get('[data-testid="chain-number-field-2-0"] input').attributes('aria-invalid')).toBe('true')
+    expect(wrapper.get('#chain-number-error-2').text()).toBe(en.jobs.chain.numberInvalid)
+    expect(wrapper.get('[data-testid="save-flow"]').attributes('disabled')).toBeDefined()
+  })
+})
+
+describe.each(['CSV', 'JSON_ARRAY', 'NDJSON'])('%s file-output configuration and artifact interactions', format => {
+  const jsonRecord = '{"id":9007199254740993,"total":0.10000000000000000500,"name":"中文"}'
+  const artifactText = format === 'CSV' ? 'id\r\n1\r\n' : format === 'NDJSON' ? `${jsonRecord}\n` : `[${jsonRecord}]`
+  const changedArtifactText = format === 'CSV' ? 'id\r\n2\r\n' : artifactText.replace('9007199254740993', '9007199254740994')
+  const extension = fileOutputFormat(format).extension
+  const artifact = { artifactId: 'a'.repeat(64), format, nodeId: 'sink', rowCount: 1, sha256: createHash('sha256').update(artifactText).digest('hex'), sizeBytes: new TextEncoder().encode(artifactText).byteLength }
+  const artifactBlob = (text = artifactText) => rawArtifactBlob(text, format)
+
+  beforeEach(() => {
+    vi.stubGlobal('crypto', webcrypto)
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.getEtlRun.mockResolvedValue(artifactRun())
+    api.getEtlRunArtifacts.mockResolvedValue([artifact])
+    api.downloadEtlArtifact.mockResolvedValue(artifactBlob())
+  })
+
+  async function readyDownload(selected = artifact) {
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+    expect(vm.artifactRecords).toEqual([selected])
+    const createObjectURL = vi.fn(() => 'blob:verified-artifact')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    return { vm, createObjectURL, revokeObjectURL, click }
+  }
+
+  it('downloads raw verified bytes independently of the current draft format and revokes the URL on unmount', async () => {
+    const { vm, createObjectURL, revokeObjectURL, click } = await readyDownload()
+    vm.form.fileSink.format = format === 'CSV' ? 'JSON_ARRAY' : 'CSV'
+    const blob = artifactBlob()
+    api.downloadEtlArtifact.mockResolvedValue(blob)
+    await vm.downloadArtifact(vm.details.runs, artifact)
+
+    expect(createObjectURL).toHaveBeenCalledTimes(1)
+    expect(createObjectURL).toHaveBeenCalledWith(blob)
+    expect(click).toHaveBeenCalledOnce()
+    expect(click.mock.instances[0].download).toBe(`${artifact.artifactId}${extension}`)
+    expect(document.querySelector('a[download]')).toBeNull()
+    expect(vm.artifactError).toBe('')
+    expect(vm.artifactDownloadId).toBe('')
+    wrapper.unmount()
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:verified-artifact')
+    wrapper = null
+  })
+
+  if (format === 'JSON_ARRAY') {
+    it.each([['[]', 0], [`[${Array(1200).fill(artifactText.slice(1, -1)).join(',')}]`, 1200]])('downloads JSON_ARRAY boundary bytes without numeric re-encoding (%#)', async (text, rowCount) => {
+      const selected = { ...artifact, rowCount, sizeBytes: new TextEncoder().encode(text).byteLength, sha256: createHash('sha256').update(text).digest('hex') }
+      const blob = artifactBlob(text)
+      api.getEtlRunArtifacts.mockResolvedValue([selected])
+      api.downloadEtlArtifact.mockResolvedValue(blob)
+      const { vm, createObjectURL, click } = await readyDownload(selected)
+      await vm.downloadArtifact(vm.details.runs, selected)
+      expect(createObjectURL).toHaveBeenCalledWith(blob)
+      expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.instances[0].download).toBe(`${selected.artifactId}.json`)
+      expect(vm.artifactError).toBe('')
+    })
+  }
+
+  if (format === 'NDJSON') {
+    it.each([{ sizeBytes: 0, rowCount: 1 }, { sizeBytes: 1, rowCount: 0 }])('rejects contradictory NDJSON byte and row counts %j', async changed => {
+      api.getEtlRunArtifacts.mockResolvedValue([{ ...artifact, ...changed }])
+      const vm = await render()
+      await vm.loadDetail('runs', runId)
+      await vm.loadRunArtifacts(vm.details.runs)
+      expect(vm.artifactRecords).toEqual([])
+      expect(vm.artifactError).toBe(zh.jobs.invalidResponse)
+    })
+
+    it.each([['', 0], [artifactText.repeat(1200), 1200]])('downloads NDJSON boundary bytes including the zero-byte result (%#)', async (text, rowCount) => {
+      const selected = { ...artifact, rowCount, sizeBytes: new TextEncoder().encode(text).byteLength, sha256: createHash('sha256').update(text).digest('hex') }
+      const blob = artifactBlob(text)
+      api.getEtlRunArtifacts.mockResolvedValue([selected])
+      api.downloadEtlArtifact.mockResolvedValue(blob)
+      const { vm, createObjectURL, click } = await readyDownload(selected)
+      await vm.downloadArtifact(vm.details.runs, selected)
+      expect(createObjectURL).toHaveBeenCalledWith(blob)
+      expect(click).toHaveBeenCalledOnce()
+      expect(click.mock.instances[0].download).toBe(`${selected.artifactId}.ndjson`)
+      expect(vm.artifactError).toBe('')
+    })
+  }
+
+  it('rejects different bytes even when MIME and length match', async () => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const blob = artifactBlob(changedArtifactText)
+    expect(blob.size).toBe(artifact.sizeBytes)
+    api.downloadEtlArtifact.mockResolvedValue(blob)
+    await vm.downloadArtifact(vm.details.runs, artifact)
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
+    expect(vm.artifactDownloadId).toBe('')
+  })
+
+  it.each(['mime', 'size'])('rejects a %s mismatch before hashing or creating a URL', async mismatch => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const body = mismatch === 'size' ? `${artifactText} ` : artifactText
+    const type = mismatch === 'mime' ? (format === 'CSV' ? 'application/json' : 'text/csv') : fileOutputFormat(format).mime
+    api.downloadEtlArtifact.mockResolvedValue(new Blob([body], { type }))
+    const digest = vi.fn()
+    vi.stubGlobal('crypto', { subtle: { digest } })
+    await vm.downloadArtifact(vm.details.runs, artifact)
+    expect(digest).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+
+  it.each([
+    { format: 'AVRO' }, { format: 'toString' }, { format: ['CSV'] },
+    { sizeBytes: -1 }, ...(format === 'NDJSON' ? [] : [{ sizeBytes: 0 }]), { sizeBytes: 67108865 }, { sizeBytes: '7' },
+    { nodeId: '../out' }, { filename: 'out.json' }, { contentType: 'application/json' }
+  ])('rejects an invalid descriptor %j before allowing download', async changed => {
+    api.getEtlRunArtifacts.mockResolvedValue([{ ...artifact, ...changed }])
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+    expect(vm.artifactRecords).toEqual([])
+    expect(vm.artifactError).toBe(zh.jobs.invalidResponse)
+    await vm.downloadArtifact(vm.details.runs, artifact)
+    expect(api.downloadEtlArtifact).not.toHaveBeenCalled()
+  })
+
+  it('uses the loaded descriptor rather than caller-supplied format metadata', async () => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    await vm.downloadArtifact(vm.details.runs, { ...artifact, format: format === 'CSV' ? 'JSON_ARRAY' : 'CSV', filename: '../out' })
+    expect(createObjectURL).toHaveBeenCalledOnce()
+    expect(click.mock.instances[0].download).toBe(`${artifact.artifactId}${extension}`)
+  })
+
+  it('uses the loaded descriptor rather than caller-supplied hash metadata', async () => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const blob = artifactBlob(changedArtifactText)
+    api.downloadEtlArtifact.mockResolvedValue(blob)
+    await vm.downloadArtifact(vm.details.runs, { ...artifact, sha256: createHash('sha256').update(changedArtifactText).digest('hex') })
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+
+  it.each(['executionGeneration', 'snapshotHash', 'versionId', 'status'])('ignores an artifact list after same-run %s changes', async field => {
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    const list = deferred()
+    api.getEtlRunArtifacts.mockReturnValue(list.promise)
+    const pending = vm.loadRunArtifacts(vm.details.runs)
+    const signal = api.getEtlRunArtifacts.mock.calls[0][1].signal
+    vm.details.runs[field] = { executionGeneration: 2, snapshotHash: 'f'.repeat(64), versionId: otherVersionId, status: 'COMMIT_OUTCOME_UNKNOWN' }[field]
+    list.resolve([artifact])
+    await pending
+    expect(signal.aborted).toBe(true)
+    expect(vm.artifactRecords).toEqual([])
+    expect(vm.artifactError).toBe('')
+    expect(vm.artifactLoading).toBe(false)
+  })
+
+  it('does not hash or save bytes read after a same-run generation change', async () => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const bytes = deferred()
+    const blob = artifactBlob()
+    blob.arrayBuffer.mockReturnValue(bytes.promise)
+    api.downloadEtlArtifact.mockResolvedValue(blob)
+    const digest = vi.fn()
+    vi.stubGlobal('crypto', { subtle: { digest } })
+    const pending = vm.downloadArtifact(vm.details.runs, artifact)
+    await flushPromises()
+    expect(blob.arrayBuffer).toHaveBeenCalledOnce()
+    vm.details.runs.executionGeneration++
+    bytes.resolve(new TextEncoder().encode(artifactText).buffer)
+    await pending
+    expect(digest).not.toHaveBeenCalled()
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('')
+  })
+
+  it.each(['run', 'generation', 'snapshotHash', 'versionId', 'status', 'sessionRevision', 'identity', 'permission', 'listReload', 'generationABA'])('does not save a digest result after %s changes', async change => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const hashed = deferred()
+    const digest = vi.fn().mockReturnValue(hashed.promise)
+    vi.stubGlobal('crypto', { subtle: { digest } })
+    const pending = vm.downloadArtifact(vm.details.runs, artifact)
+    await flushPromises()
+    expect(digest).toHaveBeenCalledTimes(1)
+    expect(digest).toHaveBeenCalledWith('SHA-256', new TextEncoder().encode(artifactText).buffer)
+    if (change === 'run') {
+      const nextId = '0d161abc-6641-452f-9f7b-fc62ed84ee40'
+      api.getEtlRun.mockResolvedValue(artifactRun({ id: nextId }))
+      await vm.loadDetail('runs', nextId)
+    } else if (change === 'generation') vm.details.runs.executionGeneration++
+    else if (change === 'snapshotHash') vm.details.runs.snapshotHash = 'f'.repeat(64)
+    else if (change === 'versionId') vm.details.runs.versionId = otherVersionId
+    else if (change === 'status') vm.details.runs.status = 'COMMIT_OUTCOME_UNKNOWN'
+    else if (change === 'sessionRevision') api.user.sessionRevision += 2
+    else if (change === 'identity') api.user.userInfo.id = 8
+    else if (change === 'permission') api.user.canOperate = false
+    else if (change === 'listReload') await vm.loadRunArtifacts(vm.details.runs)
+    else if (change === 'generationABA') { vm.details.runs.executionGeneration++; vm.details.runs.executionGeneration-- }
+    hashed.resolve(await webcrypto.subtle.digest('SHA-256', new TextEncoder().encode(artifactText)))
+    await pending
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('')
+  })
+
+  it('does not write a late digest error into a newly loaded artifact list', async () => {
+    const { vm, createObjectURL, click } = await readyDownload()
+    const hashed = deferred()
+    const digest = vi.fn().mockReturnValue(hashed.promise)
+    vi.stubGlobal('crypto', { subtle: { digest } })
+    const pending = vm.downloadArtifact(vm.details.runs, artifact)
+    await flushPromises()
+    expect(digest).toHaveBeenCalledOnce()
+    await vm.loadRunArtifacts(vm.details.runs)
+    hashed.reject(new Error('old digest failure'))
+    await pending
+    expect(vm.artifactRecords).toEqual([artifact])
+    expect(vm.artifactError).toBe('')
+    expect(vm.artifactDownloadId).toBe('')
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { snapshotHash: undefined }, { snapshotHash: 'not-a-hash' }, { executionGeneration: 0 },
+    { executionGeneration: 1.5 }, { versionId: '' }
+  ])('refuses unbound run identity %j before artifact access', async invalid => {
+    api.getEtlRun.mockResolvedValue(artifactRun(invalid))
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+    await vm.downloadArtifact(vm.details.runs, artifact)
+    expect(api.getEtlRunArtifacts).not.toHaveBeenCalled()
+    expect(api.downloadEtlArtifact).not.toHaveBeenCalled()
+  })
+
+  it('saves a pure file chain without requesting JDBC source lists or metadata', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    const vm = await render()
+    expect(vm.form.sinkKind).toBe('FILE_SINK')
+    vm.form.fileSink.format = format
+    expect(vm.fileSinkError).toBe('')
+    for (const name of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns']) {
+      expect(api[name]).not.toHaveBeenCalled()
+    }
+
+    vm.setField('description', 'File-only output')
+    await vm.saveDraft()
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition.nodes.at(-1).kind).toBe('FILE_SINK')
+    expect(body.definition.nodes.at(-1).config.format).toBe(format)
+    expect(JSON.stringify(body)).not.toMatch(/filename|contentType|outputDirectory|localPath/i)
+    for (const name of ['getSourceList', 'getSourceSchemas', 'getSourceTables', 'getSourceColumns']) {
+      expect(api[name]).not.toHaveBeenCalled()
+    }
+  })
+
+  it('rejects multiple artifacts for the single-file-output capability', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.getEtlRun.mockResolvedValue(artifactRun())
+    api.getEtlRunArtifacts.mockResolvedValue([artifact, { ...artifact, artifactId: 'c'.repeat(64) }])
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+
+    expect(vm.artifactRecords).toEqual([])
+    expect(vm.artifactError).toBe(zh.jobs.invalidResponse)
+  })
+
+  it('ignores an artifact download response after selecting another run', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.getEtlRun.mockImplementation(id => Promise.resolve(artifactRun({ id })))
+    api.getEtlRunArtifacts.mockResolvedValue([artifact])
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+
+    const download = deferred()
+    api.downloadEtlArtifact.mockReturnValue(download.promise)
+    const createObjectURL = vi.fn(() => 'blob:stale')
+    const revokeObjectURL = vi.fn()
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const pending = vm.downloadArtifact(vm.details.runs, artifact)
+    expect(api.downloadEtlArtifact).toHaveBeenCalledWith(runId, artifact.artifactId, expect.objectContaining({ signal: expect.any(AbortSignal) }))
+
+    const nextRunId = '0d161abc-6641-452f-9f7b-fc62ed84ee40'
+    await vm.loadDetail('runs', nextRunId)
+    download.resolve(artifactBlob())
+    await pending
+
+    expect(vm.details.runs.id).toBe(nextRunId)
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('does not save a download response from an expired session revision', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.getEtlRun.mockResolvedValue(artifactRun())
+    api.getEtlRunArtifacts.mockResolvedValue([artifact])
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+
+    const download = deferred()
+    api.downloadEtlArtifact.mockReturnValue(download.promise)
+    const createObjectURL = vi.fn(() => 'blob:old-session')
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const pending = vm.downloadArtifact(vm.details.runs, artifact)
+    api.user.sessionRevision += 2
+    download.resolve(artifactBlob())
+    await pending
+
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+  })
+
+  it('rejects a JSON error body instead of creating an artifact download', async () => {
+    api.getFlow.mockResolvedValue(savedFileOutputFlow())
+    api.getEtlRun.mockResolvedValue(artifactRun())
+    api.getEtlRunArtifacts.mockResolvedValue([artifact])
+    api.downloadEtlArtifact.mockResolvedValue(new Blob([JSON.stringify({ code: 409, message: 'ETL_ARTIFACT_UNAVAILABLE' })], { type: 'application/json' }))
+    const vm = await render()
+    await vm.loadDetail('runs', runId)
+    await vm.loadRunArtifacts(vm.details.runs)
+
+    const createObjectURL = vi.fn(() => 'blob:json-error')
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() })
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    await vm.downloadArtifact(vm.details.runs, artifact)
+
+    expect(createObjectURL).not.toHaveBeenCalled()
+    expect(click).not.toHaveBeenCalled()
+    expect(vm.artifactError).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+})
+
+describe('real paginated flow list', () => {
+  it('VIEWER can read and paginate without sources lookups or a create control', async () => {
+    api.getFlows.mockResolvedValue({ page: 1, pageSize: 20, total: 43, records: [savedFlow()] })
+    const vm = await render(FlowList, { viewer: true })
+    expect(vm.total).toBe(43)
+    expect(wrapper.text()).toContain('共 43 条')
+    expect(wrapper.text()).not.toContain(zh.jobs.create)
+    vm.changePage(2)
+    await flushPromises()
+    expect(api.getFlows).toHaveBeenLastCalledWith({ page: 2, pageSize: 20 })
+    expect(api.getSourceList).not.toHaveBeenCalled()
+  })
+  it('shows current-session list errors and does not reuse stale records or fake totals', async () => {
+    const vm = await render(FlowList)
+    api.getFlows.mockRejectedValueOnce(httpFailure(401, 'expired'))
+    await vm.loadFlows()
+    expect(vm.records).toEqual([])
+    expect(vm.total).toBe(0)
+    expect(vm.error).toBe('expired')
+  })
+  it('ignores old-session pagination results even when the final token is the same', async () => {
+    const old = deferred()
+    api.getFlows.mockReturnValueOnce(old.promise).mockResolvedValueOnce(page([]))
+    const vm = await render(FlowList)
+    api.user.sessionRevision += 2
+    await flushPromises()
+    old.resolve({ page: 1, pageSize: 20, total: 999, records: [savedFlow()] })
+    await flushPromises()
+    expect(vm.total).toBe(0)
+    expect(vm.records).toEqual([])
+  })
+})
+
+describe('flow lifecycle operations', () => {
+  const envelope = () => ({ format: 'SQL_MANAGER_ETL_FLOW', formatVersion: 1, name: 'Portable', description: '', definition: savedChainFlow().definition })
+  const importedFile = (text, size = text.length) => ({ size, text: () => Promise.resolve(text) })
+
+  it.each(['clone', 'import'])('navigates after confirmed %s success without an uncertain-operation prompt', async kind => {
+    const vm = await render(FlowList)
+    const request = deferred()
+    if (kind === 'clone') {
+      vm.openClone(savedFlow())
+      api.cloneFlow.mockReturnValue(request.promise)
+    } else {
+      vm.openImport()
+      await vm.selectImport({ target: { files: [importedFile(stringifyEtlJson(envelope()))] } })
+      api.importFlow.mockReturnValue(request.promise)
+    }
+    const submitting = vm.submit()
+    expect(vm.submitting).toBe(true)
+    api.confirm.mockRejectedValueOnce(new Error('Keep waiting'))
+    expect(await api.leave()).toBe(false)
+    api.confirm.mockClear()
+    let navigationState
+    api.push.mockImplementationOnce(async () => {
+      navigationState = { submitting: vm.submitting, pending: vm.pending, allowed: await api.leave() }
+    })
+    request.resolve({ id: otherId, revision: 1 })
+    await submitting
+    expect(api.push).toHaveBeenCalledWith({ name: 'FlowDesigner', params: { id: otherId } })
+    expect(navigationState).toEqual({ submitting: false, pending: null, allowed: true })
+    expect(api.confirm).not.toHaveBeenCalled()
+  })
+
+  it('searches literal input from the first page and retains it when paginating', async () => {
+    const vm = await render(FlowList)
+    vm.query = '  100%_  '
+    vm.searchFlows()
+    await flushPromises()
+    expect(api.getFlows).toHaveBeenLastCalledWith({ page: 1, pageSize: 20, query: '100%_' })
+    vm.changePage(2)
+    await flushPromises()
+    expect(api.getFlows).toHaveBeenLastCalledWith({ page: 2, pageSize: 20, query: '100%_' })
+  })
+
+  it('freezes clone input and retries an uncertain result with the same key', async () => {
+    const vm = await render(FlowList)
+    vm.openClone(savedFlow())
+    vm.name = 'Copied flow'
+    api.cloneFlow.mockRejectedValueOnce(new Error('network disconnected')).mockResolvedValueOnce({ id: otherId, revision: 1 })
+    await vm.submit()
+    const frozen = api.cloneFlow.mock.calls[0]
+    expect(frozen[0]).toBe(flowId)
+    expect(frozen[1]).toEqual({ expectedRevision: 3, name: 'Copied flow' })
+    expect(Object.isFrozen(frozen[1])).toBe(true)
+    expect(vm.pending).toBeTruthy()
+    vm.name = 'Edited after failure'
+    await vm.submit()
+    expect(api.cloneFlow.mock.calls[1]).toEqual(frozen)
+    expect(api.push).toHaveBeenCalledWith({ name: 'FlowDesigner', params: { id: otherId } })
+  })
+
+  it('imports exact numeric definitions and rejects oversized or unsupported files', async () => {
+    const vm = await render(FlowList)
+    vm.openImport()
+    await vm.selectImport({ target: { files: [importedFile('{}', 1048577)] } })
+    expect(vm.imported).toBeNull()
+    await vm.selectImport({ target: { files: [importedFile(JSON.stringify({ ...envelope(), formatVersion: 2 }))] } })
+    expect(vm.imported).toBeNull()
+    const text = stringifyEtlJson(envelope()).replace('"value":0', '"value":9223372036854775807')
+    await vm.selectImport({ target: { files: [importedFile(text)] } })
+    api.importFlow.mockResolvedValue({ id: otherId, revision: 1 })
+    await vm.submit()
+    const body = api.importFlow.mock.calls[0][0]
+    expect(stringifyEtlJson(body)).toContain('9223372036854775807')
+    expect(Object.isFrozen(body.definition.nodes)).toBe(true)
+  })
+
+  it('ignores a late file selection and an old-session mutation result', async () => {
+    const vm = await render(FlowList)
+    const selected = deferred()
+    vm.openImport()
+    const reading = vm.selectImport({ target: { files: [{ size: 32, text: () => selected.promise }] } })
+    vm.openClone(savedFlow())
+    selected.resolve(stringifyEtlJson(envelope()))
+    await reading
+    expect(vm.mode).toBe('clone')
+    expect(vm.imported).toBeNull()
+    const request = deferred()
+    api.cloneFlow.mockReturnValue(request.promise)
+    const writing = vm.submit()
+    api.user.sessionRevision += 2
+    await nextTick()
+    request.resolve({ id: otherId, revision: 1 })
+    await writing
+    expect(api.push).not.toHaveBeenCalled()
+    expect(vm.dialog).toBe(false)
+  })
+
+  it('restores the current draft after confirmation and reloads both metadata sides', async () => {
+    const vm = await render()
+    vm.setField('description', 'Unsaved edit')
+    await vm.restoreVersion(publishedVersion())
+    expect(api.restoreFlowVersion).not.toHaveBeenCalled()
+    api.confirm.mockResolvedValueOnce('confirm')
+    const accepted = savedFlow({ revision: 4 })
+    const latest = savedFlow({ revision: 5, description: 'Concurrent current draft' })
+    latest.definition.nodes[0].config.dataSourceId = 2
+    latest.definition.nodes[0].config.schema = 'catalog_b'
+    api.restoreFlowVersion.mockResolvedValue(accepted)
+    api.getFlow.mockResolvedValue(latest)
+    await vm.restoreVersion(publishedVersion())
+    await flushPromises()
+    expect(api.restoreFlowVersion).toHaveBeenCalledWith(flowId, versionId, { expectedRevision: 3 }, expect.any(String))
+    expect(vm.form.description).toBe('Concurrent current draft')
+    expect(vm.flow.revision).toBe(5)
+    expect(vm.metadata.source.schemas).toEqual(['catalog_b'])
+    expect(vm.metadata.source.loading).toBe(false)
+    expect(vm.metadata.sink.loading).toBe(false)
+    expect(vm.dirty).toBe(false)
+  })
+
+  it('invalidates metadata from before a restore even when the new endpoint matches it', async () => {
+    const vm = await render()
+    const oldColumns = deferred()
+    api.getSourceColumns.mockReturnValueOnce(oldColumns.promise)
+    const oldLoad = vm.loadMetadata('source')
+    await flushPromises()
+    expect(vm.metadata.source.loading).toBe(true)
+    api.confirm.mockResolvedValue('confirm')
+    api.restoreFlowVersion.mockResolvedValue(savedFlow({ revision: 4 }))
+    api.getFlow.mockResolvedValue(savedFlow({ revision: 4 }))
+    await vm.restoreVersion(publishedVersion())
+    await flushPromises()
+    oldColumns.resolve([{ columnName: 'stale', primaryKey: false }])
+    await oldLoad
+    expect(vm.metadata.source.columns).toEqual(columns)
+    expect(vm.metadata.source.loading).toBe(false)
+  })
+
+  it('retains the accepted restore operation if the current draft GET fails and replays its key', async () => {
+    const vm = await render()
+    api.confirm.mockResolvedValue('confirm')
+    api.restoreFlowVersion.mockResolvedValue(savedFlow({ revision: 4 }))
+    api.getFlow.mockRejectedValueOnce(new Error('GET lost')).mockResolvedValueOnce(savedFlow({ revision: 6 }))
+    await vm.restoreVersion(publishedVersion())
+    const first = api.restoreFlowVersion.mock.calls[0]
+    expect(vm.pendingOperation.kind).toBe('restore')
+    expect(vm.flow.revision).toBe(3)
+    await vm.retryPending()
+    expect(api.restoreFlowVersion.mock.calls[1]).toEqual(first)
+    expect(vm.flow.revision).toBe(6)
+    expect(vm.pendingOperation).toBeNull()
+  })
+
+  it('blocks foreign versions and viewer restore, and ignores an expired-session acceptance', async () => {
+    const vm = await render()
+    api.confirm.mockResolvedValue('confirm')
+    await vm.restoreVersion(publishedVersion({ flowId: otherId }))
+    expect(api.confirm).not.toHaveBeenCalled()
+    const accepted = deferred()
+    api.restoreFlowVersion.mockReturnValue(accepted.promise)
+    const pending = vm.restoreVersion(publishedVersion())
+    await flushPromises()
+    api.user.sessionRevision += 2
+    await nextTick()
+    accepted.resolve(savedFlow({ revision: 4 }))
+    await pending
+    expect(api.getFlow).toHaveBeenCalledTimes(2)
+    expect(vm.pendingOperation).toBeNull()
+    api.user.canOperate = false
+    api.user.userRole = 'VIEWER'
+    await nextTick()
+    await vm.restoreVersion(publishedVersion())
+    expect(api.restoreFlowVersion).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('advanced chain designer', () => {
+  function advancedFlow() {
+    const flow = savedChainFlow()
+    const source = flow.definition.nodes[0]
+    source.config.fields.push({ name: 'day', type: 'DATE', nullable: true }, { name: 'clock', type: 'TIME', nullable: true, fractionalSecondPrecision: 3 })
+    flow.definition.nodes[1].config.mappings.push({ source: 'label', target: 'title' }, { source: 'day', target: 'day' }, { source: 'clock', target: 'clock' })
+    return flow
+  }
+
+  it('edits TEXT parameters including spaces and zero, clears parameters on action changes and saves them', async () => {
+    api.getFlow.mockResolvedValue(advancedFlow())
+    const vm = await render()
+    vm.addChainStep('TEXT')
+    vm.addStringField(2)
+    vm.updateStringField(2, 0, 'action', 'REPLACE')
+    expect(vm.chainDraftError).toBe(zh.jobs.chain.textInvalid)
+    vm.updateTextParameter(2, 0, 'search', ' ')
+    vm.updateTextParameter(2, 0, 'replacement', '')
+    expect(vm.chainDraftError).toBe('')
+    vm.updateStringField(2, 0, 'action', 'SUBSTRING')
+    expect(vm.form.chain.steps[2].config.fields).toEqual([{ name: 'title', action: 'SUBSTRING', start: 0, length: 0 }])
+    vm.updateTextParameter(2, 0, 'length', 2)
+    vm.updateTextParameter(2, 0, 'start', -1)
+    expect(vm.form.chain.steps[2].config.fields[0].start).toBe(0)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes.at(-2).config.fields[0]).toEqual({ name: 'title', action: 'SUBSTRING', start: 0, length: 2 })
+  })
+
+  it('edits typed DATE rules, preserves ADD zero and changes to valid units when switching fields', async () => {
+    api.getFlow.mockResolvedValue(advancedFlow())
+    const vm = await render()
+    vm.addChainStep('DATE')
+    vm.addDateField(2)
+    expect(vm.form.chain.steps[2].config.fields).toEqual([{ name: 'day', action: 'ADD', unit: 'YEARS', amount: 0 }])
+    vm.updateDateField(2, 0, 'unit', 'SECONDS')
+    expect(vm.form.chain.steps[2].config.fields[0].unit).toBe('YEARS')
+    vm.updateDateField(2, 0, 'name', 'clock')
+    expect(vm.form.chain.steps[2].config.fields[0].unit).toBe('HOURS')
+    vm.updateDateField(2, 0, 'action', 'TRUNCATE')
+    expect(vm.form.chain.steps[2].config.fields[0]).not.toHaveProperty('amount')
+    vm.updateDateField(2, 0, 'action', 'ADD')
+    expect(vm.form.chain.steps[2].config.fields[0].amount).toBe(0)
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes.at(-2).kind).toBe('DATE')
+  })
+
+  it('keeps ASSERT predicate values typed and retains advanced nodes across endpoint edits', async () => {
+    api.getFlow.mockResolvedValue(advancedFlow())
+    const vm = await render()
+    vm.addChainStep('ASSERT')
+    vm.updateChainPredicate(2, 'field', 'order_id')
+    vm.updateChainPredicate(2, 'op', 'GT')
+    vm.updateChainPredicate(2, 'value', '0')
+    expect(vm.form.chain.steps[2].config.predicate).toEqual({ op: 'GT', field: 'order_id', value: 0 })
+    vm.toggleChain(false)
+    expect(vm.form.chain.enabled).toBe(true)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes.at(-2).kind).toBe('ASSERT')
+  })
+
+  it.each(['FILTER', 'ASSERT'])('resets the visible %s predicate when the selected field changes type', async kind => {
+    api.getFlow.mockResolvedValue(advancedFlow())
+    const vm = await render()
+    vm.addChainStep(kind)
+    vm.updateChainPredicate(2, 'field', 'title')
+    vm.updateChainPredicate(2, 'op', 'EQ')
+    vm.updateChainPredicate(2, 'value', '0')
+    vm.updateChainPredicate(2, 'field', 'order_id')
+    expect(vm.form.chain.steps[2].config.predicate).toEqual({ op: 'IS_NOT_NULL', field: 'order_id' })
+    vm.updateChainPredicate(2, 'op', 'GT')
+    vm.updateChainPredicate(2, 'value', '0')
+    expect(vm.form.chain.steps[2].config.predicate.value).toBe(0)
+    vm.updateChainPredicate(2, 'field', 'title')
+    expect(vm.form.chain.steps[2].config.predicate).toEqual({ op: 'IS_NOT_NULL', field: 'title' })
+  })
+})

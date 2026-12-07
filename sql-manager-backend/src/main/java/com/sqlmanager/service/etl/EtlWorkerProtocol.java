@@ -1,0 +1,249 @@
+package com.sqlmanager.service.etl;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.OAEPParameterSpec;
+import javax.crypto.spec.PSource;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.SecureRandom;
+import java.security.interfaces.RSAPublicKey;
+import java.security.spec.MGF1ParameterSpec;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.Set;
+
+final class EtlWorkerProtocol {
+    static final int FRAME_BYTES = 16384;
+    static final int START_BYTES = 2097152;
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "RESULT");
+    private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
+            "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
+            "READ_FAILED", "WRITE_FAILED", "INVALID_VALUE", "ROW_LIMIT_EXCEEDED", "VALUE_LIMIT_EXCEEDED", "BATCH_LIMIT_EXCEEDED", "TIMEOUT",
+            "CANCELLED", "LEASE_LOST", "ADMISSION_DENIED", "HOOK_FAILED", "COMMIT_REJECTED", "COMMIT_ACK_FAILED", "COMMIT_FAILED",
+            "ROLLBACK_FAILED", "ROLLBACK_ACK_FAILED", "INTERNAL_ERROR");
+    private final String runId;
+    private final long generation;
+    private final String snapshotHash;
+    private final String nonce;
+    private final EtlArtifactFormat fileOutputFormat;
+    private long sequence;
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce) {
+        this(runId, generation, snapshotHash, nonce, false);
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce, boolean fileOutput) {
+        this(runId, generation, snapshotHash, nonce, fileOutput ? EtlArtifactFormat.CSV : null);
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce, EtlArtifactFormat fileOutputFormat) {
+        this.runId = runId;
+        this.generation = generation;
+        this.snapshotHash = snapshotHash;
+        this.nonce = nonce;
+        this.fileOutputFormat = fileOutputFormat;
+    }
+
+    static PublicKey readHello(InputStream input) throws IOException {
+        ObjectNode frame = readFrame(input, FRAME_BYTES);
+        try {
+            EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey");
+            if (number(frame, "protocolVersion", 1) != 1 || !"HELLO".equals(string(frame, "type"))
+                    || !"RSA-OAEP-SHA256-MGF1-SHA256".equals(string(frame, "keyAlgorithm"))
+                    || number(frame, "keyBits", 1) != 2048) throw invalid();
+            JsonNode encoded = frame.get("publicKey");
+            if (encoded == null || !encoded.isTextual() || encoded.textValue().length() > 2048) throw invalid();
+            byte[] der = canonicalBase64(encoded.textValue(), 1536);
+            PublicKey key = KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(der));
+            if (!(key instanceof RSAPublicKey) || !MessageDigest.isEqual(der, key.getEncoded())) throw invalid();
+            RSAPublicKey rsa = (RSAPublicKey) key;
+            if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) throw invalid();
+            return key;
+        } catch (Exception unsafe) {
+            throw invalid();
+        }
+    }
+
+    static ObjectNode sealStart(ObjectNode frame, PublicKey workerKey, SecureRandom random) throws IOException {
+        JsonNode connections = frame.get("connections");
+        if (connections == null || !connections.isArray()) throw invalid();
+        byte[] contentKey = new byte[16];
+        byte[] iv = new byte[12];
+        byte[] clear = null;
+        byte[] encrypted = null;
+        byte[] wrapped = null;
+        try {
+            ObjectNode payload = frame.objectNode();
+            payload.set("connections", connections);
+            clear = JSON.writeValueAsBytes(payload);
+            if (clear.length > START_BYTES) throw invalid();
+            random.nextBytes(contentKey);
+            random.nextBytes(iv);
+            Cipher content = Cipher.getInstance("AES/GCM/NoPadding");
+            content.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(contentKey, "AES"), new GCMParameterSpec(128, iv));
+            content.updateAAD(aad(frame));
+            encrypted = content.doFinal(clear);
+            Cipher wrapping = Cipher.getInstance("RSA/ECB/OAEPPadding");
+            wrapping.init(Cipher.ENCRYPT_MODE, workerKey,
+                    new OAEPParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, PSource.PSpecified.DEFAULT), random);
+            wrapped = wrapping.doFinal(contentKey);
+            ObjectNode envelope = frame.objectNode().put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256")
+                    .put("contentAlgorithm", "AES-128-GCM")
+                    .put("wrappedKey", Base64.getEncoder().encodeToString(wrapped))
+                    .put("iv", Base64.getEncoder().encodeToString(iv))
+                    .put("ciphertext", Base64.getEncoder().encodeToString(encrypted));
+            ObjectNode result = frame.deepCopy();
+            result.remove("connections");
+            result.set("sealedConnections", envelope);
+            if (JSON.writeValueAsBytes(result).length > START_BYTES) throw invalid();
+            return result;
+        } catch (GeneralSecurityException unsafe) {
+            throw invalid();
+        } finally {
+            Arrays.fill(contentKey, (byte) 0);
+            Arrays.fill(iv, (byte) 0);
+            if (clear != null) Arrays.fill(clear, (byte) 0);
+            if (encrypted != null) Arrays.fill(encrypted, (byte) 0);
+            if (wrapped != null) Arrays.fill(wrapped, (byte) 0);
+        }
+    }
+
+    private static byte[] aad(JsonNode frame) throws IOException {
+        String[] fields = {string(frame, "runId"), Long.toString(number(frame, "generation", 1)),
+                string(frame, "snapshotHash"), string(frame, "nonce")};
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream output = new DataOutputStream(bytes)) {
+            for (String field : fields) {
+                byte[] value = field.getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private static byte[] canonicalBase64(String value, int limit) throws IOException {
+        try {
+            byte[] decoded = Base64.getDecoder().decode(value);
+            if (decoded.length > limit || !Base64.getEncoder().encodeToString(decoded).equals(value)) throw invalid();
+            return decoded;
+        } catch (IllegalArgumentException unsafe) {
+            throw invalid();
+        }
+    }
+
+    private static ObjectNode readFrame(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        for (;;) {
+            int value = input.read();
+            if (value < 0 || line.size() >= limit && value != '\n') throw invalid();
+            if (value == '\n') break;
+            line.write(value);
+        }
+        try { return EtlGraphContract.readObject(new ByteArrayInputStream(line.toByteArray())); }
+        catch (EtlGraphContract.ContractException | IllegalArgumentException unsafe) { throw invalid(); }
+    }
+
+    ObjectNode read(InputStream input) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream();
+        for (;;) {
+            int value = input.read();
+            if (value < 0) {
+                if (line.size() == 0) return null;
+                throw invalid();
+            }
+            if (value == '\n') break;
+            if (line.size() >= FRAME_BYTES) throw invalid();
+            line.write(value);
+        }
+        try {
+            ObjectNode frame = EtlGraphContract.readObject(new ByteArrayInputStream(line.toByteArray()));
+            String type = string(frame, "type");
+            if (!TYPES.contains(type)) throw invalid();
+            if ("RESULT".equals(type)) {
+                EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                        "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis");
+                validateResult(frame);
+            } else if (fileOutputFormat != null && "AFTER_COMMIT".equals(type)) {
+                EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
+                frame.set("artifact", EtlFileOutputContract.descriptor(frame.get("artifact"), fileOutputFormat));
+            } else {
+                EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq");
+            }
+            if (sequence == Long.MAX_VALUE || number(frame, "protocolVersion", 1) != 1
+                    || !runId.equals(string(frame, "runId")) || number(frame, "generation", 1) != generation
+                    || !snapshotHash.equals(string(frame, "snapshotHash")) || !same(nonce, string(frame, "nonce"))
+                    || number(frame, "seq", 1) != sequence + 1) throw invalid();
+            sequence++;
+            return frame;
+        } catch (EtlGraphContract.ContractException | IllegalArgumentException unsafe) {
+            throw invalid();
+        }
+    }
+
+    void acknowledge(ObjectNode frame, String decision, OutputStream output) throws IOException {
+        if (!set("ACKNOWLEDGED", "REJECTED", "CANCELLED", "LEASE_LOST", "ADMISSION_DENIED").contains(decision)) throw invalid();
+        ObjectNode ack = frame.objectNode().put("protocolVersion", 1).put("type", "ACK")
+                .put("runId", runId).put("generation", generation).put("snapshotHash", snapshotHash)
+                .put("nonce", nonce).put("seq", frame.path("seq").longValue()).put("decision", decision);
+        write(ack, FRAME_BYTES, output);
+    }
+
+    static void write(ObjectNode frame, int limit, OutputStream output) throws IOException {
+        byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > limit) throw invalid();
+        output.write(bytes);
+        output.write('\n');
+        output.flush();
+    }
+
+    static void validateResult(JsonNode frame) throws IOException {
+        String status = string(frame, "status");
+        String code = string(frame, "code");
+        String target = string(frame, "targetState");
+        boolean valid = "SUCCEEDED".equals(status) ? "COMMITTED".equals(target) && "NONE".equals(code)
+                : "FAILED".equals(status) ? set("NOT_STARTED", "ROLLED_BACK").contains(target) && !"NONE".equals(code)
+                : set("ROLLBACK_OUTCOME_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN").contains(status)
+                    && "UNKNOWN".equals(target) && !"NONE".equals(code);
+        if (!valid || !CODES.contains(code) || number(frame, "batchedRows", 0) > number(frame, "readRows", 0)) throw invalid();
+        number(frame, "valueBytes", 0);
+        number(frame, "elapsedMillis", 0);
+    }
+
+    private static String string(JsonNode frame, String name) throws IOException {
+        JsonNode node = frame.get(name);
+        if (node == null || !node.isTextual() || node.textValue().length() > 128) throw invalid();
+        return node.textValue();
+    }
+
+    private static long number(JsonNode frame, String name, long minimum) throws IOException {
+        JsonNode node = frame.get(name);
+        if (node == null || !node.isIntegralNumber() || !node.canConvertToLong() || node.longValue() < minimum) throw invalid();
+        return node.longValue();
+    }
+
+    private static boolean same(String expected, String actual) {
+        return MessageDigest.isEqual(expected.getBytes(StandardCharsets.US_ASCII), actual.getBytes(StandardCharsets.US_ASCII));
+    }
+
+    private static Set<String> set(String... values) { return new HashSet<>(Arrays.asList(values)); }
+    private static IOException invalid() { return new IOException("ETL_WORKER_PROTOCOL_FAILED"); }
+}

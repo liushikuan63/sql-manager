@@ -1,0 +1,100 @@
+/** ETL P1: request already unwraps Result.data; errors are rendered by the caller. */
+import request from '@/utils/request'
+
+const segment = value => encodeURIComponent(value)
+const flows = '/etl/flows'
+const flowPath = id => `${flows}/${segment(id)}`
+const files = '/etl/files'
+
+/** File bytes are sent unchanged; the caller owns the frozen upload and retry key. */
+export function uploadEtlFile(file, idempotencyKey, sizeBytes, sha256, { signal } = {}) {
+  return request({ url: files, method: 'post', data: file,
+    headers: { 'Content-Type': 'application/octet-stream', 'Idempotency-Key': idempotencyKey, 'X-File-Size': String(sizeBytes), 'X-File-SHA256': sha256.toLowerCase() },
+    ...(signal ? { signal } : {}), silent: true })
+}
+
+export function getEtlFileUpload(idempotencyKey, { signal } = {}) {
+  return request({ url: `${files}/upload`, method: 'get', headers: { 'Idempotency-Key': idempotencyKey }, ...(signal ? { signal } : {}), silent: true })
+}
+
+export function getEtlFile(assetId, { signal } = {}) {
+  return request({ url: `${files}/${segment(assetId)}`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+export function getFlows(params = { page: 1, pageSize: 20 }) {
+  return request({ url: flows, method: 'get', params, silent: true })
+}
+
+export function getFlow(id) {
+  return request({ url: flowPath(id), method: 'get', silent: true })
+}
+
+export function createFlow(data, idempotencyKey) {
+  return request({ url: flows, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function importFlow(data, idempotencyKey) {
+  return request({ url: `${flows}/import`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function exportFlow(id) {
+  return request({ url: `${flowPath(id)}/export`, method: 'get', silent: true })
+}
+
+export function cloneFlow(id, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/clone`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function restoreFlowVersion(id, versionId, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/versions/${segment(versionId)}/restore`, method: 'post', data,
+    headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function saveFlowDraft(id, data) {
+  return request({ url: `${flowPath(id)}/draft`, method: 'put', data, silent: true })
+}
+
+export function validateFlow(id, expectedRevision) {
+  return request({ url: `${flowPath(id)}/validate`, method: 'post', data: { expectedRevision }, silent: true })
+}
+
+export function publishFlow(id, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/publish`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function getFlowVersions(id, params = { page: 1, pageSize: 20 }) {
+  return request({ url: `${flowPath(id)}/versions`, method: 'get', params, silent: true })
+}
+
+export function getFlowVersion(id, versionId) {
+  return request({ url: `${flowPath(id)}/versions/${segment(versionId)}`, method: 'get', silent: true })
+}
+
+export function getFlowRuns(id, params = { page: 1, pageSize: 20 }) {
+  return request({ url: `${flowPath(id)}/runs`, method: 'get', params, silent: true })
+}
+
+export function getEtlRuns(params = { page: 1, pageSize: 20 }) {
+  return request({ url: '/etl/runs', method: 'get', params, silent: true })
+}
+
+export function getEtlRun(runId) {
+  return request({ url: `/etl/runs/${segment(runId)}`, method: 'get', silent: true })
+}
+
+/** A replay returns the original acceptance, not the run's current state. */
+export function startFlowRun(id, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/runs`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function cancelEtlRun(runId) {
+  return request({ url: `/etl/runs/${segment(runId)}/cancel`, method: 'post', data: {}, silent: true })
+}
+
+export function getEtlRunArtifacts(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${segment(runId)}/artifacts`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+export function downloadEtlArtifact(runId, artifactId, { signal } = {}) {
+  return request({ url: `/etl/runs/${segment(runId)}/artifacts/${segment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
+}

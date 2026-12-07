@@ -1,0 +1,121 @@
+package com.sqlmanager.controller;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RuntimeExecutionGate;
+import com.sqlmanager.service.etl.EtlArtifactAccessService;
+import com.sqlmanager.service.etl.EtlArtifactFormat;
+import com.sqlmanager.service.etl.EtlFlowException;
+import com.sqlmanager.service.etl.EtlGraphContract;
+import com.sqlmanager.service.etl.EtlRunService;
+import com.sqlmanager.config.RequireRoles;
+import org.springframework.core.io.InputStreamResource;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+import javax.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import java.util.Enumeration;
+
+@RestController
+@RequestMapping("/etl")
+@RequireRoles({"ADMIN", "DBA"})
+public class EtlRunController {
+    private final EtlRunService runs;
+    private final EtlArtifactAccessService artifacts;
+    private final RuntimeExecutionGate gate;
+
+    public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate) {
+        this.runs = runs;
+        this.artifacts = artifacts;
+        this.gate = gate;
+    }
+
+    @PostMapping(value = "/flows/{flowId}/runs", consumes = "application/json")
+    public ResponseEntity<Result<?>> create(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actor = actor(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "versionId");
+        String versionId = EtlGraphContract.text(body, "versionId", 36, false);
+        return ResponseEntity.status(202).body(Result.success(runs.createRun(actor, flowId, versionId, key(request))));
+    }
+
+    @PostMapping(value = "/runs/{runId}/cancel", consumes = "application/json")
+    public Result<?> cancel(@PathVariable String runId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        actor(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body);
+        return Result.success(runs.cancel(runId));
+    }
+
+    @GetMapping("/runs/{runId}/artifacts")
+    public Result<?> artifacts(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        return Result.success(artifacts.list(runId, actor(request), role(request)));
+    }
+
+    @GetMapping("/runs/{runId}/artifacts/{artifactId}/download")
+    public ResponseEntity<InputStreamResource> download(@PathVariable String runId, @PathVariable String artifactId,
+                                                        HttpServletRequest request) {
+        gate.assertReady();
+        EtlArtifactAccessService.Download download = artifacts.open(runId, artifactId, actor(request), role(request));
+        ObjectNode metadata = download.getMetadata();
+        EtlArtifactFormat format = EtlArtifactFormat.fromName(metadata.path("format").asText());
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(format.contentType()))
+                .contentLength(metadata.path("sizeBytes").longValue())
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"" + metadata.path("artifactId").asText() + format.extension() + "\"")
+                .body(new InputStreamResource(download.getContent()));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Result<?>> rejected(Exception error) {
+        int status;
+        String code;
+        if (error instanceof EtlFlowException) {
+            status = ((EtlFlowException) error).getStatus();
+            code = ((EtlFlowException) error).getCode();
+        } else if (error instanceof EtlGraphContract.ContractException) {
+            code = ((EtlGraphContract.ContractException) error).getCode();
+            status = "ETL_REQUEST_TOO_LARGE".equals(code) ? 413
+                    : ("ETL_INVALID_JSON".equals(code) || "ETL_INVALID_UTF8".equals(code) ? 400 : 422);
+        } else {
+            status = gate.isReady() ? 500 : 503;
+            code = status == 503 ? "ETL_RUNTIME_UNAVAILABLE" : "ETL_INTERNAL_ERROR";
+        }
+        return ResponseEntity.status(status).body(Result.localizedFail(status, code, "etl.error." + code));
+    }
+
+    private static long actor(HttpServletRequest request) {
+        Object actor = request.getAttribute("userId");
+        if (!(actor instanceof Long) || (Long) actor < 1L) throw new EtlFlowException("ETL_AUTH_REQUIRED", 401);
+        return (Long) actor;
+    }
+
+    private static String role(HttpServletRequest request) {
+        Object role = request.getAttribute("role");
+        if (!(role instanceof String) || !("ADMIN".equals(role) || "DBA".equals(role))) {
+            throw new EtlFlowException("ETL_AUTH_REQUIRED", 401);
+        }
+        return (String) role;
+    }
+
+    private static String key(HttpServletRequest request) {
+        Enumeration<String> headers = request.getHeaders("Idempotency-Key");
+        String value = headers.hasMoreElements() ? headers.nextElement() : null;
+        if (headers.hasMoreElements() || value == null || !value.matches("[A-Za-z0-9_.:-]{1,128}")) {
+            throw new EtlFlowException("ETL_IDEMPOTENCY_KEY_REQUIRED", 400);
+        }
+        return value;
+    }
+}

@@ -1,0 +1,726 @@
+import { isEtlExactNumber, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
+
+/** The editor writes one JDBC, file, or HTTP source, mapping, and JDBC or file sink. */
+export const edges = [
+  { id: 'source_to_mapping', source: 'source', sourcePort: 'out', target: 'mapping', targetPort: 'in' },
+  { id: 'mapping_to_sink', source: 'mapping', sourcePort: 'out', target: 'sink', targetPort: 'in' }
+]
+
+export const chainStepKinds = ['MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY']
+export const stringActions = Object.freeze(['TRIM', 'LOWER', 'UPPER'])
+export const textActions = Object.freeze([...stringActions, 'LTRIM', 'RTRIM', 'REPLACE', 'PREFIX', 'SUFFIX', 'SUBSTRING'])
+export const dateActions = Object.freeze(['ADD', 'TRUNCATE'])
+export const dateUnits = Object.freeze(['YEARS', 'MONTHS', 'DAYS', 'HOURS', 'MINUTES', 'SECONDS'])
+export function dateFieldUnits(type) {
+  if (type === 'DATE') return dateUnits.slice(0, 3)
+  if (type === 'TIME') return dateUnits.slice(3)
+  return ['LOCAL_DATETIME', 'INSTANT'].includes(type) ? [...dateUnits] : []
+}
+const valueTransformKinds = ['STRING', 'NUMBER', 'TEXT', 'DATE']
+export const numberActions = Object.freeze(['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'ABS', 'NEGATE'])
+export const numberRoundingModes = Object.freeze(['UP', 'DOWN', 'CEILING', 'FLOOR', 'HALF_UP', 'HALF_DOWN', 'HALF_EVEN', 'UNNECESSARY'])
+export const binaryNumberAction = action => ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE'].includes(action)
+
+export function availableChainStepKinds(sourceKind, sinkKind) {
+  return ['FILE_SOURCE', 'HTTP_SOURCE', 'JDBC_SOURCE'].includes(sourceKind) && ['JDBC_SINK', 'FILE_SINK'].includes(sinkKind)
+    ? [...chainStepKinds, ...valueTransformKinds, 'ASSERT'] : [...chainStepKinds]
+}
+
+export const filterOperators = ['IS_NULL', 'IS_NOT_NULL', 'EQ', 'NE', 'LT', 'LE', 'GT', 'GE']
+
+export function emptyChainStep(kind = 'MAP', index = 1) {
+  const id = `step_${index}`
+  if (kind === 'FILTER' || kind === 'ASSERT') return { id, kind, config: { predicate: { op: 'IS_NOT_NULL', field: '' } } }
+  if (kind === 'TYPE_CAST') return { id, kind, config: { fields: [] } }
+  if (kind === 'NULL_POLICY' || valueTransformKinds.includes(kind)) return { id, kind, config: { fields: [] } }
+  return { id, kind: 'MAP', config: { mappings: [{ source: '', target: '' }] } }
+}
+
+export function emptyDraft() {
+  return {
+    name: '', description: '', legacyDefinition: null, chainDefinition: null,
+    sourceKind: 'JDBC_SOURCE',
+    source: { dataSourceId: null, schema: '', table: '', whereCondition: '' },
+    fileSource: { assetId: '', format: 'CSV', fields: [] },
+    httpSource: { url: '', format: 'JSON_ARRAY', maxBytes: 67108864, fields: [] },
+    mappings: [],
+    chain: { enabled: false, steps: [] },
+    dag: { enabled: false, definition: null },
+    sinkKind: 'JDBC_SINK',
+    sink: { dataSourceId: null, schema: '', table: '', writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 },
+    fileSink: { format: 'CSV', maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536, maxBytes: 67108864 }
+  }
+}
+
+export function cloneJson(value) {
+  return parseEtlJson(stringifyEtlJson(value))
+}
+
+const known = { source: ['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'], mapping: ['MAP'], sink: ['JDBC_SINK'] }
+const configKeys = {
+  source: ['dataSourceId', 'schema', 'table', 'whereCondition'],
+  mapping: ['mappings'],
+  sink: ['dataSourceId', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
+}
+const explicitSourceKeys = { FILE_SOURCE: ['assetId', 'format', 'fields'], HTTP_SOURCE: ['url', 'format', 'maxBytes', 'maxPages', 'fields'] }
+const explicitSourceKinds = Object.keys(explicitSourceKeys)
+export const sourceFormats = ['CSV', 'JSON_ARRAY', 'NDJSON']
+export const fileOutputFormats = Object.freeze({
+  CSV: Object.freeze({ extension: '.csv', mime: 'text/csv', minimumBytes: 1 }),
+  JSON_ARRAY: Object.freeze({ extension: '.json', mime: 'application/json', minimumBytes: 2 }),
+  NDJSON: Object.freeze({ extension: '.ndjson', mime: 'application/x-ndjson', minimumBytes: 0 })
+})
+export function fileOutputFormat(format) {
+  return typeof format === 'string' && Object.hasOwn(fileOutputFormats, format) ? fileOutputFormats[format] : null
+}
+export const fieldTypeDefaults = {
+  BOOLEAN: {},
+  INT64: {},
+  DECIMAL: { precision: 38, scale: 0 },
+  STRING: { maxLength: 255 },
+  BINARY: { maxLength: 255 },
+  DATE: {},
+  TIME: { fractionalSecondPrecision: 0 },
+  LOCAL_DATETIME: { fractionalSecondPrecision: 0 },
+  INSTANT: { fractionalSecondPrecision: 0 }
+}
+export const fieldTypes = Object.keys(fieldTypeDefaults)
+export const fieldConstraintKeys = type => fieldTypes.includes(type) ? Object.keys(fieldTypeDefaults[type]) : []
+
+export function jdbcChainFields(columns, dialect) {
+  const types = { '-7': 'BOOLEAN', 16: 'BOOLEAN', '-6': 'INT64', 5: 'INT64', 4: 'INT64', '-5': 'INT64',
+    2: 'DECIMAL', 3: 'DECIMAL', 1: 'STRING', 12: 'STRING', '-1': 'STRING', '-15': 'STRING', '-9': 'STRING', '-16': 'STRING',
+    '-2': 'BINARY', '-3': 'BINARY', '-4': 'BINARY', 91: 'DATE', 92: 'TIME', 93: 'LOCAL_DATETIME', 2014: 'INSTANT' }
+  return columns.flatMap(column => {
+    const typeName = column.typeName?.toUpperCase() || ''
+    let type = types[column.dataType]
+    if (!type || typeName.includes('UNSIGNED')) return []
+    if (column.dataType === -7 && column.columnSize > 1) return []
+    if (column.dataType === 93 && (typeName.includes('TIMESTAMPTZ') || typeName === 'TIMESTAMP WITH TIME ZONE'
+      || (dialect === 'MYSQL' && typeName === 'TIMESTAMP'))) type = 'INSTANT'
+    const field = { name: column.columnName, type, nullable: column.nullable === true }
+    if (type === 'DECIMAL') Object.assign(field, { precision: column.precision, scale: column.scale })
+    if (['STRING', 'BINARY'].includes(type)) field.maxLength = Math.min(1048576, column.columnSize)
+    if (['TIME', 'LOCAL_DATETIME', 'INSTANT'].includes(type)) {
+      const base = typeName === 'TIME' ? 8 : 19
+      const digits = dialect === 'MYSQL' ? column.columnSize === base ? 0 : column.columnSize - base - 1 : column.decimalDigits
+      if (Number.isSafeInteger(digits) && digits >= 0 && digits <= 9) field.fractionalSecondPrecision = digits
+    }
+    return [field]
+  })
+}
+
+const commonFieldKeys = ['name', 'type', 'nullable']
+const object = value => value && typeof value === 'object' && !Array.isArray(value)
+const chainSinkKinds = ['JDBC_SINK', 'FILE_SINK']
+const fileSinkKeys = ['format', 'maxRows', 'timeoutSeconds', 'maxValueBytes', 'maxBytes']
+// Recognize the complete supported linear graph before exposing it to editing.
+const chainNodeKinds = [...known.source, ...chainStepKinds, ...valueTransformKinds, 'ASSERT', ...chainSinkKinds]
+const scalar = value => value === null || typeof value === 'string' || typeof value === 'boolean' || isEtlExactNumber(value) || (typeof value === 'number' && Number.isFinite(value))
+const validChainId = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(value)
+
+// Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
+function canEditExplicitSource(kind, config) {
+  if (!object(config) || Object.keys(config).some(key => !explicitSourceKeys[kind].includes(key))) return false
+  const identity = kind === 'HTTP_SOURCE' ? 'url' : 'assetId'
+  if (identity in config && typeof config[identity] !== 'string') return false
+  if ('format' in config && !sourceFormats.includes(config.format)) return false
+  if (kind === 'HTTP_SOURCE' && 'maxBytes' in config && !Number.isSafeInteger(config.maxBytes)) return false
+  if (kind === 'HTTP_SOURCE' && 'maxPages' in config && !Number.isSafeInteger(config.maxPages)) return false
+  if (!('fields' in config)) return true
+  if (!Array.isArray(config.fields)) return false
+  return config.fields.every(field => {
+    if (!object(field) || ('type' in field && !fieldTypes.includes(field.type))) return false
+    const typeKeys = fieldConstraintKeys(field.type)
+    if (Object.keys(field).some(key => !commonFieldKeys.includes(key) && !typeKeys.includes(key))) return false
+    if ('name' in field && typeof field.name !== 'string') return false
+    if ('nullable' in field && typeof field.nullable !== 'boolean') return false
+    return typeKeys.every(key => !(key in field) || Number.isSafeInteger(field[key]))
+  })
+}
+
+/** Unknown/future graphs are readable, never silently flattened into P1. Incomplete drafts are allowed. */
+function canEditLegacyDefinition(definition) {
+  if (!object(definition) || definition.protocolVersion !== 1 || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) return false
+  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))) return false
+  const ids = new Set()
+  const roles = new Map()
+  for (const node of definition.nodes) {
+    if (!object(node) || !validChainId(node.id) || ids.has(node.id)) return false
+    const role = Object.keys(known).find(key => known[key].includes(node.kind))
+    if (!role || roles.has(role)) return false
+    roles.set(role, node.id)
+    if (Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))) return false
+    if (explicitSourceKinds.includes(node.kind)) {
+      if (node.config !== undefined && !canEditExplicitSource(node.kind, node.config)) return false
+    } else if (node.config != null && (!object(node.config) || Object.keys(node.config).some(key => !configKeys[role].includes(key)))) return false
+    if (role === 'mapping' && node.config?.mappings != null) {
+      if (!Array.isArray(node.config.mappings) || node.config.mappings.some(mapping => !object(mapping)
+        || Object.keys(mapping).some(key => !['source', 'target'].includes(key))
+        || (mapping.source != null && typeof mapping.source !== 'string')
+        || (mapping.target != null && typeof mapping.target !== 'string'))) return false
+    }
+    if (role !== 'mapping' && !explicitSourceKinds.includes(node.kind) && node.config) {
+      const config = node.config
+      if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
+      if (['schema', 'table', 'whereCondition', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
+      if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
+    }
+    if (role === 'sink' && node.config?.writeMode && node.config.writeMode !== 'INSERT') return false
+    ids.add(node.id)
+  }
+  const edgeIds = new Set()
+  const connections = new Set()
+  // Incomplete legacy drafts keep their established default layout.
+  if ([...roles].some(([role, id]) => role !== id) && (roles.size !== 3 || definition.edges.length !== 2)) return false
+  return definition.edges.every(edge => {
+    if (!object(edge) || !validChainId(edge.id) || edgeIds.has(edge.id)) return false
+    const expected = edges.find(item => edge.source === (roles.get(item.source) || item.source)
+      && edge.target === (roles.get(item.target) || item.target))
+    const connection = `${edge.source}:${edge.target}`
+    if (!expected || connections.has(connection) || Object.keys(edge).some(key => !(key in expected))
+      || edge.sourcePort !== 'out' || edge.targetPort !== 'in') return false
+    edgeIds.add(edge.id)
+    connections.add(connection)
+    return true
+  })
+}
+
+export function validPredicate(predicate, depth = 1, budget = { count: 0 }) {
+  if (!object(predicate) || depth > 8 || ++budget.count > 128 || typeof predicate.op !== 'string') return false
+  const allowed = predicate.op === 'AND' || predicate.op === 'OR' ? ['op', 'args']
+    : predicate.op === 'NOT' ? ['op', 'arg']
+      : ['op', 'field', ...(predicate.op === 'IS_NULL' || predicate.op === 'IS_NOT_NULL' ? [] : ['value'])]
+  if (!['AND', 'OR', 'NOT', 'IS_NULL', 'IS_NOT_NULL', 'EQ', 'NE', 'LT', 'LE', 'GT', 'GE'].includes(predicate.op)
+    || Object.keys(predicate).some(key => !allowed.includes(key))) return false
+  if (predicate.op === 'AND' || predicate.op === 'OR') {
+    return Array.isArray(predicate.args) && predicate.args.length >= 2 && predicate.args.length <= 16
+      && predicate.args.every(item => validPredicate(item, depth + 1, budget))
+  }
+  if (predicate.op === 'NOT') return validPredicate(predicate.arg, depth + 1, budget)
+  if (typeof predicate.field !== 'string') return false
+  return predicate.op === 'IS_NULL' || predicate.op === 'IS_NOT_NULL' || scalar(predicate.value)
+}
+
+/** Validate decimal text without converting it through binary floating point. */
+export function validNumberConfig(config) {
+  return !!object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
+    && config.fields.length >= 1 && config.fields.length <= 256
+    && new Set(config.fields.map(field => field?.name)).size === config.fields.length
+    && config.fields.every(field => {
+      if (!object(field) || !numberActions.includes(field.action) || !numberRoundingModes.includes(field.roundingMode)
+        || Object.keys(field).length !== (binaryNumberAction(field.action) ? 4 : 3)
+        || Object.keys(field).some(key => !['name', 'action', 'operand', 'roundingMode'].includes(key))
+        || typeof field.name !== 'string' || field.name.length < 1 || field.name.length > 128
+        || !field.name.split('').some(character => character.charCodeAt(0) > 32)
+        || !field.name.split('').every(character => {
+          const code = character.charCodeAt(0)
+          return code >= 32 && (code < 127 || code > 159) && (code < 55296 || code > 57343)
+        })) return false
+      if (!binaryNumberAction(field.action)) return !('operand' in field)
+      const operand = field.operand
+      return typeof operand === 'string' && operand.length >= 1 && operand.length <= 128
+        && operand.match(/^-?(0|[1-9][0-9]*)(\.[0-9]+)?/)?.[0] === operand
+        && (field.action !== 'DIVIDE' || !/^-?0(\.0+)?$/.test(operand))
+    })
+}
+
+function validRuleFields(config, validRule) {
+  return !!object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
+    && config.fields.length >= 1 && config.fields.length <= 256
+    && new Set(config.fields.map(field => field?.name)).size === config.fields.length
+    && config.fields.every(field => object(field) && typeof field.name === 'string'
+      && field.name.trim().length > 0 && field.name.length <= 128 && validRule(field))
+}
+
+export function validTextConfig(config) {
+  return validRuleFields(config, rule => {
+    if (!textActions.includes(rule.action)) return false
+    const parameters = rule.action === 'REPLACE' ? ['search', 'replacement']
+      : ['PREFIX', 'SUFFIX'].includes(rule.action) ? ['value']
+        : rule.action === 'SUBSTRING' ? ['start', 'length'] : []
+    if (Object.keys(rule).length !== 2 + parameters.length
+      || Object.keys(rule).some(key => !['name', 'action', ...parameters].includes(key))) return false
+    if (rule.action === 'SUBSTRING') return parameters.every(key => Number.isSafeInteger(rule[key]) && rule[key] >= 0 && rule[key] <= 1048576)
+    return parameters.every(key => typeof rule[key] === 'string' && rule[key].length <= 1024)
+      && (rule.action !== 'REPLACE' || rule.search.length > 0)
+  })
+}
+
+export function validDateConfig(config) {
+  return validRuleFields(config, rule => dateActions.includes(rule.action) && dateUnits.includes(rule.unit)
+    && Object.keys(rule).length === (rule.action === 'ADD' ? 4 : 3)
+    && Object.keys(rule).every(key => ['name', 'action', 'unit', ...(rule.action === 'ADD' ? ['amount'] : [])].includes(key))
+    && (rule.action !== 'ADD' || Number.isSafeInteger(rule.amount) && rule.amount >= -366000 && rule.amount <= 366000))
+}
+
+function validChainConfig(kind, config) {
+  if (!object(config)) return false
+  if (kind === 'STRING') return validFileDagConfig(kind, config)
+  if (kind === 'NUMBER') return validNumberConfig(config)
+  if (kind === 'TEXT') return validTextConfig(config)
+  if (kind === 'DATE') return validDateConfig(config)
+  if (explicitSourceKinds.includes(kind)) return canEditExplicitSource(kind, config)
+  if (kind === 'JDBC_SOURCE') {
+    if (Object.keys(config).some(key => !configKeys.source.includes(key))) return false
+    if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
+    return ['schema', 'table', 'whereCondition'].every(key => config[key] == null || typeof config[key] === 'string')
+  }
+  if (kind === 'JDBC_SINK') {
+    if (Object.keys(config).some(key => !configKeys.sink.includes(key))) return false
+    if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
+    if (['schema', 'table', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
+    if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
+    return config.writeMode == null || config.writeMode === 'INSERT'
+  }
+  if (kind === 'FILE_SINK') {
+    return Object.keys(config).every(key => fileSinkKeys.includes(key)) && !!fileOutputFormat(config.format)
+      && (!('maxRows' in config) || Number.isSafeInteger(config.maxRows) && config.maxRows >= 1 && config.maxRows <= 100000)
+      && (!('timeoutSeconds' in config) || Number.isSafeInteger(config.timeoutSeconds) && config.timeoutSeconds >= 1 && config.timeoutSeconds <= 600)
+      && (!('maxValueBytes' in config) || Number.isSafeInteger(config.maxValueBytes) && config.maxValueBytes >= 1024 && config.maxValueBytes <= 1048576)
+      && (!('maxBytes' in config) || Number.isSafeInteger(config.maxBytes) && config.maxBytes >= 8388608 && config.maxBytes <= 67108864)
+  }
+  if (kind === 'MAP') return Object.keys(config).every(key => key === 'mappings') && Array.isArray(config.mappings) && config.mappings.every(mapping => object(mapping)
+    && Object.keys(mapping).every(key => ['source', 'target'].includes(key))
+    && (mapping.source == null || typeof mapping.source === 'string')
+    && (mapping.target == null || typeof mapping.target === 'string'))
+  if (kind === 'FILTER' || kind === 'ASSERT') return Object.keys(config).every(key => key === 'predicate') && (config.predicate === undefined || validPredicate(config.predicate))
+  if (kind === 'TYPE_CAST') return Object.keys(config).every(key => key === 'fields') && Array.isArray(config.fields) && config.fields.every(field => {
+    if (!object(field) || Object.keys(field).some(key => !commonFieldKeys.includes(key) && !fieldConstraintKeys(field.type).includes(key))) return false
+    if ('name' in field && typeof field.name !== 'string') return false
+    if ('type' in field && !fieldTypes.includes(field.type)) return false
+    if ('nullable' in field && typeof field.nullable !== 'boolean') return false
+    return fieldConstraintKeys(field.type).every(key => !(key in field) || Number.isSafeInteger(field[key]))
+  })
+  if (kind === 'NULL_POLICY') return Object.keys(config).every(key => key === 'fields') && Array.isArray(config.fields) && config.fields.every(field => object(field)
+    && Object.keys(field).every(key => ['name', 'action', 'value'].includes(key))
+    && (field.name == null || typeof field.name === 'string')
+    && (field.action == null || field.action === 'FAIL' || field.action === 'DEFAULT')
+    && (field.action !== 'FAIL' || !('value' in field))
+    && (field.action !== 'DEFAULT' || scalar(field.value)))
+  return false
+}
+
+function canEditChainDefinition(definition) {
+  if (!object(definition) || definition.protocolVersion !== 2 || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) return false
+  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))) return false
+  const nodes = new Map()
+  let source = null
+  let sink = null
+  for (const node of definition.nodes) {
+    if (!object(node) || Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))
+      || !validChainId(node.id) || nodes.has(node.id) || !chainNodeKinds.includes(node.kind)
+      || !validChainConfig(node.kind, node.config)) return false
+    if (known.source.includes(node.kind)) { if (source) return false; source = node.id }
+    if (chainSinkKinds.includes(node.kind)) { if (sink) return false; sink = node.id }
+    nodes.set(node.id, node)
+  }
+  const incoming = new Map([...nodes.keys()].map(id => [id, 0]))
+  const outgoing = new Map([...nodes.keys()].map(id => [id, 0]))
+  const seenEdges = new Set()
+  for (const edge of definition.edges) {
+    if (!object(edge) || Object.keys(edge).some(key => !['id', 'source', 'sourcePort', 'target', 'targetPort'].includes(key))
+      || !validChainId(edge.id) || seenEdges.has(edge.id) || !validChainId(edge.source) || !validChainId(edge.target)
+      || edge.source === edge.target || edge.sourcePort !== 'out' || edge.targetPort !== 'in'
+      || !nodes.has(edge.source) || !nodes.has(edge.target) || outgoing.get(edge.source) || incoming.get(edge.target)) return false
+    seenEdges.add(edge.id)
+    outgoing.set(edge.source, 1)
+    incoming.set(edge.target, 1)
+  }
+  const hasRestrictedTransform = definition.nodes.some(node => [...valueTransformKinds, 'ASSERT'].includes(node.kind))
+  if (hasRestrictedTransform && (!source || !sink)) return false
+  if (!source || !sink) {
+    if (definition.edges.length || !definition.nodes.length) return false
+    return definition.nodes.every(node => ![...known.source, ...chainSinkKinds].includes(node.kind))
+  }
+  if (definition.nodes.length < 3 || definition.nodes.length > 18
+    || definition.edges.length !== definition.nodes.length - 1
+    || incoming.get(source) || outgoing.get(sink)) return false
+  const visited = new Set()
+  let current = source
+  while (current) {
+    if (visited.has(current)) return false
+    visited.add(current)
+    if (current === sink) break
+    current = definition.edges.find(edge => edge.source === current)?.target
+  }
+  return current === sink && visited.size === definition.nodes.length
+}
+
+export function isFileDagDefinition(definition) {
+  return definition?.protocolVersion === 2 && Array.isArray(definition.nodes)
+    && definition.nodes.some(node => node?.kind === 'UNION_ALL')
+}
+
+function safeDagNumbers(value) {
+  if (isEtlExactNumber(value)) return false
+  if (typeof value === 'number') return Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
+  if (Array.isArray(value)) return value.every(safeDagNumbers)
+  return !object(value) || Object.values(value).every(safeDagNumbers)
+}
+
+function decimalKey(token) {
+  const [mantissa, exponent = '0'] = token.toLowerCase().split('e')
+  const [whole, fraction = ''] = mantissa.replace(/^-/, '').split('.')
+  let digits = (whole + fraction).replace(/^0+/, '')
+  if (!digits) return '0'
+  const zeros = digits.match(/0+$/)?.[0].length || 0
+  digits = digits.slice(0, digits.length - zeros)
+  return `${mantissa.startsWith('-') ? '-' : ''}${digits}e${BigInt(exponent) - BigInt(fraction.length) + BigInt(zeros)}`
+}
+
+export function parseFileDagJson(text) {
+  const value = JSON.parse(text)
+  for (const match of text.matchAll(/"(?:\\.|[^"\\])*"|(-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
+    if (match[1] === undefined) continue
+    const number = Number(match[1])
+    if (!safeDagNumbers(number) || decimalKey(match[1]) !== decimalKey(String(number))) throw new TypeError('INEXACT_DAG_NUMBER')
+  }
+  return value
+}
+
+export function validFileDagConfig(kind, config) {
+  if (!safeDagNumbers(config)) return false
+  if (kind === 'UNION_ALL') return object(config) && Object.keys(config).length === 0
+  if (kind === 'STRING') return object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
+    && config.fields.length >= 1 && config.fields.length <= 256
+    && new Set(config.fields.map(field => field?.name)).size === config.fields.length
+    && config.fields.every(field => object(field) && Object.keys(field).length === 2
+      && Object.keys(field).every(key => ['name', 'action'].includes(key))
+      && typeof field.name === 'string' && field.name.length >= 1 && field.name.length <= 128
+      && field.name.split('').some(character => character.charCodeAt(0) > 32)
+      && field.name.split('').every(character => {
+        const code = character.charCodeAt(0)
+        return code >= 32 && (code < 127 || code > 159) && (code < 55296 || code > 57343)
+      })
+      && stringActions.includes(field.action))
+  return ['FILE_SOURCE', ...chainStepKinds, 'JDBC_SINK'].includes(kind) && validChainConfig(kind, config)
+}
+
+export function fileDagOrder(definition) {
+  if (!isFileDagDefinition(definition) || !object(definition) || !Array.isArray(definition.edges)
+    || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))
+    || definition.nodes.length < 4 || definition.nodes.length > 32 || definition.edges.length < 3 || definition.edges.length > 64) return null
+  const nodes = new Map()
+  for (const node of definition.nodes) {
+    if (!object(node) || Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))
+      || !validChainId(node.id) || nodes.has(node.id) || !validFileDagConfig(node.kind, node.config)) return null
+    nodes.set(node.id, node)
+  }
+  const sources = [...nodes.values()].filter(node => node.kind === 'FILE_SOURCE')
+  const sinks = [...nodes.values()].filter(node => node.kind === 'JDBC_SINK')
+  if (!sources.length || sources.length > 8 || sinks.length !== 1) return null
+  const incoming = new Map([...nodes.keys()].map(id => [id, []]))
+  const outgoing = new Map([...nodes.keys()].map(id => [id, []]))
+  const edgeIds = new Set()
+  const paths = new Set()
+  for (const edge of definition.edges) {
+    if (!object(edge) || Object.keys(edge).some(key => !['id', 'source', 'sourcePort', 'target', 'targetPort'].includes(key))
+      || !validChainId(edge.id) || edgeIds.has(edge.id) || !nodes.has(edge.source) || !nodes.has(edge.target)
+      || edge.source === edge.target || edge.sourcePort !== 'out') return null
+    const target = nodes.get(edge.target)
+    if (target.kind === 'UNION_ALL' ? !/^in[0-7]$/.test(edge.targetPort) : edge.targetPort !== 'in') return null
+    const path = JSON.stringify([edge.source, edge.target])
+    if (paths.has(path)) return null
+    paths.add(path)
+    edgeIds.add(edge.id)
+    incoming.get(edge.target).push(edge)
+    outgoing.get(edge.source).push(edge)
+  }
+  for (const node of nodes.values()) {
+    const inputs = incoming.get(node.id)
+    if (node.kind === 'FILE_SOURCE' ? inputs.length !== 0 : node.kind === 'UNION_ALL'
+      ? inputs.length < 2 || inputs.length > 8 : inputs.length !== 1) return null
+    if (node.kind === 'JDBC_SINK' ? outgoing.get(node.id).length !== 0 : outgoing.get(node.id).length === 0) return null
+    if (node.kind === 'UNION_ALL' && inputs.map(edge => edge.targetPort).sort().some((port, index) => port !== `in${index}`)) return null
+  }
+  const remaining = new Map([...incoming].map(([id, entries]) => [id, entries.length]))
+  const ready = [...nodes.keys()].filter(id => remaining.get(id) === 0).sort()
+  const order = []
+  while (ready.length) {
+    const id = ready.shift()
+    order.push(id)
+    for (const edge of outgoing.get(id)) {
+      remaining.set(edge.target, remaining.get(edge.target) - 1)
+      if (remaining.get(edge.target) === 0) { ready.push(edge.target); ready.sort() }
+    }
+  }
+  return order.length === nodes.size ? order : null
+}
+
+export function createFileDagDefinition(source, sink) {
+  return {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'read_a', kind: 'FILE_SOURCE', config: cloneJson(source) },
+      { id: 'read_b', kind: 'FILE_SOURCE', config: { ...cloneJson(source), assetId: '' } },
+      { id: 'merge', kind: 'UNION_ALL', config: {} },
+      { id: 'sink', kind: 'JDBC_SINK', config: cloneJson(sink) }
+    ],
+    edges: [
+      { id: 'read_a_to_merge', source: 'read_a', sourcePort: 'out', target: 'merge', targetPort: 'in0' },
+      { id: 'read_b_to_merge', source: 'read_b', sourcePort: 'out', target: 'merge', targetPort: 'in1' },
+      { id: 'merge_to_sink', source: 'merge', sourcePort: 'out', target: 'sink', targetPort: 'in' }
+    ]
+  }
+}
+
+export function canEditDefinition(definition) {
+  if (isFileDagDefinition(definition)) return fileDagOrder(definition) !== null
+  return definition?.protocolVersion === 2 ? canEditChainDefinition(definition) : canEditLegacyDefinition(definition)
+}
+
+function orderedChainNodes(definition) {
+  const byId = new Map((definition.nodes || []).map(node => [node.id, node]))
+  const next = new Map((definition.edges || []).map(edge => [edge.source, edge.target]))
+  const source = [...byId.values()].find(node => known.source.includes(node.kind))
+  const sink = [...byId.values()].find(node => chainSinkKinds.includes(node.kind))
+  if (!source || !sink) return [...byId.values()]
+  const ordered = []
+  let current = source.id
+  const seen = new Set()
+  while (current && !seen.has(current)) {
+    seen.add(current)
+    ordered.push(byId.get(current))
+    if (current === sink.id) break
+    current = next.get(current)
+  }
+  return ordered.filter(Boolean)
+}
+
+function readChainDraft(flow, draft) {
+  draft.name = flow?.name || ''
+  draft.description = flow?.description || ''
+  draft.chain = { enabled: true, steps: [] }
+  const ordered = orderedChainNodes(flow.definition)
+  for (const node of ordered) {
+    if (known.source.includes(node.kind)) {
+      draft.sourceKind = node.kind
+      const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
+      Object.assign(config, cloneJson(node.config || {}))
+    } else if (chainSinkKinds.includes(node.kind)) {
+      draft.sinkKind = node.kind
+      Object.assign(node.kind === 'FILE_SINK' ? draft.fileSink : draft.sink, cloneJson(node.config || {}))
+    } else {
+      const config = cloneJson(node.config || {})
+      if (['FILTER', 'ASSERT'].includes(node.kind) && !config.predicate) config.predicate = emptyChainStep(node.kind).config.predicate
+      draft.chain.steps.push({ id: node.id, kind: node.kind, config })
+    }
+  }
+  const ids = new Set(draft.chain.steps.map(step => step.id))
+  let sourceId = 'source'
+  let sinkId = 'sink'
+  while (ids.has(sourceId)) sourceId += '_'
+  while (ids.has(sinkId)) sinkId += '_'
+  if (ordered[0].id !== sourceId || ordered.at(-1).id !== sinkId
+    || ordered.slice(0, -1).some((node, index) => flow.definition.edges.find(edge => edge.source === node.id)?.id !== `edge_${index + 1}`)) {
+    draft.chainDefinition = cloneJson(flow.definition)
+  }
+  return draft
+}
+
+export function chainFieldsAfter(step, input) {
+  if (step.kind === 'MAP') {
+    return (step.config?.mappings || [])
+      .filter(mapping => mapping.source && mapping.target)
+      .map(mapping => {
+        const field = input.find(item => item.name === mapping.source)
+        return field ? { ...cloneJson(field), name: mapping.target } : null
+      }).filter(Boolean)
+  }
+  if (step.kind === 'TYPE_CAST') {
+    const replacements = new Map((step.config?.fields || []).filter(field => field.name).map(field => [field.name, field]))
+    return input.map(field => replacements.has(field.name) ? cloneJson(replacements.get(field.name)) : cloneJson(field))
+  }
+  if (step.kind === 'NULL_POLICY') {
+    const selected = new Set((step.config?.fields || []).filter(field => field.name && ['FAIL', 'DEFAULT'].includes(field.action)).map(field => field.name))
+    return input.map(field => selected.has(field.name) ? { ...cloneJson(field), nullable: false } : cloneJson(field))
+  }
+  return input.map(cloneJson)
+}
+
+function chainNodeConfig(step, allowedKinds) {
+  if (!allowedKinds.includes(step?.kind) || !object(step?.config)) throw new TypeError('Unsupported chain step')
+  const config = cloneJson(step.config)
+  if (valueTransformKinds.includes(step.kind)) {
+    if (!validChainConfig(step.kind, config)) throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} rule`)
+    return config
+  }
+  if (step.kind === 'MAP') {
+    if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported chain mapping')
+    return { mappings: cloneJson(config.mappings || []) }
+  }
+  if (step.kind === 'FILTER' || step.kind === 'ASSERT') {
+    if (!validChainConfig(step.kind, config) || !config.predicate) throw new TypeError('Unsupported chain filter')
+    return { predicate: config.predicate }
+  }
+  if (step.kind === 'TYPE_CAST') {
+    if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported chain cast')
+    return { fields: cloneJson(config.fields || []) }
+  }
+  if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported null policy')
+  return { fields: cloneJson(config.fields || []) }
+}
+
+function chainPayload(draft) {
+  if (!known.source.includes(draft.sourceKind) || !object(draft.chain) || !Array.isArray(draft.chain.steps) || !draft.chain.steps.length || draft.chain.steps.length > 16) throw new TypeError('Unsupported chain source')
+  const sinkKind = draft.sinkKind || 'JDBC_SINK'
+  if (!chainSinkKinds.includes(sinkKind)) throw new TypeError('Unsupported chain sink')
+  const config = draft.sourceKind === 'HTTP_SOURCE' ? draft.httpSource : draft.sourceKind === 'FILE_SOURCE' ? draft.fileSource : draft.source
+  if (!object(config)) throw new TypeError('Unsupported chain source config')
+  const keys = explicitSourceKeys[draft.sourceKind] || configKeys.source
+  const sourceConfig = Object.fromEntries(keys.filter(key => key in config).map(key => [key, config[key]]))
+  if (!validChainConfig(draft.sourceKind, sourceConfig)) throw new TypeError('Unsupported chain source config')
+  const sinkDraft = sinkKind === 'FILE_SINK' ? draft.fileSink : draft.sink
+  const sinkKeys = sinkKind === 'FILE_SINK' ? fileSinkKeys : configKeys.sink
+  if (!object(sinkDraft)) throw new TypeError('Unsupported chain sink config')
+  const sinkConfig = Object.fromEntries(sinkKeys.filter(key => key in sinkDraft).map(key => [key, sinkDraft[key]]))
+  if (!validChainConfig(sinkKind, sinkConfig)) throw new TypeError('Unsupported chain sink config')
+  const ids = new Set()
+  const allowedKinds = availableChainStepKinds(draft.sourceKind, sinkKind)
+  const steps = draft.chain.steps.map((step, index) => {
+    const id = validChainId(step?.id) ? step.id : `step_${index + 1}`
+    if (ids.has(id)) throw new TypeError('Duplicate chain node')
+    ids.add(id)
+    return { id, kind: step.kind, config: chainNodeConfig(step, allowedKinds) }
+  })
+  // JDBC fields come from live metadata in the page and are recompiled by the server.
+  // They must never be serialized as client-supplied source schema.
+  if (draft.sourceKind !== 'JDBC_SOURCE' && steps.some(step => valueTransformKinds.includes(step.kind))) {
+    let fields = cloneJson(sourceConfig.fields || [])
+    for (const step of steps) {
+      if (valueTransformKinds.includes(step.kind) && !step.config.fields.every(rule => {
+        const matches = fields.filter(field => field.name === rule.name)
+        if (matches.length !== 1) return false
+        if (step.kind === 'DATE') return dateFieldUnits(matches[0].type).includes(rule.unit)
+        return (step.kind === 'NUMBER' ? ['INT64', 'DECIMAL'] : ['STRING']).includes(matches[0].type)
+      })) throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} input`)
+      fields = chainFieldsAfter(step, fields)
+    }
+  }
+  const previous = draft.chainDefinition
+  let sourceId = previous?.nodes.find(node => known.source.includes(node.kind))?.id || 'source'
+  let sinkId = previous?.nodes.find(node => chainSinkKinds.includes(node.kind))?.id || 'sink'
+  while (ids.has(sourceId)) sourceId += '_'
+  ids.add(sourceId)
+  while (ids.has(sinkId)) sinkId += '_'
+  const nodes = [{ id: sourceId, kind: draft.sourceKind, config: cloneJson(sourceConfig) }, ...steps, { id: sinkId, kind: sinkKind, config: cloneJson(sinkConfig) }]
+  const usedEdgeIds = new Set(previous?.edges.map(edge => edge.id) || [])
+  const chainEdges = nodes.slice(0, -1).map((node, index) => {
+    const existing = previous?.edges.find(edge => edge.source === node.id && edge.target === nodes[index + 1].id)
+    if (existing) return cloneJson(existing)
+    let id = `edge_${index + 1}`
+    while (usedEdgeIds.has(id)) id += '_'
+    usedEdgeIds.add(id)
+    return { id, source: node.id, sourcePort: 'out', target: nodes[index + 1].id, targetPort: 'in' }
+  })
+  if (previous) {
+    nodes.sort((left, right) => previous.nodes.findIndex(node => node.id === left.id) - previous.nodes.findIndex(node => node.id === right.id))
+    chainEdges.sort((left, right) => previous.edges.findIndex(edge => edge.id === left.id) - previous.edges.findIndex(edge => edge.id === right.id))
+  }
+  if (new Set(chainEdges.map(edge => edge.id)).size !== chainEdges.length) throw new TypeError('Duplicate chain edge')
+  const payload = { name: draft.name, description: draft.description, definition: { protocolVersion: 2, nodes, edges: chainEdges } }
+  if (!canEditChainDefinition(payload.definition)) throw new TypeError('Unsupported chain definition')
+  return cloneJson(payload)
+}
+
+export function readDraft(flow) {
+  if (flow?.definition !== undefined && !canEditDefinition(flow.definition)) throw new TypeError('Unsupported flow definition')
+  const draft = emptyDraft()
+  if (isFileDagDefinition(flow?.definition)) {
+    draft.name = flow.name || ''
+    draft.description = flow.description || ''
+    draft.sourceKind = 'FILE_SOURCE'
+    draft.dag = { enabled: true, definition: cloneJson(flow.definition) }
+    return draft
+  }
+  if (flow?.definition?.protocolVersion === 2) {
+    const chainDraft = readChainDraft(flow, draft)
+    chainDraft.chain = { enabled: true, steps: chainDraft.chain.steps }
+    return chainDraft
+  }
+  draft.name = flow?.name || ''
+  draft.description = flow?.description || ''
+  if (flow?.definition?.nodes?.length === 3 && flow.definition.edges?.length === 2
+    && (flow.definition.nodes.some((node, index) => node.id !== ['source', 'mapping', 'sink'][index])
+      || flow.definition.edges.some((edge, index) => edge.id !== edges[index].id))) draft.legacyDefinition = cloneJson(flow.definition)
+  for (const node of flow?.definition?.nodes || []) {
+    if (known.source.includes(node.kind)) {
+      draft.sourceKind = node.kind
+      const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
+      Object.assign(config, cloneJson(node.config || {}))
+    }
+    if (node.kind === 'JDBC_SINK') Object.assign(draft.sink, cloneJson(node.config || {}))
+    if (node.kind === 'MAP') draft.mappings = cloneJson(node.config?.mappings || [])
+  }
+  return draft
+}
+
+export function draftPayload(draft) {
+  if (draft?.dag?.enabled) {
+    if (!fileDagOrder(draft.dag.definition)) throw new TypeError('Unsupported file DAG definition')
+    return cloneJson({ name: draft.name, description: draft.description, definition: draft.dag.definition })
+  }
+  if (draft?.chain?.enabled) return chainPayload(draft)
+  if (draft?.sinkKind === 'FILE_SINK') throw new TypeError('File output requires the protocol-2 file chain')
+  const sourceKind = draft.sourceKind === undefined ? 'JDBC_SOURCE' : draft.sourceKind
+  if (!known.source.includes(sourceKind)) throw new TypeError('Unsupported source kind')
+  let sourceConfig = draft.source
+  if (explicitSourceKinds.includes(sourceKind)) {
+    const config = sourceKind === 'HTTP_SOURCE' ? draft.httpSource : draft.fileSource
+    const diagnostic = sourceKind === 'HTTP_SOURCE' ? 'Unsupported HTTP source config' : 'Unsupported file source config'
+    if (!object(config)) throw new TypeError(diagnostic)
+    sourceConfig = Object.fromEntries(explicitSourceKeys[sourceKind].filter(key => key in config).map(key => [key, config[key]]))
+    if (!canEditExplicitSource(sourceKind, sourceConfig)) throw new TypeError(diagnostic)
+  }
+  const definition = draft.legacyDefinition ? cloneJson(draft.legacyDefinition) : {
+    protocolVersion: 1,
+    nodes: [{ id: 'source', kind: sourceKind }, { id: 'mapping', kind: 'MAP' }, { id: 'sink', kind: 'JDBC_SINK' }],
+    edges
+  }
+  for (const node of definition.nodes) {
+    if (known.source.includes(node.kind)) { node.kind = sourceKind; node.config = sourceConfig }
+    else if (node.kind === 'MAP') node.config = { mappings: draft.mappings }
+    else if (node.kind === 'JDBC_SINK') node.config = draft.sink
+  }
+  if (!canEditLegacyDefinition(definition)) throw new TypeError('Unsupported legacy definition')
+  return cloneJson({
+    name: draft.name, description: draft.description,
+    definition
+  })
+}
+
+export function immutableBody(value) {
+  const freeze = object => {
+    if (object && typeof object === 'object') {
+      Object.values(object).forEach(freeze)
+      Object.freeze(object)
+    }
+    return object
+  }
+  return freeze(cloneJson(value))
+}
+
+export function idempotencyKey() {
+  const bytes = new Uint8Array(16)
+  globalThis.crypto.getRandomValues(bytes)
+  return `etl-${Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')}`
+}
+
+export function errorStatus(error) {
+  const status = error?.response?.status ?? error?.payload?.code ?? error?.code
+  return Number.isInteger(Number(status)) ? Number(status) : null
+}
+
+export function uncertainFailure(error) {
+  const status = errorStatus(error)
+  return status === null || status === 408 || status >= 500
+}
+
+/** Keep the server's semantic diagnostic (ETL_* or translated text), including field errors. */
+export function errorText(error, fallback) {
+  const payload = error?.response?.data || error?.payload
+  const message = payload?.message || error?.message || fallback
+  const fields = payload?.errors || error?.fieldErrors
+  return fields ? `${message}\n${JSON.stringify(fields)}` : message
+}

@@ -1,0 +1,104 @@
+package com.sqlmanager.etl.runtime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
+import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
+import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
+import com.sqlmanager.etl.connector.jdbc.JdbcPredicate;
+import com.sqlmanager.etl.connector.jdbc.JdbcRecordSource;
+import com.sqlmanager.etl.connector.jdbc.RecordJdbcPlan;
+import com.sqlmanager.etl.connector.jdbc.RecordSource;
+
+import java.io.IOException;
+import java.sql.Connection;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+final class JdbcChainSnapshotPlan {
+    final SnapshotPlan.FrozenTable source;
+    final SnapshotPlan.FrozenTable sink;
+    final RecordJdbcPlan records;
+    final Map<Long, String> connectionHashes;
+    private final JdbcPredicate predicate;
+    private final TransformChain transform;
+
+    private JdbcChainSnapshotPlan(SnapshotPlan.FrozenTable source, SnapshotPlan.FrozenTable sink,
+                                  RecordJdbcPlan records, Map<Long, String> connectionHashes,
+                                  JdbcPredicate predicate, TransformChain transform) {
+        this.source = source;
+        this.sink = sink;
+        this.records = records;
+        this.connectionHashes = Map.copyOf(connectionHashes);
+        this.predicate = predicate;
+        this.transform = transform;
+    }
+
+    static JdbcChainSnapshotPlan parse(JsonNode snapshot) throws IOException {
+        try {
+            ChainSnapshotSupport.Graph graph = ChainSnapshotSupport.graph(snapshot, "JDBC_SOURCE");
+            JsonNode plan = WorkerJson.object(snapshot, "plan");
+            SnapshotPlan.FrozenTable source = SnapshotPlan.table(WorkerJson.object(plan, "source"), true);
+            SnapshotPlan.FrozenTable sink = SnapshotPlan.table(WorkerJson.object(plan, "sink"), false);
+            SnapshotPlan.checkNode(source, graph.source(), true);
+            SnapshotPlan.checkNode(sink, graph.sink(), false);
+            if (WorkerJson.sameHash(source.tableIdentity, sink.tableIdentity)
+                    || source.connectionId == sink.connectionId && (source.jdbc.dialect() != sink.jdbc.dialect()
+                    || !source.configurationHash.equals(sink.configurationHash)
+                    || !source.serverIdentity.equals(sink.serverIdentity)
+                    || !source.driverName.equals(sink.driverName) || !source.driverVersion.equals(sink.driverVersion)
+                    || source.jdbc.dialect() == JdbcDialect.POSTGRESQL16 && !source.catalog.equals(sink.catalog))) throw WorkerJson.invalid();
+            ArrayNode sourceFields = fields(source);
+            TransformChain transform = ChainSnapshotSupport.transform(graph, plan, sourceFields);
+            List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(transform.outputSpecs(), sink,
+                    WorkerJson.array(plan, "mappings", 1, 256));
+            JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(plan, "budgets"), sink, graph.sink().get("config"));
+            Map<Long, String> expected = new HashMap<>();
+            expected.put(source.connectionId, source.configurationHash);
+            expected.put(sink.connectionId, sink.configurationHash);
+            Map<Long, String> actual = new HashMap<>();
+            for (JsonNode ref : WorkerJson.array(snapshot, "connections", 1, 2)) {
+                WorkerJson.fields(ref, "id", "configurationHash", "credentialRef");
+                long id = WorkerJson.integer(ref, "id", 1, Long.MAX_VALUE);
+                if (!WorkerJson.text(ref, "credentialRef", 64, false).equals("datasource:" + id)
+                        || actual.put(id, WorkerJson.hex(ref, "configurationHash")) != null) throw WorkerJson.invalid();
+            }
+            if (!expected.equals(actual)) throw WorkerJson.invalid();
+            JsonNode target = WorkerJson.array(snapshot, "targetKeys", 1, 1).get(0);
+            if (!target.isTextual() || !sink.tableIdentity.equals(target.textValue())) throw WorkerJson.invalid();
+            JdbcPredicate predicate = JdbcPredicate.parse(source.whereCondition, source.jdbc.recordSchema());
+            return new JdbcChainSnapshotPlan(source, sink, new RecordJdbcPlan(RecordSnapshotSupport.schema(transform.outputSpecs()),
+                    sink.jdbc, mappings, budgets), actual, predicate, transform);
+        } catch (IOException | RuntimeException failure) {
+            throw WorkerJson.invalid();
+        }
+    }
+
+    RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos) {
+        RecordSource delegate = new JdbcRecordSource(connection, source.jdbc, predicate, records.budgets(), hooks);
+        return new ChainRecordSource(delegate, transform, hooks, startedNanos, records.budgets().timeoutSeconds());
+    }
+
+    static ArrayNode fields(SnapshotPlan.FrozenTable table) throws IOException {
+        if (table.columns.size() > 256) throw WorkerJson.invalid();
+        ArrayNode result = WorkerJson.JSON.createArrayNode();
+        for (com.sqlmanager.etl.connector.jdbc.JdbcColumn column : table.jdbc.columns()) {
+            JsonNode metadata = table.columns.get(column.name());
+            if (column.field() == null || !SnapshotPlan.supported(metadata, table.jdbc.dialect())
+                    || WorkerJson.bool(metadata, "unsigned")) throw WorkerJson.invalid();
+            ObjectNode field = result.addObject().put("name", column.name()).put("type", column.field().type().name())
+                    .put("nullable", column.nullable());
+            switch (column.field().type()) {
+                case DECIMAL -> field.put("precision", column.precision()).put("scale", column.scale());
+                case STRING, BINARY -> field.put("maxLength", Math.min(1_048_576, (int) WorkerJson.integer(metadata, "precision", 1, Integer.MAX_VALUE)));
+                case TIME, LOCAL_DATETIME, INSTANT -> field.put("fractionalSecondPrecision", SnapshotPlan.fractionalSecondPrecision(metadata, table.jdbc.dialect()));
+                default -> { }
+            }
+        }
+        RecordSnapshotSupport.fields(result);
+        return result;
+    }
+}

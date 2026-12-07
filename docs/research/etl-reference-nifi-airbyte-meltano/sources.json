@@ -1,0 +1,1825 @@
+{
+  "schema_version": 1,
+  "retrieval_started_at": "2026-12-07T16:09:29.399352+08:00",
+  "finalized_at": "2026-12-07T16:21:30.345855+08:00",
+  "scope": "官方仓库与文档只读调研，以及本项目工作树的只读契约观察。调研产物包含人工归纳与引用位置。",
+  "execution_evidence": "竞品安装运行、项目构建与浏览器验收未在此只读子任务执行，由主任务提供独立证据。",
+  "local_repository": {
+    "path": "D:/Java/GitHub/super-sql-untils",
+    "head_commit": "e5092c8599c3f274e91167c98b7b0301d5668a85",
+    "dirty_file_count": 195,
+    "observation_note": "各文件 SHA256 对应读取内容，项目存在并行实现，最终状态以主任务集成和验收为准。"
+  },
+  "sources": [
+    {
+      "id": "apache-nifi-repository",
+      "project": "apache/nifi",
+      "kind": "repository",
+      "url": "https://api.github.com/repos/apache/nifi",
+      "status": 200,
+      "sha256": "b2eae72ae0db2cb90e0d0e2f81c0c9bd0e5960df307cac28370198fc8c5ad8a1",
+      "html_url": "https://github.com/apache/nifi",
+      "default_branch": "main",
+      "license": {
+        "key": "apache-2.0",
+        "name": "Apache License 2.0",
+        "spdx_id": "Apache-2.0",
+        "url": "https://api.github.com/licenses/apache-2.0",
+        "node_id": "MDc6TGljZW5zZTI="
+      },
+      "archived": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "apache-nifi-release",
+      "project": "apache/nifi",
+      "kind": "release",
+      "url": "https://api.github.com/repos/apache/nifi/releases/latest",
+      "status": 200,
+      "sha256": "da9357c6c845fb022949ff5ed8810a2a5b41e4f7c7cd174754b0c0217a5787c7",
+      "html_url": "https://github.com/apache/nifi/releases/tag/rel/nifi-2.13.0",
+      "tag_name": "rel/nifi-2.13.0",
+      "published_at": "2026-11-26T12:34:30Z",
+      "target_commitish": "main",
+      "prerelease": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "apache-nifi-head",
+      "project": "apache/nifi",
+      "kind": "head",
+      "url": "https://api.github.com/repos/apache/nifi/commits?per_page=1",
+      "status": 200,
+      "sha256": "6e83d1737b5231290ad386457fd042ad0e44c3f6bf2cb7582ec5d93dfa1a9332",
+      "html_url": "https://github.com/apache/nifi/commit/814fd2540fbb4643793a4f55336d20196b9e5d00",
+      "commit": "814fd2540fbb4643793a4f55336d20196b9e5d00",
+      "commit_date": "2026-12-04T21:33:18Z",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "airbytehq-airbyte-repository",
+      "project": "airbytehq/airbyte",
+      "kind": "repository",
+      "url": "https://api.github.com/repos/airbytehq/airbyte",
+      "status": 200,
+      "sha256": "d7a8261a8cb711e3cec6768752fbf34a83f11a4e83d35b3b8a752f031b96f2fb",
+      "html_url": "https://github.com/airbytehq/airbyte",
+      "default_branch": "master",
+      "license": {
+        "key": "other",
+        "name": "Other",
+        "spdx_id": "NOASSERTION",
+        "url": null,
+        "node_id": "MDc6TGljZW5zZTA="
+      },
+      "archived": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "airbytehq-airbyte-release",
+      "project": "airbytehq/airbyte",
+      "kind": "release",
+      "url": "https://api.github.com/repos/airbytehq/airbyte/releases/latest",
+      "status": 200,
+      "sha256": "8d73cada72c3ff127971d5c8334db7e164f392a8dd9aeaaa2671aeb3a4601598",
+      "html_url": "https://github.com/airbytehq/airbyte/releases/tag/v2.0.0",
+      "tag_name": "v2.0.0",
+      "published_at": "2025-10-15T21:21:41Z",
+      "target_commitish": "master",
+      "prerelease": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "airbytehq-airbyte-head",
+      "project": "airbytehq/airbyte",
+      "kind": "head",
+      "url": "https://api.github.com/repos/airbytehq/airbyte/commits?per_page=1",
+      "status": 200,
+      "sha256": "72e5b7fb5343ce266bfd30139f3747f796597ebae3f456b7d9a075585a29e279",
+      "html_url": "https://github.com/airbytehq/airbyte/commit/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "commit_date": "2026-12-07T01:26:06Z",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-meltano-repository",
+      "project": "meltano/meltano",
+      "kind": "repository",
+      "url": "https://api.github.com/repos/meltano/meltano",
+      "status": 200,
+      "sha256": "175f399a500f819c973a85febb1b1c2bf67a535e7073a6ce81694324f5074ef3",
+      "html_url": "https://github.com/meltano/meltano",
+      "default_branch": "main",
+      "license": {
+        "key": "mit",
+        "name": "MIT License",
+        "spdx_id": "MIT",
+        "url": "https://api.github.com/licenses/mit",
+        "node_id": "MDc6TGljZW5zZTEz"
+      },
+      "archived": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-meltano-release",
+      "project": "meltano/meltano",
+      "kind": "release",
+      "url": "https://api.github.com/repos/meltano/meltano/releases/latest",
+      "status": 200,
+      "sha256": "66ac03d2c0ba3597a0415c47ec18beadb4a84581474b03765eac19b19c4b6a57",
+      "html_url": "https://github.com/meltano/meltano/releases/tag/v4.4.1",
+      "tag_name": "v4.4.1",
+      "published_at": "2026-10-07T10:57:42Z",
+      "target_commitish": "main",
+      "prerelease": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-meltano-head",
+      "project": "meltano/meltano",
+      "kind": "head",
+      "url": "https://api.github.com/repos/meltano/meltano/commits?per_page=1",
+      "status": 200,
+      "sha256": "8852762cc8f50f95a55cd6a18863bb8695cd5cd1a9922a51d73635c1e24c0e28",
+      "html_url": "https://github.com/meltano/meltano/commit/c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "commit_date": "2026-12-07T00:06:10Z",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-sdk-repository",
+      "project": "meltano/sdk",
+      "kind": "repository",
+      "url": "https://api.github.com/repos/meltano/sdk",
+      "status": 200,
+      "sha256": "5d460fe8bd671e9f6a6b4e366aef836e111328b27c9b8364836afd5a036467a2",
+      "html_url": "https://github.com/meltano/sdk",
+      "default_branch": "main",
+      "license": {
+        "key": "apache-2.0",
+        "name": "Apache License 2.0",
+        "spdx_id": "Apache-2.0",
+        "url": "https://api.github.com/licenses/apache-2.0",
+        "node_id": "MDc6TGljZW5zZTI="
+      },
+      "archived": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-sdk-release",
+      "project": "meltano/sdk",
+      "kind": "release",
+      "url": "https://api.github.com/repos/meltano/sdk/releases/latest",
+      "status": 200,
+      "sha256": "8ae15319ec82098203dd90463906b7e468cb134184c95cdccb56453a0f2862cc",
+      "html_url": "https://github.com/meltano/sdk/releases/tag/v0.54.9",
+      "tag_name": "v0.54.9",
+      "published_at": "2026-10-19T17:04:20Z",
+      "target_commitish": "main",
+      "prerelease": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "meltano-sdk-head",
+      "project": "meltano/sdk",
+      "kind": "head",
+      "url": "https://api.github.com/repos/meltano/sdk/commits?per_page=1",
+      "status": 200,
+      "sha256": "b63f367f64e0df36e74c65557e6847355382544cb495b2142dc28f9acf0d8308",
+      "html_url": "https://github.com/meltano/sdk/commit/380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "commit_date": "2026-12-07T06:32:16Z",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "singer-io-getting-started-repository",
+      "project": "singer-io/getting-started",
+      "kind": "repository",
+      "url": "https://api.github.com/repos/singer-io/getting-started",
+      "status": 200,
+      "sha256": "1b9849dbe55e046b07aaaa6820a01f41bbe1c6bd48556c656f273085c85e116a",
+      "html_url": "https://github.com/singer-io/getting-started",
+      "default_branch": "master",
+      "license": null,
+      "archived": false,
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "singer-io-getting-started-head",
+      "project": "singer-io/getting-started",
+      "kind": "head",
+      "url": "https://api.github.com/repos/singer-io/getting-started/commits?per_page=1",
+      "status": 200,
+      "sha256": "2244e615bad83e7069d16c58ac81c1d0900d14d7f0480055e410215d0bf01a42",
+      "html_url": "https://github.com/singer-io/getting-started/commit/f795829cf36565d10c79a454f65533e9f3454f0e",
+      "commit": "f795829cf36565d10c79a454f65533e9f3454f0e",
+      "commit_date": "2025-08-08T15:58:41Z",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00"
+    },
+    {
+      "id": "nifi-license",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://github.com/apache/nifi/blob/814fd2540fbb4643793a4f55336d20196b9e5d00/LICENSE",
+      "retrieval_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/LICENSE",
+      "repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00",
+      "retrieved_at": "2026-12-07T16:10:56.625332+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/LICENSE",
+      "sha256": "eea36becddb2b006bba9ceb0be5373a41ce369674609f9295e7d2a4b10da3d8e",
+      "bytes": 19045,
+      "line_count": 342,
+      "verified_summary": "根许可为 Apache-2.0，分发及商标义务分别由许可相应条款规定。",
+      "line_references": [
+        {
+          "topic": "许可正文",
+          "line_start": 1,
+          "line_end": 142
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "nifi-user-guide",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://github.com/apache/nifi/blob/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/user-guide.adoc",
+      "retrieval_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/user-guide.adoc",
+      "repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00",
+      "retrieved_at": "2026-12-07T16:10:56.625834+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/user-guide.adoc",
+      "sha256": "d97d20289e00e57fb6dea6f4fb70187b2d3b2acad9ed5990a8ee94c59951c018",
+      "bytes": 230761,
+      "line_count": 2955,
+      "verified_summary": "用户指南描述 process group 版本控制、版本状态、敏感参数值不进入 Flow Registry、Bulletin、Provenance、replay、队列与重试关系。",
+      "line_references": [
+        {
+          "topic": "Bulletin",
+          "line_start": 115,
+          "line_end": 120
+        },
+        {
+          "topic": "重放入口",
+          "line_start": 281,
+          "line_end": 285
+        },
+        {
+          "topic": "自动重试",
+          "line_start": 677,
+          "line_end": 681
+        },
+        {
+          "topic": "process group 版本控制",
+          "line_start": 2532,
+          "line_end": 2536
+        },
+        {
+          "topic": "敏感参数与版本",
+          "line_start": 2714,
+          "line_end": 2718
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "nifi-developer-guide",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://github.com/apache/nifi/blob/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/developer-guide.adoc",
+      "retrieval_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/developer-guide.adoc",
+      "repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00",
+      "retrieved_at": "2026-12-07T16:10:56.626122+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/apache/nifi/814fd2540fbb4643793a4f55336d20196b9e5d00/nifi-docs/src/main/asciidoc/developer-guide.adoc",
+      "sha256": "2dfba793768d0586955155b71f1879f63313c9d9960289eee1414d40f82fd1e2",
+      "bytes": 164905,
+      "line_count": 2978,
+      "verified_summary": "开发指南描述组件生命周期、ProcessSession 的 FlowFile 事务及 rollback，以及 StateManager 的原子 key/value 更新与 local/cluster scope。外部目标提交需由具体连接器另行界定。",
+      "line_references": [
+        {
+          "topic": "调度开始",
+          "line_start": 568,
+          "line_end": 589
+        },
+        {
+          "topic": "停止生命周期",
+          "line_start": 609,
+          "line_end": 617
+        },
+        {
+          "topic": "状态管理",
+          "line_start": 711,
+          "line_end": 718
+        },
+        {
+          "topic": "Session rollback",
+          "line_start": 1736,
+          "line_end": 1744
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-license",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/LICENSE",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/LICENSE",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:56.626378+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/LICENSE",
+      "sha256": "6dbe65007c1f2eb6c362834cc509bd958938a7be3fd15155f3a29c0c8d0a334a",
+      "bytes": 3793,
+      "line_count": 44,
+      "verified_summary": "根 LICENSE 为 Elastic License 2.0，包含 hosted/managed service、license key 和声明保留限制。",
+      "line_references": [
+        {
+          "topic": "ELv2 与限制",
+          "line_start": 1,
+          "line_end": 25
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-license-faq",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/community/licenses/license-faq.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/community/licenses/license-faq.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:56.626628+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/community/licenses/license-faq.md",
+      "sha256": "05e195bb6030901fab424af13f2d2bf058f14f3f0d8b3a391d8b32c700ee0c05",
+      "bytes": 5773,
+      "line_count": 93,
+      "verified_summary": "官方 FAQ 说明 ELv2 的商业使用边界、替代商业许可及连接器许可应独立核对。",
+      "line_references": [
+        {
+          "topic": "许可限制与替代许可",
+          "line_start": 6,
+          "line_end": 20
+        },
+        {
+          "topic": "连接器许可",
+          "line_start": 42,
+          "line_end": 46
+        },
+        {
+          "topic": "商业使用",
+          "line_start": 72,
+          "line_end": 76
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-protocol",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/airbyte-protocol.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/airbyte-protocol.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:56.666891+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/airbyte-protocol.md",
+      "sha256": "aaf6e5a54c706dffdbf0755fabf0637870039a0b4b4d9c69a283c2f05814d1d4",
+      "bytes": 69994,
+      "line_count": 1021,
+      "verified_summary": "协议定义 spec/check/discover、catalog/configured catalog、read/write、STATE 和 TRACE。STATE 由来源产生并由目的端确认提交后用于恢复，error trace 提供内部及面向用户的错误信息。",
+      "line_references": [
+        {
+          "topic": "能力与来源结构发现",
+          "line_start": 203,
+          "line_end": 213
+        },
+        {
+          "topic": "状态与目标确认",
+          "line_start": 528,
+          "line_end": 563
+        },
+        {
+          "topic": "状态类型与兼容",
+          "line_start": 567,
+          "line_end": 575
+        },
+        {
+          "topic": "并行状态确认",
+          "line_start": 625,
+          "line_end": 633
+        },
+        {
+          "topic": "运行错误 TRACE",
+          "line_start": 956,
+          "line_end": 962
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-jobs",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/jobs.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/jobs.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:56.676836+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/jobs.md",
+      "sha256": "62ff45cd47e4fca5621c113e463970a45a2f255d670299a027b1e26a4836037d",
+      "bytes": 18438,
+      "line_count": 402,
+      "verified_summary": "Jobs 文档区分 job 与 attempt，描述排队、容量、取消、运行监控及失败重试。",
+      "line_references": [
+        {
+          "topic": "队列与容量",
+          "line_start": 131,
+          "line_end": 135
+        },
+        {
+          "topic": "监控失败",
+          "line_start": 167,
+          "line_end": 176
+        },
+        {
+          "topic": "attempt 与 retry",
+          "line_start": 255,
+          "line_end": 259
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-resumability",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/resumability.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/resumability.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:56.677210+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/understanding-airbyte/resumability.md",
+      "sha256": "07934e497a61c23c80e42772835c6c632558c9289fd1aa12de48fd34a1fb30d9",
+      "bytes": 5170,
+      "line_count": 81,
+      "verified_summary": "恢复以目的端确认的状态为依据，明确 at-least-once 语义及记录可能重复。socket mode 使用 partition_id 和有序 state id 协调目标提交。",
+      "line_references": [
+        {
+          "topic": "at-least-once",
+          "line_start": 11,
+          "line_end": 15
+        },
+        {
+          "topic": "socket state 确认",
+          "line_start": 78,
+          "line_end": 81
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-schema",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/using-airbyte/schema-change-management.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/using-airbyte/schema-change-management.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:57.085703+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/using-airbyte/schema-change-management.md",
+      "sha256": "83ec5e0629cf153f09da34e2acd0a02d8d7093ee25bae631105aff339c3244ca",
+      "bytes": 11439,
+      "line_count": 138,
+      "verified_summary": "Schema 管理文档定义检测及传播策略，cursor/primary key 移除触发暂停复核，部分目标将不兼容类型记录为 row error。自托管自动检查存在时间条件。",
+      "line_references": [
+        {
+          "topic": "自托管检查时间",
+          "line_start": 16,
+          "line_end": 20
+        },
+        {
+          "topic": "schema 变化及破坏性变化",
+          "line_start": 22,
+          "line_end": 33
+        },
+        {
+          "topic": "传播策略",
+          "line_start": 45,
+          "line_end": 49
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-http-pagination",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/pagination.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/pagination.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:57.126311+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/pagination.md",
+      "sha256": "7fbd845f86a7ebab04ffe05a43c84db90971667d57585bd305b6cff722a81729",
+      "bytes": 26512,
+      "line_count": 514,
+      "verified_summary": "Builder 支持 offset/page/cursor/custom 分页，建议明确停止条件并使用小页测试。",
+      "line_references": [
+        {
+          "topic": "分页策略",
+          "line_start": 14,
+          "line_end": 18
+        },
+        {
+          "topic": "停止条件和测试",
+          "line_start": 437,
+          "line_end": 445
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-http-auth",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/authentication.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/authentication.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:57.496528+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/authentication.md",
+      "sha256": "9f9a7540c17cd6dadfbf46cac00beb0c9448f9c48c90bdd51d48551a952b8b64",
+      "bytes": 26617,
+      "line_count": 376,
+      "verified_summary": "Builder 支持 Basic/Bearer/API key/OAuth2 等认证，并区分注入位置配置与用户凭据。",
+      "line_references": [
+        {
+          "topic": "认证方式",
+          "line_start": 15,
+          "line_end": 22
+        },
+        {
+          "topic": "API key 配置与凭据",
+          "line_start": 67,
+          "line_end": 71
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-http-error",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/error-handling.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/error-handling.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:57.540433+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/error-handling.md",
+      "sha256": "5f2551e25292e9fb810314e8b1af7126fb8ee2be67c931192673ba60b8ecaf06",
+      "bytes": 18297,
+      "line_count": 298,
+      "verified_summary": "Builder 运行时可配置响应过滤及 backoff，默认对 429/5xx 有重试。文档明确 Test 操作省略失败重试。",
+      "line_references": [
+        {
+          "topic": "Test 与运行重试差异",
+          "line_start": 3,
+          "line_end": 7
+        },
+        {
+          "topic": "默认 429/5xx 重试",
+          "line_start": 14,
+          "line_end": 18
+        },
+        {
+          "topic": "错误策略",
+          "line_start": 25,
+          "line_end": 29
+        },
+        {
+          "topic": "response filters",
+          "line_start": 130,
+          "line_end": 134
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "airbyte-builder-overview",
+      "project": "airbytehq/airbyte",
+      "kind": "official-document",
+      "url": "https://github.com/airbytehq/airbyte/blob/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/overview.md",
+      "retrieval_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/overview.md",
+      "repository_commit": "c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b",
+      "retrieved_at": "2026-12-07T16:10:57.588881+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/airbytehq/airbyte/c632bc13a7e8d9df15b8cbc8d70a2bb3d085a98b/docs/platform/connector-development/connector-builder-ui/overview.md",
+      "sha256": "6c29df8f1599731b7186a0435e55561bb9fa188ae1a16c28ab84297c2594bb5e",
+      "bytes": 4269,
+      "line_count": 52,
+      "verified_summary": "Builder 用 schema-driven forms 配置、测试并发布连接器，可导出 manifest。Testing values 用于开发，生产凭据由配置来源提供。",
+      "line_references": [
+        {
+          "topic": "配置与发布",
+          "line_start": 25,
+          "line_end": 36
+        },
+        {
+          "topic": "manifest 导出",
+          "line_start": 47,
+          "line_end": 51
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-license",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/LICENSE",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/LICENSE",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:10:57.603003+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/LICENSE",
+      "sha256": "6ede9972f7bc423fdfaaedd6d8b777f4f6832b703b1cfe777e470c7a6d2e2742",
+      "bytes": 1050,
+      "line_count": 7,
+      "verified_summary": "根许可为 MIT，要求保留版权与许可声明。",
+      "line_references": [
+        {
+          "topic": "MIT 权利与声明保留",
+          "line_start": 1,
+          "line_end": 7
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-state-backends",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/concepts/state_backends.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/concepts/state_backends.md",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:10:57.946162+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/concepts/state_backends.md",
+      "sha256": "5a96e609b69e83328b0e1f5e5db7b41cd69132d4fe5b8bf65f106f56ee9040ec",
+      "bytes": 18477,
+      "line_count": 351,
+      "verified_summary": "状态后端持久化 pipeline state，支持 systemdb、本地与云存储，文档描述锁和状态迁移。",
+      "line_references": [
+        {
+          "topic": "lock",
+          "line_start": 78,
+          "line_end": 82
+        },
+        {
+          "topic": "STATE",
+          "line_start": 1,
+          "line_end": 5
+        },
+        {
+          "topic": "target",
+          "line_start": 291,
+          "line_end": 295
+        },
+        {
+          "topic": "Azure",
+          "line_start": 17,
+          "line_end": 21
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-license",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/LICENSE",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/LICENSE",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:57.946798+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/LICENSE",
+      "sha256": "046b03106bbadbc6529527c9cebdd1b21174fca4d6f84d59fbe5e7aa38a86168",
+      "bytes": 11337,
+      "line_count": 201,
+      "verified_summary": "Singer SDK 根许可为 Apache-2.0。",
+      "line_references": [
+        {
+          "topic": "Apache-2.0",
+          "line_start": 1,
+          "line_end": 8
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-capabilities",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/capabilities.rst",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/capabilities.rst",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:57.954371+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/capabilities.rst",
+      "sha256": "761e80a9608d5f015677ef7602ba8833f519ff01c60b1adbac86cec755a7c0b6",
+      "bytes": 1757,
+      "line_count": 66,
+      "verified_summary": "能力文档列出 ABOUT、BATCH、STREAM_MAPS、DISCOVER、CATALOG、STATE、TEST 等能力。",
+      "line_references": [
+        {
+          "topic": "discover",
+          "line_start": 38,
+          "line_end": 42
+        },
+        {
+          "topic": "state",
+          "line_start": 25,
+          "line_end": 29
+        },
+        {
+          "topic": "about",
+          "line_start": 13,
+          "line_end": 17
+        },
+        {
+          "topic": "log",
+          "line_start": 50,
+          "line_end": 54
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-discovery",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/discovery.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/discovery.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:57.994494+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/discovery.md",
+      "sha256": "e5a644d29a95d8b5917722b89a26be602a3118cfdfc1294fcaa1b2f0230bf40e",
+      "bytes": 1224,
+      "line_count": 23,
+      "verified_summary": "SDK discovery 文档描述 schema、primary key、replication key 与 catalog 的发现。",
+      "line_references": [
+        {
+          "topic": "discover",
+          "line_start": 1,
+          "line_end": 4
+        },
+        {
+          "topic": "schema",
+          "line_start": 10,
+          "line_end": 14
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-state",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/state.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/state.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:58.036625+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/state.md",
+      "sha256": "4bb4ba96be421820d27cc5d3e5b8d257602f29ca18d6fa28380f5688284b5f62",
+      "bytes": 9142,
+      "line_count": 202,
+      "verified_summary": "Target 提交数据后输出状态，排序增量流可从目的端确认的状态恢复，另有分区状态。",
+      "line_references": [
+        {
+          "topic": "target state output",
+          "line_start": 44,
+          "line_end": 48
+        },
+        {
+          "topic": "排序流恢复",
+          "line_start": 155,
+          "line_end": 163
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-incremental",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/incremental_replication.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/incremental_replication.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:58.047369+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/incremental_replication.md",
+      "sha256": "1bbf8875f4844a1af871b5d4162dccad0f50e6c45cd64e02ffe442511816a942",
+      "bytes": 3506,
+      "line_count": 64,
+      "verified_summary": "增量跟踪 replication key。单调排序允许中断恢复，未排序流需完成整轮后再推进最大值，同值边界仍需读取。",
+      "line_references": [
+        {
+          "topic": "key 同值边界",
+          "line_start": 4,
+          "line_end": 8
+        },
+        {
+          "topic": "排序假设",
+          "line_start": 37,
+          "line_end": 41
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-pagination",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/pagination-classes.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/pagination-classes.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:10:58.237218+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/pagination-classes.md",
+      "sha256": "30a262fd88c2cc2acb5a133efbf93016c45b74537eed54508cc44be0980c1f47",
+      "bytes": 3188,
+      "line_count": 93,
+      "verified_summary": "SDK 文档描述 paginator 类，涵盖 JSONPath/header/offset/page 等分页模式。",
+      "line_references": [
+        {
+          "topic": "token",
+          "line_start": 6,
+          "line_end": 10
+        },
+        {
+          "topic": "offset",
+          "line_start": 72,
+          "line_end": 76
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "singer-config-state",
+      "project": "singer-io/getting-started",
+      "kind": "official-document",
+      "url": "https://github.com/singer-io/getting-started/blob/f795829cf36565d10c79a454f65533e9f3454f0e/docs/CONFIG_AND_STATE.md",
+      "retrieval_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/CONFIG_AND_STATE.md",
+      "repository_commit": "f795829cf36565d10c79a454f65533e9f3454f0e",
+      "retrieved_at": "2026-12-07T16:10:58.322915+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/CONFIG_AND_STATE.md",
+      "sha256": "acf9bbe542d1f57e460bd84154812a10802beafe9be40c5fc973d38266e27f48",
+      "bytes": 4385,
+      "line_count": 76,
+      "verified_summary": "Singer 资料区分配置与跨运行状态，描述状态传递机制。",
+      "line_references": [
+        {
+          "topic": "state",
+          "line_start": 1,
+          "line_end": 4
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "singer-discovery",
+      "project": "singer-io/getting-started",
+      "kind": "official-document",
+      "url": "https://github.com/singer-io/getting-started/blob/f795829cf36565d10c79a454f65533e9f3454f0e/docs/DISCOVERY_MODE.md",
+      "retrieval_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/DISCOVERY_MODE.md",
+      "repository_commit": "f795829cf36565d10c79a454f65533e9f3454f0e",
+      "retrieved_at": "2026-12-07T16:10:58.349225+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/DISCOVERY_MODE.md",
+      "sha256": "3ec8286673b60fbd76a2e5b99e21a0445e40c47a2656f843ba1e4e2887944782",
+      "bytes": 13136,
+      "line_count": 277,
+      "verified_summary": "Discovery 资料描述 stream schema、选择 metadata、replication method 与有效 replication keys。",
+      "line_references": [
+        {
+          "topic": "schema",
+          "line_start": 1,
+          "line_end": 5
+        },
+        {
+          "topic": "catalog",
+          "line_start": 10,
+          "line_end": 14
+        },
+        {
+          "topic": "selected",
+          "line_start": 156,
+          "line_end": 160
+        },
+        {
+          "topic": "metadata",
+          "line_start": 107,
+          "line_end": 111
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "nifi-querydatabase",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.QueryDatabaseTableRecord/",
+      "retrieval_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.QueryDatabaseTableRecord/",
+      "retrieved_at": "2026-12-07T16:10:58.370909+08:00",
+      "status": 200,
+      "resolved_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.QueryDatabaseTableRecord/",
+      "sha256": "991ec0e334a1739df918cdb3d70ce79ff612a0c67f74927378009f43ba19794e",
+      "bytes": 219388,
+      "line_count": 1012,
+      "verified_summary": "组件以 maximum-value columns 跟踪增量，列顺序及类型有要求，未配置时扫描全部记录。此机制需单独界定删除及迟到更新的处理。",
+      "line_references": [
+        {
+          "topic": "Maximum-value",
+          "line_start": 765,
+          "line_end": 769
+        },
+        {
+          "topic": "State",
+          "line_start": 527,
+          "line_end": 531
+        },
+        {
+          "topic": "schema",
+          "line_start": 136,
+          "line_end": 140
+        },
+        {
+          "topic": "CDC",
+          "line_start": 934,
+          "line_end": 938
+        },
+        {
+          "topic": "precision",
+          "line_start": 650,
+          "line_end": 654
+        }
+      ],
+      "evidence_type": "official_online_document",
+      "baseline_repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00"
+    },
+    {
+      "id": "nifi-validaterecord",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.ValidateRecord/",
+      "retrieval_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.ValidateRecord/",
+      "retrieved_at": "2026-12-07T16:10:58.464891+08:00",
+      "status": 200,
+      "resolved_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.ValidateRecord/",
+      "sha256": "7b06fddfd8a5f3cb253526609a84a899fc2cd7fc7dda85fc20f0486a132413da",
+      "bytes": 228288,
+      "line_count": 996,
+      "verified_summary": "组件逐记录校验 schema，分别提供 valid、invalid、failure 路由，并记录无效原因。空记录输入无输出。",
+      "line_references": [
+        {
+          "topic": "invalid",
+          "line_start": 527,
+          "line_end": 531
+        },
+        {
+          "topic": "failure",
+          "line_start": 968,
+          "line_end": 972
+        },
+        {
+          "topic": "schema",
+          "line_start": 136,
+          "line_end": 140
+        },
+        {
+          "topic": "Record Reader",
+          "line_start": 537,
+          "line_end": 541
+        }
+      ],
+      "evidence_type": "official_online_document",
+      "baseline_repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00"
+    },
+    {
+      "id": "meltano-cli",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://docs.meltano.com/reference/command-line-interface/",
+      "retrieval_url": "https://docs.meltano.com/reference/command-line-interface/",
+      "retrieved_at": "2026-12-07T16:10:58.472965+08:00",
+      "status": 200,
+      "resolved_url": "https://docs.meltano.com/reference/command-line-interface",
+      "sha256": "32dd8e5483daebcdbe62a6bac412506ab844d0b639b549a423800476ecb116d3",
+      "bytes": 576558,
+      "line_count": 1475,
+      "verified_summary": "在线 CLI 文档描述插件、run、state-id、full-refresh、catalog 与日志等命令。固定仓库版本另列为 meltano-cli-pinned。",
+      "line_references": [
+        {
+          "topic": "--full-refresh",
+          "line_start": 401,
+          "line_end": 405
+        },
+        {
+          "topic": "--state-id",
+          "line_start": 394,
+          "line_end": 398
+        },
+        {
+          "topic": "--discover",
+          "line_start": 1057,
+          "line_end": 1061
+        },
+        {
+          "topic": "meltano state",
+          "line_start": 1145,
+          "line_end": 1149
+        },
+        {
+          "topic": "meltano run",
+          "line_start": 60,
+          "line_end": 64
+        },
+        {
+          "topic": "schedule",
+          "line_start": 496,
+          "line_end": 500
+        },
+        {
+          "topic": "log-level",
+          "line_start": 29,
+          "line_end": 33
+        },
+        {
+          "topic": "about",
+          "line_start": 104,
+          "line_end": 108
+        }
+      ],
+      "evidence_type": "official_online_document",
+      "baseline_repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507"
+    },
+    {
+      "id": "sdk-authentication",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://sdk.meltano.com/en/latest/guides/decouple-authenticators.html",
+      "retrieval_url": "https://sdk.meltano.com/en/latest/guides/decouple-authenticators.html",
+      "retrieved_at": "2026-12-07T16:10:58.622066+08:00",
+      "status": 200,
+      "resolved_url": "https://sdk.meltano.com/en/latest/guides/decouple-authenticators.html",
+      "sha256": "3286114fec53483ce4da53240a4b330a9801948207dc8f052d273625f469906c",
+      "bytes": 60910,
+      "line_count": 299,
+      "verified_summary": "在线 SDK 认证指南描述可复用 authenticator，包含 Basic/Bearer/API key/OAuth 等。",
+      "line_references": [
+        {
+          "topic": "Bearer",
+          "line_start": 47,
+          "line_end": 51
+        },
+        {
+          "topic": "APIKey",
+          "line_start": 148,
+          "line_end": 152
+        },
+        {
+          "topic": "authenticator",
+          "line_start": 1,
+          "line_end": 4
+        }
+      ],
+      "evidence_type": "official_online_document",
+      "baseline_repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da"
+    },
+    {
+      "id": "meltano-v3-migration",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/v3-migration.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/v3-migration.md",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.831076+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/v3-migration.md",
+      "sha256": "66666dc8463935db9c803fcd5f1d4f90a2516c4ba3956375151201805c384833",
+      "bytes": 3165,
+      "line_count": 75,
+      "verified_summary": "固定版本迁移指南明确插件锁必需，旧 UI 于 v2.12 弃用并在 v3.0 移除。",
+      "line_references": [
+        {
+          "topic": "插件锁要求",
+          "line_start": 28,
+          "line_end": 36
+        },
+        {
+          "topic": "UI 移除",
+          "line_start": 72,
+          "line_end": 74
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-plugin-management",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/plugin-management.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/plugin-management.md",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.831633+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/plugin-management.md",
+      "sha256": "7fe7bd8e9b7f8eae9ca66b87d792c464c295c81dc8f0b4dfecaac0379321b67e",
+      "bytes": 38207,
+      "line_count": 999,
+      "verified_summary": "插件管理文档描述定义、安装、版本固定和 lock 文件，作为稳定运行依赖的参考。",
+      "line_references": [
+        {
+          "topic": "lock",
+          "line_start": 7,
+          "line_end": 12
+        },
+        {
+          "topic": "version",
+          "line_start": 128,
+          "line_end": 133
+        },
+        {
+          "topic": "variant",
+          "line_start": 100,
+          "line_end": 105
+        },
+        {
+          "topic": "capabilit",
+          "line_start": 440,
+          "line_end": 445
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-plugin-definition",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/plugin-definition-syntax.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/plugin-definition-syntax.md",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.831944+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/plugin-definition-syntax.md",
+      "sha256": "7819121e2586c1255c69da9af3ea96cba0fd7d29669b2f099b6cab5cbbb99218",
+      "bytes": 24147,
+      "line_count": 818,
+      "verified_summary": "插件定义支持 capabilities、机器可读 about 元数据、stream-maps、settings 和 Python 兼容版本等。",
+      "line_references": [
+        {
+          "topic": "capabilities",
+          "line_start": 84,
+          "line_end": 94
+        },
+        {
+          "topic": "about 与 stream-maps",
+          "line_start": 155,
+          "line_end": 162
+        },
+        {
+          "topic": "setting input type",
+          "line_start": 632,
+          "line_end": 637
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-run-logging",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/logging.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/logging.md",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.832152+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/guide/logging.md",
+      "sha256": "ed0c206f33a32d08bbcf0b7ac6c8e125d13dc2f342b181783cba034fe57b3328",
+      "bytes": 20039,
+      "line_count": 563,
+      "verified_summary": "运行日志支持结构化格式、日志查看及 state_id、success、error 等字段。",
+      "line_references": [
+        {
+          "topic": "JSON",
+          "line_start": 12,
+          "line_end": 17
+        },
+        {
+          "topic": "state_id",
+          "line_start": 381,
+          "line_end": 386
+        },
+        {
+          "topic": "structured",
+          "line_start": 56,
+          "line_end": 61
+        },
+        {
+          "topic": "format",
+          "line_start": 9,
+          "line_end": 14
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-cloud-boundary",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/meltano-cloud/cloud-overview.mdx",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/meltano-cloud/cloud-overview.mdx",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.832417+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/meltano-cloud/cloud-overview.mdx",
+      "sha256": "a1f37b9770450c41f024cf48d13a7c8e6b5b9bb2b4529db54b7f981267084706",
+      "bytes": 2772,
+      "line_count": 40,
+      "verified_summary": "官方文档明确本节为托管 Cloud 产品，其功能不属于 Community 或 Open，包含工作区、部署、计划、凭据和监控。",
+      "line_references": [
+        {
+          "topic": "Cloud 产品边界",
+          "line_start": 9,
+          "line_end": 22
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "meltano-cli-pinned",
+      "project": "meltano/meltano",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/meltano/blob/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/command-line-interface.mdx",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/command-line-interface.mdx",
+      "repository_commit": "c08d9570fef6a1738402eb3ee8da46001bd3c507",
+      "retrieved_at": "2026-12-07T16:13:20.832656+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/meltano/c08d9570fef6a1738402eb3ee8da46001bd3c507/docs/docs/reference/command-line-interface.mdx",
+      "sha256": "cb28f3f1fe23d2b311649f72fd419aa165353bd5998d06192edd3423b55669cf",
+      "bytes": 103128,
+      "line_count": 2368,
+      "verified_summary": "固定版本 CLI 参考描述插件配置与测试、run/state、安装及日志命令。",
+      "line_references": [
+        {
+          "topic": "### test",
+          "line_start": 491,
+          "line_end": 496
+        },
+        {
+          "topic": "exit",
+          "line_start": 297,
+          "line_end": 302
+        },
+        {
+          "topic": "lock",
+          "line_start": 73,
+          "line_end": 78
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-error-design",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/errors/design.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/errors/design.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:13:20.895828+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/implementation/errors/design.md",
+      "sha256": "84a073f32c1864ba999370f36011ce54a8fc6c40d0c812eeab006831d6ffdd66",
+      "bytes": 20919,
+      "line_count": 483,
+      "verified_summary": "SDK 错误设计文档按配置、发现、映射、同步阶段及 fatal/retriable/ignorable 恢复策略说明错误分类。",
+      "line_references": [
+        {
+          "topic": "Fatal",
+          "line_start": 28,
+          "line_end": 33
+        },
+        {
+          "topic": "Retriable",
+          "line_start": 112,
+          "line_end": 117
+        },
+        {
+          "topic": "backoff",
+          "line_start": 118,
+          "line_end": 123
+        },
+        {
+          "topic": "retry",
+          "line_start": 82,
+          "line_end": 87
+        },
+        {
+          "topic": "HTTP",
+          "line_start": 23,
+          "line_end": 28
+        },
+        {
+          "topic": "error",
+          "line_start": 18,
+          "line_end": 23
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-sinks",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/sinks.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/sinks.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:13:20.896224+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/sinks.md",
+      "sha256": "07086d165ec3f5f40f4c283ed4a6f06d812aefead7a055277fa8f5044f9f11b1",
+      "bytes": 2268,
+      "line_count": 49,
+      "verified_summary": "Sink 文档描述收到新状态时的 drain 及顺序，以及 target 输出状态的时机。",
+      "line_references": [
+        {
+          "topic": "state",
+          "line_start": 9,
+          "line_end": 14
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-sql-target",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/sql-target.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/sql-target.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:13:21.275499+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/guides/sql-target.md",
+      "sha256": "5238c84c362b064145e7e6ac16d6b00af5d9b38cac07d1698b1d61e1dbfaccff",
+      "bytes": 4324,
+      "line_count": 136,
+      "verified_summary": "SQL target 文档描述 JSON Schema 到 SQL 类型映射的扩展点。",
+      "line_references": [
+        {
+          "topic": "schema",
+          "line_start": 2,
+          "line_end": 7
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "sdk-cli",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/cli_commands.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/cli_commands.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:13:21.339101+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/cli_commands.md",
+      "sha256": "0c2f6183c5bd96f77c107b66e43943484fd813f489f8d6c0620c1f5c780d8d08",
+      "bytes": 7840,
+      "line_count": 300,
+      "verified_summary": "CLI 文档描述 about、test、discover、catalog 等入口，用于元数据与连通性参考。",
+      "line_references": [
+        {
+          "topic": "--about",
+          "line_start": 132,
+          "line_end": 137
+        },
+        {
+          "topic": "--test",
+          "line_start": 113,
+          "line_end": 118
+        },
+        {
+          "topic": "--discover",
+          "line_start": 75,
+          "line_end": 80
+        },
+        {
+          "topic": "target",
+          "line_start": 296,
+          "line_end": 300
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "singer-spec",
+      "project": "singer-io/getting-started",
+      "kind": "official-document",
+      "url": "https://github.com/singer-io/getting-started/blob/f795829cf36565d10c79a454f65533e9f3454f0e/docs/SPEC.md",
+      "retrieval_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/SPEC.md",
+      "repository_commit": "f795829cf36565d10c79a454f65533e9f3454f0e",
+      "retrieved_at": "2026-12-07T16:13:21.346158+08:00",
+      "status": 200,
+      "resolved_url": "https://raw.githubusercontent.com/singer-io/getting-started/f795829cf36565d10c79a454f65533e9f3454f0e/docs/SPEC.md",
+      "sha256": "39807d2f15300dbd71eb25824bd0a06d384858a6b4feb7547db1fd014c9a60a3",
+      "bytes": 7545,
+      "line_count": 226,
+      "verified_summary": "资料中的协议版本为 0.3.0，定义 RECORD/SCHEMA/STATE、catalog 及输入输出兼容的语义版本要求。",
+      "line_references": [
+        {
+          "topic": "SCHEMA",
+          "line_start": 6,
+          "line_end": 11
+        },
+        {
+          "topic": "version",
+          "line_start": 2,
+          "line_end": 7
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    },
+    {
+      "id": "nifi-invokehttp-retry",
+      "project": "apache/nifi",
+      "kind": "official-document",
+      "url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.InvokeHTTP/",
+      "retrieval_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.InvokeHTTP/",
+      "retrieved_at": "2026-12-07T16:13:21.370089+08:00",
+      "status": 200,
+      "resolved_url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.InvokeHTTP/",
+      "sha256": "5c2b1c0a20a9ca81ab5447567a359beb39f7dd78ef3fff3998a56f21b244e0fd",
+      "bytes": 234301,
+      "line_count": 1279,
+      "verified_summary": "同 URL 一次重试成功。组件页描述可配置 HTTP endpoint、认证、响应属性及 Retry/No Retry 等关系。",
+      "line_references": [
+        {
+          "topic": "Description",
+          "line_start": 526,
+          "line_end": 531
+        },
+        {
+          "topic": "OAuth",
+          "line_start": 422,
+          "line_end": 427
+        },
+        {
+          "topic": "Basic",
+          "line_start": 871,
+          "line_end": 876
+        },
+        {
+          "topic": "Retry",
+          "line_start": 311,
+          "line_end": 316
+        },
+        {
+          "topic": "No Retry",
+          "line_start": 1082,
+          "line_end": 1087
+        },
+        {
+          "topic": "failure",
+          "line_start": 690,
+          "line_end": 695
+        },
+        {
+          "topic": "Authorization",
+          "line_start": 852,
+          "line_end": 857
+        }
+      ],
+      "evidence_type": "official_online_document",
+      "baseline_repository_commit": "814fd2540fbb4643793a4f55336d20196b9e5d00"
+    },
+    {
+      "id": "sdk-stream-maps",
+      "project": "meltano/sdk",
+      "kind": "official-document",
+      "url": "https://github.com/meltano/sdk/blob/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/stream_maps.md",
+      "retrieval_url": "https://raw.githubusercontent.com/meltano/sdk/380348e1844d01d611d1c7efc6c33e580e5f76da/docs/stream_maps.md",
+      "repository_commit": "380348e1844d01d611d1c7efc6c33e580e5f76da",
+      "retrieved_at": "2026-12-07T16:17:25.589928+08:00",
+      "status": 200,
+      "sha256": "8e3d8802fac511b083d06cfa88e0712a635a6a0fa3a9fd44665b32955e820e74",
+      "bytes": 34194,
+      "line_count": 984,
+      "verified_summary": "SDK taps、targets 和 mappers 可复用 inline maps，支持过滤、重命名、字段转换、增加与删除，并转换 schema 和 records。文档单列聚合、跨流 join 与外部 lookup 等能力边界。",
+      "line_references": [
+        {
+          "topic": "跨 tap/target/mapper 复用",
+          "line_start": 1,
+          "line_end": 24
+        },
+        {
+          "topic": "能力范围",
+          "line_start": 80,
+          "line_end": 99
+        },
+        {
+          "topic": "schema 和 record 同时转换",
+          "line_start": 101,
+          "line_end": 114
+        }
+      ],
+      "evidence_type": "pinned_repository_document"
+    }
+  ],
+  "retrieval_issues": [
+    {
+      "id": "singer-io-getting-started-release",
+      "url": "https://api.github.com/repos/singer-io/getting-started/releases/latest",
+      "retrieved_at": "2026-12-07T16:09:29.399352+08:00",
+      "http_status_or_proxy_status": 404,
+      "error": "HTTP Error 404: Not Found",
+      "resolution": "以固定 commit 的 SPEC.md 为调研基准，未将 404 作为产品能力证据。"
+    },
+    {
+      "id": "nifi-invokehttp",
+      "url": "https://nifi.apache.org/components/org.apache.nifi.processors.standard.InvokeHTTP/",
+      "retrieved_at": "2026-12-07T16:10:58.357960+08:00",
+      "http_status_or_proxy_status": 502,
+      "error": "<urlopen error Tunnel connection failed: 502 Bad Gateway>",
+      "resolution": "同 URL 一次重试成功，证据为 nifi-invokehttp-retry。"
+    },
+    {
+      "id": "meltano-ui",
+      "url": "https://docs.meltano.com/guide/meltano-ui/",
+      "retrieved_at": "2026-12-07T16:10:58.526010+08:00",
+      "http_status_or_proxy_status": 404,
+      "error": "HTTP Error 404: Not Found",
+      "resolution": "以固定版本 v3 migration 文档验证生命周期，证据为 meltano-v3-migration。"
+    }
+  ],
+  "local_observations": [
+    {
+      "id": "frontend-linear-capabilities",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-frontend/src/views/jobs/flowDefinition.js",
+      "repository_path": "sql-manager-frontend/src/views/jobs/flowDefinition.js",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "8fe3dc152e8195f41f66462684f3731c19b2fe8868514019a3fbf2d48d2fa0fd",
+      "line_count": 652,
+      "line_references": [
+        {
+          "line_start": 7,
+          "line_end": 16
+        },
+        {
+          "line_start": 183,
+          "line_end": 203
+        },
+        {
+          "line_start": 519,
+          "line_end": 536
+        }
+      ],
+      "verified_summary": "单源线性链可用算子、十进制参数和来源目标组合的前端约束。"
+    },
+    {
+      "id": "backend-chain-planner",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlChainPlanner.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlChainPlanner.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "807d77b4f6d79e0e9029b916ac4f22dea6d05a827d4b964e7b5781323acdac48",
+      "line_count": 473,
+      "line_references": [
+        {
+          "line_start": 75,
+          "line_end": 100
+        },
+        {
+          "line_start": 161,
+          "line_end": 185
+        },
+        {
+          "line_start": 195,
+          "line_end": 210
+        }
+      ],
+      "verified_summary": "STRING/NUMBER 类型传播及 capability 选择。"
+    },
+    {
+      "id": "worker-transform-chain",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/runtime/TransformChain.java",
+      "repository_path": "sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/runtime/TransformChain.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "dd51916e7e4d395474d8184002242fa12dcf62ce7946d761f49dbd0d77eb73ff",
+      "line_count": 518,
+      "line_references": [
+        {
+          "line_start": 28,
+          "line_end": 70
+        },
+        {
+          "line_start": 135,
+          "line_end": 230
+        }
+      ],
+      "verified_summary": "既有 STRING/NUMBER 类型化转换执行入口。"
+    },
+    {
+      "id": "worker-chain-snapshot",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/runtime/ChainSnapshotSupport.java",
+      "repository_path": "sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/runtime/ChainSnapshotSupport.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "dd6feba49ff1d9eff69605ec147797cb856465ab28cd89d6be2f4e9c3219e848",
+      "line_count": 184,
+      "line_references": [
+        {
+          "line_start": 95,
+          "line_end": 125
+        }
+      ],
+      "verified_summary": "快照允许算子受 stringEnabled 和 numberEnabled 等能力条件约束。"
+    },
+    {
+      "id": "backend-compiler",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlJdbcCompiler.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlJdbcCompiler.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "2f3f1e7d3bf4785685e068cad534caded208cca0a7e5a3b2f13656f9e8cfe3be",
+      "line_count": 716,
+      "line_references": [
+        {
+          "line_start": 35,
+          "line_end": 42
+        },
+        {
+          "line_start": 136,
+          "line_end": 152
+        },
+        {
+          "line_start": 185,
+          "line_end": 200
+        }
+      ],
+      "verified_summary": "已命名的 capability 及冻结的 plan/snapshot。"
+    },
+    {
+      "id": "backend-file-output-contract",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlFileOutputContract.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlFileOutputContract.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "3dca9055cfc079cb494aa7b53e0166046a74ccf667080e729b8ae94e725378ae",
+      "line_count": 172,
+      "line_references": [
+        {
+          "line_start": 11,
+          "line_end": 39
+        },
+        {
+          "line_start": 61,
+          "line_end": 120
+        }
+      ],
+      "verified_summary": "文件输出 capability、格式及来源身份校验。"
+    },
+    {
+      "id": "backend-http-contract",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlHttpSourceContract.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlHttpSourceContract.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "b894cea0abafee36f210afb874c5a693b088ecadf14c6dac9849d3cb5c71712e",
+      "line_count": 39,
+      "line_references": [
+        {
+          "line_start": 1,
+          "line_end": 39
+        }
+      ],
+      "verified_summary": "公开 HTTP 输入、endpoint policy 及来源配置绑定。"
+    },
+    {
+      "id": "backend-run-service",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlRunService.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlRunService.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "eefd8ef1c7c566b6471048b88dcb15a2a49ed46f299d82b08a24e594e8741c65",
+      "line_count": 500,
+      "line_references": [
+        {
+          "line_start": 100,
+          "line_end": 119
+        },
+        {
+          "line_start": 155,
+          "line_end": 170
+        },
+        {
+          "line_start": 262,
+          "line_end": 289
+        }
+      ],
+      "verified_summary": "重启恢复、COMMIT_OUTCOME_UNKNOWN 保护及 capability 白名单。"
+    },
+    {
+      "id": "backend-result-summary",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlResultSummary.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlResultSummary.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "dee3897b8eb8b213a910286b1bfa21c49bd8e18c1ffa20ea040c2f56182ed5e2",
+      "line_count": 56,
+      "line_references": [
+        {
+          "line_start": 10,
+          "line_end": 40
+        }
+      ],
+      "verified_summary": "七字段、有大小与协议校验边界的运行摘要。"
+    },
+    {
+      "id": "backend-flow-controller",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/controller/EtlFlowController.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/controller/EtlFlowController.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "ed82585b7e77ecdf1497ac151f41f4b6e395ab31f6b03e57b8d97e75afd565d9",
+      "line_count": 200,
+      "line_references": [
+        {
+          "line_start": 40,
+          "line_end": 135
+        }
+      ],
+      "verified_summary": "草稿、预检、发布、版本及运行查询入口。"
+    },
+    {
+      "id": "backend-flow-store",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlFlowStore.java",
+      "repository_path": "sql-manager-backend/src/main/java/com/sqlmanager/service/etl/EtlFlowStore.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "7bd0379c2b7140f8459d186d1240f6333b3bca97241c14827a7291191a1dc636",
+      "line_count": 783,
+      "line_references": [],
+      "verified_summary": "草稿 revision、不可变发布版本、运行幂等接收和目标 reservation 的现有持久化实现。"
+    },
+    {
+      "id": "worker-http-source",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/connector/http/HttpRecordSource.java",
+      "repository_path": "sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/connector/http/HttpRecordSource.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "c4c0556b9ea4fbc87ff7217c92a65f7a71a51ee88cafd9a586ca73192aeb91c0",
+      "line_count": 420,
+      "line_references": [
+        {
+          "line_start": 83,
+          "line_end": 139
+        },
+        {
+          "line_start": 142,
+          "line_end": 208
+        }
+      ],
+      "verified_summary": "受限 HTTP 分页、每页授权、预算、HTTP_STATUS 及旧单请求语义。"
+    },
+    {
+      "id": "worker-http-links",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/connector/http/HttpPageLinks.java",
+      "repository_path": "sql-manager-etl-worker/src/main/java/com/sqlmanager/etl/connector/http/HttpPageLinks.java",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "ba02b7aa500692da5bc21b84f477186c54615c69bd3ca591eb0c57932da59a0e",
+      "line_count": 153,
+      "line_references": [
+        {
+          "line_start": 1,
+          "line_end": 130
+        }
+      ],
+      "verified_summary": "受限 Link same-origin 分页与敏感 query key 拒绝。"
+    },
+    {
+      "id": "frontend-flow-designer",
+      "path": "D:/Java/GitHub/super-sql-untils/sql-manager-frontend/src/views/jobs/FlowDesigner.vue",
+      "repository_path": "sql-manager-frontend/src/views/jobs/FlowDesigner.vue",
+      "observed_at": "2026-12-07T16:21:30.345855+08:00",
+      "sha256": "fb7ba2e50c36caa76d0494a283ea157521213c6182758a9641d3704622545e7d",
+      "line_count": 1911,
+      "line_references": [
+        {
+          "line_start": 430,
+          "line_end": 505
+        },
+        {
+          "line_start": 775,
+          "line_end": 805
+        }
+      ],
+      "verified_summary": "设计、预检、发布、版本和运行详情的当前 UI。"
+    }
+  ]
+}

@@ -1,0 +1,276 @@
+package com.sqlmanager.etl.connector.jdbc;
+
+import com.sqlmanager.etl.core.TypedRecord;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLTimeoutException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.function.LongSupplier;
+import java.util.stream.Collectors;
+
+/**
+ * Blocking generic-record -> mapped JDBC INSERT sink. The caller supplies a fresh, exclusive,
+ * writable, transaction-capable target connection and MUST discard/close it afterwards. This
+ * executor owns the source, never closes the target, never restores autocommit and never retries.
+ * Every batch belongs to one target transaction; source EOF, integrity checks and close must all
+ * succeed before entering the durable commit handshake. Limits are cooperative: a stuck source,
+ * JDBC call or commit cannot be forcibly fenced here; the adapter must retain its durable lock.
+ */
+public final class RecordJdbcExecutor {
+    private final LongSupplier clock;
+
+    public RecordJdbcExecutor() { this(System::nanoTime); }
+    RecordJdbcExecutor(LongSupplier clock) { this.clock = Objects.requireNonNull(clock); }
+
+    public ExecutionResult execute(RecordSource source, Connection target, RecordJdbcPlan plan, ExecutionHooks hooks) {
+        if (source == null || target == null || plan == null || hooks == null) {
+            if (source != null) try { source.close(); } catch (Exception ignored) { }
+            return new ExecutionResult(ExecutionResult.Status.FAILED, FailureCode.INVALID_CONNECTION,
+                    ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0, 0);
+        }
+        JdbcBatchExecutor.Run run = new JdbcBatchExecutor.Run(plan.budgets(), hooks, clock);
+        boolean targetStarted = false;
+        boolean commitBoundary = false;
+        boolean commitInvoked = false;
+        FailureCode phase = FailureCode.TRANSACTION_SETUP_FAILED;
+        Batch batch = null;
+        try {
+            // This scope ends BEFORE beforeCommit. A late read/parse/hash/close failure cannot
+            // acknowledge COMMITTING, even if earlier full batches already executed locally.
+            try (source) {
+                run.admit();
+                JdbcMetadata.connection(target, plan.target());
+                List<JdbcColumn> outputs = plan.mappings().stream()
+                        .map(mapping -> column(plan.target(), mapping.target())).toList();
+                for (JdbcColumn output : outputs) {
+                    if (!output.supported(plan.target().dialect())) throw new JdbcProblem(FailureCode.UNSUPPORTED_COLUMN);
+                }
+                if (plan.target().dialect() == JdbcDialect.MYSQL8) {
+                    JdbcMetadata.mysqlSession(target, run);
+                    JdbcMetadata.mysqlTarget(target, plan.target(), outputs, run);
+                }
+                run.admit();
+                targetStarted = true;
+                target.setAutoCommit(false);
+                if (target.getAutoCommit() || target.isReadOnly()) throw new JdbcProblem(FailureCode.TRANSACTION_SETUP_FAILED);
+                phase = FailureCode.SCHEMA_DRIFT;
+                lockAndVerify(target, plan.target(), run);
+                JdbcMetadata.table(target, plan.target(), outputs.stream().map(JdbcColumn::name).collect(Collectors.toSet()), run);
+                if (plan.target().dialect() == JdbcDialect.MYSQL8) {
+                    // The real table probe now holds MDL: recheck the engine/session after it.
+                    JdbcMetadata.mysqlTarget(target, plan.target(), outputs, run);
+                }
+                String identity = plan.target().dialect() == JdbcDialect.POSTGRESQL16 && outputs.stream().anyMatch(JdbcColumn::identity)
+                        ? " OVERRIDING SYSTEM VALUE" : "";
+                String sql = "INSERT INTO " + plan.target().qualifiedName() + " (" + names(outputs, plan.target().dialect()) + ")"
+                        + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
+                phase = FailureCode.WRITE_FAILED;
+                try (PreparedStatement write = target.prepareStatement(sql)) {
+                    batch = new Batch(target, write, plan, outputs, run);
+                    phase = FailureCode.READ_FAILED;
+                    try {
+                        source.read(batch::accept);
+                    } catch (Exception failure) {
+                        if (batch.failure != null) throw batch.failure;
+                        throw failure;
+                    } finally {
+                        batch.accepting = false;
+                    }
+                    // Do not let a source swallow a consumer rejection and commit a partial stream.
+                    batch.checkFailure();
+                    run.checkpoint();
+                    phase = FailureCode.WRITE_FAILED;
+                    batch.finish();
+                    warnings(write, target);
+                }
+                phase = FailureCode.READ_FAILED;
+            }
+            if (batch != null) batch.checkFailure();
+            run.admit();
+            if (target.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+            phase = FailureCode.COMMIT_ACK_FAILED;
+            commitBoundary = true; // An exception/missing ACK does not prove no durable ACK exists.
+            ExecutionHooks.CommitDecision decision = hooks.beforeCommit();
+            if (decision == ExecutionHooks.CommitDecision.REJECTED) {
+                commitBoundary = false;
+                throw new JdbcProblem(FailureCode.COMMIT_REJECTED);
+            }
+            if (decision != ExecutionHooks.CommitDecision.ACKNOWLEDGED) throw new JdbcProblem(FailureCode.COMMIT_ACK_FAILED);
+            run.admit();
+            phase = FailureCode.COMMIT_FAILED;
+            if (target.getAutoCommit()) throw new JdbcProblem(FailureCode.TRANSACTION_SETUP_FAILED);
+            commitInvoked = true;
+            target.commit(); // Exactly one attempt, never per batch.
+            run.checkpoint();
+            phase = FailureCode.COMMIT_ACK_FAILED;
+            hooks.afterCommit();
+            run.checkpoint();
+            return run.result(ExecutionResult.Status.SUCCEEDED, FailureCode.NONE, ExecutionResult.TargetState.COMMITTED);
+        } catch (Exception failure) {
+            FailureCode code = code(failure, phase);
+            if (commitBoundary || commitInvoked) {
+                if (!commitInvoked && targetStarted) try { target.rollback(); } catch (Exception ignored) { }
+                unknown(hooks);
+                return run.result(ExecutionResult.Status.COMMIT_OUTCOME_UNKNOWN, code, ExecutionResult.TargetState.UNKNOWN);
+            }
+            if (targetStarted) {
+                try { target.rollback(); }
+                catch (Exception ignored) {
+                    unknown(hooks);
+                    return run.result(ExecutionResult.Status.ROLLBACK_OUTCOME_UNKNOWN, FailureCode.ROLLBACK_FAILED,
+                            ExecutionResult.TargetState.UNKNOWN);
+                }
+                try { hooks.afterRollback(); }
+                catch (Exception ignored) {
+                    unknown(hooks);
+                    return run.result(ExecutionResult.Status.ROLLBACK_OUTCOME_UNKNOWN, FailureCode.ROLLBACK_ACK_FAILED,
+                            ExecutionResult.TargetState.UNKNOWN);
+                }
+            }
+            return run.result(ExecutionResult.Status.FAILED, code, targetStarted
+                    ? ExecutionResult.TargetState.ROLLED_BACK : ExecutionResult.TargetState.NOT_STARTED);
+        }
+    }
+
+    private static final class Batch {
+        private final Connection target;
+        private final PreparedStatement write;
+        private final RecordJdbcPlan plan;
+        private final List<JdbcColumn> outputs;
+        private final JdbcBatchExecutor.Run run;
+        private final Thread reader = Thread.currentThread();
+        private final int[] inputs;
+        private int queued;
+        private long batchBytes;
+        private volatile boolean accepting = true;
+        private volatile JdbcProblem failure;
+
+        Batch(Connection target, PreparedStatement write, RecordJdbcPlan plan, List<JdbcColumn> outputs, JdbcBatchExecutor.Run run) {
+            this.target = target;
+            this.write = write;
+            this.plan = plan;
+            this.outputs = outputs;
+            this.run = run;
+            inputs = plan.mappings().stream().mapToInt(mapping -> plan.sourceSchema().indexOf(mapping.source())).toArray();
+        }
+
+        void accept(TypedRecord row) throws Exception {
+            checkFailure();
+            try {
+                if (!accepting || Thread.currentThread() != reader) throw new JdbcProblem(FailureCode.READ_FAILED);
+                run.checkpoint();
+                if (++run.readRows > plan.budgets().maxRows()) throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
+                if (row == null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+                if (!plan.sourceSchema().equals(row.schema())) throw new JdbcProblem(FailureCode.SCHEMA_DRIFT);
+                List<Object> input = row.values();
+                long sourceBytes = 0;
+                for (Object value : input) {
+                    run.checkpoint();
+                    sourceBytes += sourceBytes(value, run);
+                    if (sourceBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
+                }
+                List<Object> values = new ArrayList<>(outputs.size());
+                long rowBytes = 0;
+                for (int i = 0; i < outputs.size(); i++) {
+                    Object value = input.get(inputs[i]);
+                    rowBytes += JdbcValues.validate(outputs.get(i), value, plan.target().dialect(), run);
+                    if (rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
+                    values.add(value);
+                }
+                if (batchBytes + rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
+                run.checkpoint();
+                for (int i = 0; i < outputs.size(); i++) {
+                    JdbcColumn output = outputs.get(i);
+                    JdbcValues.bind(write, i + 1, output.field(), values.get(i), plan.target().dialect(), output.jdbcType());
+                }
+                write.addBatch();
+                queued++;
+                batchBytes += rowBytes;
+                run.valueBytes += rowBytes;
+                if (queued == plan.budgets().batchSize()) flush();
+            } catch (Exception rejected) {
+                failure = new JdbcProblem(code(rejected, FailureCode.WRITE_FAILED));
+                throw failure;
+            }
+        }
+
+        void checkFailure() throws JdbcProblem { if (failure != null) throw failure; }
+
+        void finish() throws Exception {
+            checkFailure();
+            if (queued > 0) flush();
+        }
+
+        private void flush() throws Exception {
+            run.admit();
+            if (target.getAutoCommit() || target.isReadOnly()) throw new JdbcProblem(FailureCode.TRANSACTION_SETUP_FAILED);
+            write.setQueryTimeout(run.remainingSeconds());
+            int[] counts = write.executeBatch();
+            if (counts == null || counts.length != queued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+            for (int count : counts) {
+                if (count != 1 && count != Statement.SUCCESS_NO_INFO) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+            }
+            warnings(write, target);
+            run.batchedRows += queued;
+            write.clearBatch();
+            queued = 0;
+            batchBytes = 0;
+            run.admit();
+        }
+    }
+
+    private static long sourceBytes(Object value, JdbcBatchExecutor.Run run) throws JdbcProblem {
+        long bytes = 0;
+        if (value instanceof String text) {
+            // Count bounded UTF-8 without allocating an oversized encoded copy or replacing bad surrogates.
+            for (int i = 0; i < text.length(); i++) {
+                if ((i & 2047) == 0) run.checkpoint();
+                char c = text.charAt(i);
+                if (Character.isHighSurrogate(c)) {
+                    if (++i >= text.length() || !Character.isLowSurrogate(text.charAt(i))) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+                    bytes += 4;
+                } else if (Character.isLowSurrogate(c)) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+                else bytes += c <= 0x7f ? 1 : c <= 0x7ff ? 2 : 3;
+                if (bytes > run.budgets.maxValueBytes()) throw new JdbcProblem(FailureCode.VALUE_LIMIT_EXCEEDED);
+            }
+        } else bytes = JdbcValues.bytes(value);
+        if (bytes > run.budgets.maxValueBytes()) throw new JdbcProblem(FailureCode.VALUE_LIMIT_EXCEEDED);
+        return bytes;
+    }
+
+    private static void lockAndVerify(Connection target, JdbcTable table, JdbcBatchExecutor.Run run) throws Exception {
+        run.checkpoint();
+        try (PreparedStatement probe = target.prepareStatement("SELECT " + names(table.columns(), table.dialect())
+                + " FROM " + table.qualifiedName() + " WHERE 1=0")) {
+            probe.setQueryTimeout(run.remainingSeconds());
+            try (ResultSet metadata = probe.executeQuery()) {
+                JdbcMetadata.result(metadata.getMetaData(), table.columns());
+                if (metadata.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+            }
+            warnings(probe, target);
+        }
+    }
+
+    private static JdbcColumn column(JdbcTable table, String name) {
+        return table.columns().stream().filter(column -> column.name().equals(name)).findFirst().orElseThrow();
+    }
+    private static String names(List<JdbcColumn> columns, JdbcDialect dialect) {
+        return columns.stream().map(column -> dialect.quoteIdentifier(column.name())).collect(Collectors.joining(","));
+    }
+    private static void warnings(Statement statement, Connection target) throws Exception {
+        if (statement.getWarnings() != null || target.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+    }
+    private static FailureCode code(Exception failure, FailureCode phase) {
+        if (failure instanceof JdbcProblem problem) return problem.code;
+        if (failure instanceof RecordSource.LimitExceeded limit) return limit.code();
+        if (failure instanceof ExecutionHooks.Halt halt) return halt.code();
+        if (failure instanceof SQLTimeoutException) return FailureCode.TIMEOUT;
+        if (failure instanceof IllegalArgumentException || failure instanceof ArithmeticException) return FailureCode.INVALID_VALUE;
+        return phase;
+    }
+    private static void unknown(ExecutionHooks hooks) { try { hooks.outcomeUnknown(); } catch (Exception ignored) { } }
+}

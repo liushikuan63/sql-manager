@@ -1,0 +1,99 @@
+package com.sqlmanager.etl.runtime;
+
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorkerJsonTest {
+    private static ObjectNode parse(String text) throws IOException { return WorkerJson.parse(text.getBytes(StandardCharsets.UTF_8)); }
+
+    @Test void acceptsStrictUtf8NdjsonAndCrLf() throws Exception {
+        ObjectNode frame = WorkerJson.readFrame(new ByteArrayInputStream("{\"text\":\"中文\"}\r\n".getBytes(StandardCharsets.UTF_8)), 100);
+        assertEquals("中文", frame.get("text").textValue());
+    }
+
+    @Test void refusesDuplicateKeysIncludingNestedKeys() {
+        assertThrows(IOException.class, () -> parse("{\"a\":1,\"a\":2}"));
+        assertThrows(IOException.class, () -> parse("{\"nested\":{\"a\":1,\"a\":2}}"));
+        assertThrows(IOException.class, () -> parse("{\"a\":1,\"\\u0061\":2}"));
+    }
+
+    @Test void refusesTrailingRootsScalarsArraysAndEmptyFrames() {
+        for (String input : new String[]{"{} {}", "{} null", "[]", "null", "true", "", "   "}) {
+            assertThrows(IOException.class, () -> parse(input));
+        }
+    }
+
+    @Test void refusesCommentsTrailingCommasAndUnquotedFields() {
+        for (String input : new String[]{"{/*comment*/}", "{\"a\":1,}", "{'a':1}", "{a:1}"}) {
+            assertThrows(IOException.class, () -> parse(input));
+        }
+    }
+
+    @Test void lineLimitIsInBytesAndRequiresLf() throws Exception {
+        byte[] frame = "{\"a\":\"中\"}\n".getBytes(StandardCharsets.UTF_8);
+        assertNotNull(WorkerJson.readFrame(new ByteArrayInputStream(frame), frame.length - 1));
+        assertThrows(IOException.class, () -> WorkerJson.readFrame(new ByteArrayInputStream(frame), frame.length - 2));
+        assertThrows(IOException.class, () -> WorkerJson.readFrame(new ByteArrayInputStream("{}".getBytes(StandardCharsets.UTF_8)), 20));
+        assertThrows(IOException.class, () -> WorkerJson.readFrame(new ByteArrayInputStream(new byte[0]), 20));
+    }
+
+    @Test void productionStartAndAckLimitsAreDistinct() throws Exception {
+        String padded = "{\"pad\":\"" + "x".repeat(WorkerJson.FRAME_BYTES) + "\"}\n";
+        byte[] bytes = padded.getBytes(StandardCharsets.UTF_8);
+        assertNotNull(WorkerJson.readFrame(new ByteArrayInputStream(bytes), WorkerJson.START_BYTES));
+        assertThrows(IOException.class, () -> WorkerJson.readFrame(new ByteArrayInputStream(bytes), WorkerJson.FRAME_BYTES));
+        byte[] tooLarge = ("{\"pad\":\"" + "x".repeat(WorkerJson.START_BYTES) + "\"}\n").getBytes(StandardCharsets.UTF_8);
+        assertThrows(IOException.class, () -> WorkerJson.readFrame(new ByteArrayInputStream(tooLarge), WorkerJson.START_BYTES));
+    }
+
+    @Test void malformedUtf8AndUnpairedEscapedSurrogatesAreRejected() throws Exception {
+        byte[] invalid = new byte[]{'{', '"', 'a', '"', ':', '"', (byte) 0xc3, (byte) 0x28, '"', '}'};
+        assertThrows(IOException.class, () -> WorkerJson.parse(invalid));
+        assertThrows(IOException.class, () -> parse("{\"a\":\"\\ud800\"}"));
+        assertThrows(IOException.class, () -> parse("{\"a\":\"\\udc00\"}"));
+        assertEquals("𝄞", parse("{\"a\":\"\\ud834\\udd1e\"}").get("a").textValue());
+    }
+
+    @Test void depthThirtyTwoIsAcceptedButThirtyThreeIsNot() throws Exception {
+        assertNotNull(parse("{\"a\":" + "[".repeat(31) + "0" + "]".repeat(31) + "}"));
+        assertThrows(IOException.class, () -> parse("{\"a\":" + "[".repeat(32) + "0" + "]".repeat(32) + "}"));
+    }
+
+    @Test void numericLexemesAreLimitedBeforeTreeMaterialization() throws Exception {
+        assertNotNull(parse("{\"n\":" + "1".repeat(128) + "}"));
+        assertThrows(IOException.class, () -> parse("{\"n\":" + "1".repeat(129) + "}"));
+        assertThrows(IOException.class, () -> parse("{\"n\":0." + "1".repeat(127) + "}"));
+    }
+
+    @Test void exactDecimalScaleAndPrecisionSurviveCanonicalHash() throws Exception {
+        String decimal = "123456789012345678901234567890.12340000000000000000";
+        ObjectNode tree = parse("{\"z\":[{\"b\":1.2300,\"a\":" + decimal + "}],\"a\":0.0000}");
+        assertTrue(tree.get("a").isBigDecimal());
+        assertEquals(new BigDecimal("0.0000"), tree.get("a").decimalValue());
+        String expected = "{\"a\":0.0000,\"z\":[{\"a\":" + decimal + ",\"b\":1.2300}]}";
+        assertEquals(expected, WorkerJson.canonical(tree).toString());
+        assertEquals(WorkerJson.hash(expected), WorkerJson.snapshotHash(tree));
+        assertNotEquals(WorkerJson.snapshotHash(parse("{\"a\":1.23}")), WorkerJson.snapshotHash(parse("{\"a\":1.2300}")));
+    }
+
+    @Test void keyOrderDoesNotChangeHashButArrayOrderDoes() throws Exception {
+        assertEquals(WorkerJson.snapshotHash(parse("{\"z\":1,\"a\":2}")), WorkerJson.snapshotHash(parse("{\"a\":2,\"z\":1}")));
+        assertNotEquals(WorkerJson.snapshotHash(parse("{\"a\":[1,2]}")), WorkerJson.snapshotHash(parse("{\"a\":[2,1]}")));
+    }
+
+    @Test void integerBooleanAndTextHelpersNeverCoerceOrDefaultNull() throws Exception {
+        for (String text : new String[]{"{\"a\":\"1\"}", "{\"a\":1.0}", "{\"a\":null}", "{}", "{\"a\":9223372036854775808}"}) {
+            ObjectNode object = parse(text);
+            assertThrows(IOException.class, () -> WorkerJson.integer(object, "a", 0, Long.MAX_VALUE));
+        }
+        assertThrows(IOException.class, () -> WorkerJson.bool(parse("{\"a\":1}"), "a"));
+        assertThrows(IOException.class, () -> WorkerJson.text(parse("{\"a\":1}"), "a", 10, false));
+    }
+}

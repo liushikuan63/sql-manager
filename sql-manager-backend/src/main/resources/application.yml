@@ -1,0 +1,208 @@
+server:
+  # 默认只接受本机反向代理或本地开发流量；跨主机/容器部署必须显式覆盖并由网络策略限制入口。
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  port: ${SERVER_PORT:9080}
+  # RemoteIpValve 只在 TCP 对端匹配精确受信代理正则时处理 X-Forwarded-For。
+  # 默认仅信任本机 IPv4 Nginx；直连公网请求的转发头不会生效。
+  forward-headers-strategy: native
+  tomcat:
+    remoteip:
+      remote-ip-header: X-Forwarded-For
+      protocol-header: X-Forwarded-Proto
+      internal-proxies: '${APP_TRUSTED_PROXY_IP_REGEX:127[.]0[.]0[.]1}'
+  servlet:
+    # v3.18 前端/API 应用前缀（可被环境变量 APP_CONTEXT_PATH 或外部 config/application.yml 覆盖）。
+    # 默认 /sql-manager；配合 spring.mvc.servlet.path=/api，完整 API 前缀为 /sql-manager/api
+    context-path: ${APP_CONTEXT_PATH:/sql-manager}
+
+spring:
+  mvc:
+    servlet:
+      # API 子路径：完整 API 前缀 = context-path + 此值 = /sql-manager/api
+      path: ${API_SERVLET_PATH:/api}
+  main:
+    allow-bean-definition-overriding: true
+  application:
+    name: sql-manager-backend
+
+  # ===== 数据源配置 =====
+  datasource:
+    url: ${APP_DB_URL:}
+    username: ${APP_DB_USERNAME:}
+    password: ${APP_DB_PASSWORD:}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      idle-timeout: 300000
+      max-lifetime: 1800000
+
+  # 初始化开关、编码和分隔符仍由 Spring Boot 管理；具体 schema/data 由
+  # app.management-database.platform 经过校验后选择，避免将 PostgreSQL SQL 误用于 MySQL。
+  sql:
+    init:
+      mode: ${SQL_INIT_MODE:never}
+      encoding: UTF-8
+
+  # Jackson 配置
+  jackson:
+    date-format: yyyy-MM-dd HH:mm:ss
+    time-zone: Asia/Shanghai
+    default-property-inclusion: non_null
+
+# MyBatis-Plus 配置
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+  global-config:
+    db-config:
+      logic-delete-field: deleted
+      logic-delete-value: 1
+      logic-not-delete-value: 0
+      id-type: auto
+
+# JWT 配置
+jwt:
+  secret: ${JWT_SECRET:}
+  expiration: 86400000  # 24小时
+
+# Knife4j 配置
+knife4j:
+  enable: ${KNIFE4J_ENABLED:false}
+  setting:
+    language: zh-CN
+
+# 公开发布安全默认值：所有密钥与部署差异均由环境变量或外部配置提供，禁止提交真实值。
+app:
+  management-database:
+    # 仅支持 MYSQL、POSTGRESQL、H2；大小写无关，默认 PostgreSQL。
+    platform: ${APP_MANAGEMENT_DATABASE_PLATFORM:POSTGRESQL}
+    # 仅在受控部署需要替换内置脚本时设置。保留既有 SQL_* 覆盖变量兼容性。
+    schema-locations: ${SQL_SCHEMA_LOCATIONS:}
+    data-locations: ${SQL_DATA_LOCATIONS:}
+  management-guard:
+    # Startup requires a separately provisioned CLEAN owner; normal shutdown deliberately leaves UNCLEAN.
+    # Use the offline --management-guard-maintenance entry after independent worker/commit reconciliation.
+    # H2 is test-only and requires the explicit SINGLE_PROCESS_SMOKE mode; never a production fallback.
+    mode: ${APP_MANAGEMENT_GUARD_MODE:GUARDED}
+    io-timeout-ms: ${APP_MANAGEMENT_GUARD_IO_TIMEOUT_MS:2000}
+    proof-interval-ms: ${APP_MANAGEMENT_GUARD_PROOF_INTERVAL_MS:1000}
+    proof-validity-ms: ${APP_MANAGEMENT_GUARD_PROOF_VALIDITY_MS:5000}
+  security:
+    allowed-origins: ${APP_ALLOWED_ORIGINS:http://localhost:3010}
+    data-source-encryption-key: ${DATA_SOURCE_ENCRYPTION_KEY:}
+    login-rate-limit-max-attempts: ${LOGIN_RATE_LIMIT_MAX_ATTEMPTS:10}
+    login-rate-limit-window-seconds: ${LOGIN_RATE_LIMIT_WINDOW_SECONDS:60}
+    login-rate-limit-max-keys: ${LOGIN_RATE_LIMIT_MAX_KEYS:10000}
+    websocket-ticket-ttl-seconds: ${WEBSOCKET_TICKET_TTL_SECONDS:60}
+    websocket-ticket-max-pending: ${WEBSOCKET_TICKET_MAX_PENDING:1024}
+    websocket-max-sessions: ${WEBSOCKET_MAX_SESSIONS:200}
+    websocket-max-sessions-per-user: ${WEBSOCKET_MAX_SESSIONS_PER_USER:3}
+    websocket-session-reaper-interval-millis: ${WEBSOCKET_SESSION_REAPER_INTERVAL_MILLIS:30000}
+  bootstrap:
+    enabled: ${APP_BOOTSTRAP_ENABLED:false}
+    admin-username: ${INITIAL_ADMIN_USERNAME:}
+    admin-password: ${INITIAL_ADMIN_PASSWORD:}
+    admin-real-name: ${INITIAL_ADMIN_REAL_NAME:系统管理员}
+  schema-migration:
+    enabled: ${APP_SCHEMA_MIGRATION_ENABLED:false}
+
+sql-manager:
+  etl:
+    http:
+      allowed-origins: ${SQL_MANAGER_ETL_HTTP_ALLOWED_ORIGINS:}
+
+# 迁移引擎配置
+migration:
+  default-batch-size: 10000          # 任务未指定 batch_size 时的默认批次大小（行，写入批次）
+  read-batch-size: 1000             # v3.15：每批读取行数（读批次，默认 1000），与写入批次分离；缩小单条 SELECT 扫描深度降低源库瞬时压力，避免 Oracle 驱动因查询过慢主动 cancel 触发 ORA-01013
+  lob-read-batch-size: 300           # v3.18：BLOB/CLOB 大字段表专用读批次（默认 300）——lob 表每行含大对象，单批过大因网络传输与 LOB 反射读取耗时激增、触发 ORA-01013；lob 表优先生效，非 lob 表回退 read-batch-size
+  lob-write-batch-size: 1500         # v3.18：BLOB/CLOB 大字段表专用写批聚合阈值（默认 1500）——避免大字段聚合成大批次造成单次 INSERT/commit 长事务与内存峰值；非 lob 表回退 batch_size(10000)
+  migrate-secondary-indexes: true   # v3.17：是否迁移目标表二级索引（索引与建表解耦，此前 generateCreateIndexes 未被调用导致目标库二级索引从未迁移）
+  index-create-timing: AFTER_DATA   # v3.17：索引创建时机 BEFORE_DATA=随建表(数据迁移前) / AFTER_DATA=数据迁移完成后 / NONE=不创建；AFTER_DATA 先导数据后建索引，提升大表装载速度
+  mysql-max-index-key-bytes: ${MIGRATION_MYSQL_MAX_INDEX_KEY_BYTES:3072} # 目标实例允许的 InnoDB 索引键字节预算；小页或旧行格式应调低
+  # v3.18 源库读限流（分类型）：大字段表与普通表用独立并发/速率参数，互不影响。
+  # LOB 并发降到 4 给大字段表更多源库带宽（普通表仍 8 不受影响）；0=不限；速率默认 0（不按 RPS 限）
+  source-max-concurrent-lob-readers: 4       # 大字段表专用在途源读批并发上限（LOB 表共享此门，普通表隔离）
+  source-max-concurrent-normal-readers: 4    # 普通表专用在途源读批并发上限（v3.27 由 8→4 降低 Oracle 源库压力）
+  source-rows-per-second-lob: 0              # 大字段表源读速率（行/秒，0=不限速）
+  source-rows-per-second-normal: 0           # 普通表源读速率（行/秒，0=不限速）
+  auto-resume-pending-on-startup: false      # v3.18：启动后是否自动执行尚未完成迁移任务（待执行1/失败4/已暂停5）；默认 false 更安全，开启后仅启动触发一次，失败不自动重试，已完成/已取消不会重复启动
+  max-concurrent-tasks: 3            # 兼容旧版字段（已由 executor-* 取代，无消费方）
+  large-table-threshold: 5000000     # 大表阈值（行）
+  error-tolerance: 0
+  # v3.29：自适应并发底部恢复保护——并发已降到最低且持续满慢读时，强制恢复并发避免任务饿死
+  # 背景：读批耗时超慢阈值(5000ms)即计为慢读，大表单批常耗时数百万毫秒 → 慢读率恒≈100%；
+  # 原逻辑降到 min 后永不回升（升档需慢读率<20%），普通表任务全部在信号量上排队饿死（观察：6任务停滞20+小时）。
+  # 修复：满慢读 + 已到最低并发并持续超过本阈值(毫秒，默认60s)后，一次性恢复到初始配置并发（避免 1↔3 震荡）。
+  adaptive-concurrency-bottom-recover-min-ms: 60000
+  # v3.30：在线孤儿排队巡检——周期性检查 status=7 且已无内存归属的任务，
+  # 连续两个周期都无人认领才按可重试失败处置，避免入队窗口误判。
+  orphan-queued-scan-enabled: true
+  orphan-queued-scan-interval-ms: 60000
+  # ===== v3.6 吞吐调优：迁移执行线程池（IO 密集，上限受源库连接数与目标库写入能力约束）=====
+  executor-core-pool-size: 16        # 核心线程数（v3.6 由 10 提升为 16，缓解大表段排队积压）
+  executor-max-pool-size: 32         # 最大线程数（v3.6 由 20 提升为 32；源库告警增多可回退）
+  executor-queue-capacity: 1000      # 队列容量（不宜再调大：过长排队会掩盖系统已满的事实）
+  prefetch-pool-size: 4              # 预统计 COUNT 并发（v3.6 由 2 提升为 4；单次 60s 超时保护）
+  sort-key-prefetch-timeout-ms: 15000  # v3.11：集中提交排序前有限等待预统计回填的时长（毫秒），避免新建任务首次提交时 total_rows 全空退化为按 id 排序
+  # ===== 企业化升级：外部数据库交互超时（秒）=====
+  # 登录超时由 JVM 系统属性 migration.connect-timeout-seconds 控制（默认 10s）
+  read-query-timeout-seconds: 7200   # 游标分批读取语句超时（v3.14 由 600 调 3600；v3.26 再调 7200 覆盖大表单批最坏耗时，兜底防 ORA-01013；与 BatchReader 默认 @Value 一致）
+  write-query-timeout-seconds: 600  # 批量写入语句超时
+  count-query-timeout-seconds: 600  # COUNT(*) 统计超时（大表统计耗时长，单独配置；失败不阻断任务，进度分母降级推进）
+  read-timeout-retry-max: 2         # v3.25：单批读超时(ORA-01013)最大重试次数（瞬时高负载时重试同一位点）
+  read-timeout-retry-delay-ms: 5000 # v3.25：读批超时重试前等待毫秒，给源库让出高负载窗口
+  read-conn-retry-max: 2            # v3.29：源库连接中断(“关闭的连接”/ORA-03113/ORA-03114/Connection reset)最大重试次数（重开新连接同一位点重试）
+  read-conn-retry-delay-ms: 5000    # v3.29：源库连接中断重试前等待毫秒，给源库侧让出重连窗口
+  read-snapshot-retry-max: 2        # v3.30：ORA-01555 快照过旧最大重试次数（源表高频 DML 导致一致性读 undo 不足；降读批大小+重开新连接同一位点重试）
+  read-snapshot-retry-delay-ms: 5000 # v3.30：ORA-01555 快照过旧重试前等待毫秒，给源库 undo 释放窗口
+  write-io-retry-max: 2             # v3.25：写批连接重置(I/O/SSL Connection reset)最大重试次数（重试时重开目标连接重写同批）
+  write-io-retry-delay-ms: 3000    # v3.25：写批连接重置重试前等待毫秒
+  use-copy-load: false             # v3.19：目标库 COPY 协议装载开关（仅 PG/HIGHGO + 非 LOB 表；默认 false，开启后写入提速但需先压测）
+  # opt-in 表内分片：0=关闭，>=2 时仅对可精确表示为 signed long 的整数单列主键生效。
+  # 固定边界持久化到 t_migration_shard_ckpt；存在可恢复分片时禁止修改分片数或降级单线程。
+  table-shard-parallel: 0
+  # v3.31：时间列游标（大表提速核心）——源表时间列有索引时，读批以 (时间列,ROWID) 作游标走索引范围扫描，
+  # 仅读时间窗口内行，避免 ROWID 游标在数亿行大表上按 ROWID 物理顺序全表扫描（单批 500~900s 根因）
+  time-cursor-enabled: true        # true 且源表时间列有索引时启用时间列游标
+  parallel-hint: 0                 # v3.31：源库读批并行提示（0=关；>0 时读批 SQL 加 /*+ PARALLEL(N) */，全表扫描大表提速，需源库资源允许）
+
+  # ===== v3.27：自适应读批大小（动态升降档，读批快的表自动加大，慢/超时自动降级）=====
+  adaptive-read-batch-enabled: true   # 是否启用自适应读批大小
+  adaptive-read-batch-max: 20000      # 自适应读批大小上限（快速表最高到 20000 行/批）
+  adaptive-read-batch-min: 1          # 自适应读批大小下限（慢速表最低到 1 行/批，保底不超时）
+  adaptive-fast-threshold-ms: 500     # 快速批阈值（毫秒），连续 N 次在此阈值以下视为快速 → 升档
+  adaptive-slow-threshold-ms: 5000    # 慢速批阈值（毫秒），连续 M 次在此阈值以上视为慢速 → 降档
+  adaptive-fast-threshold-count: 3    # 升档所需连续快速批次数
+  adaptive-slow-threshold-count: 2    # 降档所需连续慢速批次数
+
+  # v3.27 自适应源库读并发（动态调整信号量许可数，慢读降并发、快读升并发）
+  adaptive-concurrency-enabled: true    # 是否启用自适应并发控制
+  adaptive-concurrency-min: 1           # 最小并发数（降并发最低到 1，极端情况可单线程保底）
+  adaptive-concurrency-max: 0           # 最大并发数（0=自动检测，根据 CPU 核数×2 动态计算）
+  adaptive-concurrency-slow-threshold-ms: 5000   # 慢读判定阈值（毫秒），超过此值视为慢读
+  adaptive-concurrency-adjust-interval-ms: 30000 # 调整间隔（毫秒），每 30s 评估一次是否需要调整
+  adaptive-concurrency-slow-ratio: 0.5            # 慢读比例阈值，超过 50% 的读批为慢读 → 降并发
+
+  # ===== v3.28：自适应写批大小（动态升降档，写批快的表自动加大聚合阈值，慢/超时自动降级）=====
+  adaptive-write-batch-enabled: true    # 是否启用自适应写批大小
+  adaptive-write-batch-max: 50000       # 自适应写批大小上限（快速表最高到 50000 行/批）
+  adaptive-write-batch-min: 1000        # 自适应写批大小下限（慢速表最低到 1000 行/批）
+  adaptive-write-fast-threshold-ms: 1000     # 写快速批阈值（毫秒），连续 N 次在此阈值以下视为快速 → 升档
+  adaptive-write-slow-threshold-ms: 5000    # 写慢速批阈值（毫秒），连续 M 次在此阈值以上视为慢速 → 降档
+  adaptive-write-fast-threshold-count: 3    # 升档所需连续写快速批次数
+  adaptive-write-slow-threshold-count: 2    # 降档所需连续写慢速批次数
+
+  # ===== v3.28：自适应批次间隔（动态调整批次间休眠时间，库负载高时加大间隔，低时减少）=====
+  adaptive-interval-enabled: true       # 是否启用自适应批次间隔
+  adaptive-interval-min: 0              # 最小间隔毫秒（负载低时无间隔，全速迁移）
+  adaptive-interval-max: 5000           # 最大间隔毫秒（负载高时最多等 5 秒）
+  adaptive-interval-increment: 200      # 每次调整的步进毫秒（逐步增减，避免抖动）
+  adaptive-interval-slow-threshold-ms: 3000    # 慢判定阈值（毫秒），读/写任一超过此值视为慢，加大间隔
+
+# 日志配置
+logging:
+  level:
+    com.sqlmanager: INFO
+    com.sqlmanager.engine: INFO

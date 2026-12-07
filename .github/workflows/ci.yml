@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: 后端验证
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 配置 Java 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+      - name: 编译、测试并打包
+        run: mvn -B -ntp -f sql-manager-backend/pom.xml verify
+
+  etl-worker:
+    name: ETL worker 验证
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 配置 Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: sql-manager-etl-worker/pom.xml
+      - name: 编译、测试并打包
+        run: mvn -B -ntp -f sql-manager-etl-worker/pom.xml verify
+
+  frontend:
+    name: 前端构建
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 配置 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: sql-manager-frontend/package-lock.json
+      - name: 使用锁文件安装依赖
+        working-directory: sql-manager-frontend
+        run: npm ci
+      - name: 静态检查（ESLint）
+        working-directory: sql-manager-frontend
+        run: npm run lint
+      - name: 单元测试（Vitest）
+        working-directory: sql-manager-frontend
+        run: npm test
+      - name: 检查词条与源码静态引用
+        working-directory: sql-manager-frontend
+        run: npm run check:i18n
+      - name: 构建前端
+        working-directory: sql-manager-frontend
+        run: npm run build
+
+  secret-scan:
+    name: 秘密扫描
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: 检出完整历史
+        uses: actions/checkout@v4
+        with:
+          # 扫描拟发布仓库可达的全部提交，而非仅本次检出深度。
+          fetch-depth: 0
+      - name: 扫描当前树与提交历史
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          # GitHub Actions 在运行时签发；不需要也不允许提交扫描令牌。
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  documentation:
+    name: 文档静态检查
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 配置 Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 检查空白与行尾问题
+        shell: bash
+        run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
+      - name: 校验必需文档和 Wiki 导航
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+
+          const required = [
+            'README.md',
+            'SECURITY.md',
+            'CONTRIBUTING.md',
+            'docs/wiki/Home.md',
+            'docs/wiki/安装与运行.md',
+            'docs/wiki/配置与密钥.md',
+            'docs/wiki/迁移与恢复.md',
+            'docs/wiki/兼容性矩阵.md',
+            'docs/wiki/反向代理-API-WebSocket.md',
+            'docs/wiki/开发测试与发布.md',
+            'docs/wiki/FAQ.md',
+            'docs/wiki/_Sidebar.md'
+          ];
+
+          const missing = required.filter((file) => !fs.existsSync(file) || fs.statSync(file).size === 0);
+          if (missing.length > 0) {
+            throw new Error(`缺少或为空的文档：${missing.join(', ')}`);
+          }
+
+          const sidebar = fs.readFileSync('docs/wiki/_Sidebar.md', 'utf8');
+          const wikiPages = required
+            .filter((file) => file.startsWith('docs/wiki/') && !file.endsWith('_Sidebar.md'))
+            .map((file) => file.slice('docs/wiki/'.length, -'.md'.length));
+          const unlinked = wikiPages.filter((page) => !sidebar.includes(`](${page})`));
+          if (unlinked.length > 0) {
+            throw new Error(`侧栏未链接的 Wiki 页面：${unlinked.join(', ')}`);
+          }
+          NODE

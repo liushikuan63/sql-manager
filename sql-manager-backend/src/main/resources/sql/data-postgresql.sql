@@ -1,0 +1,55 @@
+-- ============================================================
+-- PostgreSQL 种子数据（类型映射规则 + 系统配置；不创建默认用户）
+-- 使用 ON CONFLICT DO NOTHING 保证重复执行幂等
+-- ============================================================
+
+-- 类型映射规则
+INSERT INTO t_type_mapping (src_db_type, dest_db_type, src_type, dest_type, priority, is_system) VALUES
+('ORACLE','MYSQL','VARCHAR2(n)','VARCHAR(n)',200,1),
+('ORACLE','MYSQL','CLOB','LONGTEXT',100,1),
+('ORACLE','MYSQL','NUMBER','LONGTEXT',100,1),
+('ORACLE','MYSQL','NUMBER(p,s)','DECIMAL(p,s)',200,1),
+('ORACLE','MYSQL','NUMBER(1)','TINYINT(1)',300,1),
+('ORACLE','MYSQL','DATE','DATETIME',300,1),
+('ORACLE','MYSQL','TIMESTAMP','DATETIME(3)',200,1),
+('ORACLE','MYSQL','BLOB','LONGBLOB',100,1),
+('MYSQL','POSTGRESQL','TINYINT(1)','BOOLEAN',300,1),
+('MYSQL','POSTGRESQL','INT','INTEGER',100,1),
+('MYSQL','POSTGRESQL','DATETIME','TIMESTAMP',300,1),
+('MYSQL','POSTGRESQL','JSON','JSONB',300,1),
+('MYSQL','POSTGRESQL','ENUM','VARCHAR(255)',300,1),
+('ORACLE','DAMENG','VARCHAR2(n)','VARCHAR(n)',200,1),
+('ORACLE','DAMENG','NUMBER(p,s)','NUMBER(p,s)',200,1),
+('ORACLE','DAMENG','DATE','TIMESTAMP',300,1),
+('SQLSERVER','MYSQL','BIT','TINYINT(1)',300,1),
+('SQLSERVER','MYSQL','UNIQUEIDENTIFIER','VARCHAR(36)',300,1),
+('SQLSERVER','MYSQL','DATETIME2','DATETIME(6)',200,1),
+('SQLSERVER','MYSQL','MONEY','DECIMAL(19,4)',300,1),
+('ORACLE','HIGHGO','VARCHAR2(n)','VARCHAR2(n)',300,1),
+('ORACLE','HIGHGO','NUMBER(p,s)','NUMBER(p,s)',300,1),
+('ORACLE','HIGHGO','DATE','DATE',300,1),
+('ORACLE','HIGHGO','NUMBER(1)','NUMBER(1)',300,1),
+('HIGHGO','ORACLE','TEXT','CLOB',300,1),
+('HIGHGO','ORACLE','BOOLEAN','NUMBER(1)',300,1),
+('HIGHGO','ORACLE','BYTEA','BLOB',300,1),
+('HIGHGO','ORACLE','SERIAL','NUMBER(10)',300,1),
+('POSTGRESQL','ORACLE','TEXT','CLOB',300,1),
+('POSTGRESQL','ORACLE','BOOLEAN','NUMBER(1)',300,1),
+('POSTGRESQL','ORACLE','BYTEA','BLOB',300,1),
+('POSTGRESQL','ORACLE','SERIAL','NUMBER(10)',300,1)
+ON CONFLICT DO NOTHING;
+
+-- 系统配置（config_key 唯一约束保证幂等）
+INSERT INTO t_migration_config (config_key, config_value, config_label, options, description) VALUES
+('large_table_threshold','5000000','大表阈值(行)','[1000000,5000000,10000000]','超过此行数强制分批'),
+('default_batch_size','10000','默认批次大小','[1000,5000,10000,20000]','每次JDBC拉取行数'),
+('error_tolerance','0','容错阈值(行)','[0,100,1000]','0=零容忍'),
+('max_concurrent_tasks','3','最大并发任务数','[1,2,3,5]','同时运行的最大任务数'),
+('default_conflict_strategy','1','默认DDL冲突策略','[{"1":"跳过"},{"2":"覆盖"},{"3":"报错"}]','目标表已存在时处理'),
+('charset_convert_mode','force_utf8mb4','字符集转换模式','[{"force_utf8mb4":"强制UTF8MB4"},{"keep_source":"保持源端"}]','字符集策略'),
+('number_integer_optimize','true','NUMBER整数优化','[{"true":"开启"},{"false":"关闭"}]','NUMBER(p,0)降级INT/BIGINT'),
+('highgo_compat_mode','oracle_compat','瀚高映射路线','[{"oracle_compat":"Oracle兼容"},{"pg_native":"PG原生"}]','瀚高类型映射策略')
+ON CONFLICT (config_key) DO NOTHING;
+
+-- 不提供默认账号。首次部署请使用 APP_BOOTSTRAP_ENABLED 与 INITIAL_ADMIN_* 环境变量
+-- 创建一次性管理员，避免公开默认口令或在每次启动时重置现有密码。

@@ -1,0 +1,872 @@
+package com.sqlmanager.service.etl;
+
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.DecimalNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.UUID;
+import java.util.function.Function;
+import java.util.function.Supplier;
+
+/**
+ * Durable ETL control plane only: does not connect to source/sink databases or invoke a worker.
+ * Each mutating operation owns a real independent transaction. Unique-key losers roll back before
+ * reading the winner's persisted response (also on PostgreSQL's aborted-transaction semantics).
+ * Roles/authenticated actor IDs and graph/compiler authorization remain the HTTP layer's concern.
+ */
+@Service
+public class EtlFlowStore {
+    /** Evidence is supplied by the trusted supervisor, never inferred from a missing worker reply. */
+    public enum OutcomeEvidence { NONE, COMMIT_CONFIRMED, PRE_COMMIT_ROLLBACK_CONFIRMED, NO_WRITE_ATTEMPT_CONFIRMED }
+
+    private static final int MAX_DEFINITION_BYTES = 1048576;
+    private static final int MAX_SNAPSHOT_BYTES = 2097152;
+    private static final int MAX_NODES = 500;
+    private static final int MAX_TARGETS = 128;
+    private static final Set<String> STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN")));
+    private static final Set<String> SENSITIVE_KEYS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "password", "passwd", "pwd", "secret", "clientsecret", "credentials", "credential", "username",
+            "token", "accesstoken", "refreshtoken", "apikey", "accesskey", "secretkey", "privatekey",
+            "url", "jdbcurl", "connectionurl", "connectionstring")));
+    private static final String FLOW_COLUMNS = "id,name,description,revision,definition_hash,create_by,update_by,create_time,update_time";
+    private static final String VERSION_COLUMNS = "id,flow_id,version_no,draft_revision,protocol_version,snapshot_hash,create_by,create_time";
+    private static final String RUN_COLUMNS = "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time";
+    private static final String STEP_COLUMNS = "id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time";
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate transactions;
+    private final ObjectMapper json;
+
+    /** Construction deliberately performs no SQL. Uses the application's actual transaction manager. */
+    public EtlFlowStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager, ObjectMapper objectMapper) {
+        this.jdbc = Objects.requireNonNull(jdbc, "jdbc");
+        this.transactions = new TransactionTemplate(Objects.requireNonNull(transactionManager, "transactionManager"));
+        this.transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        this.transactions.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.json = Objects.requireNonNull(objectMapper, "objectMapper").copy()
+                .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                .enable(DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
+                .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
+    }
+
+    public Map<String, Object> create(long actorId, String idempotencyKey, String name, String description, JsonNode definition) {
+        actor(actorId);
+        final String normalizedName = text(name, 200, true);
+        final String normalizedDescription = text(description, 2000, false);
+        final String definitionText = definitionText(definition);
+        final JsonNode frozenDefinition = parse(definitionText);
+        ObjectNode body = json.createObjectNode().put("name", normalizedName).put("description", normalizedDescription);
+        body.set("definition", frozenDefinition);
+        return idempotent(actorId, "CREATE_FLOW", idempotencyKey, contentHash(body, JsonScope.FLOW), "ETL_IDEMPOTENCY_CONFLICT",
+                () -> insertFlow(actorId, normalizedName, normalizedDescription, definitionText));
+    }
+
+    public Map<String, Object> listFlows(int page, int pageSize) {
+        return listFlows(page, pageSize, "");
+    }
+
+    public Map<String, Object> listFlows(int page, int pageSize, String query) {
+        long offset = pageOffset(page, pageSize);
+        final String term = text(query, 120, false).toLowerCase(Locale.ROOT);
+        final String pattern = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+        final String where = " WHERE LOWER(name) LIKE ? ESCAPE '!' OR LOWER(description) LIKE ? ESCAPE '!'";
+        return safely(() -> transaction(() -> page(page, pageSize,
+                jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow" + where, Long.class, pattern, pattern),
+                jdbc.query("SELECT " + FLOW_COLUMNS + " FROM t_etl_flow" + where + " ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?",
+                        FLOW_ROW, pattern, pattern, pageSize, offset))));
+    }
+
+    /** Copy the requested saved revision atomically. Replays retain the original copy after source edits. */
+    public Map<String, Object> cloneFlow(long actorId, String flowId, long expectedRevision, String name, String idempotencyKey) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        positive(expectedRevision);
+        final String normalizedName = text(name, 120, true);
+        String hash = contentHash(json.createObjectNode().put("revision", expectedRevision).put("name", normalizedName));
+        return idempotent(actorId, "CLONE:" + id, idempotencyKey, hash, "ETL_IDEMPOTENCY_CONFLICT", () -> {
+            Map<String, Object> source = flow(id, true);
+            if (number(source, "revision") != expectedRevision) throw error("ETL_REVISION_CONFLICT", 409);
+            return insertFlow(actorId, normalizedName, (String) source.get("description"), definitionText((JsonNode) source.get("definition")));
+        });
+    }
+
+    /** Restore only the definition into a new draft revision. The selected published snapshot stays immutable. */
+    public Map<String, Object> restoreVersion(long actorId, String flowId, String versionId, long expectedRevision, String idempotencyKey) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        final String versionIdValue = identifier(versionId);
+        positive(expectedRevision);
+        if (expectedRevision == Long.MAX_VALUE) throw error("ETL_REVISION_CONFLICT", 409);
+        String hash = contentHash(json.createObjectNode().put("revision", expectedRevision).put("versionId", versionIdValue));
+        return idempotent(actorId, "RESTORE:" + id, idempotencyKey, hash, "ETL_IDEMPOTENCY_CONFLICT", () -> {
+            Map<String, Object> draft = flow(id, true);
+            if (number(draft, "revision") != expectedRevision) throw error("ETL_REVISION_CONFLICT", 409);
+            JsonNode snapshot = (JsonNode) version(id, versionIdValue, true).get("snapshot");
+            inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+            String encoded = definitionText(snapshot.get("definition"));
+            jdbc.update("UPDATE t_etl_flow SET definition_json=?,definition_hash=?,revision=?,update_by=?,update_time=? WHERE id=? AND revision=?",
+                    encoded, contentHash(parse(encoded), JsonScope.DEFINITION), expectedRevision + 1L, actorId, now(), id, expectedRevision);
+            return flow(id, false);
+        });
+    }
+
+    private Map<String, Object> insertFlow(long actorId, String name, String description, String definition) {
+        String id = uuid();
+        Timestamp timestamp = now();
+        jdbc.update("INSERT INTO t_etl_flow (id,name,description,revision,definition_json,definition_hash,create_by,update_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                id, name, description, 1L, definition, contentHash(parse(definition), JsonScope.DEFINITION), actorId, actorId, timestamp, timestamp);
+        return flow(id, false);
+    }
+
+    public Map<String, Object> getFlow(String flowId) {
+        final String id = identifier(flowId);
+        return safely(() -> transaction(() -> flow(id, false)));
+    }
+
+    /** CAS validation read, not graph validation. Compiler validates this immutable returned copy. */
+    public Map<String, Object> getDraftForValidation(String flowId, long expectedRevision) {
+        final String id = identifier(flowId);
+        positive(expectedRevision);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> result = flow(id, false);
+            if (number(result, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
+            return result;
+        }));
+    }
+
+    public Map<String, Object> updateDraft(long actorId, String flowId, long expectedRevision, String name, String description, JsonNode definition) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        positive(expectedRevision);
+        if (expectedRevision == Long.MAX_VALUE) { throw error("ETL_REVISION_CONFLICT", 409); }
+        final String normalizedName = text(name, 200, true);
+        final String normalizedDescription = text(description, 2000, false);
+        final String encoded = definitionText(definition);
+        final String hash = contentHash(parse(encoded), JsonScope.DEFINITION);
+        return safely(() -> transaction(() -> {
+            int changed = jdbc.update("UPDATE t_etl_flow SET name=?,description=?,definition_json=?,definition_hash=?,revision=?,update_by=?,update_time=? WHERE id=? AND revision=?",
+                    normalizedName, normalizedDescription, encoded, hash, expectedRevision + 1L, actorId, now(), id, expectedRevision);
+            if (changed != 1) {
+                if (jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow WHERE id=?", Long.class, id) == 0L) { throw error("ETL_NOT_FOUND", 404); }
+                throw error("ETL_REVISION_CONFLICT", 409);
+            }
+            return flow(id, false);
+        }));
+    }
+
+    public Map<String, Object> listVersions(String flowId, int page, int pageSize) {
+        final String id = identifier(flowId);
+        long offset = pageOffset(page, pageSize);
+        return safely(() -> transaction(() -> {
+            requireFlow(id);
+            return page(page, pageSize, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow_version WHERE flow_id=?", Long.class, id),
+                    jdbc.query("SELECT " + VERSION_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?",
+                            VERSION_ROW, id, pageSize, offset));
+        }));
+    }
+
+    public Map<String, Object> getVersion(String flowId, String versionId) {
+        final String flow = identifier(flowId);
+        final String version = identifier(versionId);
+        return safely(() -> transaction(() -> version(flow, version, true)));
+    }
+
+    /** Receives an isolated locked draft only on first publication; replay never calls the compiler. */
+    public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey, Function<JsonNode, JsonNode> snapshotFactory) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        positive(expectedRevision);
+        if (snapshotFactory == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        String requestHash = contentHash(json.createObjectNode().put("revision", expectedRevision));
+        return idempotent(actorId, "PUBLISH:" + id, idempotencyKey, requestHash, "ETL_REVISION_CONFLICT", () -> {
+            Map<String, Object> draft = flow(id, true);
+            List<Map<String, Object>> existing = jdbc.query("SELECT " + VERSION_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? AND draft_revision=?",
+                    VERSION_ROW, id, expectedRevision);
+            if (!existing.isEmpty()) { return existing.get(0); }
+            if (number(draft, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
+            JsonNode supplied;
+            try { supplied = snapshotFactory.apply(((JsonNode) draft.get("definition")).deepCopy()); }
+            catch (EtlFlowException safeFailure) { throw safeFailure; }
+            catch (RuntimeException unsafeFailure) { throw error("ETL_INVALID_SNAPSHOT", 422); }
+            String encoded = encode(supplied, MAX_SNAPSHOT_BYTES, JsonScope.SNAPSHOT);
+            JsonNode frozen = parse(encoded);
+            inspectSnapshot(frozen, "ETL_INVALID_SNAPSHOT", 422);
+            if (!contentHash((JsonNode) draft.get("definition"), JsonScope.DEFINITION).equals(contentHash(frozen.get("definition"), JsonScope.DEFINITION))) {
+                throw error("ETL_INVALID_SNAPSHOT", 422);
+            }
+            long previous = jdbc.queryForObject("SELECT COALESCE(MAX(version_no),0) FROM t_etl_flow_version WHERE flow_id=?", Long.class, id);
+            if (previous == Long.MAX_VALUE) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            String versionId = uuid();
+            jdbc.update("INSERT INTO t_etl_flow_version (id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time) VALUES(?,?,?,?,?,?,?,?,?)",
+                    versionId, id, previous + 1L, expectedRevision, frozen.get("protocolVersion").intValue(),
+                    encoded, sha256(encoded), actorId, now());
+            return version(id, versionId, false);
+        });
+    }
+
+    /** Admission is checked inside the first-new-request transaction, never on a persisted replay. */
+    public Map<String, Object> createRun(long actorId, String flowId, String versionId, String idempotencyKey, Runnable beforeNewRun) {
+        actor(actorId);
+        final String flow = identifier(flowId);
+        final String version = identifier(versionId);
+        if (beforeNewRun == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        String requestHash = contentHash(json.createObjectNode().put("versionId", version));
+        return idempotent(actorId, "CREATE_RUN:" + flow, idempotencyKey, requestHash, "ETL_TARGET_BUSY", () -> {
+            try { beforeNewRun.run(); }
+            catch (EtlFlowException safeFailure) { throw safeFailure; }
+            catch (RuntimeException unsafeFailure) { throw error("ETL_RUN_ADMISSION_FAILED", 503); }
+            Map<String, Object> published = version(flow, version, true);
+            Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+            String runId = uuid();
+            Timestamp now = now();
+            jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    runId, flow, version, published.get("versionNo"), published.get("protocolVersion"),
+                    published.get("snapshotHash"), "QUEUED", 1L, actorId, now, now);
+            // Stable acquisition order avoids cross-target deadlocks. A conflict rolls back ALL records.
+            for (String target : snapshot.targets) {
+                jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
+                        target, target, runId, 1L, now);
+            }
+            for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
+                jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
+                        uuid(), runId, node.getKey(), node.getValue(), "QUEUED", 1L, now, now);
+            }
+            return run(runId, false);
+        });
+    }
+
+    public Map<String, Object> listRuns(String flowId, int page, int pageSize) {
+        final String id = identifier(flowId);
+        long offset = pageOffset(page, pageSize);
+        return safely(() -> transaction(() -> {
+            requireFlow(id);
+            return page(page, pageSize, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run WHERE flow_id=?", Long.class, id),
+                    jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE flow_id=? ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?", RUN_ROW, id, pageSize, offset));
+        }));
+    }
+
+    /** Shared run metadata only. Artifact ownership is enforced by the artifact access service. */
+    public Map<String, Object> listRuns(int page, int pageSize, String status, String flowId, String query) {
+        long offset = pageOffset(page, pageSize);
+        final String state = text(status, 32, false);
+        if (!state.isEmpty() && !STATES.contains(state)) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        String requestedFlow = text(flowId, 36, false);
+        final String flow = requestedFlow.isEmpty() ? "" : identifier(requestedFlow);
+        if (query != null && query.length() > 120) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        final String term = text(query, 120, false).toLowerCase(Locale.ROOT);
+        StringBuilder filter = new StringBuilder();
+        List<Object> parameters = new ArrayList<>();
+        if (!state.isEmpty()) {
+            filter.append(" AND r.status=?");
+            parameters.add(state);
+        }
+        if (!flow.isEmpty()) {
+            filter.append(" AND r.flow_id=?");
+            parameters.add(flow);
+        }
+        if (!term.isEmpty()) {
+            String pattern = "%" + term.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%";
+            filter.append(" AND (LOWER(f.name) LIKE ? ESCAPE '!' OR LOWER(r.id) LIKE ? ESCAPE '!')");
+            parameters.add(pattern);
+            parameters.add(pattern);
+        }
+        final String from = " FROM t_etl_run r JOIN t_etl_flow f ON f.id=r.flow_id WHERE 1=1" + filter;
+        final Object[] countParameters = parameters.toArray();
+        parameters.add(pageSize);
+        parameters.add(offset);
+        final Object[] pageParameters = parameters.toArray();
+        TransactionTemplate listing = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        listing.setReadOnly(true);
+        // Keep the count and records on one snapshot when another actor starts a run between the reads.
+        listing.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        return safely(() -> listing.execute(transaction -> page(page, pageSize,
+                jdbc.queryForObject("SELECT COUNT(*)" + from, Long.class, countParameters),
+                jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.") + ",f.name AS flow_name" + from
+                                + " ORDER BY r.create_time DESC,r.id DESC LIMIT ? OFFSET ?", (row, index) -> {
+                            Map<String, Object> result = RUN_ROW.mapRow(row, index);
+                            result.put("flowName", row.getString("flow_name"));
+                            return result;
+                        }, pageParameters))));
+    }
+
+    public Map<String, Object> getRun(String runId) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> run(id, false)));
+    }
+
+    /** Public detail only. A damaged observation must not break internal run coordination. */
+    public Map<String, Object> getRunDetails(String runId) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> {
+            // One statement observes the run and its optional summary together at READ_COMMITTED.
+            List<Map<String, Object>> rows = jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.")
+                    + ",s.id AS result_id,s.execution_generation AS result_generation,s.snapshot_hash AS result_hash,s.summary_json AS result_json"
+                    + " FROM t_etl_run r LEFT JOIN t_etl_run_result s ON s.id=r.id WHERE r.id=?", (row, index) -> {
+                Map<String, Object> result = RUN_ROW.mapRow(row, index);
+                String resultId = row.getString("result_id");
+                result.put("resultSummary", resultId == null ? JsonNodeFactory.instance.nullNode()
+                        : readResultSummary(result, resultId, row.getLong("result_generation"),
+                                row.getString("result_hash"), row.getString("result_json")));
+                return result;
+            }, id);
+            if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+            Map<String, Object> result = rows.get(0);
+            result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
+            return result;
+        }));
+    }
+
+    /** Trusted supervisor observation, not commit evidence, a retry, or an unlock operation. */
+    public void recordResultSummary(String runId, long expectedGeneration, String expectedSnapshotHash, JsonNode summary) {
+        final String id = identifier(runId);
+        if (expectedGeneration <= 0L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
+        final ObjectNode normalized = EtlResultSummary.normalize(summary);
+        final String encoded = normalized.toString();
+        safely(() -> transaction(() -> {
+            // Parent row locking serializes first inserts and atomically fences execution identity.
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != expectedGeneration || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            String state = (String) current.get("status");
+            if (!("SUCCEEDED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)
+                    || "COMMIT_OUTCOME_UNKNOWN".equals(state))) { throw error("ETL_STATE_CONFLICT", 409); }
+            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+            if (!hash.equals(published.get("snapshotHash"))
+                    || number(current, "versionNo") != number(published, "versionNo")
+                    || number(current, "protocolVersion") != number(published, "protocolVersion")) {
+                throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            List<ObjectNode> existing = jdbc.query("SELECT id,execution_generation,snapshot_hash,summary_json FROM t_etl_run_result WHERE id=?",
+                    (row, index) -> readResultSummary(current, row.getString("id"), row.getLong("execution_generation"),
+                            row.getString("snapshot_hash"), row.getString("summary_json")), id);
+            if (!existing.isEmpty()) {
+                if (!normalized.equals(existing.get(0))) { throw error("ETL_RESULT_SUMMARY_CONFLICT", 409); }
+                return null; // Preserve the first stored observation and its timestamp.
+            }
+            if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
+                    id, expectedGeneration, hash, encoded, now()) != 1) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            return null;
+        }));
+    }
+
+    private static ObjectNode readResultSummary(Map<String, Object> run, String resultId, long generation, String hash, String encoded) {
+        if (!Objects.equals(run.get("id"), resultId) || generation <= 0L
+                || number(run, "executionGeneration") != generation || !Objects.equals(run.get("snapshotHash"), hash)) {
+            throw error("ETL_RESULT_SUMMARY_CORRUPT", 503);
+        }
+        return EtlResultSummary.read(encoded);
+    }
+
+    /** Startup supervision only: never starts, claims, retries, repairs or unlocks any run. */
+    public List<Map<String, Object>> listUnfinishedRuns(int limit) {
+        if (limit < 1 || limit > 100) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return safely(() -> readOnlyTransaction(() -> {
+            List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE status IN ('QUEUED','STARTING','RUNNING','COMMITTING','CANCEL_REQUESTED') ORDER BY id ASC LIMIT ?",
+                    RUN_ROW, limit);
+            for (Map<String, Object> row : rows) {
+                row.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, row.get("id")));
+            }
+            return rows;
+        }));
+    }
+
+    /** A read-only ownership check, not a claim or a permission to bypass caller-side cancellation. */
+    public Map<String, Object> checkExecutionLease(String runId, long expectedGeneration, String expectedSnapshotHash) {
+        final String id;
+        try { id = identifier(runId); }
+        catch (EtlFlowException invalidIdentity) { throw error("ETL_STATE_CONFLICT", 409); }
+        if (expectedGeneration <= 0L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
+        return safely(() -> {
+            try {
+                return readOnlyTransaction(() -> {
+                    Map<String, Object> current = run(id, false);
+                    String phase = (String) current.get("status");
+                    if (!("RUNNING".equals(phase) || "COMMITTING".equals(phase))
+                            || number(current, "executionGeneration") != expectedGeneration
+                            || !hash.equals(current.get("snapshotHash"))) { throw error("ETL_STATE_CONFLICT", 409); }
+                    Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+                    if (!hash.equals(published.get("snapshotHash"))
+                            || number(current, "versionNo") != number(published, "versionNo")
+                            || number(current, "protocolVersion") != number(published, "protocolVersion")) {
+                        throw error("ETL_SNAPSHOT_CORRUPT", 503);
+                    }
+                    Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+                    validateStepsAndLocks(id, current, snapshot, phase, expectedGeneration);
+                    return current;
+                });
+            } catch (EtlFlowException safeFailure) {
+                if (safeFailure.getStatus() == 404) { throw error("ETL_STATE_CONFLICT", 409); }
+                throw safeFailure;
+            }
+        });
+    }
+
+    /** Read-only admission input, including orphaned/unknown locks; never expires or repairs rows. */
+    public boolean hasTargetLocks() {
+        return safely(() -> transaction(() -> !jdbc.queryForList("SELECT target_key FROM t_etl_target_lock LIMIT 1", String.class).isEmpty()));
+    }
+
+    /** The caller must coordinate admission; this read alone is not a cross-executor write lock. */
+    public boolean isTargetLocked(String targetKey) {
+        if (targetKey == null || !targetKey.matches("[0-9a-fA-F]{64}")) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        final String key = targetKey.toLowerCase(Locale.ROOT);
+        return safely(() -> transaction(() -> jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock WHERE target_key=?", Long.class, key) > 0L));
+    }
+
+    /**
+     * Trusted backend-only persistence primitive, NOT an HTTP/manual unlock API. Evidence must come
+     * from the real executor. Steps mirror the durable run phase atomically; no execution is implied.
+     * Claiming QUEUED -> STARTING increments the fence; there is no retry/requeue transition.
+     */
+    public Map<String, Object> transitionRun(String runId, long expectedGeneration, String expectedStatus, String nextStatus, OutcomeEvidence evidence) {
+        final String id = identifier(runId);
+        positive(expectedGeneration);
+        if (!STATES.contains(expectedStatus) || !STATES.contains(nextStatus) || evidence == null
+                || !legal(expectedStatus, nextStatus, evidence)) { throw error("ETL_ILLEGAL_TRANSITION", 409); }
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (!expectedStatus.equals(current.get("status")) || number(current, "executionGeneration") != expectedGeneration) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+            if (!Objects.equals(current.get("snapshotHash"), published.get("snapshotHash"))
+                    || number(current, "versionNo") != number(published, "versionNo")
+                    || number(current, "protocolVersion") != number(published, "protocolVersion")) {
+                throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+            validateStepsAndLocks(id, current, snapshot, expectedStatus, expectedGeneration);
+            long nextGeneration = expectedGeneration;
+            if ("QUEUED".equals(expectedStatus) && "STARTING".equals(nextStatus)) {
+                if (expectedGeneration == Long.MAX_VALUE) { throw error("ETL_STATE_CONFLICT", 409); }
+                nextGeneration++;
+            }
+            Timestamp now = now();
+            boolean terminal = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus);
+            int changed = jdbc.update("UPDATE t_etl_run SET status=?,execution_generation=?,update_time=?,start_time=COALESCE(start_time,?),end_time=? WHERE id=? AND status=? AND execution_generation=?",
+                    nextStatus, nextGeneration, now, "STARTING".equals(nextStatus) ? now : null, terminal ? now : null,
+                    id, expectedStatus, expectedGeneration);
+            if (changed != 1) { throw error("ETL_STATE_CONFLICT", 409); }
+            changed = jdbc.update("UPDATE t_etl_step_run SET status=?,execution_generation=?,update_time=? WHERE run_id=? AND status=? AND execution_generation=?",
+                    nextStatus, nextGeneration, now, id, expectedStatus, expectedGeneration);
+            if (changed != snapshot.nodes.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            if (terminal) {
+                changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, expectedGeneration);
+                if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            } else if (nextGeneration != expectedGeneration) {
+                changed = jdbc.update("UPDATE t_etl_target_lock SET execution_generation=? WHERE run_id=? AND execution_generation=?", nextGeneration, id, expectedGeneration);
+                if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            }
+            return run(id, false);
+        }));
+    }
+
+    private Map<String, Object> idempotent(long actorId, String operation, String key, String requestHash, String conflictCode, Supplier<Map<String, Object>> write) {
+        final String normalizedKey = text(key, 128, true);
+        if (!identifierText(normalizedKey, 128)) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        final String keyHash = sha256(normalizedKey);
+        ArrayNode identity = json.createArrayNode().add(actorId).add(operation).add(keyHash);
+        final String requestId = sha256(identity.toString());
+        try {
+            return transaction(() -> {
+                Map<String, Object> replay = replay(requestId, requestHash);
+                if (replay != null) { return replay; }
+                jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time) VALUES(?,?,?,?,?,?,?)",
+                        requestId, actorId, operation, keyHash, requestHash, "{}", now());
+                Map<String, Object> result = write.get();
+                String response = encode(json.valueToTree(result), MAX_SNAPSHOT_BYTES, JsonScope.FLOW);
+                if (jdbc.update("UPDATE t_etl_request SET response_json=? WHERE id=? AND request_hash=?", response, requestId, requestHash) != 1) {
+                    throw error("ETL_STORE_UNAVAILABLE", 503);
+                }
+                return result;
+            });
+        } catch (DuplicateKeyException lostRace) {
+            // The failed transaction has ended; never issue SQL in a PostgreSQL-aborted transaction.
+            return safely(() -> transaction(() -> {
+                Map<String, Object> replay = replay(requestId, requestHash);
+                if (replay != null) { return replay; }
+                throw error(conflictCode, 409);
+            }));
+        } catch (EtlFlowException safeFailure) {
+            throw safeFailure;
+        } catch (DataAccessException | TransactionException unsafeFailure) {
+            throw error("ETL_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    private Map<String, Object> replay(String requestId, String requestHash) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT request_hash,response_json FROM t_etl_request WHERE id=?", (row, index) ->
+                map("hash", row.getString(1), "response", row.getString(2)), requestId);
+        if (rows.isEmpty()) { return null; }
+        if (!requestHash.equals(rows.get(0).get("hash"))) { throw error("ETL_IDEMPOTENCY_CONFLICT", 409); }
+        JsonNode result = parse((String) rows.get(0).get("response"));
+        if (!result.isObject() || !result.hasNonNull("id")) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+        return objectMap(result);
+    }
+
+    private Map<String, Object> flow(String id, boolean forUpdate) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + FLOW_COLUMNS + ",definition_json FROM t_etl_flow WHERE id=?" + (forUpdate ? " FOR UPDATE" : ""),
+                (row, index) -> {
+                    Map<String, Object> result = FLOW_ROW.mapRow(row, index);
+                    JsonNode definition = parse(row.getString("definition_json"));
+                    if (!Objects.equals(result.get("definitionHash"), contentHash(definition, JsonScope.DEFINITION))) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+                    result.put("definition", definition);
+                    return result;
+                }, id);
+        if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+        return rows.get(0);
+    }
+
+    private void requireFlow(String id) {
+        if (jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow WHERE id=?", Long.class, id) != 1L) { throw error("ETL_NOT_FOUND", 404); }
+    }
+
+    private Map<String, Object> version(String flow, String id, boolean withSnapshot) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + VERSION_COLUMNS + (withSnapshot ? ",snapshot_json" : "") + " FROM t_etl_flow_version WHERE flow_id=? AND id=?",
+                (row, index) -> {
+                    Map<String, Object> result = VERSION_ROW.mapRow(row, index);
+                    if (withSnapshot) {
+                        String encoded = row.getString("snapshot_json");
+                        if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES
+                                || !Objects.equals(result.get("snapshotHash"), sha256(encoded))) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+                        JsonNode snapshot = parse(encoded);
+                        inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+                        if (number(result, "protocolVersion") != snapshot.get("protocolVersion").longValue()) {
+                            throw error("ETL_SNAPSHOT_CORRUPT", 503);
+                        }
+                        result.put("snapshot", snapshot);
+                    }
+                    return result;
+                }, flow, id);
+        if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+        return rows.get(0);
+    }
+
+    private Map<String, Object> run(String id, boolean forUpdate) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE id=?" + (forUpdate ? " FOR UPDATE" : ""), RUN_ROW, id);
+        if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+        Map<String, Object> result = rows.get(0);
+        result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
+        return result;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void validateStepsAndLocks(String runId, Map<String, Object> run, Snapshot snapshot, String status, long generation) {
+        List<Map<String, Object>> steps = (List<Map<String, Object>>) run.get("steps");
+        if (steps.size() != snapshot.nodes.size()) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+        Set<String> nodeIds = new HashSet<>();
+        for (Map<String, Object> step : steps) {
+            String nodeId = (String) step.get("nodeId");
+            if (!nodeIds.add(nodeId) || !Objects.equals(snapshot.nodes.get(nodeId), step.get("nodeKind"))
+                    || !status.equals(step.get("status")) || number(step, "executionGeneration") != generation) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+        }
+        List<Map<String, Object>> locks = jdbc.query("SELECT target_key,execution_generation FROM t_etl_target_lock WHERE run_id=?", (row, index) ->
+                map("key", row.getString(1), "generation", row.getLong(2)), runId);
+        Set<String> keys = new TreeSet<>();
+        for (Map<String, Object> lock : locks) {
+            if (!keys.add((String) lock.get("key")) || number(lock, "generation") != generation) { throw error("ETL_STATE_CONFLICT", 409); }
+        }
+        if (!keys.equals(snapshot.targets)) { throw error("ETL_STATE_CONFLICT", 409); }
+    }
+
+    private Snapshot inspectSnapshot(JsonNode node, String code, int status) {
+        if (node == null || !node.isObject() || !supportedProtocol(node.get("protocolVersion"))
+                || !node.path("definition").isObject()
+                || !supportedProtocol(node.path("definition").get("protocolVersion"))
+                || node.get("protocolVersion").intValue() != node.path("definition").get("protocolVersion").intValue()
+                || !node.path("connections").isArray()
+                || node.path("connections").size() > MAX_NODES || !node.path("targetKeys").isArray()
+                || node.path("targetKeys").size() == 0 || node.path("targetKeys").size() > MAX_TARGETS) { throw error(code, status); }
+        if (node.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
+            try {
+                if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) EtlDagPlanner.validateSnapshot(node);
+                else if (EtlFileOutputContract.supports(node.path("capabilityVersion").asText())) EtlFileOutputContract.validateSnapshot(node);
+                else EtlChainPlanner.validateSnapshot(node);
+            }
+            catch (EtlGraphContract.ContractException unsafe) { throw error(code, status); }
+        }
+        TreeSet<String> targets = new TreeSet<>();
+        for (JsonNode key : node.path("targetKeys")) {
+            if (!key.isTextual() || !key.textValue().matches("[0-9a-fA-F]{64}")) { throw error(code, status); }
+            targets.add(key.textValue().toLowerCase(Locale.ROOT));
+        }
+        JsonNode nodes = node.path("definition").path("nodes");
+        if (!nodes.isArray() || nodes.size() == 0 || nodes.size() > MAX_NODES) { throw error(code, status); }
+        Map<String, String> identities = new LinkedHashMap<>();
+        for (JsonNode step : nodes) {
+            JsonNode id = step.get("id");
+            JsonNode kind = step.get("kind");
+            if (!step.isObject() || id == null || !id.isTextual() || !identifierText(id.textValue(), 128)
+                    || kind == null || !kind.isTextual() || !identifierText(kind.textValue(), 64)
+                    || identities.put(id.textValue(), kind.textValue()) != null) { throw error(code, status); }
+        }
+        return new Snapshot(targets, identities);
+    }
+
+    private String definitionText(JsonNode definition) {
+        if (definition == null || !definition.isObject()) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return encode(definition, MAX_DEFINITION_BYTES, JsonScope.DEFINITION);
+    }
+
+    private enum JsonScope { VALUE, DEFINITION, FLOW, SNAPSHOT }
+
+    private Set<JsonNode> httpUrlOwners(JsonNode value, JsonScope scope) {
+        Set<JsonNode> owners = Collections.newSetFromMap(new IdentityHashMap<JsonNode, Boolean>());
+        JsonNode definition = scope == JsonScope.DEFINITION ? value : value.path("definition");
+        if (scope == JsonScope.DEFINITION || scope == JsonScope.FLOW) {
+            if (definition.path("nodes").isArray()) {
+                for (JsonNode node : definition.path("nodes")) {
+                    if ("HTTP_SOURCE".equals(node.path("kind").textValue()) && node.path("config").isObject()) {
+                        owners.add(node.path("config"));
+                    }
+                }
+            }
+        } else if (scope == JsonScope.SNAPSHOT
+                && (EtlJdbcCompiler.HTTP_CAPABILITY_VERSION.equals(value.path("capabilityVersion").textValue())
+                || EtlJdbcCompiler.httpChainCapability(value.path("capabilityVersion").textValue())
+                || EtlFileOutputContract.httpSource(value.path("capabilityVersion").textValue()))) {
+            JsonNode source = value.path("plan").path("source");
+            JsonNode matching = null;
+            if (source.isObject() && source.path("nodeId").isTextual() && definition.path("nodes").isArray()) {
+                for (JsonNode node : definition.path("nodes")) {
+                    if ("HTTP_SOURCE".equals(node.path("kind").textValue()) && source.path("nodeId").equals(node.path("id"))) {
+                        if (matching != null) { throw error("ETL_UNSAFE_JSON", 400); }
+                        matching = node.path("config");
+                    }
+                }
+            }
+            if (matching == null || !matching.isObject() || !httpUrl(matching.path("url")).equals(httpUrl(source.path("url")))) {
+                throw error("ETL_UNSAFE_JSON", 400);
+            }
+            owners.add(matching);
+            owners.add(source);
+        }
+        return owners;
+    }
+
+    private static String httpUrl(JsonNode value) {
+        if (!value.isTextual()) { throw error("ETL_UNSAFE_JSON", 400); }
+        try { return EtlHttpPolicy.persistenceUrl(value.textValue()); }
+        catch (EtlFlowException invalid) { throw error("ETL_UNSAFE_JSON", 400); }
+    }
+
+    private String encode(JsonNode value, int limit, JsonScope scope) {
+        if (value == null) { throw error("ETL_INVALID_SNAPSHOT", 422); }
+        JsonNode canonical = canonical(value, false, 0, new int[]{0}, httpUrlOwners(value, scope));
+        try {
+            String encoded = json.writeValueAsString(canonical);
+            if (encoded.getBytes(StandardCharsets.UTF_8).length > limit) { throw error("ETL_JSON_TOO_LARGE", 400); }
+            return encoded;
+        } catch (JsonProcessingException invalid) { throw error("ETL_INVALID_ARGUMENT", 400); }
+    }
+
+    private String contentHash(JsonNode value) {
+        return contentHash(value, JsonScope.VALUE);
+    }
+
+    private String contentHash(JsonNode value, JsonScope scope) {
+        return sha256(canonical(value, true, 0, new int[]{0}, httpUrlOwners(value, scope)).toString());
+    }
+
+    private JsonNode canonical(JsonNode value, boolean normalizeNumbers, int depth, int[] count, Set<JsonNode> httpUrlOwners) {
+        if (value == null || value.isMissingNode() || depth > 64 || ++count[0] > 100000) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        if (value.isObject()) {
+            ObjectNode object = json.createObjectNode();
+            TreeSet<String> fields = new TreeSet<>();
+            value.fieldNames().forEachRemaining(fields::add);
+            for (String field : fields) {
+                String normalized = field.replace("_", "").replace("-", "").toLowerCase(Locale.ROOT);
+                if (SENSITIVE_KEYS.contains(normalized)) {
+                    if (!"url".equals(field) || !httpUrlOwners.contains(value)) { throw error("ETL_UNSAFE_JSON", 400); }
+                    httpUrl(value.get(field));
+                }
+                object.set(field, canonical(value.get(field), normalizeNumbers, depth + 1, count, httpUrlOwners));
+            }
+            return object;
+        }
+        if (value.isArray()) {
+            ArrayNode array = json.createArrayNode();
+            for (JsonNode element : value) { array.add(canonical(element, normalizeNumbers, depth + 1, count, httpUrlOwners)); }
+            return array;
+        }
+        if (value.isTextual()) {
+            if (value.textValue().toLowerCase(Locale.ROOT).contains("jdbc:")) { throw error("ETL_UNSAFE_JSON", 400); }
+            return value.deepCopy();
+        }
+        if (value.isNumber()) {
+            try {
+                BigDecimal numeric = new BigDecimal(value.asText());
+                return normalizeNumbers ? DecimalNode.valueOf(numeric.stripTrailingZeros()) : value.deepCopy();
+            } catch (NumberFormatException invalid) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        }
+        if (value.isNull() || value.isBoolean()) { return value.deepCopy(); }
+        throw error("ETL_INVALID_ARGUMENT", 400);
+    }
+
+    private JsonNode parse(String encoded) {
+        if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+        try {
+            JsonNode node = json.readTree(encoded);
+            if (node == null) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+            return node;
+        } catch (JsonProcessingException invalid) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+    }
+
+    /** Keep JSON subtrees as JsonNode, not lossy double-valued untyped Maps. */
+    private Map<String, Object> objectMap(JsonNode node) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> field = fields.next();
+            JsonNode value = field.getValue();
+            if (value.isNull()) { result.put(field.getKey(), null); }
+            else if (value.isTextual()) { result.put(field.getKey(), value.textValue()); }
+            else if (value.isIntegralNumber()) { result.put(field.getKey(), value.longValue()); }
+            else if (value.isBoolean()) { result.put(field.getKey(), value.booleanValue()); }
+            else if (value.isArray() && "steps".equals(field.getKey())) {
+                List<Map<String, Object>> steps = new ArrayList<>();
+                for (JsonNode step : value) { steps.add(objectMap(step)); }
+                result.put(field.getKey(), steps);
+            } else { result.put(field.getKey(), value); }
+        }
+        return result;
+    }
+
+    private static boolean legal(String from, String to, OutcomeEvidence evidence) {
+        boolean preCommit = "QUEUED".equals(from) || "STARTING".equals(from) || "RUNNING".equals(from) || "CANCEL_REQUESTED".equals(from);
+        if ("FAILED".equals(to) || "CANCELLED".equals(to)) {
+            return preCommit && (evidence == OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED
+                    || evidence == OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
+        }
+        if ("SUCCEEDED".equals(to)) { return ("COMMITTING".equals(from) || "COMMIT_OUTCOME_UNKNOWN".equals(from)) && evidence == OutcomeEvidence.COMMIT_CONFIRMED; }
+        if (evidence != OutcomeEvidence.NONE) { return false; }
+        if ("COMMIT_OUTCOME_UNKNOWN".equals(to)) { return preCommit || "COMMITTING".equals(from); }
+        if ("CANCEL_REQUESTED".equals(to)) { return preCommit && !"CANCEL_REQUESTED".equals(from); }
+        return ("QUEUED".equals(from) && "STARTING".equals(to)) || ("STARTING".equals(from) && "RUNNING".equals(to))
+                || ("RUNNING".equals(from) && "COMMITTING".equals(to));
+    }
+
+    private <T> T transaction(Supplier<T> work) { return transactions.execute(status -> work.get()); }
+    private <T> T readOnlyTransaction(Supplier<T> work) {
+        TransactionTemplate reads = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        reads.setReadOnly(true);
+        return reads.execute(status -> work.get());
+    }
+    private <T> T safely(Supplier<T> work) {
+        try { return work.get(); }
+        catch (EtlFlowException safeFailure) { throw safeFailure; }
+        catch (DataAccessException | TransactionException unsafeFailure) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+    }
+    private static void actor(long id) { positive(id); }
+    private static void positive(long number) { if (number <= 0L) { throw error("ETL_INVALID_ARGUMENT", 400); } }
+    private static String identifier(String id) {
+        if (id == null || !id.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return id.toLowerCase(Locale.ROOT);
+    }
+    private static boolean identifierText(String value, int limit) {
+        return value != null && !value.isEmpty() && value.length() <= limit && value.equals(value.trim())
+                && value.chars().noneMatch(Character::isISOControl);
+    }
+    private static String text(String value, int limit, boolean required) {
+        String normalized = value == null ? "" : value.trim();
+        if ((required && normalized.isEmpty()) || normalized.length() > limit || normalized.indexOf('\u0000') >= 0) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return normalized;
+    }
+    private static long pageOffset(int page, int size) {
+        if (page < 1 || page > 1000000 || size < 1 || size > 100) { throw error("ETL_INVALID_PAGE", 400); }
+        return (long) (page - 1) * size;
+    }
+    private static boolean supportedProtocol(JsonNode node) {
+        return node != null && node.isIntegralNumber() && node.canConvertToInt()
+                && (node.intValue() == 1 || node.intValue() == EtlChainContract.PROTOCOL_VERSION);
+    }
+    private static String uuid() { return UUID.randomUUID().toString(); }
+    private static Timestamp now() { return new Timestamp(System.currentTimeMillis()); }
+    private static EtlFlowException error(String code, int status) { return new EtlFlowException(code, status); }
+    private static long number(Map<String, Object> row, String name) { return ((Number) row.get(name)).longValue(); }
+    private static String sha256(String text) {
+        try {
+            byte[] bytes = MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : bytes) { hex.append(Character.forDigit((b >>> 4) & 15, 16)).append(Character.forDigit(b & 15, 16)); }
+            return hex.toString();
+        } catch (NoSuchAlgorithmException impossible) { throw new IllegalStateException("SHA-256 unavailable"); }
+    }
+    private static Map<String, Object> map(Object... entries) {
+        Map<String, Object> value = new LinkedHashMap<>();
+        for (int i = 0; i < entries.length; i += 2) { value.put((String) entries[i], entries[i + 1]); }
+        return value;
+    }
+    private static Map<String, Object> page(int page, int size, Long total, List<Map<String, Object>> records) {
+        return map("page", page, "pageSize", size, "total", total, "records", records);
+    }
+    private static String time(ResultSet row, String column) throws SQLException {
+        Timestamp value = row.getTimestamp(column);
+        return value == null ? null : value.toInstant().toString();
+    }
+    private static final RowMapper<Map<String, Object>> FLOW_ROW = (row, index) -> map(
+            "id", row.getString("id"), "name", row.getString("name"), "description", row.getString("description"),
+            "revision", row.getLong("revision"), "definitionHash", row.getString("definition_hash"),
+            "createBy", row.getLong("create_by"), "updateBy", row.getLong("update_by"), "createTime", time(row, "create_time"), "updateTime", time(row, "update_time"));
+    private static final RowMapper<Map<String, Object>> VERSION_ROW = (row, index) -> map(
+            "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionNo", row.getLong("version_no"),
+            "draftRevision", row.getLong("draft_revision"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
+            "createBy", row.getLong("create_by"), "createTime", time(row, "create_time"));
+    private static final RowMapper<Map<String, Object>> RUN_ROW = (row, index) -> map(
+            "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionId", row.getString("version_id"),
+            "versionNo", row.getLong("version_no"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
+            "status", row.getString("status"), "executionGeneration", row.getLong("execution_generation"), "createBy", row.getLong("create_by"),
+            "createTime", time(row, "create_time"), "updateTime", time(row, "update_time"), "startTime", time(row, "start_time"), "endTime", time(row, "end_time"));
+    private static final RowMapper<Map<String, Object>> STEP_ROW = (row, index) -> map(
+            "id", row.getString("id"), "runId", row.getString("run_id"), "nodeId", row.getString("node_id"), "nodeKind", row.getString("node_kind"),
+            "status", row.getString("status"), "executionGeneration", row.getLong("execution_generation"), "createTime", time(row, "create_time"), "updateTime", time(row, "update_time"));
+    private static final class Snapshot {
+        final Set<String> targets;
+        final Map<String, String> nodes;
+        Snapshot(Set<String> targets, Map<String, String> nodes) { this.targets = targets; this.nodes = nodes; }
+    }
+}

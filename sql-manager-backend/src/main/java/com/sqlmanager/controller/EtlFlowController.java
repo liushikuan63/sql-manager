@@ -1,0 +1,260 @@
+package com.sqlmanager.controller;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RuntimeExecutionGate;
+import com.sqlmanager.service.etl.EtlFlowException;
+import com.sqlmanager.service.etl.EtlFlowStore;
+import com.sqlmanager.service.etl.EtlGraphContract;
+import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import javax.servlet.http.HttpServletRequest;
+import java.io.IOException;
+import java.util.Enumeration;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/etl")
+public class EtlFlowController {
+    private final EtlFlowStore store;
+    private final EtlJdbcCompiler compiler;
+    private final RuntimeExecutionGate gate;
+
+    public EtlFlowController(EtlFlowStore store, EtlJdbcCompiler compiler, RuntimeExecutionGate gate) {
+        this.store = store;
+        this.compiler = compiler;
+        this.gate = gate;
+    }
+
+    @GetMapping("/flows")
+    public Result<?> list(@RequestParam(defaultValue = "1") int page,
+                          @RequestParam(defaultValue = "20") int pageSize,
+                          @RequestParam(defaultValue = "") String query) {
+        gate.assertReady();
+        pagination(page, pageSize);
+        if (query.length() > 120) throw new EtlFlowException("ETL_INVALID_PARAMETER", 400);
+        return Result.success(query.trim().isEmpty() ? store.listFlows(page, pageSize) : store.listFlows(page, pageSize, query));
+    }
+
+    @PostMapping(value = "/flows", consumes = "application/json")
+    public ResponseEntity<Result<?>> create(HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "name", "description", "definition");
+        String name = EtlGraphContract.text(body, "name", 120, false);
+        String description = body.has("description") ? EtlGraphContract.text(body, "description", 2000, true) : "";
+        Map<String, Object> flow = store.create(actor(request), key(request), name, description, draft(body));
+        return ResponseEntity.status(201).body(Result.success(flow));
+    }
+
+    @GetMapping("/flows/{flowId}")
+    public Result<?> get(@PathVariable String flowId) {
+        gate.assertReady();
+        return Result.success(store.getFlow(flowId));
+    }
+
+    @PostMapping(value = "/flows/import", consumes = "application/json")
+    public ResponseEntity<Result<?>> importFlow(HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream(), EtlGraphContract.MAX_IMPORT_JSON_BYTES);
+        EtlGraphContract.fields(body, "format", "formatVersion", "name", "description", "definition");
+        if (!"SQL_MANAGER_ETL_FLOW".equals(EtlGraphContract.text(body, "format", 32, false))) {
+            throw new EtlFlowException("ETL_INVALID_DRAFT", 422);
+        }
+        EtlGraphContract.integer(body, "formatVersion", 1, 1);
+        return ResponseEntity.status(201).body(Result.success(store.create(actor(request), key(request),
+                EtlGraphContract.text(body, "name", 120, false),
+                body.has("description") ? EtlGraphContract.text(body, "description", 2000, true) : "", draft(body))));
+    }
+
+    @GetMapping("/flows/{flowId}/export")
+    public Result<?> exportFlow(@PathVariable String flowId) {
+        gate.assertReady();
+        Map<String, Object> source = store.getFlow(flowId);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("format", "SQL_MANAGER_ETL_FLOW");
+        result.put("formatVersion", 1);
+        result.put("name", source.get("name"));
+        result.put("description", source.get("description"));
+        result.put("definition", source.get("definition"));
+        return Result.success(result);
+    }
+
+    @PostMapping(value = "/flows/{flowId}/clone", consumes = "application/json")
+    public ResponseEntity<Result<?>> cloneFlow(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision", "name");
+        return ResponseEntity.status(201).body(Result.success(store.cloneFlow(actor(request), flowId, revision(body),
+                EtlGraphContract.text(body, "name", 120, false), key(request))));
+    }
+
+    @PostMapping(value = "/flows/{flowId}/versions/{versionId}/restore", consumes = "application/json")
+    public Result<?> restore(@PathVariable String flowId, @PathVariable String versionId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision");
+        return Result.success(store.restoreVersion(actor(request), flowId, versionId, revision(body), key(request)));
+    }
+
+    @PutMapping(value = "/flows/{flowId}/draft", consumes = "application/json")
+    public Result<?> update(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision", "name", "description", "definition");
+        return Result.success(store.updateDraft(actor(request), flowId, revision(body),
+                EtlGraphContract.text(body, "name", 120, false),
+                body.has("description") ? EtlGraphContract.text(body, "description", 2000, true) : "", draft(body)));
+    }
+
+    @PostMapping(value = "/flows/{flowId}/validate", consumes = "application/json")
+    public Result<?> validate(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision");
+        long revision = revision(body);
+        JsonNode definition = (JsonNode) store.getDraftForValidation(flowId, revision).get("definition");
+        ObjectNode snapshot = compiler.compile(definition);
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("valid", true);
+        response.put("draftRevision", revision);
+        response.put("protocolVersion", snapshot.path("protocolVersion").asInt());
+        response.put("capabilityVersion", snapshot.path("capabilityVersion").asText());
+        response.put("plan", snapshot.path("plan"));
+        return Result.success(response);
+    }
+
+    @PostMapping(value = "/flows/{flowId}/publish", consumes = "application/json")
+    public Result<?> publish(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision");
+        long revision = revision(body);
+        return Result.success(store.publish(actor(request), flowId, revision, key(request), definition -> {
+            try {
+                return compiler.compile(definition);
+            } catch (EtlJdbcCompiler.CompilationException rejected) {
+                throw new EtlFlowException(rejected.getCode(), rejected.getStatus());
+            } catch (EtlGraphContract.ContractException rejected) {
+                throw new EtlFlowException(rejected.getCode(), 422);
+            }
+        }));
+    }
+
+    @GetMapping("/flows/{flowId}/versions")
+    public Result<?> versions(@PathVariable String flowId, @RequestParam(defaultValue = "1") int page,
+                              @RequestParam(defaultValue = "20") int pageSize) {
+        gate.assertReady();
+        pagination(page, pageSize);
+        return Result.success(store.listVersions(flowId, page, pageSize));
+    }
+
+    @GetMapping("/flows/{flowId}/versions/{versionId}")
+    public Result<?> version(@PathVariable String flowId, @PathVariable String versionId) {
+        gate.assertReady();
+        return Result.success(store.getVersion(flowId, versionId));
+    }
+
+    @GetMapping("/flows/{flowId}/runs")
+    public Result<?> runs(@PathVariable String flowId, @RequestParam(defaultValue = "1") int page,
+                          @RequestParam(defaultValue = "20") int pageSize) {
+        gate.assertReady();
+        pagination(page, pageSize);
+        return Result.success(store.listRuns(flowId, page, pageSize));
+    }
+
+    @GetMapping("/runs")
+    public Result<?> allRuns(@RequestParam(defaultValue = "1") int page,
+                             @RequestParam(defaultValue = "20") int pageSize,
+                             @RequestParam(defaultValue = "") String status,
+                             @RequestParam(defaultValue = "") String flowId,
+                             @RequestParam(defaultValue = "") String query) {
+        gate.assertReady();
+        if (page < 1 || page > 1000000 || pageSize < 1 || pageSize > 100) {
+            throw new EtlFlowException("ETL_INVALID_PAGE", 400);
+        }
+        if (query.length() > 120) { throw new EtlFlowException("ETL_INVALID_ARGUMENT", 400); }
+        return Result.success(store.listRuns(page, pageSize, status, flowId, query));
+    }
+
+    @GetMapping("/runs/{runId}")
+    public Result<?> run(@PathVariable String runId) {
+        gate.assertReady();
+        return Result.success(store.getRunDetails(runId));
+    }
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Result<?>> rejected(Exception error) {
+        int status;
+        String code;
+        if (error instanceof EtlFlowException) {
+            status = ((EtlFlowException) error).getStatus();
+            code = ((EtlFlowException) error).getCode();
+        } else if (error instanceof EtlGraphContract.ContractException) {
+            code = ((EtlGraphContract.ContractException) error).getCode();
+            status = "ETL_REQUEST_TOO_LARGE".equals(code) ? 413
+                    : ("ETL_INVALID_JSON".equals(code) || "ETL_INVALID_UTF8".equals(code) ? 400 : 422);
+        } else if (error instanceof EtlJdbcCompiler.CompilationException) {
+            status = ((EtlJdbcCompiler.CompilationException) error).getStatus();
+            code = ((EtlJdbcCompiler.CompilationException) error).getCode();
+        } else if (error instanceof org.springframework.web.method.annotation.MethodArgumentTypeMismatchException) {
+            status = 400;
+            code = "ETL_INVALID_PARAMETER";
+        } else {
+            status = gate.isReady() ? 500 : 503;
+            code = status == 503 ? "ETL_RUNTIME_UNAVAILABLE" : "ETL_INTERNAL_ERROR";
+        }
+        return ResponseEntity.status(status).body(Result.localizedFail(status, code, "etl.error." + code));
+    }
+
+    private static ObjectNode body(HttpServletRequest request) throws IOException {
+        return EtlGraphContract.readObject(request.getInputStream());
+    }
+
+    private static JsonNode draft(ObjectNode body) {
+        JsonNode definition = body.get("definition");
+        EtlGraphContract.fields(definition, "protocolVersion", "nodes", "edges");
+        EtlGraphContract.integer(definition, "protocolVersion", 1, 2);
+        if (!definition.path("nodes").isArray() || definition.path("nodes").size() > 128
+                || !definition.path("edges").isArray() || definition.path("edges").size() > 512) {
+            throw new EtlFlowException("ETL_INVALID_DRAFT", 422);
+        }
+        return definition;
+    }
+
+    private static long revision(ObjectNode body) {
+        return EtlGraphContract.integer(body, "expectedRevision", 0, Long.MAX_VALUE);
+    }
+
+    private static long actor(HttpServletRequest request) {
+        Object actor = request.getAttribute("userId");
+        if (!(actor instanceof Long) || (Long) actor < 1) throw new EtlFlowException("ETL_AUTH_REQUIRED", 401);
+        return (Long) actor;
+    }
+
+    private static String key(HttpServletRequest request) {
+        Enumeration<String> headers = request.getHeaders("Idempotency-Key");
+        String key = headers.hasMoreElements() ? headers.nextElement() : null;
+        if (headers.hasMoreElements() || key == null || !key.matches("[A-Za-z0-9_.:-]{1,128}")) {
+            throw new EtlFlowException("ETL_IDEMPOTENCY_KEY_REQUIRED", 400);
+        }
+        return key;
+    }
+
+    private static void pagination(int page, int pageSize) {
+        if (page < 1 || page > 100000 || pageSize < 1 || pageSize > 100) {
+            throw new EtlFlowException("ETL_INVALID_PAGINATION", 400);
+        }
+    }
+}

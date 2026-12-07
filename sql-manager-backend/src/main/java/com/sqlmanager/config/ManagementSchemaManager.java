@@ -1,0 +1,426 @@
+package com.sqlmanager.config;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Map;
+
+/** Explicit compatibility ledger. Legacy adoption is an upgrade, never CREATE IF NOT EXISTS success. */
+public class ManagementSchemaManager {
+    static final int CURRENT_VERSION = 4;
+    private static final String VERSION_TABLE = "t_management_schema_version";
+    private static final Map<String, String[]> REQUIRED = new LinkedHashMap<>();
+    private static final Map<String, String[]> ETL_REQUIRED = new LinkedHashMap<>();
+    static {
+        required("t_data_source", "id,name,db_type,host,port,db_name,username,password,charset,create_by,create_time,update_time,deleted");
+        required("t_migration_project", "id,name,src_source_id,dest_source_id,src_schema,dest_schema,status,conflict_strategy,create_table_strategy,description,create_by,create_time,update_time,deleted");
+        required("t_migration_task", "id,project_id,src_schema,src_table,dest_schema,dest_table,migrate_mode,where_condition,time_field,time_start,time_end,ignore_dup,batch_size,batch_interval_ms,status,total_rows,migrated_rows,last_pk_value,checkpoint_time,execution_generation,last_error,failure_code,failure_args,start_time,end_time,create_time,update_time,deleted");
+        required("t_migration_shard_ckpt", "task_id,shard_no,lo_key,hi_key,last_pk_value,migrated_rows,status,update_time");
+        required("t_type_mapping", "id,src_db_type,dest_db_type,src_type,dest_type,priority,is_system,create_time,update_time");
+        required("t_validation_report", "id,task_id,check_type,src_count,dest_count,diff_count,diff_detail,result,duration_ms,create_time");
+        required("t_operation_log", "id,user_id,action,target,detail,ip_address,create_time");
+        required("t_migration_config", "id,config_key,config_value,config_label,options,description,create_time,update_time");
+        required("t_sys_user", "id,username,password,real_name,role,status,create_time,update_time,deleted");
+        etlRequired("t_etl_flow", "id,name,description,revision,definition_json,definition_hash,create_by,update_by,create_time,update_time");
+        etlRequired("t_etl_flow_version", "id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time");
+        etlRequired("t_etl_run", "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time");
+        etlRequired("t_etl_step_run", "id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time");
+        etlRequired("t_etl_request", "id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time");
+        etlRequired("t_etl_target_lock", "id,target_key,run_id,execution_generation,create_time");
+        etlRequired("t_etl_run_result", "id,execution_generation,snapshot_hash,summary_json,create_time");
+    }
+
+    private final DataSource dataSource;
+    private final RuntimeExecutionGate gate;
+    private final boolean migrationEnabled;
+    private boolean preflightCompleted;
+    private Integer preflightVersion;
+
+    public ManagementSchemaManager(DataSource dataSource, RuntimeExecutionGate gate, boolean migrationEnabled) {
+        this.dataSource = dataSource;
+        this.gate = gate;
+        this.migrationEnabled = migrationEnabled;
+    }
+
+    /** Must run under ownership BEFORE Boot executes even its first business script statement. */
+    public synchronized void prepareSqlInitialization() {
+        gate.assertOwnershipHeld();
+        preflightCompleted = false;
+        try (Connection connection = dataSource.getConnection()) {
+            Integer version = readVersion(connection);
+            boolean anyBusinessTable = false;
+            java.util.Set<String> tables = new java.util.LinkedHashSet<>(REQUIRED.keySet());
+            tables.addAll(ETL_REQUIRED.keySet());
+            tables.add("t_migration_task_phase");
+            tables.add("t_migration_creation");
+            tables.add("t_validation_repair");
+            for (String table : tables) {
+                if (tableExists(connection, table)) { anyBusinessTable = true; break; }
+            }
+            if (version != null && version == CURRENT_VERSION) {
+                validate(connection); // A current marker never hides a partial/corrupt schema.
+            } else if (anyBusinessTable || version != null) {
+                if (!migrationEnabled) {
+                    throw new SQLException("Legacy management schema requires explicit APP_SCHEMA_MIGRATION_ENABLED=true");
+                }
+                gate.assertOwnershipHeld();
+                if (version != null && version == 3) {
+                    validateLegacy(connection);
+                    validateEtl(connection, false, false);
+                } else if (version != null && version == 2) {
+                    // A v2 ledger requires the complete v2 contract before any v3 DDL may run.
+                    // Only the new result table may be absent; never repair missing old tables.
+                    validateLegacy(connection);
+                    validateEtl(connection, false, true);
+                } else {
+                    if (version != null && version == 1) {
+                        // v1 is already validated, not an unversioned legacy schema to repair.
+                        validateLegacy(connection);
+                    } else {
+                        DataInitializer.upgradeLegacySchema(connection);
+                    }
+                    // Explicit legacy/v1 adoption may resume CREATEs, not malformed existing tables.
+                    validateEtl(connection, true, true);
+                }
+                validatePhases(connection, true);
+                validateCreation(connection, true);
+                validateRepair(connection, true);
+            }
+            preflightVersion = version;
+            preflightCompleted = true;
+        } catch (Exception failure) {
+            gate.failClosed("MANAGEMENT_SCHEMA_PREFLIGHT_FAILED");
+            throw new IllegalStateException("Management schema preflight failed. Unknown future versions are refused; "
+                    + "legacy adoption requires APP_SCHEMA_MIGRATION_ENABLED=true. Preserve data and inspect the schema offline.");
+        }
+    }
+
+    /** Version is written only after every actual required table/column/key has been inspected. */
+    public synchronized void validateAndRecord() {
+        gate.assertOwnershipHeld();
+        try (Connection connection = dataSource.getConnection()) {
+            if (!preflightCompleted) { throw new SQLException("schema preflight must complete before validation/recording"); }
+            Integer version = readVersion(connection);
+            if (!java.util.Objects.equals(preflightVersion, version)) { throw new SQLException("schema ledger changed after preflight"); }
+            validate(connection);
+            gate.assertOwnershipHeld();
+            if (version != null && version == CURRENT_VERSION) { return; }
+            // Brand-new schemas and explicitly upgraded legacy schemas both reach here only after validation.
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE IF NOT EXISTS " + VERSION_TABLE
+                        + " (scope VARCHAR(64) PRIMARY KEY, schema_version INT NOT NULL, "
+                        + "minimum_runtime_version INT NOT NULL, validated_at TIMESTAMP NOT NULL)");
+                if (version == null) {
+                    try (PreparedStatement insert = connection.prepareStatement("INSERT INTO " + VERSION_TABLE
+                            + " (scope,schema_version,minimum_runtime_version,validated_at) VALUES ('management',?,?,CURRENT_TIMESTAMP)")) {
+                        insert.setInt(1, CURRENT_VERSION);
+                        insert.setInt(2, CURRENT_VERSION);
+                        if (insert.executeUpdate() != 1) { throw new SQLException("schema version insert refused"); }
+                    }
+                } else {
+                    try (PreparedStatement update = connection.prepareStatement("UPDATE " + VERSION_TABLE
+                            + " SET schema_version=?, minimum_runtime_version=?, validated_at=CURRENT_TIMESTAMP"
+                            + " WHERE scope='management' AND schema_version=?")) {
+                        update.setInt(1, CURRENT_VERSION);
+                        update.setInt(2, CURRENT_VERSION);
+                        update.setInt(3, version);
+                        if (update.executeUpdate() != 1) { throw new SQLException("schema version CAS refused"); }
+                    }
+                }
+                gate.assertOwnershipHeld();
+                connection.commit();
+            } catch (Exception failure) {
+                try { connection.rollback(); } catch (SQLException ignored) { }
+                throw failure;
+            }
+        } catch (Exception failure) {
+            gate.failClosed("MANAGEMENT_SCHEMA_VALIDATION_FAILED");
+            throw new IllegalStateException("Management schema validation/version recording failed; startup refused. "
+                    + "No version is advanced before compatibility validation.");
+        }
+    }
+
+    private static Integer readVersion(Connection connection) throws SQLException {
+        if (!tableExists(connection, VERSION_TABLE)) { return null; }
+        try (Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("SELECT scope,schema_version,minimum_runtime_version,validated_at FROM " + VERSION_TABLE)) {
+            if (!rows.next() || !"management".equals(rows.getString(1))) { throw new SQLException("malformed schema ledger"); }
+            int version = rows.getInt(2);
+            if (rows.wasNull() || version < 0 || version > CURRENT_VERSION) { throw new SQLException("unsupported schema version"); }
+            int minimum = rows.getInt(3);
+            if (rows.wasNull() || minimum < 0 || minimum > CURRENT_VERSION || minimum > version
+                    || rows.getTimestamp(4) == null || rows.next()) { throw new SQLException("incompatible schema ledger"); }
+            return version;
+        }
+    }
+
+    private void validate(Connection connection) throws SQLException {
+        validateLegacy(connection);
+        validateEtl(connection, false, false);
+        validatePhases(connection, false);
+        validateCreation(connection, false);
+        validateRepair(connection, false);
+    }
+
+    private void validateRepair(Connection connection, boolean allowAbsent) throws SQLException {
+        gate.assertOwnershipHeld();
+        String table = "t_validation_repair";
+        if (!tableExists(connection, table)) {
+            if (allowAbsent) return;
+            throw new SQLException("required validation repair table missing");
+        }
+        Map<String, Column> actual = columns(connection, table);
+        for (String name : new String[]{"id", "report_id", "task_id", "execution_generation", "create_by", "status", "target_state", "manifest", "result_json", "create_time", "update_time"}) {
+            Column column = actual.get(name);
+            if (column == null || column.nullable != ("result_json".equals(name) ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls)) {
+                throw new SQLException("validation repair column/nullability mismatch");
+            }
+            if (name.endsWith("_id") || "execution_generation".equals(name) || "create_by".equals(name)) {
+                if (column.type != Types.BIGINT) throw new SQLException("validation repair identity type mismatch");
+            } else if (name.endsWith("_time")) {
+                if (column.type != Types.TIMESTAMP) throw new SQLException("validation repair timestamp type mismatch");
+            } else if ("manifest".equals(name) || "result_json".equals(name)) {
+                if (column.type != Types.CLOB && column.type != Types.LONGVARCHAR && column.type != Types.LONGNVARCHAR
+                        && !((column.type == Types.VARCHAR || column.type == Types.NVARCHAR) && column.size >= 2097152)) {
+                    throw new SQLException("validation repair manifest requires large text storage");
+                }
+            } else if ((column.type != Types.VARCHAR && column.type != Types.NVARCHAR) || column.size < ("id".equals(name) ? 64 : 32)) {
+                throw new SQLException("validation repair text capacity mismatch");
+            }
+        }
+        validatePrimaryKey(connection, table);
+    }
+
+    private void validateCreation(Connection connection, boolean allowAbsent) throws SQLException {
+        gate.assertOwnershipHeld();
+        String table = "t_migration_creation";
+        if (!tableExists(connection, table)) {
+            if (allowAbsent) return;
+            throw new SQLException("required migration creation table missing");
+        }
+        Map<String, Column> actual = columns(connection, table);
+        for (String name : new String[]{"user_id", "idempotency_key", "request_hash", "project_id", "create_time"}) {
+            Column column = actual.get(name);
+            if (column == null || column.nullable != ("project_id".equals(name)
+                    ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls)) {
+                throw new SQLException("migration creation column/nullability mismatch");
+            }
+            if (name.endsWith("_id")) {
+                if (column.type != Types.BIGINT) throw new SQLException("migration creation identity type mismatch");
+            } else if ("create_time".equals(name)) {
+                if (column.type != Types.TIMESTAMP) throw new SQLException("migration creation timestamp type mismatch");
+            } else if ((column.type != Types.VARCHAR && column.type != Types.NVARCHAR) || column.size < 64) {
+                throw new SQLException("migration creation key capacity mismatch");
+            }
+        }
+        validatePrimaryKey(connection, table);
+    }
+
+    private void validatePhases(Connection connection, boolean allowAbsent) throws SQLException {
+        gate.assertOwnershipHeld();
+        String table = "t_migration_task_phase";
+        if (!tableExists(connection, table)) {
+            if (allowAbsent) return;
+            throw new SQLException("required task phase table missing");
+        }
+        Map<String, Column> actual = columns(connection, table);
+        String[] names = {"task_id", "execution_generation", "phase_code", "status", "failure_code", "related_report_id", "update_time"};
+        for (String name : names) {
+            Column column = actual.get(name);
+            boolean optional = "failure_code".equals(name) || "related_report_id".equals(name);
+            if (column == null || column.nullable != (optional ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls)) {
+                throw new SQLException("task phase column/nullability mismatch");
+            }
+            if (name.endsWith("_id") || "execution_generation".equals(name)) {
+                if (column.type != Types.BIGINT) throw new SQLException("task phase identity type mismatch");
+            } else if ("update_time".equals(name)) {
+                if (column.type != Types.TIMESTAMP) throw new SQLException("task phase timestamp type mismatch");
+            } else if ((column.type != Types.VARCHAR && column.type != Types.NVARCHAR)
+                    || column.size < ("failure_code".equals(name) ? 80 : 32)) {
+                throw new SQLException("task phase text capacity mismatch");
+            }
+        }
+        validatePrimaryKey(connection, table);
+    }
+
+    private void validateLegacy(Connection connection) throws SQLException {
+        for (Map.Entry<String, String[]> contract : REQUIRED.entrySet()) {
+            gate.assertOwnershipHeld();
+            if (!tableExists(connection, contract.getKey())) { throw new SQLException("required management table missing"); }
+            Map<String, Column> columns = columns(connection, contract.getKey());
+            for (String expected : contract.getValue()) {
+                if (!columns.containsKey(expected)) { throw new SQLException("required management column missing"); }
+            }
+            if ("t_migration_task".equals(contract.getKey())) {
+                Column generation = columns.get("execution_generation");
+                if (generation.type != Types.BIGINT || generation.nullable != DatabaseMetaData.columnNoNulls) {
+                    throw new SQLException("execution generation must be BIGINT NOT NULL");
+                }
+            }
+            validatePrimaryKey(connection, contract.getKey());
+        }
+        if (!DataInitializer.hasUniqueTypeMappingRule(connection)) { throw new SQLException("type mapping unique identity missing"); }
+    }
+
+    private void validateEtl(Connection connection, boolean allowAbsent, boolean allowAbsentResult) throws SQLException {
+        for (Map.Entry<String, String[]> contract : ETL_REQUIRED.entrySet()) {
+            gate.assertOwnershipHeld();
+            String table = contract.getKey();
+            if (!tableExists(connection, table)) {
+                if (allowAbsent || (allowAbsentResult && "t_etl_run_result".equals(table))) { continue; }
+                throw new SQLException("required ETL table missing");
+            }
+            Map<String, Column> columns = columns(connection, table);
+            for (String name : contract.getValue()) {
+                Column column = columns.get(name);
+                if (column == null) { throw new SQLException("required ETL column missing"); }
+                boolean optionalTime = "t_etl_run".equals(table) && ("start_time".equals(name) || "end_time".equals(name));
+                if ((!optionalTime && column.nullable != DatabaseMetaData.columnNoNulls)
+                        || (optionalTime && column.nullable != DatabaseMetaData.columnNullable)) {
+                    throw new SQLException("required ETL nullability constraint mismatch");
+                }
+                if ("revision".equals(name) || "version_no".equals(name) || "draft_revision".equals(name)
+                        || "execution_generation".equals(name) || "actor_id".equals(name)
+                        || "create_by".equals(name) || "update_by".equals(name)) {
+                    if (column.type != Types.BIGINT) { throw new SQLException("ETL generation/identity type mismatch"); }
+                } else if ("protocol_version".equals(name)) {
+                    if (column.type != Types.INTEGER) { throw new SQLException("ETL protocol type mismatch"); }
+                } else if (name.endsWith("_time")) {
+                    if (column.type != Types.TIMESTAMP) { throw new SQLException("ETL timestamp type mismatch"); }
+                } else if (name.endsWith("_json")) {
+                    if (column.type != Types.CLOB && column.type != Types.LONGVARCHAR && column.type != Types.LONGNVARCHAR
+                            && !((column.type == Types.VARCHAR || column.type == Types.NVARCHAR) && column.size >= 2097152)) {
+                        throw new SQLException("ETL JSON requires a large text column");
+                    }
+                } else {
+                    int minimumSize = name.endsWith("_hash") || "target_key".equals(name) ? 64
+                            : "id".equals(name) && ("t_etl_request".equals(table) || "t_etl_target_lock".equals(table)) ? 64
+                            : "name".equals(name) ? 200 : "description".equals(name) ? 2000
+                            : "operation".equals(name) ? 160 : "node_id".equals(name) ? 128
+                            : "node_kind".equals(name) ? 64 : "status".equals(name) ? 32 : 36;
+                    if ((column.type != Types.CHAR && column.type != Types.VARCHAR && column.type != Types.NVARCHAR)
+                            || column.size < minimumSize) { throw new SQLException("ETL string capacity mismatch"); }
+                }
+            }
+            validatePrimaryKey(connection, table);
+            if ("t_etl_flow_version".equals(table)) {
+                requireUnique(connection, table, "flow_id,version_no");
+                requireUnique(connection, table, "flow_id,draft_revision");
+            } else if ("t_etl_step_run".equals(table)) {
+                requireUnique(connection, table, "run_id,node_id");
+            } else if ("t_etl_request".equals(table)) {
+                requireUnique(connection, table, "actor_id,operation,idempotency_key_hash");
+            } else if ("t_etl_target_lock".equals(table)) {
+                requireUnique(connection, table, "target_key");
+            }
+        }
+    }
+
+    private static void requireUnique(Connection connection, String table, String expected) throws SQLException {
+        Map<String, java.util.Set<String>> indexes = new LinkedHashMap<>();
+        java.util.Set<String> filtered = new java.util.HashSet<>();
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = connection.getMetaData().getIndexInfo(connection.getCatalog(), currentSchema(connection), candidate, true, false)) {
+                while (rows.next()) {
+                    String index = rows.getString("INDEX_NAME");
+                    if (index == null || rows.getBoolean("NON_UNIQUE")) { continue; }
+                    String condition = rows.getString("FILTER_CONDITION");
+                    String column = rows.getString("COLUMN_NAME");
+                    if ((condition != null && !condition.trim().isEmpty()) || column == null) { filtered.add(index); continue; }
+                    indexes.computeIfAbsent(index, ignored -> new java.util.LinkedHashSet<>()).add(column.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (!indexes.isEmpty()) { break; }
+        }
+        java.util.Set<String> wanted = new java.util.HashSet<>(java.util.Arrays.asList(expected.split(",")));
+        for (Map.Entry<String, java.util.Set<String>> index : indexes.entrySet()) {
+            if (!filtered.contains(index.getKey()) && wanted.equals(index.getValue())) { return; }
+        }
+        throw new SQLException("required ETL unique constraint missing");
+    }
+
+    private static void validatePrimaryKey(Connection connection, String table) throws SQLException {
+        Map<Short, String> key = new java.util.TreeMap<>();
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = connection.getMetaData().getPrimaryKeys(connection.getCatalog(), currentSchema(connection), candidate)) {
+                while (rows.next()) { key.put(rows.getShort("KEY_SEQ"), rows.getString("COLUMN_NAME").toLowerCase(Locale.ROOT)); }
+            }
+            if (!key.isEmpty()) { break; }
+        }
+        String expected = "t_migration_task_phase".equals(table) ? "task_id,execution_generation,phase_code"
+                : "t_migration_creation".equals(table) ? "user_id,idempotency_key"
+                : "t_migration_shard_ckpt".equals(table) ? "task_id,shard_no" : "id";
+        if (!expected.equals(String.join(",", key.values()))) { throw new SQLException("management primary key mismatch"); }
+    }
+
+    static boolean tableExists(Connection connection, String table) throws SQLException {
+        DatabaseMetaData metadata = connection.getMetaData();
+        String catalog = connection.getCatalog();
+        String schema = currentSchema(connection);
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = metadata.getTables(catalog, schema, pattern(metadata, candidate), new String[]{"TABLE"})) {
+                while (rows.next()) {
+                    if (candidate.equalsIgnoreCase(rows.getString("TABLE_NAME"))) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    static boolean columnExists(Connection connection, String table, String column) throws SQLException {
+        return columns(connection, table).containsKey(column.toLowerCase(Locale.ROOT));
+    }
+
+    private static Map<String, Column> columns(Connection connection, String table) throws SQLException {
+        Map<String, Column> result = new LinkedHashMap<>();
+        DatabaseMetaData metadata = connection.getMetaData();
+        String catalog = connection.getCatalog();
+        String schema = currentSchema(connection);
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = metadata.getColumns(catalog, schema, pattern(metadata, candidate), null)) {
+                while (rows.next()) {
+                    if (candidate.equalsIgnoreCase(rows.getString("TABLE_NAME"))) {
+                        result.put(rows.getString("COLUMN_NAME").toLowerCase(Locale.ROOT),
+                                new Column(rows.getInt("DATA_TYPE"), rows.getInt("NULLABLE"), rows.getInt("COLUMN_SIZE")));
+                    }
+                }
+            }
+            if (!result.isEmpty()) { break; }
+        }
+        return result;
+    }
+
+    static String currentSchema(Connection connection) throws SQLException {
+        String product = connection.getMetaData().getDatabaseProductName();
+        if ("MySQL".equalsIgnoreCase(product)) {
+            if (connection.getCatalog() == null) { throw new SQLException("management catalog required"); }
+            return null;
+        }
+        String schema = connection.getSchema();
+        if (schema == null || schema.isEmpty()) { throw new SQLException("management schema required"); }
+        return schema;
+    }
+
+    private static String pattern(DatabaseMetaData metadata, String identifier) throws SQLException {
+        String escape = metadata.getSearchStringEscape();
+        if (escape == null || escape.isEmpty()) { throw new SQLException("metadata identifier escape unavailable"); }
+        return identifier.replace(escape, escape + escape).replace("_", escape + "_").replace("%", escape + "%");
+    }
+    private static String[] candidates(String name) { return new String[]{name, name.toUpperCase(Locale.ROOT)}; }
+    private static void required(String table, String columns) { REQUIRED.put(table, columns.split(",")); }
+    private static void etlRequired(String table, String columns) { ETL_REQUIRED.put(table, columns.split(",")); }
+    private static final class Column {
+        final int type;
+        final int nullable;
+        final int size;
+        Column(int type, int nullable, int size) { this.type = type; this.nullable = nullable; this.size = size; }
+    }
+}
