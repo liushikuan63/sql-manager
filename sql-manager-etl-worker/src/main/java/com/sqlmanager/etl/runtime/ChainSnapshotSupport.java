@@ -25,6 +25,7 @@ final class ChainSnapshotSupport {
     }
 
     static boolean httpChain(String capability) {
+        capability = HttpRetryContract.baseCapability(capability);
         return "http-chain-v1".equals(capability) || "http-chain-v2".equals(capability) || "http-chain-v3".equals(capability);
     }
 
@@ -35,7 +36,7 @@ final class ChainSnapshotSupport {
     static boolean advanced(String capability) {
         return Set.of("file-chain-v4", "http-chain-v3", "jdbc-chain-v3", "file-output-v5", "file-output-v6",
                 "http-file-output-v5", "http-file-output-v6", "jdbc-file-output-v5", "jdbc-file-output-v6",
-                "file-output-v9", "http-file-output-v9", "jdbc-file-output-v9").contains(capability);
+                "file-output-v9", "http-file-output-v9", "jdbc-file-output-v9").contains(HttpRetryContract.baseCapability(capability));
     }
 
     static Graph graph(JsonNode snapshot, String sourceKind) throws IOException {
@@ -73,7 +74,7 @@ final class ChainSnapshotSupport {
         JsonNode sink = null;
         boolean fileJdbcChain = "FILE_SOURCE".equals(sourceKind) && "JDBC_SINK".equals(sinkKind);
         boolean advanced = advanced(capability);
-        boolean extended = "JDBC_SINK".equals(sinkKind) && ("HTTP_SOURCE".equals(sourceKind) && "http-chain-v2".equals(capability)
+        boolean extended = "JDBC_SINK".equals(sinkKind) && ("HTTP_SOURCE".equals(sourceKind) && "http-chain-v2".equals(HttpRetryContract.baseCapability(capability))
                 || "JDBC_SOURCE".equals(sourceKind) && "jdbc-chain-v2".equals(capability))
                 || "FILE_SINK".equals(sinkKind) && ("JDBC_SOURCE".equals(sourceKind) && JdbcFileOutputSnapshotPlan.valueTransforms(capability)
                 || ("FILE_SOURCE".equals(sourceKind) || "HTTP_SOURCE".equals(sourceKind)) && FileOutputSnapshotPlan.valueTransforms(capability));
@@ -100,7 +101,8 @@ final class ChainSnapshotSupport {
                         RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     }
                     case "HTTP_SOURCE" -> {
-                        WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages");
+                        WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
+                        HttpRetryContract.maxRetries(config, capability);
                         HttpEndpointPolicy.canonicalUrl(WorkerJson.text(config, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false));
                         FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));
                         WorkerJson.integer(config, "maxBytes", 1, RecordFileLimits.MAX_BYTES);

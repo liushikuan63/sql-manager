@@ -60,13 +60,13 @@ final class HttpSnapshotPlan {
             boolean chained = ChainSnapshotSupport.httpChain(capability);
             ChainSnapshotSupport.Graph graph = chained ? ChainSnapshotSupport.graph(snapshot, "HTTP_SOURCE") : null;
             if (!chained && (WorkerJson.integer(snapshot, "protocolVersion", 1, 1) != 1
-                    || !"http-jdbc-v1".equals(capability))) throw WorkerJson.invalid();
+                    || !HttpRetryContract.jdbc(capability))) throw WorkerJson.invalid();
             Map<String, JsonNode> nodes = chained ? Map.of("HTTP_SOURCE", graph.source(), "JDBC_SINK", graph.sink())
-                    : definition(WorkerJson.object(snapshot, "definition"));
+                    : definition(WorkerJson.object(snapshot, "definition"), capability);
             JsonNode plan = WorkerJson.object(snapshot, "plan");
             if (!chained) WorkerJson.fields(plan, "source", "sink", "mappings", "budgets");
             JsonNode source = WorkerJson.object(plan, "source");
-            HttpSourcePlan input = HttpSourcePlan.parse(source, nodes.get("HTTP_SOURCE"));
+            HttpSourcePlan input = HttpSourcePlan.parse(source, nodes.get("HTTP_SOURCE"), capability);
             List<FieldSpec> fields = input.fields;
             SnapshotPlan.FrozenTable sink = SnapshotPlan.table(WorkerJson.object(plan, "sink"), false);
             JsonNode sinkNode = nodes.get("JDBC_SINK");
@@ -110,7 +110,7 @@ final class HttpSnapshotPlan {
         return input.checkedSource(delegate);
     }
 
-    private static Map<String, JsonNode> definition(JsonNode definition) throws IOException {
+    private static Map<String, JsonNode> definition(JsonNode definition, String capability) throws IOException {
         WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
         if (WorkerJson.integer(definition, "protocolVersion", 1, Long.MAX_VALUE) != 1) throw WorkerJson.invalid();
         Map<String, JsonNode> nodes = new HashMap<>();
@@ -124,7 +124,8 @@ final class HttpSnapshotPlan {
             JsonNode config = WorkerJson.object(node, "config");
             switch (kind) {
                 case "HTTP_SOURCE" -> {
-                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages");
+                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
+                    HttpRetryContract.maxRetries(config, capability);
                     HttpEndpointPolicy.canonicalUrl(WorkerJson.text(config, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false));
                     FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));
                     WorkerJson.integer(config, "maxBytes", 1, RecordFileLimits.MAX_BYTES);

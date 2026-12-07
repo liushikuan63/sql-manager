@@ -92,7 +92,7 @@ final class WorkerStart {
         boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
         boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
         boolean fileDag = FileDagProgram.supports(capability);
-        boolean http = "http-jdbc-v1".equals(capability) || ChainSnapshotSupport.httpChain(capability);
+        boolean http = HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability);
         if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http", "output");
@@ -179,7 +179,7 @@ final class WorkerStart {
         boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
         boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
         boolean fileDag = FileDagProgram.supports(capability);
-        boolean http = "http-jdbc-v1".equals(capability) || ChainSnapshotSupport.httpChain(capability);
+        boolean http = HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability);
         if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http", "output");

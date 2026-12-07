@@ -15,6 +15,7 @@ import java.io.InputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLTimeoutException;
+import java.time.Instant;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
@@ -36,6 +37,7 @@ public final class HttpRecordSource implements RecordSource {
     private final FileRecordSource.Format format;
     private final long maxBytes;
     private final int maxPages;
+    private final int maxRetries;
     private final HttpEndpointPolicy policy;
     private final ExecutionHooks hooks;
     private final long deadlineNanos;
@@ -63,7 +65,13 @@ public final class HttpRecordSource implements RecordSource {
 
     public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
                             long maxBytes, int maxPages, HttpEndpointPolicy policy, ExecutionHooks hooks, long deadlineNanos) {
-        this(url, schema, limits, format, maxBytes, maxPages, policy, hooks, deadlineNanos, (target, timeout) -> {
+        this(url, schema, limits, format, maxBytes, maxPages, 0, policy, hooks, deadlineNanos);
+    }
+
+    public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
+                            long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy,
+                            ExecutionHooks hooks, long deadlineNanos) {
+        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, (target, timeout) -> {
             PinnedHttpTransport delegate = new PinnedHttpTransport(target, timeout);
             return new Transport() {
                 @Override public PinnedHttpTransport.Response execute() throws IOException { return delegate.execute(); }
@@ -82,9 +90,16 @@ public final class HttpRecordSource implements RecordSource {
     HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
                      long maxBytes, int maxPages, HttpEndpointPolicy policy, ExecutionHooks hooks, long deadlineNanos,
                      TransportFactory factory) {
+        this(url, schema, limits, format, maxBytes, maxPages, 0, policy, hooks, deadlineNanos, factory);
+    }
+
+    HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
+                     long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy, ExecutionHooks hooks,
+                     long deadlineNanos, TransportFactory factory) {
         if (url == null || url.isEmpty() || schema == null || limits == null || format == null
                 || maxBytes < 1 || maxBytes > RecordFileLimits.MAX_BYTES || maxBytes > limits.maxBytes()
                 || maxPages < 1 || maxPages > 100
+                || maxRetries < 0 || maxRetries > 3
                 || policy == null || hooks == null || factory == null) throw new IllegalArgumentException("HTTP_ARGUMENT");
         this.url = url;
         this.schema = schema;
@@ -92,6 +107,7 @@ public final class HttpRecordSource implements RecordSource {
         this.format = format;
         this.maxBytes = maxBytes;
         this.maxPages = maxPages;
+        this.maxRetries = maxRetries;
         this.policy = policy;
         this.hooks = hooks;
         this.deadlineNanos = deadlineNanos;
@@ -140,30 +156,7 @@ public final class HttpRecordSource implements RecordSource {
     private String readPage(String requestUrl, String origin, RowConsumer consumer, Set<String> bodyHashes) throws Exception {
         long remainingBytes = maxBytes - bytesRead;
         if (remainingBytes <= 0) throw io("HTTP_BODY_LIMIT");
-        HttpEndpointPolicy.ValidatedTarget target = authorize(requestUrl);
-        checkActive();
-        Transport opened = factory.open(target, remainingMillis());
-        synchronized (lifecycle) {
-            if (!closed) transport = opened;
-        }
-        if (transport != opened) {
-            opened.cancel();
-            opened.close();
-            throw io("HTTP_SOURCE_STATE");
-        }
-        checkActive();
-        PinnedHttpTransport.Response received;
-        try { received = opened.execute(); }
-        catch (IOException ignored) { checkActive(); throw io("HTTP_TRANSPORT_IO"); }
-        synchronized (lifecycle) {
-            if (!closed) response = received;
-        }
-        if (response != received) {
-            received.close();
-            throw io("HTTP_SOURCE_STATE");
-        }
-        checkActive();
-        if (received.statusCode() != 200) throw io("HTTP_STATUS");
+        PinnedHttpTransport.Response received = openPage(requestUrl);
         List<String> encoding = received.headerValues("Content-Encoding");
         if (!encoding.isEmpty() && (encoding.size() != 1 || !"identity".equalsIgnoreCase(encoding.get(0).trim()))) {
             throw io("HTTP_CONTENT_ENCODING");
@@ -205,6 +198,63 @@ public final class HttpRecordSource implements RecordSource {
         // A missing maxPages field is the legacy single-request contract: do not
         // turn an otherwise valid one-page response's Link header into a failure.
         return maxPages == 1 ? null : HttpPageLinks.next(received.headerValues("Link"), requestUrl, origin);
+    }
+
+    private PinnedHttpTransport.Response openPage(String requestUrl) throws Exception {
+        for (int retries = 0; ; retries++) {
+            if (retries > 0) checkAdmission();
+            PinnedHttpTransport.Response received = openAttempt(requestUrl);
+            long receivedNanos = System.nanoTime();
+            Instant receivedAt = Instant.now();
+            int status = received.statusCode();
+            if (status == 200) return received;
+            if ((status != 429 && status != 503) || retries >= maxRetries) throw io("HTTP_STATUS");
+            long delay;
+            try { delay = HttpRetryAfter.delayNanos(received.headerValues("Retry-After"), receivedAt); }
+            catch (IOException invalidHeader) { closePage(); throw invalidHeader; }
+            // Header access must finish before close invalidates this response. A failed
+            // close is sticky and cannot be followed by another request or a commit.
+            closePage();
+            long backoff = TimeUnit.MILLISECONDS.toNanos(250L << retries);
+            awaitRetry(receivedNanos, Math.max(backoff, delay));
+        }
+    }
+
+    private void awaitRetry(long receivedNanos, long delayNanos) throws Exception {
+        for (;;) {
+            checkActive();
+            long now = System.nanoTime();
+            long remaining = delayNanos - (now - receivedNanos);
+            if (remaining <= 0) return;
+            LockSupport.parkNanos(Math.min(POLL_NANOS, Math.min(remaining, deadlineNanos - now)));
+        }
+    }
+
+    private PinnedHttpTransport.Response openAttempt(String requestUrl) throws Exception {
+        HttpEndpointPolicy.ValidatedTarget target = authorize(requestUrl);
+        checkActive();
+        Transport opened = factory.open(target, remainingMillis());
+        synchronized (lifecycle) {
+            if (!closed) transport = opened;
+        }
+        if (transport != opened) {
+            opened.cancel();
+            opened.close();
+            throw io("HTTP_SOURCE_STATE");
+        }
+        checkActive();
+        PinnedHttpTransport.Response received;
+        try { received = opened.execute(); }
+        catch (IOException ignored) { checkActive(); throw io("HTTP_TRANSPORT_IO"); }
+        synchronized (lifecycle) {
+            if (!closed) response = received;
+        }
+        if (response != received) {
+            received.close();
+            throw io("HTTP_SOURCE_STATE");
+        }
+        checkActive();
+        return received;
     }
 
     private void closePage() throws IOException {
