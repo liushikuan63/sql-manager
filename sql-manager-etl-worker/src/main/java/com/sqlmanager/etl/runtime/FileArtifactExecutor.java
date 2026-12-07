@@ -42,14 +42,25 @@ final class FileArtifactExecutor {
         return execute(plan, inputRoot, null, outputRoot, artifactId, hooks, pipeHooks, startedNanos);
     }
 
+    ExecutionResult execute(FileOutputSnapshotPlan plan, String inputRoot, String outputRoot, String artifactId,
+                            ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos, NodeMetrics nodes) {
+        return execute(plan, inputRoot, null, outputRoot, artifactId, hooks, pipeHooks, startedNanos, nodes);
+    }
+
     ExecutionResult execute(FileOutputSnapshotPlan plan, String inputRoot, HttpEndpointPolicy policy,
                             String outputRoot, String artifactId,
                             ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos) {
+        return execute(plan, inputRoot, policy, outputRoot, artifactId, hooks, pipeHooks, startedNanos, null);
+    }
+
+    ExecutionResult execute(FileOutputSnapshotPlan plan, String inputRoot, HttpEndpointPolicy policy,
+                            String outputRoot, String artifactId,
+                            ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos, NodeMetrics nodes) {
         if (plan == null || (plan.isHttpSource() ? inputRoot != null || policy == null : inputRoot == null || policy != null)
                 || outputRoot == null || artifactId == null || hooks == null || pipeHooks == null) {
             return failed(FailureCode.INVALID_CONNECTION, ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0, startedNanos);
         }
-        return execute(OutputSpec.from(plan), plan, null, new FileOutputSnapshotPlan.Metrics(),
+        return execute(OutputSpec.from(plan), plan, null, new FileOutputSnapshotPlan.Metrics(nodes),
                 inputRoot, policy, outputRoot, artifactId,
                 hooks, pipeHooks, startedNanos);
     }
@@ -74,15 +85,29 @@ final class FileArtifactExecutor {
         RecordSource source = preparedSource;
         boolean commitBoundary = false;
         boolean publishAttempted = false;
+        boolean sinkStage = true;
+        NodeMetrics nodes = metrics.nodes;
+        if (nodes != null) nodes.register(plan.nodeId, "FILE_SINK");
         try {
             output = outputs.create(Path.of(outputRoot), plan.outputStorageIdentity, artifactId, plan.maxBytes, plan.outputFormat);
             RowWriter writer = beginWrite(plan, output.outputStream());
+            sinkStage = false;
             if (source == null) source = sources.create(fileSourcePlan, inputRoot, policy, hooks, startedNanos, metrics);
             RecordSource ownedSource = source;
             source = null;
             try (RecordSource owned = ownedSource) {
-                owned.read(writer::write);
+                owned.read(row -> {
+                    if (nodes != null) nodes.input(plan.nodeId, 1);
+                    try {
+                        writer.write(row);
+                        if (nodes != null) nodes.complete(plan.nodeId, NodeMetrics.Outcome.OUTPUT, 1, null);
+                    } catch (Exception failure) {
+                        if (nodes != null) nodes.failure(plan.nodeId, true, observationCode(failure));
+                        throw failure;
+                    }
+                });
             }
+            sinkStage = true;
             long rows = writer.finish();
             if (rows != metrics.outputRows || rows > plan.maxRows || metrics.readRows > plan.maxRows) {
                 throw new Failure(FailureCode.ROW_LIMIT_EXCEEDED);
@@ -91,6 +116,7 @@ final class FileArtifactExecutor {
             TrustedFileOutput.Metadata published = output.finish();
             if (published.sizeBytes() > plan.maxBytes) throw new Failure(FailureCode.VALUE_LIMIT_EXCEEDED);
             checkBudget(plan, startedNanos);
+            sinkStage = false; // Encoding is observed; the following handshake governs publication.
             ExecutionHooks.CommitDecision decision;
             try {
                 commitBoundary = true;
@@ -137,6 +163,7 @@ final class FileArtifactExecutor {
             return new ExecutionResult(ExecutionResult.Status.SUCCEEDED, FailureCode.NONE,
                     ExecutionResult.TargetState.COMMITTED, metrics.readRows, rows, metrics.valueBytes, elapsed(startedNanos));
         } catch (Exception failure) {
+            if (sinkStage && nodes != null) nodes.failure(plan.nodeId, true, observationCode(failure));
             closeSource(source);
             source = null;
             if (commitBoundary || publishAttempted || output != null && output.publishAttempted()
@@ -179,6 +206,12 @@ final class FileArtifactExecutor {
 
     private static void safeUnknown(ExecutionHooks hooks) {
         try { hooks.outcomeUnknown(); } catch (Exception ignored) { /* Durable parent fencing remains authoritative. */ }
+    }
+
+    private static FailureCode observationCode(Exception failure) {
+        return failure instanceof Failure expected ? expected.code
+                : failure instanceof ExecutionHooks.Halt halt ? halt.code()
+                : failure instanceof java.sql.SQLTimeoutException ? FailureCode.TIMEOUT : FailureCode.WRITE_FAILED;
     }
 
     private ExecutionResult failed(FailureCode code, ExecutionResult.TargetState target, long read, long written,

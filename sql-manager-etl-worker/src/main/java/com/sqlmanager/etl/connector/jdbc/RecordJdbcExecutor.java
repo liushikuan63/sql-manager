@@ -27,6 +27,12 @@ public final class RecordJdbcExecutor {
     RecordJdbcExecutor(LongSupplier clock) { this.clock = Objects.requireNonNull(clock); }
 
     public ExecutionResult execute(RecordSource source, Connection target, RecordJdbcPlan plan, ExecutionHooks hooks) {
+        return execute(source, target, plan, hooks, JdbcObservations.NONE);
+    }
+
+    public ExecutionResult execute(RecordSource source, Connection target, RecordJdbcPlan plan, ExecutionHooks hooks,
+                                   JdbcObservations observations) {
+        Objects.requireNonNull(observations);
         if (source == null || target == null || plan == null || hooks == null) {
             if (source != null) try { source.close(); } catch (Exception ignored) { }
             return new ExecutionResult(ExecutionResult.Status.FAILED, FailureCode.INVALID_CONNECTION,
@@ -70,7 +76,7 @@ public final class RecordJdbcExecutor {
                         + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
                 phase = FailureCode.WRITE_FAILED;
                 try (PreparedStatement write = target.prepareStatement(sql)) {
-                    batch = new Batch(target, write, plan, outputs, run);
+                    batch = new Batch(target, write, plan, outputs, run, observations);
                     phase = FailureCode.READ_FAILED;
                     try {
                         source.read(batch::accept);
@@ -112,6 +118,9 @@ public final class RecordJdbcExecutor {
             return run.result(ExecutionResult.Status.SUCCEEDED, FailureCode.NONE, ExecutionResult.TargetState.COMMITTED);
         } catch (Exception failure) {
             FailureCode code = code(failure, phase);
+            if (batch != null && batch.failure != null || phase == FailureCode.WRITE_FAILED) {
+                observations.failed(JdbcObservations.Stage.SINK, code);
+            }
             if (commitBoundary || commitInvoked) {
                 if (!commitInvoked && targetStarted) try { target.rollback(); } catch (Exception ignored) { }
                 unknown(hooks);
@@ -142,6 +151,7 @@ public final class RecordJdbcExecutor {
         private final RecordJdbcPlan plan;
         private final List<JdbcColumn> outputs;
         private final JdbcBatchExecutor.Run run;
+        private final JdbcObservations observations;
         private final Thread reader = Thread.currentThread();
         private final int[] inputs;
         private int queued;
@@ -149,12 +159,14 @@ public final class RecordJdbcExecutor {
         private volatile boolean accepting = true;
         private volatile JdbcProblem failure;
 
-        Batch(Connection target, PreparedStatement write, RecordJdbcPlan plan, List<JdbcColumn> outputs, JdbcBatchExecutor.Run run) {
+        Batch(Connection target, PreparedStatement write, RecordJdbcPlan plan, List<JdbcColumn> outputs, JdbcBatchExecutor.Run run,
+              JdbcObservations observations) {
             this.target = target;
             this.write = write;
             this.plan = plan;
             this.outputs = outputs;
             this.run = run;
+            this.observations = observations;
             inputs = plan.mappings().stream().mapToInt(mapping -> plan.sourceSchema().indexOf(mapping.source())).toArray();
         }
 
@@ -162,6 +174,7 @@ public final class RecordJdbcExecutor {
             checkFailure();
             try {
                 if (!accepting || Thread.currentThread() != reader) throw new JdbcProblem(FailureCode.READ_FAILED);
+                observations.sinkInput();
                 run.checkpoint();
                 if (++run.readRows > plan.budgets().maxRows()) throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
                 if (row == null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
@@ -215,6 +228,7 @@ public final class RecordJdbcExecutor {
                 if (count != 1 && count != Statement.SUCCESS_NO_INFO) throw new JdbcProblem(FailureCode.WRITE_FAILED);
             }
             warnings(write, target);
+            observations.sinkOutput(queued);
             run.batchedRows += queued;
             write.clearBatch();
             queued = 0;

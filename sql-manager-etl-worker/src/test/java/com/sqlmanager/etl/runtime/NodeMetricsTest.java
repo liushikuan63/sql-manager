@@ -11,6 +11,35 @@ import static org.junit.jupiter.api.Assertions.*;
 
 @Timeout(10)
 class NodeMetricsTest {
+    @Test void pendingSinkInputsAreConfirmedOnceWithoutDoublingOrInventingRejections() {
+        NodeMetrics metrics = new NodeMetrics(); metrics.register("write", "JDBC_SINK");
+        metrics.input("write", 3);
+        metrics.complete("write", NodeMetrics.Outcome.OUTPUT, 2, null);
+        var before = metrics.snapshots();
+        assertEquals(3, before.getFirst().input()); assertEquals(2, before.getFirst().output());
+        assertEquals(0, before.getFirst().rejected());
+        safe(() -> metrics.complete("write", NodeMetrics.Outcome.OUTPUT, 2, null));
+        assertEquals(before, metrics.snapshots());
+        metrics.complete("write", NodeMetrics.Outcome.OUTPUT, 1, null);
+        assertEquals(3, metrics.snapshots().getFirst().input());
+        assertEquals(3, metrics.snapshots().getFirst().output());
+    }
+
+    @Test void jdbcAdapterUsesRealSourceMapAndSinkIdentitiesWithSafeFailureAttribution() {
+        NodeMetrics metrics = new NodeMetrics();
+        metrics.register("read", "JDBC_SOURCE"); metrics.register("project", "MAP"); metrics.register("write", "JDBC_SINK");
+        var observer = metrics.jdbc("read", "project", "write");
+        observer.sourceOutput(); observer.mappingInput(); observer.mappingOutput(); observer.sinkInput();
+        observer.failed(com.sqlmanager.etl.connector.jdbc.JdbcObservations.Stage.SINK,
+                com.sqlmanager.etl.connector.jdbc.FailureCode.WRITE_FAILED);
+        assertEquals(1, metrics.snapshots().get(0).output());
+        assertEquals(1, metrics.snapshots().get(1).output());
+        assertEquals(1, metrics.snapshots().get(2).input());
+        assertEquals(0, metrics.snapshots().get(2).output()); assertEquals(0, metrics.snapshots().get(2).rejected());
+        assertEquals("write", metrics.events().getFirst().nodeId());
+        assertEquals(NodeMetrics.ErrorCode.SINK_WRITE_FAILED, metrics.events().getFirst().code());
+    }
+
     @Test void emptyAndZeroAreValidAndSnapshotsAreDetached() {
         NodeMetrics metrics = new NodeMetrics();
         assertTrue(metrics.snapshots().isEmpty());

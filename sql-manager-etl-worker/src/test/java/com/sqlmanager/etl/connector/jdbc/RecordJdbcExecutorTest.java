@@ -26,6 +26,52 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Same real-H2 transaction/proxy fault harness as P1; no external database or file source. */
 class RecordJdbcExecutorTest {
+    @Test void sinkObservationsWaitForBatchValidationAndDoNotDoubleCountInputs() throws Exception {
+        try (Fixture f = new Fixture()) {
+            List<Long> inputsAtFlush = new ArrayList<>(), outputsAtFlush = new ArrayList<>();
+            long[] counts = new long[2];
+            JdbcObservations observations = new JdbcObservations() {
+                public void sinkInput() { counts[0]++; }
+                public void sinkOutput(long count) { counts[1] += count; }
+            };
+            f.sink.onBatch = () -> { inputsAtFlush.add(counts[0]); outputsAtFlush.add(counts[1]); };
+            ExecutionResult result = new RecordJdbcExecutor().execute(f.source(row(1, "one"), row(2, "two"), row(3, "three")),
+                    f.sink.connection, f.plan(normal()), f.hooks, observations);
+            assertEquals(ExecutionResult.Status.SUCCEEDED, result.status());
+            assertEquals(List.of(2L, 3L), inputsAtFlush); assertEquals(List.of(0L, 2L), outputsAtFlush);
+            assertArrayEquals(new long[]{3, 3}, counts); assertEquals(3, f.targetRows());
+        }
+    }
+
+    @Test void failedUnresolvedBatchRetainsInputsWithoutClaimingOutputs() throws Exception {
+        try (Fixture f = new Fixture()) {
+            long[] counts = new long[2];
+            JdbcObservations observations = new JdbcObservations() {
+                public void sinkInput() { counts[0]++; }
+                public void sinkOutput(long count) { counts[1] += count; }
+            };
+            ExecutionResult result = new RecordJdbcExecutor().execute(f.source(row(1, "one"), row(1, "duplicate")),
+                    f.sink.connection, f.plan(normal()), f.hooks, observations);
+            assertEquals(ExecutionResult.Status.FAILED, result.status());
+            assertArrayEquals(new long[]{2, 0}, counts); assertEquals(0, f.targetRows());
+        }
+    }
+
+    @Test void warningAfterExecutedBatchDoesNotConfirmNodeOutputs() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.sink.warnAfterBatch = true;
+            long[] counts = new long[2];
+            JdbcObservations observations = new JdbcObservations() {
+                public void sinkInput() { counts[0]++; }
+                public void sinkOutput(long count) { counts[1] += count; }
+            };
+            ExecutionResult result = new RecordJdbcExecutor().execute(f.source(row(1, "one"), row(2, "two")),
+                    f.sink.connection, f.plan(normal()), f.hooks, observations);
+            assertEquals(ExecutionResult.Status.FAILED, result.status());
+            assertArrayEquals(new long[]{2, 0}, counts); assertEquals(0, f.targetRows());
+        }
+    }
+
     private static final RecordSchema SCHEMA = new RecordSchema(List.of(
             new FieldDefinition("id", ValueType.INT64, false), new FieldDefinition("v", ValueType.STRING, true)));
     private static final List<JdbcBatchPlan.Mapping> MAPPINGS = List.of(

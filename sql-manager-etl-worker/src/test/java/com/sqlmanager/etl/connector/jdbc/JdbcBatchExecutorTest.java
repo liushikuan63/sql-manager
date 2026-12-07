@@ -16,6 +16,54 @@ import static com.sqlmanager.etl.connector.jdbc.JdbcTestSupport.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcBatchExecutorTest {
+    @Test void independentWriteStatementCloseFailureBelongsToSinkAfterSourceEof() throws Exception {
+        try (Fixture f = basic(3)) {
+            List<JdbcObservations.Stage> failures = new ArrayList<>();
+            Connection target = (Connection) java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[]{Connection.class}, (proxy, method, args) -> {
+                        Object value;
+                        try { value = method.invoke(f.sink.connection, args); }
+                        catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                        if (method.getName().equals("prepareStatement") && ((String) args[0]).startsWith("INSERT")) {
+                            PreparedStatement write = (PreparedStatement) value;
+                            return java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                                    new Class<?>[]{PreparedStatement.class}, (statement, call, parameters) -> {
+                                        try {
+                                            Object result = call.invoke(write, parameters);
+                                            if (call.getName().equals("close")) throw new SQLException("private-write-close");
+                                            return result;
+                                        } catch (java.lang.reflect.InvocationTargetException failure) { throw failure.getCause(); }
+                                    });
+                        }
+                        return value;
+                    });
+            ExecutionResult result = new JdbcBatchExecutor().execute(f.source.connection, target, f.plan(normal(), ""), f.hooks,
+                    new JdbcObservations() { public void failed(Stage stage, FailureCode code) { failures.add(stage); } });
+            assertEquals(ExecutionResult.Status.FAILED, result.status());
+            assertEquals(ExecutionResult.TargetState.ROLLED_BACK, result.targetState());
+            assertEquals(List.of(JdbcObservations.Stage.SINK), failures);
+            assertEquals(0, f.targetRows()); assertEquals(0, f.sink.commits);
+        }
+    }
+
+    @Test void legacyDirectJdbcCollectsActualSourceMapAndConfirmedSinkWork() throws Exception {
+        try (Fixture f = basic(3)) {
+            long[] counts = new long[5];
+            JdbcObservations observations = new JdbcObservations() {
+                public void sourceOutput() { counts[0]++; }
+                public void mappingInput() { counts[1]++; }
+                public void mappingOutput() { counts[2]++; }
+                public void sinkInput() { counts[3]++; }
+                public void sinkOutput(long count) { counts[4] += count; }
+            };
+            f.sink.onBatch = () -> assertTrue(counts[4] < counts[3]);
+            ExecutionResult result = new JdbcBatchExecutor().execute(f.source.connection, f.sink.connection,
+                    f.plan(normal(), ""), f.hooks, observations);
+            assertEquals(ExecutionResult.Status.SUCCEEDED, result.status());
+            assertArrayEquals(new long[]{3, 3, 3, 3, 3}, counts); assertEquals(3, f.targetRows());
+        }
+    }
+
     static final class Fixture implements AutoCloseable {
         final String db = database();
         final Connection admin = open(db);

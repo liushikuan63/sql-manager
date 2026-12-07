@@ -200,7 +200,7 @@ final class FileOutputSnapshotPlan {
     }
 
     RecordSource source(String root, HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, Metrics metrics) {
-        return source(root, policy, hooks, startedNanos, metrics, null);
+        return source(root, policy, hooks, startedNanos, metrics, metrics.nodes);
     }
 
     RecordSource source(String root, HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, Metrics metrics,
@@ -231,6 +231,9 @@ final class FileOutputSnapshotPlan {
     }
 
     static final class Metrics {
+        final NodeMetrics nodes;
+        Metrics() { this(null); }
+        Metrics(NodeMetrics nodes) { this.nodes = nodes; }
         long readRows;
         long outputRows;
         long valueBytes;

@@ -25,6 +25,12 @@ public final class JdbcBatchExecutor {
     JdbcBatchExecutor(LongSupplier clock) { this.clock = java.util.Objects.requireNonNull(clock); }
 
     public ExecutionResult execute(Connection source, Connection target, JdbcBatchPlan plan, ExecutionHooks hooks) {
+        return execute(source, target, plan, hooks, JdbcObservations.NONE);
+    }
+
+    public ExecutionResult execute(Connection source, Connection target, JdbcBatchPlan plan, ExecutionHooks hooks,
+                                   JdbcObservations observations) {
+        java.util.Objects.requireNonNull(observations);
         if (source == null || target == null || plan == null || hooks == null) {
             return new ExecutionResult(ExecutionResult.Status.FAILED, FailureCode.INVALID_CONNECTION,
                     ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0, 0);
@@ -35,6 +41,7 @@ public final class JdbcBatchExecutor {
         boolean commitBoundary = false;
         boolean commitInvoked = false;
         FailureCode phase = FailureCode.TRANSACTION_SETUP_FAILED;
+        JdbcObservations.Stage observationStage = JdbcObservations.Stage.OTHER;
         try {
             run.admit();
             JdbcMetadata.connection(source, plan.source());
@@ -90,70 +97,87 @@ public final class JdbcBatchExecutor {
             String targetSql = "INSERT INTO " + plan.target().qualifiedName() + " (" + names(outputs, plan.target().dialect()) + ")"
                     + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
             phase = FailureCode.READ_FAILED;
+            observationStage = JdbcObservations.Stage.SOURCE;
             try (PreparedStatement read = plan.source().dialect() == JdbcDialect.POSTGRESQL16
                     ? source.prepareStatement(sourceSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, ResultSet.CLOSE_CURSORS_AT_COMMIT)
-                    : source.prepareStatement(sourceSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-                 PreparedStatement write = target.prepareStatement(targetSql)) {
-                // Connector/J's positive fetch size alone buffers the complete result unless URL flags opt in.
-                // Its documented forward-only/read-only MIN_VALUE mode guarantees row streaming independently.
-                read.setFetchSize(plan.source().dialect() == JdbcDialect.MYSQL8 ? Integer.MIN_VALUE : plan.budgets().fetchSize());
-                read.setMaxRows(Math.toIntExact(plan.budgets().maxRows() + 1));
-                read.setQueryTimeout(run.remainingSeconds());
-                int parameterIndex = 1;
-                for (JdbcPredicate.Parameter parameter : predicate.parameters()) {
-                    JdbcColumn c = column(plan.source(), parameter.field().name());
-                    JdbcValues.bind(read, parameterIndex++, parameter.field(), parameter.value(), plan.source().dialect(), c.jdbcType());
-                }
-                try (ResultSet rows = read.executeQuery()) {
-                    JdbcMetadata.result(rows.getMetaData(), inputs);
-                    int queued = 0;
-                    long batchBytes = 0;
-                    RecordSchema outputSchema = new RecordSchema(outputs.stream().map(JdbcColumn::field).toList());
-                    while (true) {
-                        run.checkpoint();
-                        if (!rows.next()) break;
-                        if (++run.readRows > plan.budgets().maxRows()) throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
-                        phase = FailureCode.READ_FAILED;
-                        TypedRecord input = JdbcValues.read(rows, inputs, plan.source().dialect(), run);
-                        if (rows.getWarnings() != null || (plan.source().dialect() != JdbcDialect.MYSQL8
-                                && (read.getWarnings() != null || source.getWarnings() != null))) {
+                    : source.prepareStatement(sourceSql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                observationStage = JdbcObservations.Stage.SINK;
+                try (PreparedStatement write = target.prepareStatement(targetSql)) {
+                    observationStage = JdbcObservations.Stage.SOURCE;
+                    // Connector/J's positive fetch size alone buffers the complete result unless URL flags opt in.
+                    // Its documented forward-only/read-only MIN_VALUE mode guarantees row streaming independently.
+                    read.setFetchSize(plan.source().dialect() == JdbcDialect.MYSQL8 ? Integer.MIN_VALUE : plan.budgets().fetchSize());
+                    read.setMaxRows(Math.toIntExact(plan.budgets().maxRows() + 1));
+                    read.setQueryTimeout(run.remainingSeconds());
+                    int parameterIndex = 1;
+                    for (JdbcPredicate.Parameter parameter : predicate.parameters()) {
+                        JdbcColumn c = column(plan.source(), parameter.field().name());
+                        JdbcValues.bind(read, parameterIndex++, parameter.field(), parameter.value(), plan.source().dialect(), c.jdbcType());
+                    }
+                    try (ResultSet rows = read.executeQuery()) {
+                        JdbcMetadata.result(rows.getMetaData(), inputs);
+                        int queued = 0;
+                        long batchBytes = 0;
+                        RecordSchema outputSchema = new RecordSchema(outputs.stream().map(JdbcColumn::field).toList());
+                        while (true) {
+                            observationStage = JdbcObservations.Stage.SOURCE;
+                            run.checkpoint();
+                            if (!rows.next()) break;
+                            if (++run.readRows > plan.budgets().maxRows()) throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
+                            phase = FailureCode.READ_FAILED;
+                            TypedRecord input = JdbcValues.read(rows, inputs, plan.source().dialect(), run);
+                            if (rows.getWarnings() != null || (plan.source().dialect() != JdbcDialect.MYSQL8
+                                    && (read.getWarnings() != null || source.getWarnings() != null))) {
+                                throw new JdbcProblem(FailureCode.INVALID_VALUE);
+                            }
+                            observations.sourceOutput();
+                            observationStage = JdbcObservations.Stage.MAP;
+                            observations.mappingInput();
+                            List<Object> values = new ArrayList<>(outputs.size());
+                            long rowBytes = 0;
+                            for (int i = 0; i < outputs.size(); i++) {
+                                Object value = input.get(plan.mappings().get(i).source());
+                                rowBytes += JdbcValues.validate(outputs.get(i), value, plan.target().dialect(), run);
+                                if (rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
+                                values.add(value);
+                            }
+                            TypedRecord output = new TypedRecord(outputSchema, values);
+                            observations.mappingOutput();
+                            observationStage = JdbcObservations.Stage.SINK;
+                            observations.sinkInput();
+                            if (batchBytes + rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
+                            run.checkpoint();
+                            phase = FailureCode.WRITE_FAILED;
+                            for (int i = 0; i < outputs.size(); i++) {
+                                JdbcColumn c = outputs.get(i);
+                                JdbcValues.bind(write, i + 1, c.field(), output.get(i), plan.target().dialect(), c.jdbcType());
+                            }
+                            write.addBatch();
+                            queued++;
+                            batchBytes += rowBytes;
+                            run.valueBytes += rowBytes;
+                            if (queued == plan.budgets().batchSize()) {
+                                flush(write, target, queued, run, observations);
+                                queued = 0; batchBytes = 0;
+                            }
+                        }
+                        if (queued > 0) { observationStage = JdbcObservations.Stage.SINK; phase = FailureCode.WRITE_FAILED; flush(write, target, queued, run, observations); }
+                        observationStage = JdbcObservations.Stage.SOURCE;
+                        // Connector/J may query SHOW WARNINGS: only ask after its streaming cursor is exhausted.
+                        if (rows.getWarnings() != null || read.getWarnings() != null || source.getWarnings() != null) {
                             throw new JdbcProblem(FailureCode.INVALID_VALUE);
                         }
-                        List<Object> values = new ArrayList<>(outputs.size());
-                        long rowBytes = 0;
-                        for (int i = 0; i < outputs.size(); i++) {
-                            Object value = input.get(plan.mappings().get(i).source());
-                            rowBytes += JdbcValues.validate(outputs.get(i), value, plan.target().dialect(), run);
-                            if (rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
-                            values.add(value);
-                        }
-                        TypedRecord output = new TypedRecord(outputSchema, values);
-                        if (batchBytes + rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
-                        run.checkpoint();
-                        phase = FailureCode.WRITE_FAILED;
-                        for (int i = 0; i < outputs.size(); i++) {
-                            JdbcColumn c = outputs.get(i);
-                            JdbcValues.bind(write, i + 1, c.field(), output.get(i), plan.target().dialect(), c.jdbcType());
-                        }
-                        write.addBatch();
-                        queued++;
-                        batchBytes += rowBytes;
-                        run.valueBytes += rowBytes;
-                        if (queued == plan.budgets().batchSize()) {
-                            flush(write, target, queued, run);
-                            queued = 0; batchBytes = 0;
-                        }
                     }
-                    if (queued > 0) { phase = FailureCode.WRITE_FAILED; flush(write, target, queued, run); }
-                    // Connector/J may query SHOW WARNINGS: only ask after its streaming cursor is exhausted.
-                    if (rows.getWarnings() != null || read.getWarnings() != null || source.getWarnings() != null) {
-                        throw new JdbcProblem(FailureCode.INVALID_VALUE);
-                    }
+                    // Close each resource under its owning stage; an independent write close
+                    // failure after source EOF must not be attributed to the source.
+                    observationStage = JdbcObservations.Stage.SINK;
                 }
+                observationStage = JdbcObservations.Stage.SOURCE;
             }
             phase = FailureCode.READ_FAILED;
             source.rollback(); // End the read-only snapshot BEFORE entering the commit handshake.
             sourceStarted = false;
+            observationStage = JdbcObservations.Stage.OTHER;
             run.admit();
             phase = FailureCode.COMMIT_ACK_FAILED;
             commitBoundary = true; // An exception in beforeCommit does NOT prove a durable ACK was absent.
@@ -175,6 +199,7 @@ public final class JdbcBatchExecutor {
             return run.result(ExecutionResult.Status.SUCCEEDED, FailureCode.NONE, ExecutionResult.TargetState.COMMITTED);
         } catch (Exception failure) {
             FailureCode code = code(failure, phase);
+            observations.failed(observationStage, code);
             if (commitBoundary || commitInvoked) {
                 // If commit was never called we may still abort locally, but cannot release COMMITTING's lock.
                 if (!commitInvoked && targetStarted) try { target.rollback(); } catch (Exception ignored) { }
@@ -214,14 +239,15 @@ public final class JdbcBatchExecutor {
     private static String names(List<JdbcColumn> columns, JdbcDialect dialect) {
         return columns.stream().map(c -> dialect.quoteIdentifier(c.name())).collect(Collectors.joining(","));
     }
-    private static void flush(PreparedStatement write, Connection target, int queued, Run run) throws Exception {
+    private static void flush(PreparedStatement write, Connection target, int queued, Run run, JdbcObservations observations) throws Exception {
         run.admit();
         if (target.getAutoCommit() || target.isReadOnly()) throw new JdbcProblem(FailureCode.TRANSACTION_SETUP_FAILED);
         write.setQueryTimeout(run.remainingSeconds());
         int[] counts = write.executeBatch();
-        if (counts.length != queued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+        if (counts == null || counts.length != queued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
         for (int count : counts) if (count != 1 && count != Statement.SUCCESS_NO_INFO) throw new JdbcProblem(FailureCode.WRITE_FAILED);
         if (write.getWarnings() != null || target.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+        observations.sinkOutput(queued);
         run.batchedRows += queued;
         write.clearBatch();
         run.admit();

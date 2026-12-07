@@ -282,6 +282,71 @@ class ChainRecordSourceTest {
         }
     }
 
+    @Test void observedSourceLateCallbacksCannotMutateCountsBeforeDuringOrAfterClose() throws Exception {
+        for (int phase = 0; phase < 3; phase++) {
+            Source raw = new Source(new ArrayList<>(), row(1));
+            NodeMetrics metrics = new NodeMetrics();
+            ChainRecordSource source = observed(raw, metrics);
+            source.read(value -> { });
+            List<NodeMetrics.Snapshot> frozen = metrics.snapshots();
+            List<NodeMetrics.Event> events = metrics.events();
+            AtomicReference<Throwable> late = new AtomicReference<>();
+            Action callback = () -> late.set(assertThrows(IllegalStateException.class, () -> raw.consumer.accept(row(9))));
+            if (phase == 0) callback.run();
+            if (phase == 1) raw.onClose = callback;
+            if (phase < 2) assertThrows(IllegalStateException.class, source::close);
+            else { source.close(); callback.run(); }
+            assertEquals(frozen, metrics.snapshots(), "late raw callback changed source counts");
+            assertEquals(events, metrics.events(), "late raw callback changed terminal diagnostics");
+            assertSame(late.get(), assertThrows(IllegalStateException.class, () -> raw.consumer.accept(row(10))));
+            assertEquals(frozen, metrics.snapshots());
+            assertEquals(1, raw.closes);
+        }
+    }
+
+    @Test void observedSourceRejectsForeignThreadBeforeCountingAndRetainsFirstIdentity() throws Exception {
+        Source raw = new Source(new ArrayList<>(), row(1)); raw.swallow = true;
+        NodeMetrics metrics = new NodeMetrics();
+        AtomicReference<Throwable> foreign = new AtomicReference<>();
+        raw.beforeRow = index -> {
+            Thread thread = new Thread(() -> {
+                try { raw.consumer.accept(row(9)); } catch (Throwable failure) { foreign.set(failure); }
+            });
+            thread.start(); thread.join(2000); assertFalse(thread.isAlive());
+        };
+        ChainRecordSource source = observed(raw, metrics);
+        Throwable failure = assertThrows(IllegalStateException.class, () -> source.read(value -> fail("foreign callback delivered")));
+        assertSame(foreign.get(), failure); assertSame(failure, raw.callbackFailures.getFirst());
+        assertEquals(0, metrics.snapshots().getFirst().input());
+        source.close();
+    }
+
+    @Test void observedSourceRejectsReentryBeforeCountingAndStopsAfterSwallowedFirstError() throws Exception {
+        for (boolean reenter : List.of(false, true)) {
+            Source raw = new Source(new ArrayList<>(), row(1), row(2)); raw.swallow = true;
+            NodeMetrics metrics = new NodeMetrics();
+            ChainRecordSource source = observed(raw, metrics);
+            IOException downstream = new IOException("private-downstream");
+            AtomicReference<Throwable> first = new AtomicReference<>();
+            Throwable failure = assertThrows(Throwable.class, () -> source.read(value -> {
+                if (reenter) first.set(assertThrows(IllegalStateException.class, () -> raw.consumer.accept(row(9))));
+                else throw downstream;
+            }));
+            assertSame(reenter ? first.get() : downstream, failure);
+            assertSame(failure, raw.callbackFailures.getFirst());
+            assertSame(failure, raw.callbackFailures.getLast());
+            assertEquals(1, metrics.snapshots().getFirst().input());
+            assertEquals(1, metrics.snapshots().getFirst().output());
+            assertTrue(metrics.events().isEmpty(), "downstream error must not become source failure");
+            source.close();
+        }
+    }
+
+    private static ChainRecordSource observed(Source raw, NodeMetrics metrics) throws IOException {
+        return new ChainRecordSource(ObservedRecordSource.wrap(raw, metrics, "actual-source", "FILE_SOURCE"),
+                chain(false), new Hooks(raw.events), System.nanoTime(), 5);
+    }
+
     @Test void readIsSingleUseCloseIsIdempotentAndClosingBeforeReadStillClosesDelegate() throws Exception {
         Source raw = new Source(new ArrayList<>());
         ChainRecordSource source = wrap(raw, false, new Hooks(raw.events));

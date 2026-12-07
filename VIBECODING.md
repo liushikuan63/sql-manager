@@ -271,3 +271,10 @@ EXP-16A 先交付只读证据包和目标证据适配器，EXP-16B 再实现受�
 ### 2026-12-08 EXP-06A A3a source/chain/DAG 采集（阶段）
 
 真实 FILE/HTTP/JDBC source 的 typed delivery、TransformChain 与 DAG UNION_ALL 实际到达已接入可选 run 内采集器，HTTP nodeId 来自已验证的冻结 source。source read/close 错误与下游 callback 错误分开，独立 late close 错误保留安全事件；不伪造逐行 rejected。零行、过滤后的下游零、fanout 重复到达和跨 run 隔离均有有效回归。首红依次保留缺 nodeId 编译错误及 late close 归属断言失败；修复后受影响 worker 352 项、343 实际执行、0 失败/错误、9 平台 skip，冻结输入未变，限定 sweeper 退出 0。此阶段 sink 仍未确认真实写入，生产协商/RESULT 持久化后 ACK、正式 UI 及新包验收仍待接续，不称 EXP06 完成。证据沿 etl-metrics-collection/r1/；接管聊天 01a251f7-d440-7291-b9a1-de7e11ef4489，初始压缩实查 0/0，goal active。
+
+
+### 2026-12-08 EXP-06A A3b sink 观察与 source 生命周期修正（阶段）
+
+JDBC sink 将 input 与已确认 batch output 分开记录，只有 executeBatch 的逐项结果和 warnings 均通过才完成 output；失败批次保留未决 input，不伪造逐行 rejected。旧 JDBC_SOURCE→MAP→JDBC_SINK 路径同步记录真实工作。FILE sink output 表示编码成功，不表示发布或事务提交；source read/close 错误与 sink 写入/关闭错误分别归属。独审发现的 Observed(raw)→Chain 组合边界已补有效首红（3 个断言失败）：回调生命周期检查与计量现在在同一同步门内，终态/异线程/重入/吞首错后的额外回调不再增数，正常交付后的下游错误仍保留身份且不记 source 错误。另保留写语句独立 close 归属首红（52 项中 1 失败）及修复。
+
+最终受影响 worker 门 506 总、493 实际执行、0 失败/错误、13 平台 skip，冻结输入未变，限定 sweeper 退出 0。证据沿 etl-metrics-sinks/{lifecycle-red,lifecycle-green,jdbc-close-red,final-lf}/。本阶段尚未激活生产协商、RESULT 诊断事务后 ACK 或正式 UI；新包与实际运行验收仍待执行，EXP06 与整体 goal 保持开放。

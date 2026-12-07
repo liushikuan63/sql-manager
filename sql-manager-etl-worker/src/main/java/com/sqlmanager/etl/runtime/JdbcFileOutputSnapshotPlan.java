@@ -165,7 +165,7 @@ final class JdbcFileOutputSnapshotPlan {
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos,
                          FileOutputSnapshotPlan.Metrics metrics) {
-        return source(connection, hooks, startedNanos, metrics, null);
+        return source(connection, hooks, startedNanos, metrics, metrics == null ? null : metrics.nodes);
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos,

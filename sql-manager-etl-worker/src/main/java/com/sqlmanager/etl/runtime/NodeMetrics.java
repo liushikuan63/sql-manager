@@ -1,5 +1,8 @@
 package com.sqlmanager.etl.runtime;
 
+import com.sqlmanager.etl.connector.jdbc.JdbcObservations;
+import com.sqlmanager.etl.connector.jdbc.FailureCode;
+
 import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.List;
@@ -76,6 +79,48 @@ final class NodeMetrics {
     }
 
     synchronized List<Snapshot> snapshots() { return nodes.values().stream().map(Counter::snapshot).toList(); }
+
+    /** A sink can have unresolved inputs. Never manufacture per-row rejections for a failed batch. */
+    synchronized void input(String nodeId, long count) {
+        Counter node = nodes.get(nodeId);
+        if (node == null || count < 0) throw invalid();
+        node.input = add(node.input, count);
+    }
+
+    synchronized void complete(String nodeId, Outcome outcome, long count, ErrorDetail error) {
+        Counter node = nodes.get(nodeId);
+        if (node == null || outcome == null || count < 0
+                || error != null && (outcome != Outcome.REJECTED || count == 0)
+                || count > node.input - node.output - node.dropped - node.rejected) throw invalid();
+        switch (outcome) {
+            case OUTPUT -> node.output += count;
+            case DROPPED -> node.dropped += count;
+            case REJECTED -> node.rejected += count;
+        }
+        if (node.firstError == null && error != null) node.firstError = error;
+        if (error != null) log(error.code(), nodeId, error.ruleIndex(), error.fieldIndex());
+    }
+
+    JdbcObservations jdbc(String source, String map, String sink) {
+        return new JdbcObservations() {
+            public void sourceOutput() { record(source, Outcome.OUTPUT, 1, null); }
+            public void mappingInput() { input(map, 1); }
+            public void mappingOutput() { complete(map, Outcome.OUTPUT, 1, null); }
+            public void sinkInput() { input(sink, 1); }
+            public void sinkOutput(long count) { complete(sink, Outcome.OUTPUT, count, null); }
+            public void failed(Stage stage, FailureCode code) {
+                if (stage == Stage.MAP && (code == FailureCode.INVALID_VALUE || code == FailureCode.SCHEMA_DRIFT)) {
+                    complete(map, Outcome.REJECTED, 1, new ErrorDetail(ErrorCode.TRANSFORM_VALUE_INVALID, null, null));
+                } else if (stage == Stage.SOURCE) failure(source, false, code);
+                else if (stage == Stage.SINK) failure(sink, true, code);
+            }
+        };
+    }
+
+    void failure(String nodeId, boolean sink, FailureCode code) {
+        log(code == FailureCode.CANCELLED ? ErrorCode.CANCELLED : code == FailureCode.TIMEOUT
+                ? ErrorCode.TIMEOUT : sink ? ErrorCode.SINK_WRITE_FAILED : ErrorCode.SOURCE_READ_FAILED, nodeId, null, null);
+    }
     synchronized List<Event> events() { return List.copyOf(events); }
     synchronized boolean eventsTruncated() { return eventsTruncated; }
 

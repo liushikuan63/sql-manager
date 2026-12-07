@@ -23,6 +23,19 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** In-memory control-flow tests; these do not assert native POSIX publication worked. */
 class FileArtifactExecutorBoundaryTest {
+    @Test void writtenFileRowsRemainObservationsWhenLaterSourceFailurePreventsPublication() throws Exception {
+        Fixture f = new Fixture(true);
+        f.records = java.util.List.of(new com.sqlmanager.etl.core.TypedRecord(f.start.fileOutputPlan.outputSchema,
+                java.util.List.of(2L, new java.math.BigDecimal("1.2300"))));
+        f.failSource = true;
+        NodeMetrics metrics = new NodeMetrics();
+        ExecutionResult result = f.execute(metrics);
+        assertEquals(ExecutionResult.TargetState.ROLLED_BACK, result.targetState());
+        assertFalse(f.output.attempted); assertEquals(0, frames(f.wire).size());
+        var sink = metrics.snapshots().stream().filter(n -> n.kind().equals("FILE_SINK")).findFirst().orElseThrow();
+        assertEquals(1, sink.input()); assertEquals(1, sink.output()); assertEquals(0, sink.rejected());
+        assertTrue(metrics.events().isEmpty(), "source failure must not be attributed to the file sink");
+    }
     enum Stage { FINISH, COMMIT_ACK, MAY_WRITE }
 
     @ParameterizedTest @EnumSource(Stage.class)
@@ -287,6 +300,9 @@ class FileArtifactExecutorBoundaryTest {
             }
         }
         ExecutionResult execute() {
+            return execute(null);
+        }
+        ExecutionResult execute(NodeMetrics nodes) {
             PipeExecutionHooks pipe = new PipeExecutionHooks(start, lines(ack(frame, 1, "ACKNOWLEDGED")), wire);
             FileArtifactExecutor executor = new FileArtifactExecutor(new CsvRecordCodec(), () -> now, factory,
                     (plan, root, policy, executionHooks, began, metrics) -> new RecordSource() {
@@ -301,7 +317,7 @@ class FileArtifactExecutorBoundaryTest {
                         public void close() { sourceCloses++; }
                     });
             return executor.execute(start.fileOutputPlan, start.fileRoot, start.fileOutputRoot,
-                    start.fileOutputArtifactId, hooks, pipe, started);
+                    start.fileOutputArtifactId, hooks, pipe, started, nodes);
         }
     }
 
