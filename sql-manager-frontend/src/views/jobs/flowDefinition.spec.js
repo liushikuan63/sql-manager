@@ -2,8 +2,47 @@ import { describe, expect, it } from 'vitest'
 import { canEditDefinition, cloneJson, draftPayload, emptyChainStep, emptyDraft, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
+import { parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
 
 const keys = (object, prefix = '') => Object.entries(object).flatMap(([key, value]) => typeof value === 'object' ? keys(value, `${prefix}${key}.`) : `${prefix}${key}`)
+describe('ASSERT quality policy compatibility', () => {
+  const qualityDraft = quality => {
+    const draft = fileDraft()
+    draft.chain = { enabled: true, steps: [{ id: 'guard', kind: 'ASSERT', config: {
+      predicate: { op: 'IS_NOT_NULL', field: 'id' }, ...(quality === undefined ? {} : { quality })
+    } }] }
+    return draft
+  }
+  it.each(['WARN', 'DROP'])('round-trips %s with exact long and zero thresholds', action => {
+    const draft = qualityDraft(parseEtlJson(`{"action":"${action}","maxFailures":9223372036854775807,"maxFailureRatioBps":0}`))
+    const payload = draftPayload(draft)
+    expect(canEditDefinition(payload.definition)).toBe(true)
+    expect(stringifyEtlJson(draftPayload(readDraft(payload)))).toBe(stringifyEtlJson(payload))
+    expect(stringifyEtlJson(payload)).toContain('"maxFailures":9223372036854775807')
+    expect(payload.definition.nodes[1].config.quality.maxFailureRatioBps).toBe(0)
+  })
+  it('retains absent quality without synthesizing a policy', () => {
+    const payload = draftPayload(qualityDraft())
+    expect(readDraft(payload).chain.steps[0].config).not.toHaveProperty('quality')
+  })
+  it('keeps quality restricted to ASSERT and retains 100% and zero count', () => {
+    const draft = qualityDraft({ action: 'WARN', maxFailures: 0, maxFailureRatioBps: 10000 })
+    expect(draftPayload(readDraft(draftPayload(draft)))).toEqual(draftPayload(draft))
+    draft.chain.steps[0].kind = 'FILTER'
+    expect(() => draftPayload(draft)).toThrow(TypeError)
+  })
+  it.each([null, {}, { action: 'REJECT' }, { action: 'WARN', maxFailures: '0' },
+    { action: 'DROP', maxFailures: -1 }, { action: 'WARN', maxFailureRatioBps: 0.5 },
+    { action: 'DROP', maxFailureRatioBps: 10001 }, { action: 'WARN', extra: true },
+    parseEtlJson('{"action":"WARN","maxFailures":9223372036854775808}')])('refuses unsupported policy %j without rewriting it', policy => {
+    expect(() => draftPayload(qualityDraft(policy))).toThrow(TypeError)
+    const definition = draftPayload(qualityDraft()).definition
+    definition.nodes[1].config.quality = policy
+    expect(canEditDefinition(definition)).toBe(false)
+    expect(() => readDraft({ definition })).toThrow(TypeError)
+    expect(definition.nodes[1].config.quality).toEqual(policy)
+  })
+})
 describe('P1 draft definition', () => {
   it('serializes only the exact three-stage DSL with integer IDs and real namespaces', () => {
     const draft = emptyDraft()

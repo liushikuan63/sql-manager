@@ -244,6 +244,22 @@
                   </template>
                   <template v-else-if="['FILTER', 'ASSERT'].includes(chainStepForStage(stage).kind)">
                     <p v-if="chainStepForStage(stage).kind === 'ASSERT'" class="field-hint">{{ t('jobs.chain.assertHint') }}</p>
+                    <template v-if="chainStepForStage(stage).kind === 'ASSERT'">
+                      <el-form-item :label="t('jobs.chain.qualityAction')" :for="`${stage}-quality-action`">
+                        <el-select :id="`${stage}-quality-action`" :model-value="chainStepForStage(stage).config.quality?.action || 'STRICT'" :disabled="editorLocked" :data-testid="`chain-quality-action-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.qualityAction')" v-quality-aria="{ invalid: !!chainQualityErrors[chainStepIndex(stage)], describedBy: `${stage}-quality-help` }" @update:model-value="updateAssertionAction(chainStepIndex(stage), $event)">
+                          <el-option v-for="action in ['STRICT', 'WARN', 'DROP']" :key="action" :label="t(`jobs.chain.qualityActions.${action}`)" :value="action" />
+                        </el-select>
+                      </el-form-item>
+                      <div v-if="chainStepForStage(stage).config.quality" v-quality-visibility class="budget-grid quality-limits">
+                        <el-form-item :label="t('jobs.chain.qualityMaxFailures')" :for="`${stage}-quality-count`">
+                          <el-input :id="`${stage}-quality-count`" :model-value="qualityLimitText(chainStepIndex(stage), 'maxFailures')" :disabled="editorLocked" inputmode="numeric" :placeholder="t('jobs.chain.qualityUnlimited')" :aria-invalid="!!chainQualityErrors[chainStepIndex(stage)]" :aria-describedby="`${stage}-quality-help`" :data-testid="`chain-quality-count-${chainStepIndex(stage)}`" @update:model-value="updateQualityLimit(chainStepIndex(stage), 'maxFailures', $event)" />
+                        </el-form-item>
+                        <el-form-item :label="t('jobs.chain.qualityMaxRatio')" :for="`${stage}-quality-ratio`">
+                          <el-input :id="`${stage}-quality-ratio`" :model-value="qualityLimitText(chainStepIndex(stage), 'maxFailureRatioBps')" :disabled="editorLocked" inputmode="decimal" :placeholder="t('jobs.chain.qualityUnlimited')" :aria-invalid="!!chainQualityErrors[chainStepIndex(stage)]" :aria-describedby="`${stage}-quality-help`" :data-testid="`chain-quality-ratio-${chainStepIndex(stage)}`" @update:model-value="updateQualityLimit(chainStepIndex(stage), 'maxFailureRatioBps', $event)" />
+                        </el-form-item>
+                      </div>
+                      <p :id="`${stage}-quality-help`" :class="chainQualityErrors[chainStepIndex(stage)] ? 'inline-error' : 'field-hint'" :role="chainQualityErrors[chainStepIndex(stage)] ? 'alert' : undefined">{{ chainQualityErrors[chainStepIndex(stage)] || t('jobs.chain.qualityHint') }}</p>
+                    </template>
                     <template v-if="predicateJsonVisible(chainStepIndex(stage))">
                       <el-form-item :label="t('jobs.chain.predicateExpression')" :for="`${stage}-expression`">
                         <el-input :id="`${stage}-expression`" type="textarea" :rows="10" :model-value="predicateJsonText(chainStepIndex(stage))" :disabled="editorLocked" :spellcheck="false" :aria-invalid="!!predicateJsonError(chainStepIndex(stage))" :aria-describedby="`${stage}-expression-help`" data-testid="chain-predicate-json" @update:model-value="updateChainPredicateJson(chainStepIndex(stage), $event)" />
@@ -641,7 +657,7 @@ import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -810,7 +826,9 @@ const draftBody = computed(() => {
   try { return draftPayload(form) }
   catch { return null }
 })
-const fingerprint = computed(() => stringifyEtlJson(draftBody.value))
+// A saved, structurally editable chain can still have unresolved field bindings.
+// Keep tracking its edits while payload validation fails instead of comparing null to null.
+const fingerprint = computed(() => stringifyEtlJson(draftBody.value ?? { form }))
 const dirty = computed(() => loaded.value && supported.value && (fingerprint.value !== baseline.value
   || form.chain.steps.some(step => predicateJsonDrafts[step.id]?.error)))
 const versionComparison = computed(() => {
@@ -905,6 +923,7 @@ const chainNumberErrors = computed(() => form.chain.steps.map((step, index) => {
   return ''
 }))
 const predicateJsonDrafts = reactive({})
+const qualityLimitDrafts = reactive({})
 const predicateJsonVisible = index => {
   const step = form.chain.steps[index]
   return !!step && (step.id in predicateJsonDrafts || ['AND', 'OR', 'NOT'].includes(step.config.predicate?.op))
@@ -914,8 +933,10 @@ const predicateJsonText = index => {
   return predicateJsonDrafts[step?.id]?.text ?? stringifyEtlJson(step?.config.predicate, undefined, 2)
 }
 const predicateJsonError = index => predicateJsonDrafts[form.chain.steps[index]?.id]?.error || ''
+const chainQualityErrors = computed(() => form.chain.steps.map(step => step.kind === 'ASSERT'
+  && 'quality' in step.config && !validQualityPolicy(step.config.quality) ? t('jobs.chain.qualityInvalid') : ''))
 const chainDraftError = computed(() => chainStringErrors.value.find(Boolean) || chainNumberErrors.value.find(Boolean)
-  || chainDateErrors.value.find(Boolean)
+  || chainDateErrors.value.find(Boolean) || chainQualityErrors.value.find(Boolean)
   || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || '')
 // This Element Plus version forwards these ARIA attributes to its wrapper, not its combobox.
 function syncChainRuleAria(element, { value }) {
@@ -927,6 +948,46 @@ function syncChainRuleAria(element, { value }) {
 const vStringRuleAria = { mounted: syncChainRuleAria, updated: syncChainRuleAria }
 const vNumberRuleAria = vStringRuleAria
 const vHttpRetryAria = vStringRuleAria
+const vQualityAria = vStringRuleAria
+const qualityVisibilityCleanup = new WeakMap()
+function revealQualityLabel(element, input) {
+  const main = element.closest('.app-main')
+  const heading = element.closest('.flow-designer')?.querySelector('.designer-heading')
+  const label = input.closest('.el-form-item')?.querySelector('label')
+  if (!main || !heading || !label) return
+  const bounds = main.getBoundingClientRect()
+  const field = input.getBoundingClientRect()
+  const top = Math.max(bounds.top, heading.getBoundingClientRect().bottom)
+  // Reflow may move a visible input's label behind the sticky toolbar. Restore
+  // that label only; offscreen or toolbar-covered, unfocused fields must not
+  // pull the user's scroll position away from the control they are using.
+  if (field.width <= 0 || field.top < bounds.top || field.bottom > bounds.bottom) return
+  if (input !== input.ownerDocument.activeElement && field.top < top) return
+  const labelTop = label.getBoundingClientRect().top
+  // Scroll offsets round to CSS pixels; keep the entire fractional label above
+  // the toolbar edge instead of leaving its first half pixel covered.
+  if (labelTop < top) main.scrollBy({ top: Math.floor(labelTop - top) - 1, behavior: 'instant' })
+}
+const vQualityVisibility = {
+  mounted(element) {
+    const focus = event => { if (event.target.matches('input')) revealQualityLabel(element, event.target) }
+    element.addEventListener('focusin', focus)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
+      for (const input of element.querySelectorAll('input')) revealQualityLabel(element, input)
+    })
+    observer?.observe(element)
+    const heading = element.closest('.flow-designer')?.querySelector('.designer-heading')
+    if (heading) observer?.observe(heading)
+    qualityVisibilityCleanup.set(element, () => {
+      observer?.disconnect()
+      element.removeEventListener('focusin', focus)
+    })
+  },
+  unmounted(element) {
+    qualityVisibilityCleanup.get(element)?.()
+    qualityVisibilityCleanup.delete(element)
+  }
+}
 function chainField(stepIndex, name) {
   return chainInputFields(stepIndex).find(field => field.name === name)
 }
@@ -1142,6 +1203,7 @@ function assertFlow(result, expectedId) {
 function applyFlow(result) {
   hydrating = true
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
+  Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
   flow.value = cloneJson(result)
   rawDefinition.value = cloneJson(result.definition)
   supported.value = canEditDefinition(result.definition)
@@ -1164,6 +1226,7 @@ async function initialize() {
   flow.value = null
   rawDefinition.value = null
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
+  Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
   Object.assign(form, emptyDraft())
   baseline.value = fingerprint.value
   supported.value = true
@@ -1356,6 +1419,7 @@ function removeChainStep(index) {
   if (!chainEditable() || form.chain.steps.length <= 1 || !Number.isInteger(index)
     || index < 0 || index >= form.chain.steps.length) return
   delete predicateJsonDrafts[form.chain.steps[index].id]
+  delete qualityLimitDrafts[form.chain.steps[index].id]
   form.chain.steps.splice(index, 1)
 }
 function moveChainStep(index, delta) {
@@ -1373,6 +1437,7 @@ function updateChainStepKind(index, kind) {
     || !allowedChainStepKinds.value.includes(kind)) return
   const replacement = emptyChainStep(kind, index + 1)
   delete predicateJsonDrafts[form.chain.steps[index].id]
+  delete qualityLimitDrafts[form.chain.steps[index].id]
   if (kind === 'TYPE_CAST') replacement.config.fields = defaultTypeCastFields(index)
   form.chain.steps[index].kind = replacement.kind
   form.chain.steps[index].config = replacement.config
@@ -1394,6 +1459,40 @@ function removeChainMapping(stepIndex, index) {
   if (!editableChainStep(stepIndex, 'MAP') || !Number.isInteger(index)
     || index < 0 || index >= step.config.mappings.length) return
   step.config.mappings.splice(index, 1)
+}
+function updateAssertionAction(stepIndex, action) {
+  if (!editableChainStep(stepIndex, 'ASSERT') || !['STRICT', 'WARN', 'DROP'].includes(action)) return
+  const config = form.chain.steps[stepIndex].config
+  if (action === 'STRICT') {
+    delete config.quality
+    delete qualityLimitDrafts[form.chain.steps[stepIndex].id]
+  }
+  else config.quality = { ...config.quality, action }
+}
+function qualityLimitText(stepIndex, key) {
+  const draft = qualityLimitDrafts[form.chain.steps[stepIndex]?.id]
+  if (draft && key in draft) return draft[key]
+  const value = form.chain.steps[stepIndex]?.config?.quality?.[key]
+  if (value === undefined) return ''
+  return key === 'maxFailureRatioBps' && Number.isInteger(value) ? String(value / 100) : String(value)
+}
+function updateQualityLimit(stepIndex, key, text) {
+  if (!editableChainStep(stepIndex, 'ASSERT') || !['maxFailures', 'maxFailureRatioBps'].includes(key)
+    || typeof text !== 'string') return
+  const quality = form.chain.steps[stepIndex].config.quality
+  if (!quality) return
+  const id = form.chain.steps[stepIndex].id
+  qualityLimitDrafts[id] = { ...qualityLimitDrafts[id], [key]: text }
+  if (text === '') { delete quality[key]; return }
+  // Keep invalid text visible and unsaveable. Percent input becomes integer basis points without float rounding.
+  let value = text
+  if (key === 'maxFailures' && /^(0|[1-9][0-9]{0,18})$/.test(text) && BigInt(text) <= 9223372036854775807n) value = etlNumericValue(text)
+  if (key === 'maxFailureRatioBps' && /^(0|[1-9][0-9]{0,2})(\.[0-9]{1,2})?$/.test(text)) {
+    const [whole, fraction = ''] = text.split('.')
+    const bps = Number(whole) * 100 + Number(fraction.padEnd(2, '0'))
+    if (bps <= 10000) value = bps
+  }
+  quality[key] = value
 }
 function updateChainPredicate(stepIndex, key, value) {
   const step = form.chain.steps[stepIndex]

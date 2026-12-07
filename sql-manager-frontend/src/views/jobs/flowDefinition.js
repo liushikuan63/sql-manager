@@ -127,6 +127,20 @@ export function validHttpRetry(retry) {
     && Number.isInteger(retry.maxRetries) && retry.maxRetries >= 0 && retry.maxRetries <= 3
 }
 
+export function validQualityPolicy(quality) {
+  if (!object(quality) || !['WARN', 'DROP'].includes(quality.action)
+    || Object.keys(quality).some(key => !['action', 'maxFailures', 'maxFailureRatioBps'].includes(key))) return false
+  if ('maxFailures' in quality) {
+    const value = quality.maxFailures
+    if (isEtlExactNumber(value)) {
+      // Preserve the JSON integer token; coercing it to Number would round Long.MAX_VALUE.
+      if (!/^(0|[1-9][0-9]{0,18})$/.test(value.text) || BigInt(value.text) > 9223372036854775807n) return false
+    } else if (!Number.isSafeInteger(value) || value < 0) return false
+  }
+  return !('maxFailureRatioBps' in quality) || Number.isInteger(quality.maxFailureRatioBps)
+    && quality.maxFailureRatioBps >= 0 && quality.maxFailureRatioBps <= 10000
+}
+
 // Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
 function canEditExplicitSource(kind, config) {
   if (!object(config) || Object.keys(config).some(key => !explicitSourceKeys[kind].includes(key))) return false
@@ -294,7 +308,9 @@ function validChainConfig(kind, config) {
     && Object.keys(mapping).every(key => ['source', 'target'].includes(key))
     && (mapping.source == null || typeof mapping.source === 'string')
     && (mapping.target == null || typeof mapping.target === 'string'))
-  if (kind === 'FILTER' || kind === 'ASSERT') return Object.keys(config).every(key => key === 'predicate') && (config.predicate === undefined || validPredicate(config.predicate))
+  if (kind === 'FILTER' || kind === 'ASSERT') return Object.keys(config).every(key => key === 'predicate' || kind === 'ASSERT' && key === 'quality')
+    && (config.predicate === undefined || validPredicate(config.predicate))
+    && (!('quality' in config) || kind === 'ASSERT' && validQualityPolicy(config.quality))
   if (kind === 'TYPE_CAST') return Object.keys(config).every(key => key === 'fields') && Array.isArray(config.fields) && config.fields.every(field => {
     if (!object(field) || Object.keys(field).some(key => !commonFieldKeys.includes(key) && !fieldConstraintKeys(field.type).includes(key))) return false
     if ('name' in field && typeof field.name !== 'string') return false
@@ -562,7 +578,7 @@ function chainNodeConfig(step, allowedKinds) {
   }
   if (step.kind === 'FILTER' || step.kind === 'ASSERT') {
     if (!validChainConfig(step.kind, config) || !config.predicate) throw new TypeError('Unsupported chain filter')
-    return { predicate: config.predicate }
+    return config
   }
   if (step.kind === 'TYPE_CAST') {
     if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported chain cast')
