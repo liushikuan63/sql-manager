@@ -32,15 +32,15 @@ final class TransformChain {
     private static final String VALUE_INVALID = "TRANSFORM_VALUE_INVALID";
     private final List<RecordSnapshotSupport.FieldSpec> sourceSpecs;
     private final RecordSchema sourceSchema;
-    private final List<Stage> stages;
+    private final List<BoundStage> stages;
     private final ArrayNode outputFields;
     private final int maxValueBytes;
 
-    private TransformChain(List<RecordSnapshotSupport.FieldSpec> sourceSpecs, List<Stage> stages, int maxValueBytes) {
+    private TransformChain(List<RecordSnapshotSupport.FieldSpec> sourceSpecs, List<BoundStage> stages, int maxValueBytes) {
         this.sourceSpecs = List.copyOf(sourceSpecs);
         this.sourceSchema = RecordSnapshotSupport.schema(sourceSpecs);
         this.stages = List.copyOf(stages);
-        this.outputFields = declarations(stages.getLast().specs());
+        this.outputFields = declarations(stages.getLast().stage().specs());
         this.maxValueBytes = maxValueBytes;
     }
 
@@ -49,14 +49,16 @@ final class TransformChain {
             if (maxValueBytes < 1 || steps == null || steps.isEmpty() || steps.size() > 16) throw invalid();
             List<RecordSnapshotSupport.FieldSpec> source = fields(sourceFields);
             List<RecordSnapshotSupport.FieldSpec> current = source;
-            List<Stage> compiled = new ArrayList<>();
+            List<BoundStage> compiled = new ArrayList<>();
             Set<String> ids = new HashSet<>();
             for (JsonNode step : steps) {
                 WorkerJson.fields(step, "nodeId", "kind", "config", "inputFields", "outputFields");
-                if (!ids.add(WorkerJson.identifier(step, "nodeId", false))) throw invalid();
+                String nodeId = SnapshotPlan.nodeId(step, "nodeId");
+                if (!ids.add(nodeId)) throw invalid();
                 if (!current.equals(fields(WorkerJson.array(step, "inputFields", 1, 256)))) throw invalid();
                 JsonNode config = WorkerJson.object(step, "config");
-                Stage stage = switch (WorkerJson.text(step, "kind", 32, false)) {
+                String kind = WorkerJson.text(step, "kind", 32, false);
+                Stage stage = switch (kind) {
                     case "MAP" -> map(current, config, maxValueBytes);
                     case "TYPE_CAST" -> cast(current, config);
                     case "NULL_POLICY" -> nullPolicy(current, config, maxValueBytes);
@@ -69,7 +71,7 @@ final class TransformChain {
                     default -> throw invalid();
                 };
                 if (!stage.specs().equals(fields(WorkerJson.array(step, "outputFields", 1, 256)))) throw invalid();
-                compiled.add(stage);
+                compiled.add(new BoundStage(nodeId, kind, stage));
                 current = stage.specs();
             }
             return new TransformChain(source, compiled, maxValueBytes);
@@ -80,17 +82,38 @@ final class TransformChain {
     }
 
     ArrayNode outputFields() { return outputFields.deepCopy(); }
-    RecordSchema outputSchema() { return stages.getLast().schema(); }
-    List<RecordSnapshotSupport.FieldSpec> outputSpecs() { return stages.getLast().specs(); }
+    RecordSchema outputSchema() { return stages.getLast().stage().schema(); }
+    List<RecordSnapshotSupport.FieldSpec> outputSpecs() { return stages.getLast().stage().specs(); }
+
+    void registerMetrics(NodeMetrics metrics) {
+        for (BoundStage stage : stages) metrics.register(stage.nodeId(), stage.kind());
+    }
 
     TypedRecord apply(TypedRecord row) throws Exception {
+        return apply(row, null);
+    }
+
+    TypedRecord apply(TypedRecord row, NodeMetrics metrics) throws Exception {
         try {
+            // The collector belongs to the execution, so reusing a compiled plan cannot leak counts across runs.
+            if (metrics != null) registerMetrics(metrics);
             check(sourceSchema, sourceSpecs, row, maxValueBytes);
             TypedRecord current = row;
-            for (Stage stage : stages) {
-                current = stage.operator().apply(current);
+            for (BoundStage bound : stages) {
+                Stage stage = bound.stage();
+                try {
+                    current = stage.operator().apply(current);
+                    if (current != null) check(stage.schema(), stage.specs(), current, maxValueBytes);
+                } catch (RuntimeException rejected) {
+                    if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
+                            new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                                    rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
+                                    rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
+                    throw valueInvalid();
+                }
+                if (metrics != null) metrics.record(bound.nodeId(), current == null
+                        ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
                 if (current == null) return null;
-                check(stage.schema(), stage.specs(), current, maxValueBytes);
             }
             return current;
         } catch (RuntimeException rejected) {
@@ -206,25 +229,27 @@ final class TransformChain {
             List<Object> values = new ArrayList<>(row.values());
             for (int i = 0; i < indexes.length; i++) {
                 int index = indexes[i];
-                Object value = row.get(index);
-                if (value == null) continue;
-                FieldDefinition field = input.get(index).field();
-                int scale = field.type() == ValueType.INT64 ? 0 : field.scale();
-                BigDecimal decimal = value instanceof Long integer ? BigDecimal.valueOf(integer) : (BigDecimal) value;
-                // TypedRecord bounds nonzero precision/scale. Normalize zero before any arithmetic:
-                // its legal Integer.MIN_VALUE scale must never request an unbounded power of ten.
-                if (decimal.signum() == 0) decimal = BigDecimal.ZERO;
-                BigDecimal result = switch (actions[i]) {
-                    case "ADD" -> decimal.add(operands[i]);
-                    case "SUBTRACT" -> decimal.subtract(operands[i]);
-                    case "MULTIPLY" -> decimal.multiply(operands[i]);
-                    case "DIVIDE" -> decimal.divide(operands[i], scale, rounding[i]);
-                    case "ABS" -> decimal.abs();
-                    case "NEGATE" -> decimal.negate();
-                    default -> throw valueInvalid();
-                };
-                result = result.setScale(scale, rounding[i]);
-                values.set(index, field.type() == ValueType.INT64 ? result.longValueExact() : result);
+                try {
+                    Object value = row.get(index);
+                    if (value == null) continue;
+                    FieldDefinition field = input.get(index).field();
+                    int scale = field.type() == ValueType.INT64 ? 0 : field.scale();
+                    BigDecimal decimal = value instanceof Long integer ? BigDecimal.valueOf(integer) : (BigDecimal) value;
+                    // TypedRecord bounds nonzero precision/scale. Normalize zero before any arithmetic:
+                    // its legal Integer.MIN_VALUE scale must never request an unbounded power of ten.
+                    if (decimal.signum() == 0) decimal = BigDecimal.ZERO;
+                    BigDecimal result = switch (actions[i]) {
+                        case "ADD" -> decimal.add(operands[i]);
+                        case "SUBTRACT" -> decimal.subtract(operands[i]);
+                        case "MULTIPLY" -> decimal.multiply(operands[i]);
+                        case "DIVIDE" -> decimal.divide(operands[i], scale, rounding[i]);
+                        case "ABS" -> decimal.abs();
+                        case "NEGATE" -> decimal.negate();
+                        default -> throw valueInvalid();
+                    };
+                    result = result.setScale(scale, rounding[i]);
+                    values.set(index, field.type() == ValueType.INT64 ? result.longValueExact() : result);
+                } catch (RuntimeException rejected) { throw new RuleFailure(i, index); }
             }
             // TypedRecord enforces DECIMAL precision/scale; apply checks every stage's byte budgets.
             return new TypedRecord(schema, values);
@@ -267,8 +292,10 @@ final class TransformChain {
         return new Stage(schema, input, row -> {
             List<Object> values = new ArrayList<>(row.values());
             for (int i = 0; i < indexes.length; i++) {
-                String value = (String) row.get(indexes[i]);
-                if (value != null) values.set(indexes[i], textValue(value, rules.get(i), budget));
+                try {
+                    String value = (String) row.get(indexes[i]);
+                    if (value != null) values.set(indexes[i], textValue(value, rules.get(i), budget));
+                } catch (RuntimeException rejected) { throw new RuleFailure(i, indexes[i]); }
             }
             return new TypedRecord(schema, values);
         });
@@ -337,8 +364,10 @@ final class TransformChain {
         return new Stage(schema, input, row -> {
             List<Object> values = new ArrayList<>(row.values());
             for (int i = 0; i < indexes.length; i++) {
-                Object value = row.get(indexes[i]);
-                if (value != null) values.set(indexes[i], dateValue(value, rules.get(i)));
+                try {
+                    Object value = row.get(indexes[i]);
+                    if (value != null) values.set(indexes[i], dateValue(value, rules.get(i)));
+                } catch (RuntimeException rejected) { throw new RuleFailure(i, indexes[i]); }
             }
             return new TypedRecord(schema, values);
         });
@@ -378,8 +407,10 @@ final class TransformChain {
     private static Stage assertion(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
         WorkerJson.fields(config, "predicate");
         Predicate predicate = predicate(config.get("predicate"), input, budget, 1, new int[1]);
+        JsonNode field = config.get("predicate").get("field");
+        Integer fieldIndex = field == null ? null : RecordSnapshotSupport.schema(input).indexOf(field.textValue());
         return new Stage(RecordSnapshotSupport.schema(input), input, row -> {
-            if (predicate.test(row) != Truth.TRUE) throw valueInvalid();
+            if (predicate.test(row) != Truth.TRUE) throw new RuleFailure(0, fieldIndex);
             return row;
         });
     }
@@ -403,7 +434,9 @@ final class TransformChain {
             List<Object> values = new ArrayList<>(row.values());
             for (int i = 0; i < indexes.length; i++) {
                 int index = indexes[i];
-                values.set(index, convert(input.get(index).field(), casts.get(i).field(), row.get(index)));
+                try {
+                    values.set(index, convert(input.get(index).field(), casts.get(i).field(), row.get(index)));
+                } catch (RuntimeException rejected) { throw new RuleFailure(i, index); }
             }
             return new TypedRecord(result, values);
         });
@@ -470,7 +503,7 @@ final class TransformChain {
             List<Object> values = new ArrayList<>(row.values());
             for (int i = 0; i < indexes.length; i++) {
                 if (values.get(indexes[i]) == null) {
-                    if (fail[i]) throw valueInvalid();
+                    if (fail[i]) throw new RuleFailure(i, indexes[i]);
                     values.set(indexes[i], defaults[i]);
                 }
             }
@@ -670,6 +703,17 @@ final class TransformChain {
     private enum Truth { TRUE, FALSE, UNKNOWN }
     private record Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator) {
         private Stage { specs = List.copyOf(specs); }
+    }
+    private record BoundStage(String nodeId, String kind, Stage stage) { }
+    /** Numeric attribution only; never retain the operator exception or its potentially sensitive message. */
+    private static final class RuleFailure extends RuntimeException {
+        final int ruleIndex;
+        final Integer fieldIndex;
+        RuleFailure(int ruleIndex, Integer fieldIndex) {
+            super(VALUE_INVALID, null, false, false);
+            this.ruleIndex = ruleIndex;
+            this.fieldIndex = fieldIndex;
+        }
     }
     private static IOException invalid() { return new IOException(INVALID); }
     private static IllegalArgumentException valueInvalid() { return new IllegalArgumentException(VALUE_INVALID); }
