@@ -73,8 +73,14 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     void result(ExecutionResult result) throws Exception {
+        result(result, null);
+    }
+
+    void result(ExecutionResult result, NodeMetrics metrics) throws Exception {
         validateResult(result);
-        acknowledged("RESULT", result);
+        if ((start.diagnosticsVersion == 0) != (metrics == null)) throw WorkerJson.invalid();
+        ObjectNode diagnostics = metrics == null ? null : NodeDiagnostics.encode(metrics);
+        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics))) throw WorkerJson.invalid();
     }
 
     private void acknowledged(String type, ExecutionResult result) throws Exception {
@@ -86,7 +92,12 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     private synchronized String request(String type, ExecutionResult result, ObjectNode artifact) throws IOException {
+        return request(type, result, artifact, null);
+    }
+
+    private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics) throws IOException {
         if (artifact != null && (!"AFTER_COMMIT".equals(type) || !fileOutputEnabled())) throw WorkerJson.invalid();
+        if (diagnostics != null && (!"RESULT".equals(type) || start.diagnosticsVersion != NodeMetrics.VERSION)) throw WorkerJson.invalid();
         if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
         long seq = ++sequence;
         ObjectNode frame = WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", type)
@@ -99,6 +110,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
                     .put("elapsedMillis", result.elapsedMillis());
         }
         if (artifact != null) frame.set("artifact", artifact.deepCopy());
+        if (diagnostics != null) frame.set("diagnostics", diagnostics.deepCopy());
         byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
         output.write(bytes);

@@ -48,6 +48,7 @@ final class WorkerStart {
     final String jdbcFileOutputRoot;
     final String jdbcFileOutputArtifactId;
     final Map<Long, Credentials> connections;
+    final int diagnosticsVersion;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -56,7 +57,7 @@ final class WorkerStart {
                         FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
                         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
                         String jdbcFileOutputArtifactId,
-                        Map<Long, Credentials> connections) {
+                        Map<Long, Credentials> connections, int diagnosticsVersion) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
@@ -65,6 +66,7 @@ final class WorkerStart {
         this.jdbcFileOutputPlan = jdbcFileOutputPlan; this.jdbcFileOutputRoot = jdbcFileOutputRoot;
         this.jdbcFileOutputArtifactId = jdbcFileOutputArtifactId;
         this.connections = Map.copyOf(connections);
+        this.diagnosticsVersion = diagnosticsVersion;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -74,17 +76,31 @@ final class WorkerStart {
     }
 
     static ObjectNode hello(PublicKey key) throws IOException {
+        return hello(key, false);
+    }
+
+    static ObjectNode hello(PublicKey key, boolean diagnosticsRequested) throws IOException {
         if (!(key instanceof RSAPublicKey)) throw WorkerJson.invalid();
         RSAPublicKey rsa = (RSAPublicKey) key;
         if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) {
             throw WorkerJson.invalid();
         }
-        return WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", "HELLO")
+        ObjectNode result = WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", "HELLO")
                 .put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256").put("keyBits", 2048)
                 .put("publicKey", Base64.getEncoder().encodeToString(key.getEncoded()));
+        if (diagnosticsRequested) result.putArray("diagnosticsVersions").add(NodeMetrics.VERSION);
+        return result;
     }
 
     static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey) throws IOException {
+        return parseSealed(frame, workerKey, false);
+    }
+
+    static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered) throws IOException {
+        int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
+        if (diagnosticsVersion != 0) {
+            frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
+        }
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
         boolean file = FileSnapshotPlan.supports(capability);
@@ -136,7 +152,7 @@ final class WorkerStart {
             ObjectNode internal = frame.deepCopy();
             internal.remove("sealedConnections");
             internal.set("connections", payload.get("connections").deepCopy());
-            return parse(internal);
+            return parseLegacy(internal, diagnosticsVersion);
         } catch (GeneralSecurityException | RuntimeException unsafe) {
             throw WorkerJson.invalid();
         } finally {
@@ -172,6 +188,25 @@ final class WorkerStart {
     }
 
     static WorkerStart parse(ObjectNode frame) throws IOException {
+        return parse(frame, false);
+    }
+
+    static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered) throws IOException {
+        int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
+        if (diagnosticsVersion != 0) {
+            frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
+        }
+        return parseLegacy(frame, diagnosticsVersion);
+    }
+
+    private static int diagnosticsVersion(ObjectNode frame, boolean offered) throws IOException {
+        if (frame == null) throw WorkerJson.invalid();
+        if (!frame.has("diagnosticsVersion")) return 0;
+        if (!offered || WorkerJson.integer(frame, "diagnosticsVersion", 1, 1) != NodeMetrics.VERSION) throw WorkerJson.invalid();
+        return NodeMetrics.VERSION;
+    }
+
+    private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion) throws IOException {
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
         boolean file = FileSnapshotPlan.supports(capability);
@@ -260,7 +295,7 @@ final class WorkerStart {
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
-                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections);
+                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion);
     }
 
     static final class Credentials {
