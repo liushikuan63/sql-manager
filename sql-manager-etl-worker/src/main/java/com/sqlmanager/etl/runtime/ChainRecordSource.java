@@ -16,8 +16,11 @@ final class ChainRecordSource implements RecordSource {
     private final RecordSource source;
     @FunctionalInterface
     interface Routing { void accept(TypedRecord row, RowConsumer consumer) throws Exception; }
+    @FunctionalInterface
+    private interface Completion { void finish() throws Exception; }
 
     private final Routing routing;
+    private final Completion completion;
     private final ExecutionHooks hooks;
     private final long startedNanos;
     private final long timeoutNanos;
@@ -40,23 +43,29 @@ final class ChainRecordSource implements RecordSource {
 
     ChainRecordSource(RecordSource source, TransformChain chain, ExecutionHooks hooks, long startedNanos, int timeoutSeconds,
                       NodeMetrics metrics) {
-        this(source, chain == null ? null : (row, consumer) -> {
-            TypedRecord transformed = chain.apply(row, metrics);
+        this(source, chain == null ? null : chain.execution(metrics), hooks, startedNanos, timeoutSeconds);
+    }
+
+    private ChainRecordSource(RecordSource source, TransformChain.Execution execution, ExecutionHooks hooks,
+                              long startedNanos, int timeoutSeconds) {
+        this(source, execution == null ? null : (row, consumer) -> {
+            TypedRecord transformed = execution.apply(row);
             if (transformed != null) consumer.accept(transformed);
-        }, hooks, startedNanos, timeoutSeconds);
-        if (chain != null && metrics != null) chain.registerMetrics(metrics);
+        }, execution == null ? null : execution::finish, hooks, startedNanos, timeoutSeconds);
     }
 
     static ChainRecordSource route(RecordSource source, Routing routing, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
-        return new ChainRecordSource(source, routing, hooks, startedNanos, timeoutSeconds);
+        return new ChainRecordSource(source, routing, () -> { }, hooks, startedNanos, timeoutSeconds);
     }
 
-    private ChainRecordSource(RecordSource source, Routing routing, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
+    private ChainRecordSource(RecordSource source, Routing routing, Completion completion, ExecutionHooks hooks,
+                              long startedNanos, int timeoutSeconds) {
         if (source == null || routing == null || hooks == null || timeoutSeconds < 1) {
             throw new IllegalArgumentException("CHAIN_SOURCE_ARGUMENT");
         }
         this.source = source;
         this.routing = routing;
+        this.completion = completion;
         this.hooks = hooks;
         this.startedNanos = startedNanos;
         this.timeoutNanos = timeoutSeconds * 1_000_000_000L;
@@ -75,6 +84,11 @@ final class ChainRecordSource implements RecordSource {
         try {
             checkpoint();
             source.read(row -> accept(row, consumer));
+            checkpoint();
+            synchronized (gate) {
+                if (firstFailure != null) raise(firstFailure);
+            }
+            completion.finish();
             checkpoint();
         } catch (Throwable failure) {
             remember(failure);

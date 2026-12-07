@@ -189,6 +189,8 @@ M1 的新增结果值和 envelope 复用现有列，该阶段没有结构迁移�
 
 EXP-06A 先定义 node/rule/field 归属、input/output/dropped/rejected、版本化帧及有界脱敏日志，再接查询 UI。EXP-06B 基于已实现 ASSERT 增加可配置 WARN/DROP/REJECT、阈值与拒绝产物。跨记录规则作为 EXP-06C，在 EXP-10 状态入口完成后接续。
 
+EXP-06B1 已实现并验证 worker 内部每次运行独立的质量状态及 EOF 阈值门：受影响 762 总/758 执行/0 失败错误/4 宿主文件身份跳过，真实 H2 批写后阈值失败回滚且未发送提交确认。旧入口仍严格拒绝质量配置；新 capability、拒绝产物、正式 UI 与同包实装尚未激活，不计作 EXP-06B 完成。[分阶段合同与边界](docs/research/etl-expansion-matrix/quality-policy.md)。
+
 写入范围为 worker 转换/协议、后端结果持久化和详情 UI。验收逐项核对 MAP/FILTER/UNION_ALL 与状态算子计数、旧帧兼容、零阈值、阈值边界/比例、空输入、样本脱敏及计数溢出。系统、批写、提交错误均保留真实失败，主目标与拒绝产物分别读回。回退保留原始新帧/结果身份，旧客户端对未知指标显示能力缺口。
 
 ### EXP-07 节点样本预览

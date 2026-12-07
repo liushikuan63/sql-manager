@@ -44,7 +44,17 @@ final class TransformChain {
         this.maxValueBytes = maxValueBytes;
     }
 
+    /** Internal quality entry; snapshot admission remains gated by an explicit future capability. */
+    static TransformChain compileQuality(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes) throws IOException {
+        return compile(sourceFields, steps, maxValueBytes, true);
+    }
+
     static TransformChain compile(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes) throws IOException {
+        return compile(sourceFields, steps, maxValueBytes, false);
+    }
+
+    private static TransformChain compile(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes,
+                                          boolean qualityEnabled) throws IOException {
         try {
             if (maxValueBytes < 1 || steps == null || steps.isEmpty() || steps.size() > 16) throw invalid();
             List<RecordSnapshotSupport.FieldSpec> source = fields(sourceFields);
@@ -67,7 +77,7 @@ final class TransformChain {
                     case "NUMBER" -> number(current, config);
                     case "TEXT" -> text(current, config, maxValueBytes);
                     case "DATE" -> date(current, config);
-                    case "ASSERT" -> assertion(current, config, maxValueBytes);
+                    case "ASSERT" -> assertion(current, config, maxValueBytes, qualityEnabled);
                     default -> throw invalid();
                 };
                 if (!stage.specs().equals(fields(WorkerJson.array(step, "outputFields", 1, 256)))) throw invalid();
@@ -94,13 +104,24 @@ final class TransformChain {
     }
 
     TypedRecord apply(TypedRecord row, NodeMetrics metrics) throws Exception {
+        if (stages.stream().anyMatch(bound -> bound.stage().assertion() != null)) throw valueInvalid();
+        return apply(row, metrics, null);
+    }
+
+    private TypedRecord apply(TypedRecord row, NodeMetrics metrics, Execution execution) throws Exception {
         try {
             // The collector belongs to the execution, so reusing a compiled plan cannot leak counts across runs.
             if (metrics != null) registerMetrics(metrics);
             check(sourceSchema, sourceSpecs, row, maxValueBytes);
             TypedRecord current = row;
-            for (BoundStage bound : stages) {
+            for (int index = 0; index < stages.size(); index++) {
+                BoundStage bound = stages.get(index);
                 Stage stage = bound.stage();
+                if (stage.assertion() != null) {
+                    current = execution.assertRow(index, bound, current);
+                    if (current == null) return null;
+                    continue;
+                }
                 try {
                     current = stage.operator().apply(current);
                     if (current != null) check(stage.schema(), stage.specs(), current, maxValueBytes);
@@ -118,6 +139,90 @@ final class TransformChain {
             return current;
         } catch (RuntimeException rejected) {
             throw valueInvalid();
+        }
+    }
+
+    @FunctionalInterface
+    interface Rejections {
+        /** A bounded destination must accept the row before it can count as rejected. */
+        void accept(String nodeId, int ruleIndex, Integer fieldIndex, TypedRecord row) throws Exception;
+    }
+
+    Execution execution(NodeMetrics metrics) { return new Execution(metrics, null); }
+    Execution execution(NodeMetrics metrics, Rejections rejections) { return new Execution(metrics, rejections); }
+
+    /** Single-use run state. The source lifecycle gate owns callback/thread admission. */
+    final class Execution {
+        private final NodeMetrics metrics;
+        private final Rejections rejections;
+        private final long[] inputs = new long[stages.size()];
+        private final long[] failures = new long[stages.size()];
+        private boolean finished, failed;
+
+        private Execution(NodeMetrics metrics, Rejections rejections) {
+            this.metrics = metrics;
+            this.rejections = rejections;
+            if (metrics != null) registerMetrics(metrics);
+        }
+
+        TypedRecord apply(TypedRecord row) throws Exception {
+            if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
+            try { return TransformChain.this.apply(row, metrics, this); }
+            catch (Exception | Error failure) { failed = true; throw failure; }
+        }
+
+        private TypedRecord assertRow(int index, BoundStage bound, TypedRecord row) throws Exception {
+            AssertionRule rule = bound.stage().assertion();
+            if (inputs[index] == Long.MAX_VALUE) throw new IOException("QUALITY_COUNT_OVERFLOW");
+            boolean violation = rule.predicate().test(row) != Truth.TRUE;
+            inputs[index]++;
+            if (!violation) {
+                if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.OUTPUT, 1, null);
+                return row;
+            }
+            failures[index]++;
+            NodeMetrics.ErrorDetail detail = new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                    0, rule.fieldIndex());
+            switch (rule.policy().action()) {
+                case WARN -> {
+                    if (metrics != null) {
+                        metrics.record(bound.nodeId(), NodeMetrics.Outcome.OUTPUT, 1, null);
+                        metrics.log(detail.code(), bound.nodeId(), detail.ruleIndex(), detail.fieldIndex());
+                    }
+                    return row;
+                }
+                case DROP -> {
+                    if (metrics != null) {
+                        metrics.record(bound.nodeId(), NodeMetrics.Outcome.DROPPED, 1, null);
+                        metrics.log(detail.code(), bound.nodeId(), detail.ruleIndex(), detail.fieldIndex());
+                    }
+                    return null;
+                }
+                case REJECT -> {
+                    // No output destination means failure, never a silent DROP or a fake artifact.
+                    if (metrics != null) metrics.input(bound.nodeId(), 1);
+                    if (rejections == null) throw new IOException("QUALITY_REJECT_UNAVAILABLE");
+                    rejections.accept(bound.nodeId(), 0, rule.fieldIndex(), row);
+                    if (metrics != null) metrics.complete(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1, detail);
+                    return null;
+                }
+                default -> throw new IllegalStateException("QUALITY_STATE_INVALID");
+            }
+        }
+
+        void finish() {
+            if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
+            finished = true;
+            // Every node uses its own full input denominator, including FALSE and UNKNOWN rows.
+            for (int index = 0; index < stages.size(); index++) {
+                BoundStage bound = stages.get(index);
+                AssertionRule rule = bound.stage().assertion();
+                if (rule != null && rule.policy().exceeded(inputs[index], failures[index])) {
+                    if (metrics != null) metrics.log(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                            bound.nodeId(), 0, rule.fieldIndex());
+                    throw new IllegalArgumentException("QUALITY_THRESHOLD_EXCEEDED");
+                }
+            }
         }
     }
 
@@ -404,11 +509,18 @@ final class TransformChain {
         };
     }
 
-    private static Stage assertion(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
-        WorkerJson.fields(config, "predicate");
+    private static Stage assertion(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget,
+                                   boolean qualityEnabled) throws IOException {
+        if (qualityEnabled) WorkerJson.allowed(config, "predicate", "quality");
+        else WorkerJson.fields(config, "predicate");
         Predicate predicate = predicate(config.get("predicate"), input, budget, 1, new int[1]);
         JsonNode field = config.get("predicate").get("field");
         Integer fieldIndex = field == null ? null : RecordSnapshotSupport.schema(input).indexOf(field.textValue());
+        if (config.has("quality")) {
+            AssertionQualityPolicy policy = AssertionQualityPolicy.parse(config);
+            return new Stage(RecordSnapshotSupport.schema(input), input, row -> row,
+                    new AssertionRule(predicate, policy, fieldIndex));
+        }
         return new Stage(RecordSnapshotSupport.schema(input), input, row -> {
             if (predicate.test(row) != Truth.TRUE) throw new RuleFailure(0, fieldIndex);
             return row;
@@ -701,8 +813,13 @@ final class TransformChain {
     @FunctionalInterface private interface Operator { TypedRecord apply(TypedRecord row); }
     @FunctionalInterface private interface Predicate { Truth test(TypedRecord row); }
     private enum Truth { TRUE, FALSE, UNKNOWN }
-    private record Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator) {
+    private record AssertionRule(Predicate predicate, AssertionQualityPolicy policy, Integer fieldIndex) { }
+    private record Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
+                         AssertionRule assertion) {
         private Stage { specs = List.copyOf(specs); }
+        private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator) {
+            this(schema, specs, operator, null);
+        }
     }
     private record BoundStage(String nodeId, String kind, Stage stage) { }
     /** Numeric attribution only; never retain the operator exception or its potentially sensitive message. */

@@ -476,6 +476,56 @@ class ChainRecordSourceTest {
         }
     }
 
+    @Test void actualExecutorChecksFinalQualityRatioBeforeAcknowledgementAndRollsBackBatchedRows() throws Exception {
+        for (boolean exceeds : new boolean[]{false, true}) {
+            try (JdbcFixture fixture = new JdbcFixture()) {
+                Source raw = new Source(fixture.events, row(-1), row(0), row(1), row(2));
+                NodeMetrics metrics = new NodeMetrics();
+                ChainRecordSource source = new ChainRecordSource(raw, quality(exceeds ? 2499 : 2500), fixture.hooks,
+                        System.nanoTime(), 5, metrics);
+                ExecutionResult result = new RecordJdbcExecutor().execute(source, fixture.connection, fixture.plan(), fixture.hooks);
+                assertEquals(4, raw.offered); assertEquals(1, raw.closes);
+                assertEquals(4, metrics.snapshots().getFirst().input());
+                assertEquals(3, metrics.snapshots().getFirst().output());
+                assertEquals(1, metrics.snapshots().getFirst().dropped());
+                if (exceeds) {
+                    assertEquals(ExecutionResult.Status.FAILED, result.status());
+                    assertEquals(FailureCode.INVALID_VALUE, result.code());
+                    assertEquals(ExecutionResult.TargetState.ROLLED_BACK, result.targetState());
+                    assertEquals(0, fixture.rows()); assertEquals(0, fixture.commits); assertEquals(1, fixture.rollbacks);
+                    assertFalse(fixture.events.contains("before"));
+                } else {
+                    assertEquals(ExecutionResult.Status.SUCCEEDED, result.status(), result::toString);
+                    assertEquals(3, fixture.rows()); assertEquals(1, fixture.commits);
+                    assertTrue(fixture.events.indexOf("eof") < fixture.events.indexOf("closed"));
+                    assertTrue(fixture.events.indexOf("closed") < fixture.events.indexOf("before"));
+                }
+            }
+        }
+    }
+
+    @Test void sourceTailFailureIsNotReplacedByAFinalQualityFailureAndCleanupStillRuns() throws Exception {
+        List<String> events = new ArrayList<>();
+        Source raw = new Source(events, row(-1));
+        IOException tail = new IOException("SOURCE_TAIL_FAILURE"); raw.readFailure = tail;
+        NodeMetrics metrics = new NodeMetrics();
+        ChainRecordSource source = new ChainRecordSource(raw, quality(0), new Hooks(events), System.nanoTime(), 5, metrics);
+        assertSame(tail, assertThrows(IOException.class, () -> source.read(value -> fail("dropped"))));
+        source.close(); assertEquals(1, raw.closes);
+        assertEquals(1, metrics.events().size(), "no threshold check after failed input");
+    }
+
+    private static TransformChain quality(int ratioBps) throws IOException {
+        ArrayNode fields = WorkerJson.JSON.createArrayNode();
+        fields.addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        ObjectNode step = WorkerJson.JSON.createObjectNode().put("nodeId", "guard").put("kind", "ASSERT");
+        ObjectNode config = step.putObject("config");
+        config.putObject("predicate").put("op", "GE").put("field", "id").put("value", 0);
+        config.putObject("quality").put("action", "DROP").put("maxFailureRatioBps", ratioBps);
+        step.set("inputFields", fields.deepCopy()); step.set("outputFields", fields.deepCopy());
+        return TransformChain.compileQuality(fields, WorkerJson.JSON.createArrayNode().add(step), 65_536);
+    }
+
     private static ChainRecordSource wrap(Source source, boolean discard, Hooks hooks) throws IOException {
         return new ChainRecordSource(source, chain(discard), hooks, System.nanoTime(), 5);
     }
