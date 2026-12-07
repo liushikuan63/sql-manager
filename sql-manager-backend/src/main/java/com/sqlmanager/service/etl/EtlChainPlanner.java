@@ -177,7 +177,8 @@ final class EtlChainPlanner {
         }
         if (hasAdvancedTransforms(graph)) {
             if ("FILE_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.ADVANCED_CHAIN_CAPABILITY_VERSION;
-            if ("HTTP_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION;
+            if ("HTTP_SOURCE".equals(sourceKind)) return EtlHttpRetryContract.capability(
+                    EtlJdbcCompiler.HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION, graph);
             if ("JDBC_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION;
             throw invalid();
         }
@@ -185,8 +186,8 @@ final class EtlChainPlanner {
             if (hasNumber) return EtlJdbcCompiler.NUMBER_CHAIN_CAPABILITY_VERSION;
             return hasString ? EtlJdbcCompiler.STRING_CHAIN_CAPABILITY_VERSION : EtlJdbcCompiler.CHAIN_CAPABILITY_VERSION;
         }
-        if ("HTTP_SOURCE".equals(sourceKind)) return hasString || hasNumber
-                ? EtlJdbcCompiler.HTTP_EXTENDED_CHAIN_CAPABILITY_VERSION : EtlJdbcCompiler.HTTP_CHAIN_CAPABILITY_VERSION;
+        if ("HTTP_SOURCE".equals(sourceKind)) return EtlHttpRetryContract.capability(hasString || hasNumber
+                ? EtlJdbcCompiler.HTTP_EXTENDED_CHAIN_CAPABILITY_VERSION : EtlJdbcCompiler.HTTP_CHAIN_CAPABILITY_VERSION, graph);
         if ("JDBC_SOURCE".equals(sourceKind)) return hasString || hasNumber
                 ? EtlJdbcCompiler.JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION : EtlJdbcCompiler.JDBC_CHAIN_CAPABILITY_VERSION;
         throw invalid();
@@ -240,7 +241,7 @@ final class EtlChainPlanner {
             if (!EtlGraphContract.text(source, "sha256", 64, false).matches("[0-9a-f]{64}")
                     || !EtlGraphContract.text(source, "storageIdentity", 64, false).matches("[0-9a-f]{64}")) throw invalid();
         } else if ("HTTP_SOURCE".equals(kind)) {
-            EtlHttpSourceContract.validate(sourceNode, source);
+            EtlHttpSourceContract.validate(sourceNode, source, expectedCapability);
         } else {
             EtlGraphContract.fields(source, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
                     "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition");

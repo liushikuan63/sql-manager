@@ -128,7 +128,7 @@ public class EtlRunService {
             installation();
             JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
             if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
-            if ("http-jdbc-v1".equals(snapshot.path("capabilityVersion").asText())
+            if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
                     || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
                     || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {
                 httpBootstrap(snapshot);
@@ -284,7 +284,7 @@ public class EtlRunService {
         boolean httpOutput = EtlFileOutputContract.httpSource(capability.textValue());
         boolean jdbcFileOutput = EtlFileOutputContract.jdbcSource(capability.textValue());
         boolean fileSource = fileChain || "file-jdbc-v1".equals(capability.textValue());
-        boolean httpSource = httpChain || "http-jdbc-v1".equals(capability.textValue()) || httpOutput;
+        boolean httpSource = httpChain || EtlJdbcCompiler.httpJdbcCapability(capability.textValue()) || httpOutput;
         boolean inputFile = fileSource || fileOutput && !httpOutput && !jdbcFileOutput;
         if (!fileOutput && !fileSource && !fileDag && !httpSource && !jdbcChain && !"jdbc-batch-v1".equals(capability.textValue())) {
             throw failure("ETL_CONNECTOR_UNAVAILABLE", 422);
@@ -361,8 +361,10 @@ public class EtlRunService {
         String policyId;
         String policyHash;
         try {
-            EtlGraphContract.fields(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields");
-            if (source.size() != 8 && source.size() != 9) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            String capability = EtlGraphContract.text(snapshot, "capabilityVersion", 64, false);
+            EtlGraphContract.fields(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields", "retry");
+            int expectedSize = 8 + (source.has("maxPages") ? 1 : 0) + (EtlHttpRetryContract.requiresRetry(capability) ? 1 : 0);
+            if (source.size() != expectedSize) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             String nodeId = EtlGraphContract.text(source, "nodeId", 128, false);
             url = EtlGraphContract.text(source, "url", 4096, false);
             origin = EtlGraphContract.text(source, "origin", 4096, false);
@@ -371,6 +373,7 @@ public class EtlRunService {
             ObjectNode projected = json.createObjectNode();
             for (String field : Arrays.asList("url", "format", "maxBytes", "fields")) projected.set(field, source.get(field));
             if (source.has("maxPages")) projected.set("maxPages", source.get("maxPages"));
+            if (source.has("retry")) projected.set("retry", source.get("retry"));
             EtlFileSchema.validateHttpConfig(projected);
             ObjectNode definition = EtlGraphContract.validate(snapshot.get("definition"));
             int protocol = EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
@@ -388,6 +391,7 @@ public class EtlRunService {
                     || !source.get("fields").equals(config.get("fields"))) {
                 throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             }
+            EtlHttpRetryContract.bind(capability, config, source);
         } catch (EtlGraphContract.ContractException unsafe) {
             throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         }

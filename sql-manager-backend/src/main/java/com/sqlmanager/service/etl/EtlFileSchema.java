@@ -24,7 +24,7 @@ final class EtlFileSchema {
     }
 
     static ArrayNode validateHttpConfig(JsonNode config) {
-        EtlGraphContract.fields(config, "url", "format", "fields", "maxBytes", "maxPages");
+        EtlGraphContract.fields(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
         EtlGraphContract.text(config, "url", 4096, false);
         String format = EtlGraphContract.text(config, "format", 16, false);
         if (!Arrays.asList("CSV", "JSON_ARRAY", "NDJSON").contains(format)) {
@@ -32,6 +32,7 @@ final class EtlFileSchema {
         }
         EtlGraphContract.integer(config, "maxBytes", 1, 67108864);
         httpMaxPages(config);
+        if (config.has("retry")) EtlHttpRetryContract.validate(config.get("retry"));
         return validateFields(config.get("fields"));
     }
 

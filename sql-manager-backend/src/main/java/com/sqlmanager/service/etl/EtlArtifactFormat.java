@@ -47,8 +47,9 @@ public enum EtlArtifactFormat {
     }
 
     String capability(String sourceKind, com.fasterxml.jackson.databind.JsonNode graph) {
-        return EtlChainPlanner.hasAdvancedTransforms(graph) ? advancedCapability(sourceKind)
+        String selected = EtlChainPlanner.hasAdvancedTransforms(graph) ? advancedCapability(sourceKind)
                 : capability(sourceKind, EtlChainPlanner.hasValueTransforms(graph));
+        return "HTTP_SOURCE".equals(sourceKind) ? EtlHttpRetryContract.capability(selected, graph) : selected;
     }
 
     private String advancedCapability(String sourceKind) {
@@ -61,9 +62,10 @@ public enum EtlArtifactFormat {
     }
 
     static boolean supports(String capability, String sourceKind) {
+        String expected = "HTTP_SOURCE".equals(sourceKind) ? EtlHttpRetryContract.baseCapability(capability) : capability;
         for (EtlArtifactFormat format : values()) {
-            if (format.capability(sourceKind).equals(capability) || format.capability(sourceKind, true).equals(capability)
-                    || format.advancedCapability(sourceKind).equals(capability)) return true;
+            if (format.capability(sourceKind).equals(expected) || format.capability(sourceKind, true).equals(expected)
+                    || format.advancedCapability(sourceKind).equals(expected)) return true;
         }
         return false;
     }
@@ -77,6 +79,7 @@ public enum EtlArtifactFormat {
     }
 
     static EtlArtifactFormat fromCapability(String capability) {
+        capability = EtlHttpRetryContract.baseCapability(capability);
         for (EtlArtifactFormat format : values()) {
             if (format.capability.equals(capability) || format.httpCapability.equals(capability)
                     || format.jdbcCapability.equals(capability) || format.transformCapability.equals(capability)
