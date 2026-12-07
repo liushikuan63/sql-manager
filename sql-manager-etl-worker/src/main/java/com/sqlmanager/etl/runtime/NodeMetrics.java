@@ -1,6 +1,7 @@
 package com.sqlmanager.etl.runtime;
 
 import java.util.LinkedHashMap;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -9,12 +10,13 @@ import java.util.Set;
 final class NodeMetrics {
     static final int VERSION = 1;
     static final int MAX_NODES = 32;
+    static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = Set.of("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE",
             "FILE_SINK", "JDBC_SINK", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
             "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL");
 
     enum Outcome { OUTPUT, DROPPED, REJECTED }
-    enum ErrorCode { TRANSFORM_VALUE_INVALID }
+    enum ErrorCode { TRANSFORM_VALUE_INVALID, SOURCE_READ_FAILED, SINK_WRITE_FAILED, CANCELLED, TIMEOUT }
 
     record ErrorDetail(ErrorCode code, Integer ruleIndex, Integer fieldIndex) {
         ErrorDetail {
@@ -25,6 +27,7 @@ final class NodeMetrics {
 
     record Snapshot(String nodeId, String kind, long input, long output, long dropped, long rejected,
                     ErrorDetail firstError) { }
+    record Event(long seq, ErrorCode code, String nodeId, Integer ruleIndex, Integer fieldIndex, long elapsedMillis) { }
 
     private static final class Counter {
         final String nodeId;
@@ -36,6 +39,9 @@ final class NodeMetrics {
     }
 
     private final Map<String, Counter> nodes = new LinkedHashMap<>();
+    private final long started = System.nanoTime();
+    private final List<Event> events = new ArrayList<>();
+    private boolean eventsTruncated;
 
     synchronized void register(String nodeId, String kind) {
         if (nodeId == null || !nodeId.matches("[A-Za-z_][A-Za-z0-9_-]{0,127}") || kind == null || !KINDS.contains(kind)) throw invalid();
@@ -66,9 +72,21 @@ final class NodeMetrics {
             case REJECTED -> node.rejected = selected;
         }
         if (node.firstError == null && error != null) node.firstError = error;
+        if (error != null) log(error.code(), nodeId, error.ruleIndex(), error.fieldIndex());
     }
 
     synchronized List<Snapshot> snapshots() { return nodes.values().stream().map(Counter::snapshot).toList(); }
+    synchronized List<Event> events() { return List.copyOf(events); }
+    synchronized boolean eventsTruncated() { return eventsTruncated; }
+
+    synchronized void log(ErrorCode code, String nodeId, Integer ruleIndex, Integer fieldIndex) {
+        // Reuse the same index validation for logs; a global event cannot claim an unnamed field.
+        new ErrorDetail(code, ruleIndex, fieldIndex);
+        if (nodeId != null && !nodes.containsKey(nodeId) || nodeId == null && (ruleIndex != null || fieldIndex != null)) throw invalid();
+        if (events.size() == MAX_EVENTS) { eventsTruncated = true; return; }
+        events.add(new Event(events.size() + 1L, code, nodeId, ruleIndex, fieldIndex,
+                Math.max(0, (System.nanoTime() - started) / 1_000_000)));
+    }
 
     private static long add(long value, long count) {
         if (count > Long.MAX_VALUE - value) throw invalid();
