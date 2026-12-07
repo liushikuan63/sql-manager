@@ -22,6 +22,7 @@ import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -158,7 +159,7 @@ class HttpFileOutputExecutorTest {
                 : "[{\"id\":1,\"amount\":0.0000},{\"id\":9007199254740993,\"amount\":1.2300}]")
                 .getBytes(StandardCharsets.UTF_8);
         HttpSourcePlan input = HttpSourcePlan.parse(f.frame.at("/snapshot/plan/source"),
-                HttpFileOutputTestSupport.sourceNode(f.frame));
+                HttpFileOutputTestSupport.sourceNode(f.frame), f.frame.at("/snapshot/capabilityVersion").asText());
         TransformChain transform = ChainSnapshotSupport.transform(
                 ChainSnapshotSupport.graph(f.frame.get("snapshot"), "HTTP_SOURCE",
                         f.frame.at("/snapshot/capabilityVersion").asText(), "FILE_SINK"),
@@ -241,6 +242,69 @@ class HttpFileOutputExecutorTest {
         assertEquals(expected.getBytes(StandardCharsets.UTF_8).length, descriptor.path("sizeBytes").asLong());
         assertEquals(WorkerJson.hash(expected), descriptor.path("sha256").asText());
         assertEquals(1, descriptor.path("rowCount").asLong());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"CSV,false", "JSON_ARRAY,false", "NDJSON,false", "CSV,true", "JSON_ARRAY,true", "NDJSON,true"})
+    void laterPageHttpRetryCannotPublishPartialOutputAndRecoveryPublishesOnce(String format, boolean recovered) throws Exception {
+        Fixture f = new Fixture(HttpRetrySnapshotPlanTest.retry(HttpFileOutputTestSupport.startFrame(format), 1));
+        HttpSourcePlan input = HttpSourcePlan.parse(f.frame.at("/snapshot/plan/source"),
+                HttpFileOutputTestSupport.sourceNode(f.frame), f.frame.at("/snapshot/capabilityVersion").asText());
+        TransformChain transform = ChainSnapshotSupport.transform(
+                ChainSnapshotSupport.graph(f.frame.get("snapshot"), "HTTP_SOURCE",
+                        f.frame.at("/snapshot/capabilityVersion").asText(), "FILE_SINK"),
+                f.frame.at("/snapshot/plan"), (ArrayNode) f.frame.at("/snapshot/plan/source/fields"));
+        AtomicReference<HttpRecordSourceTestSupport.Exchange> opened = new AtomicReference<>();
+        f.output.beforePublish = () -> {
+            assertEquals(3, opened.get().responseCloses());
+            assertEquals(3, opened.get().transportCloses());
+        };
+        FileArtifactExecutor executor = new FileArtifactExecutor(new CsvRecordCodec(), System::nanoTime,
+                (root, storage, artifact, maximum, outputFormat) -> f.output,
+                (plan, root, policy, hooks, began, metrics) -> {
+                    RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, plan.maxRows,
+                            plan.maxValueBytes, RecordFileLimits.MAX_RECORD_BYTES);
+                    var exchange = HttpRecordSourceTestSupport.inMemoryJsonSequence(input.url, input.schema, limits,
+                            input.maxBytes, input.maxPages, input.maxRetries, hooks,
+                            began + plan.timeoutSeconds * 1_000_000_000L,
+                            new HttpRecordSourceTestSupport.Reply(200, Map.of("link", List.of("</page/2>; rel=next")),
+                                    "[{\"id\":3,\"amount\":1.2300}]".getBytes(StandardCharsets.UTF_8)),
+                            new HttpRecordSourceTestSupport.Reply(503, Map.of(), "PRIVATE_ERROR_BODY".getBytes(StandardCharsets.UTF_8)),
+                            new HttpRecordSourceTestSupport.Reply(recovered ? 200 : 503, Map.of(),
+                                    (recovered ? "[{\"id\":4,\"amount\":2.3400}]" : "PRIVATE_ERROR_BODY").getBytes(StandardCharsets.UTF_8)));
+                    assertTrue(opened.compareAndSet(null, exchange));
+                    return ChainRecordSource.route(input.checkedSource(exchange.source()), (row, consumer) -> {
+                        metrics.readRows = Math.addExact(metrics.readRows, 1);
+                        TypedRecord transformed = transform.apply(row);
+                        if (transformed != null) {
+                            RecordSnapshotSupport.checkRow(plan.outputSchema, plan.outputFields, transformed, "FILE_FIELD_LIMIT");
+                            metrics.valueBytes = Math.addExact(metrics.valueBytes,
+                                    TransformChain.check(plan.outputSchema, plan.outputFields, transformed, plan.maxValueBytes));
+                            consumer.accept(transformed);
+                            metrics.outputRows = Math.addExact(metrics.outputRows, 1);
+                        }
+                    }, hooks, began, plan.timeoutSeconds);
+                });
+
+        ExecutionResult result = executor.execute(f.start.fileOutputPlan, null, f.start.httpPolicy,
+                f.start.fileOutputRoot, f.start.fileOutputArtifactId, f.hooks, f.pipe(), f.started);
+
+        assertEquals(3, opened.get().opens());
+        assertEquals(3, opened.get().executions());
+        assertEquals(3, opened.get().responseCloses());
+        assertEquals(3, opened.get().transportCloses());
+        assertEquals(recovered ? 2 : 1, opened.get().bodyRequests());
+        assertTrue(f.output.bytes.toString(StandardCharsets.UTF_8).contains("1.2300"), "A first-page row must have reached the temporary output");
+        assertEquals(recovered, f.output.attempted);
+        assertEquals(recovered ? 1 : 0, f.hooks.commits);
+        assertEquals(recovered ? 0 : 1, f.hooks.rollbacks);
+        assertEquals(0, f.hooks.unknowns);
+        assertEquals(recovered ? 1 : 0, frames(f.wire).size(), "A failed source must emit no commit event");
+        assertEquals(recovered ? ExecutionResult.Status.SUCCEEDED : ExecutionResult.Status.FAILED, result.status());
+        assertEquals(recovered ? ExecutionResult.TargetState.COMMITTED : ExecutionResult.TargetState.ROLLED_BACK, result.targetState());
+        assertEquals(recovered ? FailureCode.NONE : FailureCode.READ_FAILED, result.code());
+        if (recovered) assertEquals("AFTER_COMMIT", frames(f.wire).getFirst().path("type").asText());
+        else assertTrue(f.output.discards > 0);
     }
 
     private static final class Fixture {

@@ -26,27 +26,31 @@ final class HttpSourcePlan {
     final String policyHash;
     final long maxBytes;
     final int maxPages;
+    final int maxRetries;
     final FileRecordSource.Format format;
     final List<FieldSpec> fields;
     final RecordSchema schema;
 
-    private HttpSourcePlan(JsonNode source) throws IOException {
+    private HttpSourcePlan(JsonNode source, int maxRetries) throws IOException {
         url = WorkerJson.text(source, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false);
         origin = WorkerJson.text(source, "origin", HttpEndpointPolicy.MAX_URL_LENGTH, false);
         policyId = WorkerJson.text(source, "policyId", 64, false);
         policyHash = lowerHash(source, "policyHash");
         maxBytes = WorkerJson.integer(source, "maxBytes", 1, RecordFileLimits.MAX_BYTES);
         maxPages = (int) SnapshotPlan.optionalInteger(source, "maxPages", 1, 1, 100);
+        this.maxRetries = maxRetries;
         format = FileRecordSource.Format.valueOf(WorkerJson.text(source, "format", 32, false));
         fields = List.copyOf(RecordSnapshotSupport.fields(WorkerJson.array(source, "fields", 1, 256)));
         schema = RecordSnapshotSupport.schema(fields);
     }
 
-    static HttpSourcePlan parse(JsonNode source, JsonNode sourceNode) throws IOException {
+    static HttpSourcePlan parse(JsonNode source, JsonNode sourceNode, String capability) throws IOException {
         try {
-            WorkerJson.allowed(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields");
+            WorkerJson.allowed(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields", "retry");
             JsonNode config = WorkerJson.object(sourceNode, "config");
-            WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages");
+            WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
+            int maxRetries = HttpRetryContract.maxRetries(source, capability);
+            if (maxRetries != HttpRetryContract.maxRetries(config, capability)) throw WorkerJson.invalid();
             String url = WorkerJson.text(source, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false);
             if (!"HTTP_SOURCE".equals(WorkerJson.text(sourceNode, "kind", 32, false))
                     || !SnapshotPlan.nodeId(source, "nodeId").equals(SnapshotPlan.nodeId(sourceNode, "id"))
@@ -58,7 +62,7 @@ final class HttpSourcePlan {
                     || WorkerJson.integer(source, "maxBytes", 1, RecordFileLimits.MAX_BYTES) != WorkerJson.integer(config, "maxBytes", 1, RecordFileLimits.MAX_BYTES)
                     || SnapshotPlan.optionalInteger(source, "maxPages", 1, 1, 100) != SnapshotPlan.optionalInteger(config, "maxPages", 1, 1, 100)
                     || !WorkerJson.array(source, "fields", 1, 256).equals(WorkerJson.array(config, "fields", 1, 256))) throw WorkerJson.invalid();
-            return new HttpSourcePlan(source);
+            return new HttpSourcePlan(source, maxRetries);
         } catch (IOException | RuntimeException failure) {
             throw WorkerJson.invalid();
         }
@@ -92,7 +96,7 @@ final class HttpSourcePlan {
         RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, maxRows,
                 maxValueBytes, RecordFileLimits.MAX_RECORD_BYTES);
         long deadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(timeoutSeconds);
-        return checkedSource(new HttpRecordSource(url, schema, limits, format, maxBytes, maxPages, policy, hooks, deadlineNanos));
+        return checkedSource(new HttpRecordSource(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos));
     }
 
     RecordSource checkedSource(RecordSource delegate) {

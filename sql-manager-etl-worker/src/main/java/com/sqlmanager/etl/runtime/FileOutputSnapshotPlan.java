@@ -46,6 +46,7 @@ final class FileOutputSnapshotPlan {
     }
 
     static boolean httpSource(String capability) {
+        capability = HttpRetryContract.baseCapability(capability);
         return "http-file-output-v1".equals(capability) || "http-file-output-v2".equals(capability)
                 || "http-file-output-v3".equals(capability) || "http-file-output-v4".equals(capability)
                 || "http-file-output-v5".equals(capability) || "http-file-output-v6".equals(capability)
@@ -53,12 +54,14 @@ final class FileOutputSnapshotPlan {
     }
 
     static boolean valueTransforms(String capability) {
+        capability = HttpRetryContract.baseCapability(capability);
         return "file-output-v3".equals(capability) || "file-output-v4".equals(capability)
                 || "http-file-output-v3".equals(capability) || "http-file-output-v4".equals(capability)
                 || "file-output-v8".equals(capability) || "http-file-output-v8".equals(capability);
     }
 
     static FileOutputFormat outputFormat(String capability, String format) throws IOException {
+        capability = HttpRetryContract.baseCapability(capability);
         if (("file-output-v1".equals(capability) || "http-file-output-v1".equals(capability)
                 || "file-output-v3".equals(capability) || "http-file-output-v3".equals(capability)
                 || "file-output-v5".equals(capability) || "http-file-output-v5".equals(capability))
@@ -107,7 +110,7 @@ final class FileOutputSnapshotPlan {
                     snapshot, http ? "HTTP_SOURCE" : "FILE_SOURCE", capability, "FILE_SINK");
             JsonNode plan = WorkerJson.object(snapshot, "plan");
             JsonNode source = WorkerJson.object(plan, "source");
-            HttpSourcePlan httpInput = http ? HttpSourcePlan.parse(source, graph.source()) : null;
+            HttpSourcePlan httpInput = http ? HttpSourcePlan.parse(source, graph.source(), capability) : null;
             if (!http) {
                 WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
                 JsonNode sourceNode = graph.source();
