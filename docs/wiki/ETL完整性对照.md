@@ -1,6 +1,6 @@
 # ETL 完整性对照
 
-文档版本为 `v1.2`，状态更新日期为 2026-12-08。GAP-01 至 GAP-06 及 EXP-01～04 的原验收继续绑定其源码、冻结运行包与前端产物。NDJSON 输出已完成真实 API、浏览器与独立读回，HTTP 受控重试仍待实现。本次专业 ETL 导航和工作区改造处于实施中，验收待补，见第 9 节。
+文档版本为 `v1.4`，状态更新日期为 2026-12-08。GAP-01 至 GAP-06 及 EXP-01～04 的原验收继续绑定其源码、冻结运行包与前端产物。NDJSON、正式 ETL 工作台、HTTP 受控重试与 EXP-06A 节点诊断已完成各自阶段验收。EXP-05 其他连接器、EXP-06B/06C 和 EXP-07～16 仍沿现有队列推进。
 
 本轮按现行需求、队列及可执行契约判断完整性。六项关键缺口均已通过对应验收，第 5 节保留尚未实现的后续能力，第 6 节记录平台及外部环境的未验范围。历史验收记录继续由任务队列追溯。
 
@@ -75,7 +75,7 @@ JDBC 支持组合沿当前 MySQL 8/PostgreSQL 16 与单目标表 INSERT 契约�
 | GAP-08 逐节点指标 | 本轮后续候选。现有 step 行反映 run durable phase，逐节点输入/输出计量需扩展协议。 | run/generation/hash 归属、计数恒等关系、错误定位、样本与日志预算。 |
 | SORT、DEDUP、JOIN、LOOKUP、AGGREGATE | 后续候选，当前节点词汇与实际 planner/runtime 支持范围分别判断。 | 比较与 NULL 语义、排序前提、重复键、行数扩增、内存/磁盘预算、取消与目标收尾。 |
 | 节点样本预览、版本可视 diff | 精确JSON Pointer版本差异已实现，预检提供编译计划/schema，节点样本预览进入EXP-07。 | 真实转换采样、行/字节/时间/权限预算和目标副作用。 |
-| 通用 HTTP 认证、分页与受控重试 | 当前为策略约束的公开 HTTP 输入及受限 Link 同源分页。HTTP 受控重试仍待实现，非 200 响应沿现行 HTTP_STATUS 失败路径。 | 凭据引用、offset/cursor、429/5xx 退避、Retry-After、累计预算、取消和逐次请求授权。 |
+| 通用 HTTP 认证、分页与受控重试 | 公开 HTTP 输入使用地址策略与 Link 同源分页；`http-status-retry-v1` 已实际验收，每页 0～3 次，仅 429/503，支持 Retry-After、原绝对时限与逐次授权，缺省和 0 不重试。 | 认证与 offset/cursor 待扩展；200 正文失败不重放，公共 DNS/HTTPS 及同制品 admission/pinned 专项边界保留。 |
 | CDC、增量游标、checkpoint 恢复 | 保留一期边界。 | source replay、目标确认 state、提交身份、状态兼容和恢复协调。 |
 | UNKNOWN 自动对账或自动重放 | 当前保持人工核对及目标锁保护。 | 可验证提交事实、可信核对证据、并发审计与安全重跑条件。 |
 | 任意 DAG、多汇、跨表原子事务 | 当前线性链单源单汇，FILE DAG 为 1–8 个 FILE 源、必须 UNION_ALL、单 JDBC 目标。 | 跨源与多目标的一致性、调度、状态和失败收尾。 |
@@ -166,7 +166,7 @@ NiFi 的生命周期与诊断、Airbyte 的配置发现与目标确认 state、M
 | --- | --- |
 | NDJSON 输出 | FILE、HTTP、JDBC 三类来源的 NDJSON 基础 v7、STRING/NUMBER v8、TEXT/DATE/ASSERT v9 已接通。API 共 27 个运行，24 成功、3 预期失败，独立核对 24 份下载全文，共 84 行，其中 18 份 NDJSON 包含 3 份零行零字节文件。新增 48 个产物数据/确认文件集合精确对应，失败运行确认文件与临时/未知文件均为 0。 |
 | NDJSON 真实浏览器 | Chromium 153 正常编辑、保存、预检、发布、运行和下载，17 项检查、52 次请求通过。独立核对高级转换产物 241 字节/2 行与空产物 0 字节/0 行，精确 INT64、DECIMAL、日期、Unicode 和 null 一致。 |
-| HTTP 受控重试 | 待实现。当前公开 HTTP 与 Link 同源分页已有，非 200 返回 HTTP_STATUS。429/5xx、Retry-After、退避、跨尝试累计预算、取消与逐次授权继续沿 EXP-05 的后续契约实施。 |
+| HTTP 受控重试 | 已实际集成并导入主树，127 项真实 API、25 项正式 UI 检查及独立 HTTP/SQL/文件读回通过。每页 0～3 次，仅 429/503、Retry-After、受控退避、原绝对时限、逐次授权与取消；原包身份和未验边界继续保留。 |
 | UI 官方结构研究 | Airbyte、Apache NiFi、Azure Data Factory、Apache Hop 共 4 产品、9 篇官方正文、22 条精确短引。20 条检索记录包含 12 个 HTTP 200 和 8 条保留失败，原矩阵 97 条来源逐项保留。离线取证一致性校验 114/114 通过。 |
 | 专业 ETL 界面 | 实施中，验收待补。采用数据开发、数据资源、运行运维与系统管理分组，作业内安排设计、已发布版本和运行历史。待验证正常菜单路径、节点配置、真实监控数据、分页与详情、版本/运行操作、中英文、主题、响应式、键盘/焦点及控制台。 |
 
@@ -194,3 +194,13 @@ EtlRunService 仅为任务 worker 子进程请求节点诊断；新版 worker �
 RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 schema5 诊断由 recordResultObservation 同事务保存，成功返回后才发送首个 RESULT ACK 字节；失败不发该 ACK，也不降级已持久终态。未协商时仍走原七字段 summary。新增回归保留协商/事务前 ACK 首红；worker 接线门214项、backend会话/服务/协议/存储门70项均实际执行，0失败/错误/跳过，冻结输入相同且限定 sweeper 退出0。service 测试中另一个失败来自 fixture 缺 maxRows，按有界契约补齐，生产校验未放松。
 
 证据沿 etl-metrics-runtime/{activation-red,activation-green,session-red,service-red,session-service-green,session-service-green-r2}/。这些门含协议替身与提前取消，不等于新metrics实体包真实运行或正式UI验收；同包 FILE/HTTP/JDBC/DAG 成功、失败、取消、独立持久化读回及正式UI仍待执行，EXP06及整体goal继续开放。
+
+### 2026-12-08 EXP-06A 正式节点诊断与新包验收
+
+正式运行详情提供版本化节点 input/output/dropped/rejected、固定安全码及从 0 开始的 rule/field 索引。真实 0 保留；历史缺诊断、未知版本和损坏数据明确不可用，不推算补零，也不通过技术 JSON 展示原始诊断。输入可能含批写未决记录，output 不代表事务已提交或文件已发布；schema5 独立诊断与原七字段摘要、提交握手仍分别保留。
+
+新 metrics 包真实 FILE/HTTP/JDBC/DAG 成功、失败、取消等 16 例通过，API 与独立 SQL 的 run/generation/hash/摘要/诊断一致，30 条 SQL 均退出 0，5 份文件全文、UTF-8 SHA256 和长度一致。复用原已独审运行，不因前端修复重跑后端。DAG 合同仍限 FILE_SOURCE、已允许转换、UNION_ALL、JDBC_SINK；FILE/DAG 取消无逐节点 CANCELLED 事件的事实保留，按终态 CANCELLED/ROLLED_BACK、目标 0 和未伪造 rejected 核验。初轮 COMMIT_OUTCOME_UNKNOWN 原证继续保留。
+
+前端旧全量门 1038 实际通过作为既有证据；本次最终冻结 88 个生产输入，相关门 394 实际通过、0 失败/跳过，lint/i18n/build 均退出 0。52 文件新 dist 身份为 `7b564bc3ec0c917088bc7afda8e72df1753ae19c7cffb7cc3b0475960a0cd843`。同产物浏览器 27 项检查和中英文各 1280×600、390×640、1280×400 共 6 组键盘焦点序列通过，控制台/运行异常 0；已查看窄屏、短屏、未决失败、取消、暗色零值、历史和安全事件实图。焦点遮挡首红、仅 margin/同步 focus 不足的中间失败均保留；最终随响应式重排保持表头可见，离开表格不抢焦点，移除表格释放观察器。
+
+证据沿 `etl-metrics-package-r1/runtime/{metrics-api-1796674699875,focus-bilingual-new-r11,browser-formal-new-r12}/` 与 `etl-metrics-ui/focus-r11/`。历史无诊断用受控 schema5 行夹具，非旧 binary 执行；future/invalid/8-events 仅 presentation-only response override，不称协议或持久化实装。backend/worker 原 JAR 未变；打包 skipTests 不计测试执行。原 Windows POSIX/ACL skip、同制品 admission/pinned、COUNT/records NOT_RUN、其他连接器和 EXP-06B/06C、EXP-07～16 仍开放，本阶段验收不代表完整 ETL 交付。

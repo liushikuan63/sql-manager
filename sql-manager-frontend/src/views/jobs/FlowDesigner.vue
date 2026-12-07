@@ -594,6 +594,7 @@
                 <div><dt>{{ t('jobs.workspace.resultCode') }}</dt><dd>{{ details.runs.resultSummary.code ?? '—' }}</dd></div>
               </template>
             </dl>
+            <RunNodeDiagnostics v-if="kind === 'runs'" :diagnostics="details.runs.nodeDiagnostics" />
             <section v-if="kind === 'runs' && details.runs.steps?.length" class="run-steps">
               <h3>{{ t('jobs.workspace.steps') }}</h3>
               <div class="history-table-scroll" role="region" :aria-label="t('jobs.workspace.steps')" tabindex="0">
@@ -619,7 +620,7 @@
                 </li>
               </ul>
             </section>
-            <details class="technical-details"><summary>{{ t('jobs.workspace.technicalDetails') }}</summary><pre tabindex="0">{{ pretty(details[kind]) }}</pre></details>
+            <details class="technical-details"><summary>{{ t('jobs.workspace.technicalDetails') }}</summary><pre tabindex="0">{{ pretty(kind === 'runs' ? runDetailsForDisplay(details[kind]) : details[kind]) }}</pre></details>
           </details>
         </el-card>
       </template>
@@ -636,6 +637,8 @@ import { useUserStore } from '@/stores/user'
 import { getFlow, createFlow, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
+import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
+import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
 import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry } from './flowDefinition'

@@ -166,8 +166,8 @@ M1 的新增结果值和 envelope 复用现有列，该阶段没有结构迁移�
 
 | ID | 最小完整目标 | 前置依赖 | 状态 |
 | --- | --- | --- | --- |
-| EXP-05 | 逐连接器配置发现、连接检查与读写，格式、HTTP认证/分页/重试 | 现有source/sink capability | 待执行 |
-| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | 待执行 |
+| EXP-05 | 逐连接器配置发现、连接检查与读写，格式、HTTP认证/分页/重试 | 现有source/sink capability | 部分完成：NDJSON 与受控 HTTP 重试已验；其他连接器/认证/分页待执行 |
+| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | A 节点诊断与正式 UI 本阶段已验；B 质量策略、C 跨记录仍待执行 |
 | EXP-07 | 节点样本预览与独立PREVIEW执行 | 源策略、typed runtime、EXP-06适用归属 | 待执行 |
 | EXP-08 | 类型化参数、环境引用重绑和Git/CI推广 | EXP-02定义包 | 待执行 |
 | EXP-09 | 输入完成语义、有界稳定SORT、精确FIRST DEDUP | 比较键、取消、缓冲预算 | 待执行 |
@@ -287,3 +287,13 @@ EtlRunService 仅为任务 worker 子进程请求节点诊断；新版 worker �
 RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 schema5 诊断由 recordResultObservation 同事务保存，成功返回后才发送首个 RESULT ACK 字节；失败不发该 ACK，也不降级已持久终态。未协商时仍走原七字段 summary。新增回归保留协商/事务前 ACK 首红；worker 接线门214项、backend会话/服务/协议/存储门70项均实际执行，0失败/错误/跳过，冻结输入相同且限定 sweeper 退出0。service 测试中另一个失败来自 fixture 缺 maxRows，按有界契约补齐，生产校验未放松。
 
 证据沿 etl-metrics-runtime/{activation-red,activation-green,session-red,service-red,session-service-green,session-service-green-r2}/。这些门含协议替身与提前取消，不等于新metrics实体包真实运行或正式UI验收；同包 FILE/HTTP/JDBC/DAG 成功、失败、取消、独立持久化读回及正式UI仍待执行，EXP06及整体goal继续开放。
+
+### 2026-12-08 EXP-06A 正式节点诊断与新包验收
+
+正式运行详情提供版本化节点 input/output/dropped/rejected、固定安全码及从 0 开始的 rule/field 索引。真实 0 保留；历史缺诊断、未知版本和损坏数据明确不可用，不推算补零，也不通过技术 JSON 展示原始诊断。输入可能含批写未决记录，output 不代表事务已提交或文件已发布；schema5 独立诊断与原七字段摘要、提交握手仍分别保留。
+
+新 metrics 包真实 FILE/HTTP/JDBC/DAG 成功、失败、取消等 16 例通过，API 与独立 SQL 的 run/generation/hash/摘要/诊断一致，30 条 SQL 均退出 0，5 份文件全文、UTF-8 SHA256 和长度一致。复用原已独审运行，不因前端修复重跑后端。DAG 合同仍限 FILE_SOURCE、已允许转换、UNION_ALL、JDBC_SINK；FILE/DAG 取消无逐节点 CANCELLED 事件的事实保留，按终态 CANCELLED/ROLLED_BACK、目标 0 和未伪造 rejected 核验。初轮 COMMIT_OUTCOME_UNKNOWN 原证继续保留。
+
+前端旧全量门 1038 实际通过作为既有证据；本次最终冻结 88 个生产输入，相关门 394 实际通过、0 失败/跳过，lint/i18n/build 均退出 0。52 文件新 dist 身份为 `7b564bc3ec0c917088bc7afda8e72df1753ae19c7cffb7cc3b0475960a0cd843`。同产物浏览器 27 项检查和中英文各 1280×600、390×640、1280×400 共 6 组键盘焦点序列通过，控制台/运行异常 0；已查看窄屏、短屏、未决失败、取消、暗色零值、历史和安全事件实图。焦点遮挡首红、仅 margin/同步 focus 不足的中间失败均保留；最终随响应式重排保持表头可见，离开表格不抢焦点，移除表格释放观察器。
+
+证据沿 `etl-metrics-package-r1/runtime/{metrics-api-1796674699875,focus-bilingual-new-r11,browser-formal-new-r12}/` 与 `etl-metrics-ui/focus-r11/`。历史无诊断用受控 schema5 行夹具，非旧 binary 执行；future/invalid/8-events 仅 presentation-only response override，不称协议或持久化实装。backend/worker 原 JAR 未变；打包 skipTests 不计测试执行。原 Windows POSIX/ACL skip、同制品 admission/pinned、COUNT/records NOT_RUN、其他连接器和 EXP-06B/06C、EXP-07～16 仍开放，本阶段验收不代表完整 ETL 交付。

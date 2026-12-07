@@ -120,6 +120,14 @@ export default {
       readRows: 'Rows read', batchedRows: 'Rows batched', targetState: 'Target commit state', resultCode: 'Result code', technicalDetails: 'Technical details (JSON)',
       limits: 'Execution limits', open: 'Open job', chainHelp: 'Transform chain help', nodeHelp: 'Configuration help', steps: 'Execution steps', node: 'Node', nodeType: 'Node type'
     },
+    diagnostics: {
+      title: 'Node diagnostics', counters: 'Node counters', unavailable: 'Node diagnostics unavailable: this run has no displayable diagnostic data.', unsupported: 'This diagnostic version is not supported. Node counters are unavailable.',
+      hint: 'Counters reflect actual node processing. Inputs may remain unresolved; outputs do not confirm target commits or file publication.',
+      input: 'Input', output: 'Output', dropped: 'Dropped', rejected: 'Rejected', error: 'Record error',
+      events: 'Safe events ({count})', noEvents: 'No safe events were recorded.', elapsed: '{milliseconds} ms',
+      rule: 'Rule index {index}', field: 'Field index {index}', truncated: 'Only the first 8 safe events are retained; later events were truncated. Indices start at 0.',
+      codes: { transform: 'Invalid transform value', source: 'Source read failed', sink: 'Sink write failed', cancelled: 'Run cancelled', timeout: 'Run timed out' }
+    },
     lifecycle: {
       search: 'Search flow name or description',
       clone: 'Duplicate flow',

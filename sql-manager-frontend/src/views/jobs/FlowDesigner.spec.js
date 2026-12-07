@@ -996,6 +996,44 @@ describe('read-only history, identity changes and leave safety', () => {
 })
 
 describe('frozen run acceptance and status-idempotent cancellation', () => {
+  it('shows node diagnostics with real zero counters in the formal run details', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { nodeDiagnostics: {
+      version: 1, nodes: [{ nodeId: 'source', kind: 'FILE_SOURCE', input: 0, output: 0, dropped: 0, rejected: 0, error: null }],
+      events: [], eventsTruncated: false
+    } }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    const panel = wrapper.get('[data-testid="node-diagnostics"]')
+    expect(panel.findAll('tbody tr')).toHaveLength(1)
+    expect(panel.findAll('tbody td.numeric').map(cell => cell.text())).toEqual(['0', '0', '0', '0'])
+  })
+
+  it('shows missing node diagnostics as unavailable without inventing zero rows', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { nodeDiagnostics: null }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    const panel = wrapper.get('[data-testid="node-diagnostics"]')
+    expect(panel.text()).toContain('节点诊断不可用')
+    expect(panel.find('table').exists()).toBe(false)
+  })
+
+  it('keeps unknown node diagnostics out of both the panel and technical JSON', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('FAILED', { nodeDiagnostics: {
+      version: 99, nodes: [{ nodeId: 'source', input: 0 }], rawException: 'PRIVATE_ROW_AND_FIELD_SENTINEL'
+    } }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    expect(wrapper.get('[data-testid="node-diagnostics"]').text()).toContain('诊断版本暂不支持')
+    expect(wrapper.text()).not.toContain('PRIVATE_ROW_AND_FIELD_SENTINEL')
+    expect(wrapper.find('.technical-details pre').text()).not.toContain('nodeDiagnostics')
+  })
+
   it.each(['ADMIN', 'DBA'])('%s runs only an explicit published version, never implicitly saving/publishing a dirty draft', async role => {
     api.user.userRole = role
     api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED'))

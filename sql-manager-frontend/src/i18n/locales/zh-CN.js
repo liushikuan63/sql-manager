@@ -120,6 +120,14 @@ export default {
       readRows: '读取行数', batchedRows: '批写行数', targetState: '目标提交状态', resultCode: '结果代码', technicalDetails: '技术详情（JSON）',
       limits: '运行限制', open: '打开作业', chainHelp: '转换链说明', nodeHelp: '配置说明', steps: '执行步骤', node: '节点', nodeType: '节点类型'
     },
+    diagnostics: {
+      title: '节点诊断', counters: '节点计数', unavailable: '节点诊断不可用：此运行未提供可展示的诊断数据。', unsupported: '诊断版本暂不支持，无法展示节点计数。',
+      hint: '计数记录节点实际处理情况。输入可包含未决记录；输出不代表目标事务提交或文件发布成功。',
+      input: '输入', output: '输出', dropped: '丢弃', rejected: '拒绝', error: '记录错误',
+      events: '安全事件（{count}）', noEvents: '未记录安全事件。', elapsed: '{milliseconds} 毫秒',
+      rule: '规则索引 {index}', field: '字段索引 {index}', truncated: '仅保留前 8 条安全事件；后续事件已截断。索引从 0 开始。',
+      codes: { transform: '转换值无效', source: '来源读取失败', sink: '目标写入失败', cancelled: '运行取消', timeout: '运行超时' }
+    },
     lifecycle: {
       search: '搜索作业名称或描述',
       clone: '复制流程',
