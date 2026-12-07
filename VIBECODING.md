@@ -278,3 +278,12 @@ EXP-16A 先交付只读证据包和目标证据适配器，EXP-16B 再实现受�
 JDBC sink 将 input 与已确认 batch output 分开记录，只有 executeBatch 的逐项结果和 warnings 均通过才完成 output；失败批次保留未决 input，不伪造逐行 rejected。旧 JDBC_SOURCE→MAP→JDBC_SINK 路径同步记录真实工作。FILE sink output 表示编码成功，不表示发布或事务提交；source read/close 错误与 sink 写入/关闭错误分别归属。独审发现的 Observed(raw)→Chain 组合边界已补有效首红（3 个断言失败）：回调生命周期检查与计量现在在同一同步门内，终态/异线程/重入/吞首错后的额外回调不再增数，正常交付后的下游错误仍保留身份且不记 source 错误。另保留写语句独立 close 归属首红（52 项中 1 失败）及修复。
 
 最终受影响 worker 门 506 总、493 实际执行、0 失败/错误、13 平台 skip，冻结输入未变，限定 sweeper 退出 0。证据沿 etl-metrics-sinks/{lifecycle-red,lifecycle-green,jdbc-close-red,final-lf}/。本阶段尚未激活生产协商、RESULT 诊断事务后 ACK 或正式 UI；新包与实际运行验收仍待执行，EXP06 与整体 goal 保持开放。
+
+
+### 2026-12-08 EXP-06A A3c 生产诊断接线（阶段）
+
+EtlRunService 仅为任务 worker 子进程请求节点诊断；新版 worker 显式 offer 后才在 START 选择 v1，无 offer 的旧 worker 保持旧 HELLO/RESULT 路径。worker 从已验证冻结 definition 注册全部真实节点，未到达节点保留实际 0，并将可选采集器传至 FILE/HTTP/JDBC、转换链、DAG 和各 sink 的真实执行入口，不从摘要反推。旧 JDBC MAP ID 同样来自冻结节点。
+
+RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 schema5 诊断由 recordResultObservation 同事务保存，成功返回后才发送首个 RESULT ACK 字节；失败不发该 ACK，也不降级已持久终态。未协商时仍走原七字段 summary。新增回归保留协商/事务前 ACK 首红；worker 接线门214项、backend会话/服务/协议/存储门70项均实际执行，0失败/错误/跳过，冻结输入相同且限定 sweeper 退出0。service 测试中另一个失败来自 fixture 缺 maxRows，按有界契约补齐，生产校验未放松。
+
+证据沿 etl-metrics-runtime/{activation-red,activation-green,session-red,service-red,session-service-green,session-service-green-r2}/。这些门含协议替身与提前取消，不等于新metrics实体包真实运行或正式UI验收；同包 FILE/HTTP/JDBC/DAG 成功、失败、取消、独立持久化读回及正式UI仍待执行，EXP06及整体goal继续开放。

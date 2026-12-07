@@ -102,6 +102,50 @@ class EtlRunSessionTest {
         verify(store).recordResultSummary(eq(RUN), eq(2L), eq(HASH), any());
     }
 
+    @Test void negotiatedResultPersistsSummaryAndDiagnosticsTogetherBeforeAck() throws Exception {
+        ObjectNode result = selectDiagnostics();
+        List<String> events = new ArrayList<>();
+        doAnswer(call -> {
+            com.fasterxml.jackson.databind.JsonNode observed = call.getArgument(4);
+            assertEquals("real_map", observed.at("/nodes/0/nodeId").textValue());
+            assertEquals(0L, observed.at("/nodes/0/input").longValue());
+            assertEquals(1, observed.path("version").intValue());
+            events.add("observation"); return null;
+        }).when(store).recordResultObservation(eq(RUN), eq(2L), eq(result.path("snapshotHash").asText()), any(), any());
+        EventOutput output = new EventOutput(events);
+        session.exchange(input(result), output);
+        assertEquals("observation", events.get(0));
+        assertEquals(1, output.acks.size()); assertTrue(output.acks.get(0).contains("\"seq\":1"));
+        verify(store, never()).recordResultSummary(anyString(), anyLong(), anyString(), any());
+    }
+
+    @Test void diagnosticsPersistenceFailureSuppressesAllResultAckBytesAndKeepsDurableStatus() throws Exception {
+        ObjectNode result = selectDiagnostics();
+        EtlFlowException failure = new EtlFlowException("ETL_STORE_UNAVAILABLE", 503);
+        doThrow(failure).when(store).recordResultObservation(eq(RUN), eq(2L), eq(result.path("snapshotHash").asText()), any(), any());
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        assertSame(failure, assertThrows(EtlFlowException.class, () -> session.exchange(input(result), output)));
+        assertEquals(0, output.size()); assertEquals("FAILED", status.get());
+        session.interrupted(); assertEquals("FAILED", status.get());
+    }
+
+    private ObjectNode selectDiagnostics() throws Exception {
+        com.fasterxml.jackson.databind.ObjectMapper json = new com.fasterxml.jackson.databind.ObjectMapper();
+        ObjectNode snapshot = json.createObjectNode();
+        snapshot.putObject("definition").putArray("nodes").addObject().put("id", "real_map").put("kind", "MAP");
+        snapshot.putObject("plan").putObject("budgets").put("maxRows", 10);
+        String hash = EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString());
+        when(store.getRun(RUN)).thenAnswer(call -> { Map<String, Object> current = run(); current.put("snapshotHash", hash); return current; });
+        session = new EtlRunSession(store, admission, gate, RUN, 2L, hash, NONCE);
+        session.enableDiagnostics(snapshot);
+        ObjectNode result = fileEvent(1, "RESULT", hash).put("status", "FAILED").put("code", "INVALID_CONNECTION")
+                .put("targetState", "NOT_STARTED").put("readRows", 0).put("batchedRows", 0).put("valueBytes", 0).put("elapsedMillis", 2);
+        ObjectNode data = result.putObject("diagnostics").put("version", 1).put("eventsTruncated", false);
+        data.putArray("nodes").addObject().put("nodeId", "real_map").put("kind", "MAP").put("input", 0).put("output", 0)
+                .put("dropped", 0).put("rejected", 0).putNull("error");
+        data.putArray("events"); return result;
+    }
+
     @Test
     void resultSummaryFailureSuppressesResultAckWithoutDowngradingDurableStatus() {
         EtlFlowException failure = new EtlFlowException("ETL_STORE_UNAVAILABLE", 503);

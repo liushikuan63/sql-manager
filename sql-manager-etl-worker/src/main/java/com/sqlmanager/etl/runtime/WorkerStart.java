@@ -49,6 +49,7 @@ final class WorkerStart {
     final String jdbcFileOutputArtifactId;
     final Map<Long, Credentials> connections;
     final int diagnosticsVersion;
+    final NodeMetrics metrics;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -57,7 +58,7 @@ final class WorkerStart {
                         FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
                         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
                         String jdbcFileOutputArtifactId,
-                        Map<Long, Credentials> connections, int diagnosticsVersion) {
+                        Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
@@ -67,6 +68,7 @@ final class WorkerStart {
         this.jdbcFileOutputArtifactId = jdbcFileOutputArtifactId;
         this.connections = Map.copyOf(connections);
         this.diagnosticsVersion = diagnosticsVersion;
+        this.metrics = metrics;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -295,7 +297,8 @@ final class WorkerStart {
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
-                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion);
+                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
+                diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot));
     }
 
     static final class Credentials {

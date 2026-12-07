@@ -204,7 +204,12 @@ public class EtlRunService {
             BufferedInputStream workerInput = new BufferedInputStream(process.getInputStream());
             ObjectNode protectedStart = null;
             try {
-                protectedStart = EtlWorkerProtocol.sealStart(start, EtlWorkerProtocol.readHello(workerInput), random);
+                EtlWorkerProtocol.Handshake handshake = EtlWorkerProtocol.readHandshake(workerInput, true);
+                if (handshake.diagnosticsVersion != 0) {
+                    start.put("diagnosticsVersion", handshake.diagnosticsVersion);
+                    session.enableDiagnostics(snapshot);
+                }
+                protectedStart = EtlWorkerProtocol.sealStart(start, handshake.key, random);
                 EtlWorkerProtocol.write(protectedStart, EtlWorkerProtocol.START_BYTES, process.getOutputStream());
             } finally {
                 start.remove("connections");
@@ -256,7 +261,10 @@ public class EtlRunService {
     }
 
     Process startWorker(String[] command) throws IOException {
-        return new ProcessBuilder(command[0], "-Xms32m", "-Xmx256m", "-Dfile.encoding=UTF-8", "-jar", command[1]).start();
+        ProcessBuilder process = new ProcessBuilder(command[0], "-Xms32m", "-Xmx256m", "-Dfile.encoding=UTF-8", "-jar", command[1]);
+        // Child-only request: an old worker ignores it and retains the exact legacy HELLO/RESULT.
+        process.environment().put("SQL_MANAGER_ETL_NODE_DIAGNOSTICS", "1");
+        return process.start();
     }
 
     private ObjectNode start(Map<String, Object> run, JsonNode snapshot, String nonce) {

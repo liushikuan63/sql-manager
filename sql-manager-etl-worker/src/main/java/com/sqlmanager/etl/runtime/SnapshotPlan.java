@@ -28,13 +28,15 @@ final class SnapshotPlan {
     final FrozenTable sink;
     final JdbcBatchPlan jdbc;
     final Map<Long, String> connectionHashes;
+    final String mapNodeId;
 
     private SnapshotPlan(FrozenTable source, FrozenTable sink, JdbcBatchPlan jdbc,
-                         Map<Long, String> connectionHashes) {
+                         Map<Long, String> connectionHashes, String mapNodeId) {
         this.source = source;
         this.sink = sink;
         this.jdbc = jdbc;
         this.connectionHashes = Map.copyOf(connectionHashes);
+        this.mapNodeId = mapNodeId;
     }
 
     static SnapshotPlan parse(JsonNode snapshot) throws IOException {
@@ -91,7 +93,8 @@ final class SnapshotPlan {
             ArrayNode targets = WorkerJson.array(snapshot, "targetKeys", 1, 1);
             if (!targets.get(0).isTextual() || !targets.get(0).textValue().equals(sink.tableIdentity)) throw WorkerJson.invalid();
             JdbcPredicate predicate = JdbcPredicate.parse(source.whereCondition, source.jdbc.recordSchema());
-            return new SnapshotPlan(source, sink, new JdbcBatchPlan(source.jdbc, sink.jdbc, converted, predicate, budgets), hashes);
+            return new SnapshotPlan(source, sink, new JdbcBatchPlan(source.jdbc, sink.jdbc, converted, predicate, budgets), hashes,
+                    nodeId(definition.get("MAP"), "id"));
         } catch (IllegalArgumentException | ArithmeticException | NullPointerException failure) {
             throw WorkerJson.invalid();
         }

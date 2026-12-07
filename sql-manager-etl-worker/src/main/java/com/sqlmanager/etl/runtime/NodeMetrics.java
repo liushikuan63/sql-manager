@@ -46,6 +46,14 @@ final class NodeMetrics {
     private final List<Event> events = new ArrayList<>();
     private boolean eventsTruncated;
 
+    static NodeMetrics fromSnapshot(com.fasterxml.jackson.databind.JsonNode snapshot) throws java.io.IOException {
+        NodeMetrics metrics = new NodeMetrics();
+        for (var node : WorkerJson.array(WorkerJson.object(snapshot, "definition"), "nodes", 1, MAX_NODES)) {
+            metrics.register(SnapshotPlan.nodeId(node, "id"), WorkerJson.text(node, "kind", 32, false));
+        }
+        return metrics;
+    }
+
     synchronized void register(String nodeId, String kind) {
         if (nodeId == null || !nodeId.matches("[A-Za-z_][A-Za-z0-9_-]{0,127}") || kind == null || !KINDS.contains(kind)) throw invalid();
         Counter existing = nodes.get(nodeId);
@@ -114,6 +122,14 @@ final class NodeMetrics {
                 } else if (stage == Stage.SOURCE) failure(source, false, code);
                 else if (stage == Stage.SINK) failure(sink, true, code);
             }
+        };
+    }
+
+    JdbcObservations jdbcSink(String sink) {
+        return new JdbcObservations() {
+            public void sinkInput() { input(sink, 1); }
+            public void sinkOutput(long count) { complete(sink, Outcome.OUTPUT, count, null); }
+            public void failed(Stage stage, FailureCode code) { if (stage == Stage.SINK) failure(sink, true, code); }
         };
     }
 

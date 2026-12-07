@@ -227,14 +227,83 @@ class EtlRunServiceTest {
         }
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void productionHandshakeSelectsDiagnosticsOnlyWhenOfferedAndPersistsTheSelectedResult(boolean offered) throws Exception {
+        Fixture fixture = new Fixture();
+        Process child = mock(Process.class);
+        ByteArrayOutputStream commands = new ByteArrayOutputStream();
+        when(child.getOutputStream()).thenReturn(commands);
+        when(child.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
+        when(child.waitFor(anyLong(), eq(TimeUnit.SECONDS))).thenReturn(true);
+        java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("RSA"); generator.initialize(2048);
+        java.security.KeyPair keys = generator.generateKeyPair();
+        ObjectNode hello = fixture.json.createObjectNode().put("protocolVersion", 1).put("type", "HELLO")
+                .put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256").put("keyBits", 2048)
+                .put("publicKey", java.util.Base64.getEncoder().encodeToString(keys.getPublic().getEncoded()));
+        if (offered) hello.putArray("diagnosticsVersions").add(1);
+        java.nio.charset.Charset utf8 = java.nio.charset.StandardCharsets.UTF_8;
+        when(child.getInputStream()).thenReturn(new InputStream() {
+            private ByteArrayInputStream current = new ByteArrayInputStream((hello.toString() + "\n").getBytes(utf8));
+            private boolean sent;
+            private boolean prepare() throws IOException {
+                if (current.available() > 0) return true;
+                if (sent) return false;
+                sent = true;
+                ObjectNode start = (ObjectNode) fixture.json.readTree(commands.toByteArray());
+                assertNotNull(start, "service rejected a supported diagnostic offer");
+                assertEquals(offered, start.has("diagnosticsVersion"));
+                if (offered) assertEquals(1, start.path("diagnosticsVersion").intValue());
+                ObjectNode result = start.deepCopy();
+                result.remove(java.util.Arrays.asList("snapshot", "sealedConnections", "diagnosticsVersion"));
+                result.put("type", "RESULT").put("seq", 1).put("status", "FAILED").put("code", "INVALID_CONNECTION")
+                        .put("targetState", "NOT_STARTED").put("readRows", 0).put("batchedRows", 0).put("valueBytes", 0).put("elapsedMillis", 1);
+                if (offered) {
+                    ObjectNode data = result.putObject("diagnostics").put("version", 1).put("eventsTruncated", false);
+                    data.putArray("nodes").addObject().put("nodeId", "real_map").put("kind", "MAP").put("input", 0).put("output", 0)
+                            .put("dropped", 0).put("rejected", 0).putNull("error"); data.putArray("events");
+                }
+                current = new ByteArrayInputStream((result.toString() + "\n").getBytes(utf8)); return true;
+            }
+            @Override public int read() throws IOException { return prepare() ? current.read() : -1; }
+            @Override public int read(byte[] bytes, int offset, int length) throws IOException { return prepare() ? current.read(bytes, offset, length) : -1; }
+        });
+        EtlRunService service = new EtlRunService(fixture.store, fixture.fileStore, new EtlHttpPolicy(""), fixture.admission,
+                fixture.sources, fixture.cipher, fixture.gate, fixture.json, fixture.java.toString(), fixture.jar.toString()) {
+            @Override Process startWorker(String[] command) { return child; }
+        };
+        try {
+            service.recoverUnfinishedRuns(); fixture.prepareRun();
+            Map<String, Object> version = fixture.store.getVersion(FLOW, VERSION);
+            ObjectNode snapshot = (ObjectNode) version.get("snapshot");
+            snapshot.putObject("definition").putArray("nodes").addObject().put("id", "real_map").put("kind", "MAP");
+            ((ObjectNode) snapshot.path("plan").path("budgets")).put("maxRows", 10);
+            String hash = EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString());
+            version.put("snapshotHash", hash); fixture.state.get().put("snapshotHash", hash);
+            invokeExecution(service);
+            assertEquals("FAILED", fixture.state.get().get("status"));
+            if (offered) {
+                verify(fixture.store).recordResultObservation(eq(RUN), eq(2L), eq(hash), any(), any());
+                verify(fixture.store, never()).recordResultSummary(anyString(), anyLong(), anyString(), any());
+            } else {
+                verify(fixture.store).recordResultSummary(eq(RUN), eq(2L), eq(hash), any());
+                verify(fixture.store, never()).recordResultObservation(anyString(), anyLong(), anyString(), any(), any());
+            }
+            assertEquals(2, new String(commands.toByteArray(), utf8).trim().split("\n").length);
+        } finally { service.close(); fixture.service.close(); }
+    }
+
     private static Throwable executeFailure(EtlRunService service) throws Exception {
+        return assertThrows(java.lang.reflect.InvocationTargetException.class, () -> invokeExecution(service)).getCause();
+    }
+
+    private static void invokeExecution(EtlRunService service) throws Exception {
         Class<?> executionType = Class.forName(EtlRunService.class.getName() + "$Execution");
         java.lang.reflect.Constructor<?> constructor = executionType.getDeclaredConstructor(String.class);
         constructor.setAccessible(true);
         Object execution = constructor.newInstance(RUN);
         java.lang.reflect.Method execute = EtlRunService.class.getDeclaredMethod("execute", executionType);
         execute.setAccessible(true);
-        return assertThrows(java.lang.reflect.InvocationTargetException.class, () -> execute.invoke(service, execution)).getCause();
+        execute.invoke(service, execution);
     }
 
     private static Map<String, Object> run(String status, String hash) {

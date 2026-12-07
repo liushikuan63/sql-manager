@@ -23,6 +23,40 @@ import static com.sqlmanager.etl.runtime.RuntimeTestSupport.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class EtlWorkerMainTest {
+    @Test void negotiatedDiagnosticsRegisterEveryFrozenNodeBeforeEarlyCancellationWithoutOpeningConnections() throws Exception {
+        for (ObjectNode frame : List.of(start(), FileRuntimeTestSupport.fileStart(), FileOutputTestSupport.startFrame(),
+                HttpFileOutputTestSupport.startFrame("CSV"), JdbcFileOutputTestSupport.startFrame("CSV"),
+                FileDagTestSupport.frame(start(), "/synthetic/first", "[]", "/synthetic/second", "[]"))) {
+            frame.put("diagnosticsVersion", 1);
+            ByteArrayOutputStream output = new ByteArrayOutputStream(), errors = new ByteArrayOutputStream();
+            AtomicInteger opens = new AtomicInteger();
+            int exit = EtlWorkerMain.run(new ParentPipe(frame, output, request -> request.path("seq").asLong() == 1
+                    ? "CANCELLED" : "ACKNOWLEDGED"), output, print(errors), credentials -> {
+                opens.incrementAndGet(); throw new SQLException("MUST_NOT_OPEN");
+            }, true);
+            assertEquals(1, wireFrames(output).getFirst().at("/diagnosticsVersions/0").asInt());
+            assertEquals(1, exit); assertEquals(0, opens.get()); assertEquals(0, errors.size());
+            ObjectNode result = frames(output).getLast();
+            assertEquals("RESULT", result.path("type").asText());
+            assertEquals("CANCELLED", result.path("code").asText());
+            assertEquals(1, result.at("/diagnostics/version").asInt());
+            assertEquals(frame.at("/snapshot/definition/nodes").size(), result.at("/diagnostics/nodes").size());
+            for (var node : result.at("/diagnostics/nodes")) {
+                assertEquals(0, node.path("input").longValue()); assertEquals(0, node.path("output").longValue());
+                assertEquals(0, node.path("rejected").longValue()); assertTrue(node.path("error").isNull());
+            }
+        }
+    }
+
+    @Test void offeredButUnselectedDiagnosticsKeepLegacyResultShape() throws Exception {
+        ObjectNode frame = start(); ByteArrayOutputStream output = new ByteArrayOutputStream(), errors = new ByteArrayOutputStream();
+        EtlWorkerMain.run(new ParentPipe(frame, output, request -> request.path("seq").asLong() == 1
+                ? "CANCELLED" : "ACKNOWLEDGED"), output, print(errors), credentials -> { throw new AssertionError("MUST_NOT_OPEN"); }, true);
+        assertEquals(1, wireFrames(output).getFirst().at("/diagnosticsVersions/0").asInt());
+        assertEquals(0, errors.size()); assertEquals(14, frames(output).getLast().size());
+        assertFalse(frames(output).getLast().has("diagnostics"));
+    }
+
     @Test void invalidStartNeverOpensAnyConnectionOrEchoesPrivateData() {
         List<Consumer<ObjectNode>> changes = List.of(
                 f -> f.put("protocolVersion", 2), f -> f.put("generation", "7"), f -> f.put("generation", 0),

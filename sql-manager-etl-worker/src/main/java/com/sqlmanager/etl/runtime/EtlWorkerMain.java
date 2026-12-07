@@ -5,6 +5,7 @@ import com.sqlmanager.etl.connector.jdbc.ExecutionResult;
 import com.sqlmanager.etl.connector.jdbc.FailureCode;
 import com.sqlmanager.etl.connector.jdbc.JdbcBatchExecutor;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
+import com.sqlmanager.etl.connector.jdbc.JdbcObservations;
 import com.sqlmanager.etl.connector.jdbc.RecordJdbcExecutor;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
 
@@ -43,7 +44,8 @@ public final class EtlWorkerMain {
                 errors.println("WORKER_PROTOCOL_ERROR");
                 exit = 1;
             } else {
-                exit = run(input, output, errors, EtlWorkerMain::openConnection);
+                exit = run(input, output, errors, EtlWorkerMain::openConnection,
+                        "1".equals(System.getenv("SQL_MANAGER_ETL_NODE_DIAGNOSTICS")));
             }
         } catch (Throwable failure) {
             errors.println("WORKER_INTERNAL_ERROR");
@@ -54,22 +56,27 @@ public final class EtlWorkerMain {
 
     /** Package-private seams are tests only; production always uses DriverManager and the real executor. */
     static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener) {
+        return run(input, output, errors, opener, false);
+    }
+
+    static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener, boolean diagnosticsRequested) {
         long started = System.nanoTime();
         BufferedInputStream pipe = new BufferedInputStream(input, 8192);
         WorkerStart start;
         try {
             KeyPair handshake = WorkerStart.newHandshakeKeyPair();
-            byte[] hello = WorkerStart.hello(handshake.getPublic()).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] hello = WorkerStart.hello(handshake.getPublic(), diagnosticsRequested).toString().getBytes(StandardCharsets.UTF_8);
             if (hello.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
             output.write(hello);
             output.write('\n');
             output.flush();
-            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES), handshake.getPrivate());
+            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES), handshake.getPrivate(), diagnosticsRequested);
         } catch (Exception failure) {
             errors.println("WORKER_PROTOCOL_ERROR");
             return 1;
         }
         PipeExecutionHooks hooks = new PipeExecutionHooks(start, pipe, output);
+        NodeMetrics nodes = start.metrics;
         Connection source = null;
         Connection target = null;
         ExecutionResult result;
@@ -79,13 +86,13 @@ public final class EtlWorkerMain {
             if (start.fileOutputPlan != null) {
                 executorEntered = true;
                 result = new FileArtifactExecutor().execute(start.fileOutputPlan, start.fileRoot, start.httpPolicy, start.fileOutputRoot,
-                        start.fileOutputArtifactId, hooks, hooks, started);
+                        start.fileOutputArtifactId, hooks, hooks, started, nodes);
             } else if (start.jdbcFileOutputPlan != null) {
                 FileArtifactExecutor executor = new FileArtifactExecutor();
                 source = opener.open(start.connections.get(start.jdbcFileOutputPlan.source.connectionId));
                 PhysicalConnectionVerifier.verify(source, start.jdbcFileOutputPlan.source);
                 hooks.checkMayWrite();
-                FileOutputSnapshotPlan.Metrics metrics = new FileOutputSnapshotPlan.Metrics();
+                FileOutputSnapshotPlan.Metrics metrics = new FileOutputSnapshotPlan.Metrics(nodes);
                 RecordSource records = start.jdbcFileOutputPlan.source(source, hooks, started, metrics);
                 source = null; // The source wrapper now owns the connection and the executor owns the wrapper.
                 executorEntered = true;
@@ -94,21 +101,24 @@ public final class EtlWorkerMain {
             } else if (start.httpPlan != null) {
                 target = opener.open(start.connections.get(start.httpPlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.httpPlan.sink);
-                RecordSource records = start.httpPlan.source(start.httpPolicy, hooks, started);
+                RecordSource records = start.httpPlan.source(start.httpPolicy, hooks, started, nodes);
                 executorEntered = true;
-                result = new RecordJdbcExecutor().execute(records, target, start.httpPlan.records, hooks);
+                result = new RecordJdbcExecutor().execute(records, target, start.httpPlan.records, hooks,
+                        sinkObservations(nodes, start.httpPlan.sink.nodeId));
             } else if (start.filePlan != null) {
                 target = opener.open(start.connections.get(start.filePlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.filePlan.sink);
-                RecordSource records = start.filePlan.source(start.fileRoot, hooks, started);
+                RecordSource records = start.filePlan.source(start.fileRoot, hooks, started, nodes);
                 executorEntered = true;
-                result = new RecordJdbcExecutor().execute(records, target, start.filePlan.records, hooks);
+                result = new RecordJdbcExecutor().execute(records, target, start.filePlan.records, hooks,
+                        sinkObservations(nodes, start.filePlan.sink.nodeId));
             } else if (start.fileDagPlan != null) {
                 target = opener.open(start.connections.get(start.fileDagPlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.fileDagPlan.sink);
-                RecordSource records = start.fileDagPlan.source(start.fileDagRoots, hooks, started);
+                RecordSource records = start.fileDagPlan.source(start.fileDagRoots, hooks, started, nodes);
                 executorEntered = true;
-                result = new RecordJdbcExecutor().execute(records, target, start.fileDagPlan.records, hooks);
+                result = new RecordJdbcExecutor().execute(records, target, start.fileDagPlan.records, hooks,
+                        sinkObservations(nodes, start.fileDagPlan.sink.nodeId));
             } else if (start.jdbcChainPlan != null) {
                 source = opener.open(start.connections.get(start.jdbcChainPlan.source.connectionId));
                 PhysicalConnectionVerifier.verify(source, start.jdbcChainPlan.source);
@@ -116,9 +126,10 @@ public final class EtlWorkerMain {
                 target = opener.open(start.connections.get(start.jdbcChainPlan.sink.connectionId));
                 if (source == target) throw new PhysicalConnectionVerifier.PreflightFailure(FailureCode.INVALID_CONNECTION);
                 PhysicalConnectionVerifier.verify(target, start.jdbcChainPlan.sink);
-                RecordSource records = start.jdbcChainPlan.source(source, hooks, started);
+                RecordSource records = start.jdbcChainPlan.source(source, hooks, started, nodes);
                 executorEntered = true;
-                result = new RecordJdbcExecutor().execute(records, target, start.jdbcChainPlan.records, hooks);
+                result = new RecordJdbcExecutor().execute(records, target, start.jdbcChainPlan.records, hooks,
+                        sinkObservations(nodes, start.jdbcChainPlan.sink.nodeId));
             } else {
                 source = opener.open(start.connections.get(start.plan.source.connectionId));
                 PhysicalConnectionVerifier.verify(source, start.plan.source);
@@ -127,7 +138,8 @@ public final class EtlWorkerMain {
                 if (source == target) throw new PhysicalConnectionVerifier.PreflightFailure(FailureCode.INVALID_CONNECTION);
                 PhysicalConnectionVerifier.verify(target, start.plan.sink);
                 executorEntered = true;
-                result = new JdbcBatchExecutor().execute(source, target, start.plan.jdbc, hooks);
+                result = new JdbcBatchExecutor().execute(source, target, start.plan.jdbc, hooks, nodes == null ? JdbcObservations.NONE
+                        : nodes.jdbc(start.plan.source.nodeId, start.plan.mapNodeId, start.plan.sink.nodeId));
             }
         } catch (Exception failure) {
             if (executorEntered) {
@@ -151,7 +163,7 @@ public final class EtlWorkerMain {
             if (source != target) close(source);
         }
         try {
-            hooks.result(result); // Exit 0 is impossible without the durable RESULT ACK.
+            hooks.result(result, nodes); // Exit 0 is impossible without the durable RESULT ACK.
         } catch (Exception failure) {
             if (result.targetState() != ExecutionResult.TargetState.NOT_STARTED) bestEffortUnknown(hooks);
             errors.println("WORKER_ACK_FAILED");
@@ -184,6 +196,10 @@ public final class EtlWorkerMain {
 
     private static void bestEffortUnknown(PipeExecutionHooks hooks) {
         try { hooks.outcomeUnknown(); } catch (Exception ignored) { /* Parent retains its durable fencing state. */ }
+    }
+
+    private static JdbcObservations sinkObservations(NodeMetrics nodes, String sink) {
+        return nodes == null ? JdbcObservations.NONE : nodes.jdbcSink(sink);
     }
 
     private static void close(Connection connection) {

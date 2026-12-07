@@ -58,6 +58,10 @@ final class EtlRunSession {
                 fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null);
     }
 
+    void enableDiagnostics(JsonNode snapshot) throws IOException {
+        protocol.enableDiagnostics(snapshot);
+    }
+
     void exchange(InputStream input, OutputStream output) throws IOException {
         for (;;) {
             ObjectNode frame = protocol.read(input);
@@ -69,8 +73,12 @@ final class EtlRunSession {
                 writesPossible = true;
             }
             if ("RESULT".equals(type)) {
-                // The independent summary transaction must commit before even the first ACK byte.
-                store.recordResultSummary(runId, generation, snapshotHash, EtlResultSummary.fromFrame(frame));
+                // Both observations must commit in one transaction before even the first ACK byte.
+                if (frame.has("diagnostics")) {
+                    store.recordResultObservation(runId, generation, snapshotHash, EtlResultSummary.fromFrame(frame), frame.get("diagnostics"));
+                } else {
+                    store.recordResultSummary(runId, generation, snapshotHash, EtlResultSummary.fromFrame(frame));
+                }
             }
             protocol.acknowledge(frame, decision, output);
             if ("RESULT".equals(type)) {
