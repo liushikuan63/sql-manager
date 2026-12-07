@@ -13,14 +13,14 @@ import static org.mockito.Mockito.mock;
 
 class ManagementSchemaV4Test {
     @Test
-    void freshSchemaPersistsFourVersionAndGenerationBoundPhaseIdentity() {
+    void freshSchemaPersistsCurrentVersionAndGenerationBoundPhaseIdentity() {
         JdbcDataSource ds = database();
         ManagementSchemaManager manager = manager(ds, false);
         manager.prepareSqlInitialization();
         script(ds);
         manager.validateAndRecord();
         JdbcTemplate jdbc = new JdbcTemplate(ds);
-        assertEquals(4, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
         jdbc.update("INSERT INTO t_migration_task_phase(task_id,execution_generation,phase_code,status,update_time) VALUES(9,2,'DATA','SUCCEEDED',CURRENT_TIMESTAMP)");
         assertThrows(RuntimeException.class, () -> jdbc.update("INSERT INTO t_migration_task_phase(task_id,execution_generation,phase_code,status,update_time) VALUES(9,2,'DATA','FAILED',CURRENT_TIMESTAMP)"));
         jdbc.update("INSERT INTO t_migration_task_phase(task_id,execution_generation,phase_code,status,update_time) VALUES(9,3,'DATA','PENDING',CURRENT_TIMESTAMP)");
@@ -46,7 +46,7 @@ class ManagementSchemaV4Test {
         assertEquals(before, jdbc.queryForList("SELECT * FROM t_migration_task"));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_migration_task_phase", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_migration_creation", Integer.class));
-        assertEquals(4, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
     }
 
     @Test
@@ -96,6 +96,7 @@ class ManagementSchemaV4Test {
         JdbcDataSource ds = database();
         script(ds);
         JdbcTemplate jdbc = new JdbcTemplate(ds);
+        jdbc.execute("DROP TABLE IF EXISTS t_etl_run_diagnostics");
         jdbc.execute("DROP TABLE IF EXISTS t_migration_task_phase");
         jdbc.execute("DROP TABLE IF EXISTS t_migration_creation");
         jdbc.execute("DROP TABLE IF EXISTS t_validation_repair");

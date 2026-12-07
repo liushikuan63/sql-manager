@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
 class ManagementSchemaV2Test {
-    private static final String[] ETL_TABLES = {"t_etl_run_result", "t_etl_target_lock", "t_etl_request", "t_etl_step_run",
+    private static final String[] ETL_TABLES = {"t_etl_run_diagnostics", "t_etl_run_result", "t_etl_target_lock", "t_etl_request", "t_etl_step_run",
             "t_etl_run", "t_etl_flow_version", "t_etl_flow"};
 
     @Test
@@ -22,7 +22,7 @@ class ManagementSchemaV2Test {
         manager.prepareSqlInitialization();
         script(ds);
         manager.validateAndRecord();
-        assertEquals(4, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
         for (String table : ETL_TABLES) {
             assertEquals(0, jdbc(ds).queryForObject("SELECT COUNT(*) FROM " + table, Integer.class));
         }
@@ -37,7 +37,7 @@ class ManagementSchemaV2Test {
         assertFalse(tableExists(ds, "t_etl_run_result"));
         script(ds);
         manager.validateAndRecord();
-        assertEquals(4, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
         assertTrue(tableExists(ds, "t_etl_run_result"));
     }
 
@@ -84,7 +84,7 @@ class ManagementSchemaV2Test {
         assertEquals(users, jdbc.queryForList("SELECT * FROM t_sys_user ORDER BY id"));
         assertEquals(tasks, jdbc.queryForList("SELECT * FROM t_migration_task ORDER BY id"));
         assertEquals(checkpoints, jdbc.queryForList("SELECT * FROM t_migration_shard_ckpt ORDER BY task_id,shard_no"));
-        assertEquals(4, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_result", Integer.class));
     }
 
@@ -100,8 +100,8 @@ class ManagementSchemaV2Test {
         resumed.prepareSqlInitialization();
         script(ds);
         resumed.validateAndRecord();
-        assertEquals(4, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
-        assertEquals(4, jdbc(ds).queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
     }
 
     @Test
@@ -144,7 +144,7 @@ class ManagementSchemaV2Test {
         manager.prepareSqlInitialization();
         script(ds);
         manager.validateAndRecord();
-        assertEquals(4, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
         assertEquals("not-a-real-hash", jdbc.queryForObject("SELECT password FROM t_sys_user WHERE id=91", String.class));
         assertEquals(37L, jdbc.queryForObject("SELECT execution_generation FROM t_migration_task WHERE id=92", Long.class));
         assertEquals("checkpoint-9", jdbc.queryForObject("SELECT last_pk_value FROM t_migration_task WHERE id=92", String.class));
@@ -166,7 +166,7 @@ class ManagementSchemaV2Test {
         resumed.prepareSqlInitialization();
         script(ds);
         resumed.validateAndRecord();
-        assertEquals(4, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
     }
 
     @Test
@@ -244,13 +244,13 @@ class ManagementSchemaV2Test {
         manager.validateAndRecord();
         jdbc(ds).execute("ALTER TABLE t_etl_flow ALTER COLUMN revision INT NOT NULL");
         assertThrows(IllegalStateException.class, () -> manager(ds, true).prepareSqlInitialization());
-        assertEquals(4, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
+        assertEquals(ManagementSchemaManager.CURRENT_VERSION, jdbc(ds).queryForObject("SELECT schema_version FROM t_management_schema_version", Integer.class));
     }
 
     @Test
     void futureVersionAndLedgerDriftRefuseWithoutOverwritingVersion() {
         JdbcDataSource ds = versionOne();
-        jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=5,minimum_runtime_version=5");
+        jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=6,minimum_runtime_version=6");
         assertThrows(IllegalStateException.class, () -> manager(ds, true).prepareSqlInitialization());
         assertFalse(tableExists(ds, "t_etl_flow"));
         jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=1,minimum_runtime_version=1");
@@ -266,6 +266,7 @@ class ManagementSchemaV2Test {
         JdbcDataSource ds = database();
         script(ds);
         jdbc(ds).execute("DROP TABLE t_etl_run_result");
+        jdbc(ds).execute("DROP TABLE t_etl_run_diagnostics");
         jdbc(ds).execute("CREATE TABLE t_management_schema_version (scope VARCHAR(64) PRIMARY KEY, schema_version INT NOT NULL, minimum_runtime_version INT NOT NULL, validated_at TIMESTAMP NOT NULL)");
         jdbc(ds).update("INSERT INTO t_management_schema_version VALUES('management',2,2,CURRENT_TIMESTAMP)");
         return ds;

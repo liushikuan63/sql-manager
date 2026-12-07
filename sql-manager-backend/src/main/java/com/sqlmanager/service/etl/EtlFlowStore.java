@@ -333,15 +333,27 @@ public class EtlFlowStore {
     public Map<String, Object> getRunDetails(String runId) {
         final String id = identifier(runId);
         return safely(() -> transaction(() -> {
-            // One statement observes the run and its optional summary together at READ_COMMITTED.
+            // One statement observes the run, both optional observations and their frozen context together.
             List<Map<String, Object>> rows = jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.")
                     + ",s.id AS result_id,s.execution_generation AS result_generation,s.snapshot_hash AS result_hash,s.summary_json AS result_json"
-                    + " FROM t_etl_run r LEFT JOIN t_etl_run_result s ON s.id=r.id WHERE r.id=?", (row, index) -> {
+                    + ",d.id AS diagnostics_id,d.execution_generation AS diagnostics_generation,d.snapshot_hash AS diagnostics_hash,d.diagnostics_json"
+                    + ",v.snapshot_json AS diagnostics_snapshot,v.snapshot_hash AS diagnostics_snapshot_hash"
+                    + ",v.version_no AS diagnostics_version_no,v.protocol_version AS diagnostics_protocol_version"
+                    + " FROM t_etl_run r LEFT JOIN t_etl_run_result s ON s.id=r.id"
+                    + " LEFT JOIN t_etl_run_diagnostics d ON d.id=r.id"
+                    + " LEFT JOIN t_etl_flow_version v ON v.id=r.version_id AND v.flow_id=r.flow_id WHERE r.id=?", (row, index) -> {
                 Map<String, Object> result = RUN_ROW.mapRow(row, index);
                 String resultId = row.getString("result_id");
                 result.put("resultSummary", resultId == null ? JsonNodeFactory.instance.nullNode()
                         : readResultSummary(result, resultId, row.getLong("result_generation"),
                                 row.getString("result_hash"), row.getString("result_json")));
+                String diagnosticsId = row.getString("diagnostics_id");
+                result.put("nodeDiagnostics", diagnosticsId == null ? JsonNodeFactory.instance.nullNode()
+                        : readNodeDiagnostics(result, diagnosticsId, row.getLong("diagnostics_generation"),
+                                row.getString("diagnostics_hash"), row.getString("diagnostics_json"),
+                                diagnosticsSnapshot(result, row.getString("diagnostics_snapshot"),
+                                        row.getString("diagnostics_snapshot_hash"), row.getLong("diagnostics_version_no"),
+                                        row.getInt("diagnostics_protocol_version"))));
                 return result;
             }, id);
             if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
@@ -353,6 +365,12 @@ public class EtlFlowStore {
 
     /** Trusted supervisor observation, not commit evidence, a retry, or an unlock operation. */
     public void recordResultSummary(String runId, long expectedGeneration, String expectedSnapshotHash, JsonNode summary) {
+        recordResultObservation(runId, expectedGeneration, expectedSnapshotHash, summary, null);
+    }
+
+    /** Both observations commit atomically before a negotiated RESULT may be acknowledged. */
+    public void recordResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                        JsonNode summary, JsonNode diagnostics) {
         final String id = identifier(runId);
         if (expectedGeneration <= 0L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
             throw error("ETL_STATE_CONFLICT", 409);
@@ -375,15 +393,26 @@ public class EtlFlowStore {
                     || number(current, "protocolVersion") != number(published, "protocolVersion")) {
                 throw error("ETL_SNAPSHOT_CORRUPT", 503);
             }
+            JsonNode snapshot = (JsonNode) published.get("snapshot");
+            ObjectNode normalizedDiagnostics = diagnostics == null ? null : EtlNodeDiagnostics.normalize(diagnostics, snapshot);
             List<ObjectNode> existing = jdbc.query("SELECT id,execution_generation,snapshot_hash,summary_json FROM t_etl_run_result WHERE id=?",
                     (row, index) -> readResultSummary(current, row.getString("id"), row.getLong("execution_generation"),
                             row.getString("snapshot_hash"), row.getString("summary_json")), id);
             if (!existing.isEmpty()) {
                 if (!normalized.equals(existing.get(0))) { throw error("ETL_RESULT_SUMMARY_CONFLICT", 409); }
-                return null; // Preserve the first stored observation and its timestamp.
-            }
-            if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
+            } else if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
                     id, expectedGeneration, hash, encoded, now()) != 1) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            if (normalizedDiagnostics != null) {
+                List<ObjectNode> previous = jdbc.query("SELECT id,execution_generation,snapshot_hash,diagnostics_json FROM t_etl_run_diagnostics WHERE id=?",
+                        (row, index) -> readNodeDiagnostics(current, row.getString("id"), row.getLong("execution_generation"),
+                                row.getString("snapshot_hash"), row.getString("diagnostics_json"), snapshot), id);
+                if (!previous.isEmpty()) {
+                    if (!normalizedDiagnostics.equals(previous.get(0))) { throw error("ETL_NODE_DIAGNOSTICS_CONFLICT", 409); }
+                } else if (jdbc.update("INSERT INTO t_etl_run_diagnostics (id,execution_generation,snapshot_hash,diagnostics_json,create_time) VALUES(?,?,?,?,?)",
+                        id, expectedGeneration, hash, normalizedDiagnostics.toString(), now()) != 1) {
+                    throw error("ETL_STORE_UNAVAILABLE", 503);
+                }
+            }
             return null;
         }));
     }
@@ -394,6 +423,27 @@ public class EtlFlowStore {
             throw error("ETL_RESULT_SUMMARY_CORRUPT", 503);
         }
         return EtlResultSummary.read(encoded);
+    }
+
+    private JsonNode diagnosticsSnapshot(Map<String, Object> run, String encoded, String hash, long versionNo, int protocolVersion) {
+        if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES
+                || !Objects.equals(run.get("snapshotHash"), hash) || !Objects.equals(hash, sha256(encoded))
+                || number(run, "versionNo") != versionNo || number(run, "protocolVersion") != protocolVersion) {
+            throw error("ETL_NODE_DIAGNOSTICS_CORRUPT", 503);
+        }
+        JsonNode snapshot = parse(encoded);
+        inspectSnapshot(snapshot, "ETL_NODE_DIAGNOSTICS_CORRUPT", 503);
+        if (snapshot.path("protocolVersion").intValue() != protocolVersion) { throw error("ETL_NODE_DIAGNOSTICS_CORRUPT", 503); }
+        return snapshot;
+    }
+
+    private static ObjectNode readNodeDiagnostics(Map<String, Object> run, String id, long generation, String hash,
+                                                   String encoded, JsonNode snapshot) {
+        if (!Objects.equals(run.get("id"), id) || generation <= 0L
+                || number(run, "executionGeneration") != generation || !Objects.equals(run.get("snapshotHash"), hash)) {
+            throw error("ETL_NODE_DIAGNOSTICS_CORRUPT", 503);
+        }
+        return EtlNodeDiagnostics.read(encoded, snapshot);
     }
 
     /** Startup supervision only: never starts, claims, retries, repairs or unlocks any run. */

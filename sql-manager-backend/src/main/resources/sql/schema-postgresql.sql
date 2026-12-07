@@ -308,6 +308,16 @@ CREATE TABLE IF NOT EXISTS t_etl_run_result (
     create_time TIMESTAMP NOT NULL
 );
 
+-- v5: versioned node observations are separate from the legacy seven-field result summary.
+-- No row means unavailable, including historical runs; no counters are backfilled.
+CREATE TABLE IF NOT EXISTS t_etl_run_diagnostics (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    diagnostics_json TEXT NOT NULL,
+    create_time TIMESTAMP NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS t_etl_step_run (
     id VARCHAR(36) NOT NULL PRIMARY KEY,
     run_id VARCHAR(36) NOT NULL,

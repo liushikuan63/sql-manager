@@ -240,6 +240,16 @@ CREATE TABLE IF NOT EXISTS t_etl_run_result (
     create_time DATETIME NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+-- v5: versioned node observations are separate from the legacy seven-field result summary.
+-- No row means unavailable, including historical runs; no counters are backfilled.
+CREATE TABLE IF NOT EXISTS t_etl_run_diagnostics (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    diagnostics_json LONGTEXT NOT NULL,
+    create_time DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS t_etl_step_run (
     id VARCHAR(36) NOT NULL PRIMARY KEY,
     run_id VARCHAR(36) NOT NULL,
