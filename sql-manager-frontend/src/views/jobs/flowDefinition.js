@@ -62,8 +62,9 @@ const configKeys = {
   mapping: ['mappings'],
   sink: ['dataSourceId', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 }
-const explicitSourceKeys = { FILE_SOURCE: ['assetId', 'format', 'fields'], HTTP_SOURCE: ['url', 'format', 'maxBytes', 'maxPages', 'fields'] }
+const explicitSourceKeys = { FILE_SOURCE: ['assetId', 'format', 'fields'], HTTP_SOURCE: ['url', 'format', 'maxBytes', 'maxPages', 'fields', 'retry'] }
 const explicitSourceKinds = Object.keys(explicitSourceKeys)
+export const httpRetryPolicyId = 'http-status-retry-v1'
 export const sourceFormats = ['CSV', 'JSON_ARRAY', 'NDJSON']
 export const fileOutputFormats = Object.freeze({
   CSV: Object.freeze({ extension: '.csv', mime: 'text/csv', minimumBytes: 1 }),
@@ -119,6 +120,13 @@ const chainNodeKinds = [...known.source, ...chainStepKinds, ...valueTransformKin
 const scalar = value => value === null || typeof value === 'string' || typeof value === 'boolean' || isEtlExactNumber(value) || (typeof value === 'number' && Number.isFinite(value))
 const validChainId = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(value)
 
+export function validHttpRetry(retry) {
+  return !!object(retry) && Object.keys(retry).length === 2
+    && Object.keys(retry).every(key => ['policyId', 'maxRetries'].includes(key))
+    && retry.policyId === httpRetryPolicyId
+    && Number.isInteger(retry.maxRetries) && retry.maxRetries >= 0 && retry.maxRetries <= 3
+}
+
 // Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
 function canEditExplicitSource(kind, config) {
   if (!object(config) || Object.keys(config).some(key => !explicitSourceKeys[kind].includes(key))) return false
@@ -127,6 +135,8 @@ function canEditExplicitSource(kind, config) {
   if ('format' in config && !sourceFormats.includes(config.format)) return false
   if (kind === 'HTTP_SOURCE' && 'maxBytes' in config && !Number.isSafeInteger(config.maxBytes)) return false
   if (kind === 'HTTP_SOURCE' && 'maxPages' in config && !Number.isSafeInteger(config.maxPages)) return false
+  // Retry is optional, but an explicit object has fixed execution semantics, including zero.
+  if (kind === 'HTTP_SOURCE' && 'retry' in config && !validHttpRetry(config.retry)) return false
   if (!('fields' in config)) return true
   if (!Array.isArray(config.fields)) return false
   return config.fields.every(field => {

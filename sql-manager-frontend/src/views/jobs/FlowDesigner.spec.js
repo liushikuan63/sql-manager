@@ -1807,6 +1807,161 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     for (const key of ['uploadEtlFile', 'getEtlFileUpload', 'getEtlFile']) expect(api[key]).not.toHaveBeenCalled()
   }
 
+  it.each([['zh-CN', zh], ['en-US', en]])('edits named status retry controls with the real %s widgets', async (locale, messages) => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true, locale })
+    const toggle = wrapper.get('#http-retry-enabled')
+    expect(toggle.attributes('role')).toBe('switch')
+    expect(toggle.attributes('aria-label')).toBe(messages.jobs.http.retryEnabled)
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(vm.form.httpSource).not.toHaveProperty('retry')
+    expect(wrapper.find('#http-max-retries').exists()).toBe(false)
+    toggle.element.focus()
+    await toggle.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(vm.form.httpSource.retry).toEqual({ policyId: 'http-status-retry-v1', maxRetries: 1 })
+    const count = wrapper.get('#http-max-retries')
+    expect(count.attributes('aria-label')).toBe(messages.jobs.http.maxRetries)
+    expect(count.attributes('aria-valuemin')).toBe('0')
+    expect(count.attributes('aria-valuemax')).toBe('3')
+    expect(count.attributes('aria-describedby')).toBe('http-retry-hint http-config-error')
+    expect(wrapper.get('#http-retry-hint').text()).toBe(messages.jobs.http.retryHint)
+    await enterNumber('http-max-retries', 0)
+    expect(vm.form.httpSource.retry.maxRetries).toBe(0)
+    await enterNumber('http-max-retries', 3)
+    expect(vm.form.httpSource.retry.maxRetries).toBe(3)
+    await toggle.trigger('click')
+    expect(vm.form.httpSource).not.toHaveProperty('retry')
+    expect(wrapper.find('#http-max-retries').exists()).toBe(false)
+    expectNoSourceTransport()
+  })
+
+  it('persists explicit retry zero through save/reload and removes it when disabled', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    let vm = await render()
+    await vm.preflight()
+    expect(vm.validation?.valid).toBe(true)
+    vm.toggleHttpRetry(true)
+    vm.updateHttpRetry(0)
+    expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config.retry).toEqual({ policyId: 'http-status-retry-v1', maxRetries: 0 })
+    const saved = cloneJson(vm.flow)
+    wrapper.unmount()
+    api.getFlow.mockResolvedValue(saved)
+    vm = await render()
+    expect(vm.form.httpSource.retry).toEqual({ policyId: 'http-status-retry-v1', maxRetries: 0 })
+    api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 4, protocolVersion: 1, plan: {} })
+    await vm.preflight()
+    expect(vm.canPublish).toBe(true)
+    vm.updateHttpRetry(3)
+    expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+    vm.toggleHttpRetry(false)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft.mock.calls[1][1].definition.nodes[0].config).not.toHaveProperty('retry')
+    expectNoSourceTransport()
+  })
+
+  it.each(['JDBC_SINK', 'FILE_SINK'])('saves a retry-configured HTTP chain to %s with its original steps', async sinkKind => {
+    const result = sinkKind === 'FILE_SINK' ? savedFileOutputFlow() : savedChainFlow()
+    result.definition.nodes[0] = cloneJson(savedHttpFlow().definition.nodes[0])
+    result.definition.nodes[0].config.retry = { policyId: 'http-status-retry-v1', maxRetries: 0 }
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.form.httpSource.retry.maxRetries).toBe(0)
+    const originalSteps = cloneJson(vm.form.chain.steps)
+    vm.updateHttpRetry(3)
+    await vm.saveDraft()
+    const saved = api.saveFlowDraft.mock.calls[0][1].definition
+    expect(saved.protocolVersion).toBe(2)
+    expect(saved.nodes.find(node => node.kind === 'HTTP_SOURCE').config.retry).toEqual({ policyId: 'http-status-retry-v1', maxRetries: 3 })
+    expect(saved.nodes.find(node => node.id === 'sink').kind).toBe(sinkKind)
+    expect(vm.form.chain.steps).toEqual(originalSteps)
+    expectNoSourceTransport()
+  })
+
+  it.each([false, true])('reloads restored HTTP retry without introducing or dropping the explicit object (enabled=%s)', async enabled => {
+    const original = savedHttpFlow()
+    original.definition.nodes[0].config.retry = { policyId: 'http-status-retry-v1', maxRetries: 3 }
+    api.getFlow.mockResolvedValue(original)
+    const vm = await render()
+    const restored = savedHttpFlow({ revision: 4 })
+    if (enabled) restored.definition.nodes[0].config.retry = { policyId: 'http-status-retry-v1', maxRetries: 0 }
+    api.confirm.mockResolvedValue('confirm')
+    api.restoreFlowVersion.mockResolvedValue(restored)
+    api.getFlow.mockResolvedValue(restored)
+    await vm.restoreVersion(publishedVersion())
+    expect(api.restoreFlowVersion).toHaveBeenCalledWith(flowId, versionId, { expectedRevision: 3 }, expect.any(String))
+    expect(vm.httpRetryEnabled).toBe(enabled)
+    expect(vm.form.httpSource).toEqual(restored.definition.nodes[0].config)
+    expect(vm.dirty).toBe(false)
+    expect(vm.validation).toBeNull()
+    expectNoSourceTransport()
+  })
+
+  it('retains HTTP retry across source switches and omits it from file/JDBC payloads', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    const vm = await render()
+    vm.toggleHttpRetry(true)
+    vm.updateHttpRetry(0)
+    for (const kind of ['FILE_SOURCE', 'JDBC_SOURCE']) {
+      vm.changeSourceKind(kind)
+      vm.toggleHttpRetry(false)
+      vm.updateHttpRetry(3)
+      expect(draftPayload(vm.form).definition.nodes[0].config).not.toHaveProperty('retry')
+      expect(vm.form.httpSource.retry.maxRetries).toBe(0)
+    }
+    vm.changeSourceKind('HTTP_SOURCE')
+    expect(vm.form.httpSource.retry.maxRetries).toBe(0)
+    expectNoSourceTransport()
+  })
+
+  it('rejects invalid retry count edits and blocks malformed local retry before save/preflight/publish', async () => {
+    api.getFlow.mockResolvedValue(savedHttpFlow())
+    const vm = await render()
+    vm.toggleHttpRetry(true)
+    vm.updateHttpRetry(0)
+    for (const count of [-1, 4, 0.5, '0', true, null, undefined, NaN]) {
+      vm.updateHttpRetry(count)
+      expect(vm.form.httpSource.retry.maxRetries).toBe(0)
+      expect(vm.operationError).toBe(zh.jobs.http.retryInvalid)
+    }
+    vm.form.httpSource.retry.maxRetries = 4
+    expect(vm.httpDraftError).toBe(zh.jobs.http.retryInvalid)
+    await vm.saveDraft()
+    await vm.preflight()
+    await vm.publish()
+    expect(vm.canPublish).toBe(false)
+    for (const name of ['saveFlowDraft', 'validateFlow', 'publishFlow']) expect(api[name]).not.toHaveBeenCalled()
+    expectNoSourceTransport()
+  })
+
+  it.each([
+    { policyId: 'future-retry-v2', maxRetries: 1 },
+    { policyId: 'http-status-retry-v1', maxRetries: 1, delayMs: 100 },
+    { policyId: 'http-status-retry-v1', maxRetries: '0' },
+    { policyId: 'http-status-retry-v1', maxRetries: 4 },
+    null
+  ])('preserves unsupported retry %j as a read-only server definition', async retry => {
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.retry = retry
+    api.getFlow.mockResolvedValue(result)
+    const vm = await render()
+    expect(vm.supported).toBe(false)
+    expect(vm.rawDefinition).toEqual(result.definition)
+    vm.toggleHttpRetry(false)
+    vm.updateHttpRetry(0)
+    await vm.saveDraft()
+    await vm.preflight()
+    await vm.publish()
+    expect(vm.rawDefinition).toEqual(result.definition)
+    expect(wrapper.find('#http-retry-enabled').exists()).toBe(false)
+    for (const name of ['saveFlowDraft', 'validateFlow', 'publishFlow']) expect(api[name]).not.toHaveBeenCalled()
+  })
+
   it('uses real DOM controls to select HTTP, declare a schema/map and save the exact body with sink-only metadata', async () => {
     await render(FlowDesigner, { fresh: true, realWidgets: true })
     await wrapper.get('#flow-name').setValue('HTTP body import')
@@ -2145,12 +2300,18 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     vm.setField('name', 'HTTP draft')
     vm.changeSourceKind('HTTP_SOURCE')
     vm.updateHttpSource('url', httpUrl)
+    vm.toggleHttpRetry(true)
+    vm.updateHttpRetry(0)
     await vm.saveDraft()
     const original = api.createFlow.mock.calls[0]
     expect(Object.isFrozen(original[0].definition.nodes[0].config)).toBe(true)
+    expect(Object.isFrozen(original[0].definition.nodes[0].config.retry)).toBe(true)
     vm.updateHttpSource('url', 'https://example.invalid/changed')
+    vm.updateHttpRetry(3)
+    vm.toggleHttpRetry(false)
     vm.changeSourceKind('JDBC_SOURCE')
     expect(vm.form.httpSource.url).toBe(httpUrl)
+    expect(vm.form.httpSource.retry.maxRetries).toBe(0)
     expect(vm.form.sourceKind).toBe('HTTP_SOURCE')
     await vm.retryPending()
     expect(api.createFlow.mock.calls[1][0]).toBe(original[0])
@@ -2219,9 +2380,16 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
   })
 
   it('VIEWER sees disabled HTTP fields but no mutators, uploads, run/save actions or source network access', async () => {
-    api.getFlow.mockResolvedValue(savedHttpFlow())
+    const result = savedHttpFlow()
+    result.definition.nodes[0].config.retry = { policyId: 'http-status-retry-v1', maxRetries: 0 }
+    api.getFlow.mockResolvedValue(result)
     api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
     const vm = await render(FlowDesigner, { viewer: true, realWidgets: true, locale: 'en-US' })
+    expect(wrapper.get('#http-retry-enabled').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('#http-max-retries').attributes('disabled')).toBeDefined()
+    vm.toggleHttpRetry(false)
+    vm.updateHttpRetry(3)
+    expect(vm.form.httpSource.retry.maxRetries).toBe(0)
     const original = cloneJson(vm.form)
     for (const id of ['http-url', 'http-max-bytes', 'http-field-name-0', 'http-field-maxLength-1']) expect(wrapper.get(`#${id}`).attributes('disabled')).toBeDefined()
     for (const id of ['source-kind', 'http-format', 'http-field-type-0', 'http-field-nullable-0']) expect(wrapper.get(`#${id}`).attributes('disabled')).toBeDefined()
