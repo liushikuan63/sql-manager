@@ -2,6 +2,7 @@ package com.sqlmanager.service.etl;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.security.DataSourcePasswordCipher;
@@ -9,12 +10,17 @@ import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,6 +37,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -51,6 +58,10 @@ class EtlExtendedLinearCapabilityTest {
     private static final String OPERAND = "0.100000000000000001";
     private static final List<String> SOURCES = Arrays.asList("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE");
     private static final List<String> OUTPUTS = Arrays.asList("JDBC", "CSV", "JSON_ARRAY", "NDJSON");
+    private static final List<String> RETRY_DRIFT = Arrays.asList("legacy-both", "legacy-config", "legacy-source",
+            "missing-both", "missing-config", "missing-source", "different-retries", "config-policy", "source-policy",
+            "config-extra", "source-extra", "config-missing-policy", "source-missing-count", "config-null", "source-null",
+            "config-fraction", "source-fraction", "config-overflow", "source-overflow");
 
     static Stream<Arguments> extendedCases() {
         List<Arguments> cases = new ArrayList<>();
@@ -75,6 +86,287 @@ class EtlExtendedLinearCapabilityTest {
 
     static Stream<Arguments> legacyCases() {
         return SOURCES.stream().flatMap(source -> OUTPUTS.stream().map(output -> Arguments.of(source, output)));
+    }
+
+    static Stream<Arguments> httpRetryCapabilities() {
+        List<Arguments> cases = new ArrayList<>();
+        cases.add(Arguments.of("JDBC", "P1_MAP", "http-jdbc-v1"));
+        for (String output : OUTPUTS) {
+            for (String transform : Arrays.asList("MAP", "STRING", "ASSERT")) {
+                cases.add(Arguments.of(output, transform, expectedCapability("HTTP_SOURCE", output, transform)));
+            }
+        }
+        return cases.stream();
+    }
+
+    static Stream<Arguments> httpRetryConfigurations() {
+        return httpRetryCapabilities().flatMap(entry -> Stream.of(null, 0, 1, 2, 3)
+                .map(retries -> Arguments.of(entry.get()[0], entry.get()[1], entry.get()[2], retries)));
+    }
+
+    static Stream<Arguments> httpRetryDriftCases() {
+        return httpRetryCapabilities().flatMap(entry -> RETRY_DRIFT.stream()
+                .map(change -> Arguments.of(entry.get()[0], entry.get()[1], entry.get()[2], change)));
+    }
+
+    static Stream<Arguments> malformedRetryConfigurations() {
+        List<String> malformed = new ArrayList<>(Arrays.asList("null", "[]", "true", "false", "0", "\"retry\"", "{}",
+                "{\"policyId\":\"http-status-retry-v1\"}", "{\"maxRetries\":0}",
+                "{\"policyId\":\"http-status-retry-v2\",\"maxRetries\":0}",
+                "{\"policyId\":null,\"maxRetries\":0}", "{\"policyId\":true,\"maxRetries\":0}",
+                "{\"policyId\":\"http-status-retry-v1\",\"maxRetries\":0,\"extra\":0}"));
+        for (String value : Arrays.asList("-1", "4", "0.5", "0.0", "\"0\"", "true", "null", "[]", "{}",
+                "9223372036854775808", "18446744073709551616")) {
+            malformed.add("{\"policyId\":\"http-status-retry-v1\",\"maxRetries\":" + value + "}");
+        }
+        return Stream.of(1, 2).flatMap(protocol -> malformed.stream().map(retry -> Arguments.of(protocol, retry)));
+    }
+
+    @ParameterizedTest(name = "{2}/retry={3}")
+    @MethodSource("httpRetryConfigurations")
+    void httpRetryCompilationAndStartPreserveAllThirteenCapabilityBindings(
+            String output, String transform, String legacyCapability, Integer retries) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode definition = httpRetryDefinition(output, transform);
+        if (retries != null) object(definition, "/nodes/0/config").set("retry", retry(retries));
+        ObjectNode before = definition.deepCopy();
+
+        ObjectNode snapshot = compiler.compiler.compile(definition);
+
+        assertEquals(legacyCapability + (retries == null ? "" : "-retry-v1"),
+                snapshot.path("capabilityVersion").asText());
+        assertEquals(before, definition);
+        assertEquals(retries != null, snapshot.at("/plan/source").has("retry"));
+        if (retries != null) assertEquals(retry(retries), snapshot.at("/plan/source/retry"));
+        if (!"P1_MAP".equals(transform)) assertDoesNotThrow(() -> validate(snapshot, output));
+        JsonNode persisted = JSON.readTree(snapshot.toString());
+        if (!"P1_MAP".equals(transform)) assertDoesNotThrow(() -> validate(persisted, output));
+        try (RunFixture fixture = new RunFixture(compiler, snapshot, ORIGINS, "", "")) {
+            ObjectNode outputBootstrap = JSON.createObjectNode().put("artifactId", EtlJdbcCompiler.hash("retry-output"));
+            if (!"JDBC".equals(output)) when(fixture.artifacts.bootstrap(
+                    eq(snapshot), eq(RUN), eq(2L), eq(hash(snapshot)))).thenReturn(outputBootstrap);
+            ObjectNode start = fixture.start();
+            assertEquals(1, start.path("protocolVersion").intValue());
+            assertEquals(snapshot, start.get("snapshot"));
+            assertEquals(hash(snapshot), start.path("snapshotHash").asText());
+            assertEquals("http-public-v1", start.at("/http/policyId").asText());
+            assertEquals(3, start.get("http").size());
+            assertEquals("JDBC".equals(output) ? 1 : 0, start.get("connections").size());
+            assertEquals(!"JDBC".equals(output), start.has("output"));
+            if (!"JDBC".equals(output)) assertEquals(outputBootstrap, start.get("output"));
+        }
+        if (retries != null) {
+            object(definition, "/nodes/0/config/retry").put("maxRetries", retries == 0 ? 3 : 0);
+            assertEquals(retries.intValue(), snapshot.at("/plan/source/retry/maxRetries").intValue());
+            assertEquals(retries.intValue(), snapshot.at("/definition/nodes/0/config/retry/maxRetries").intValue());
+        }
+    }
+
+    @ParameterizedTest(name = "protocol={0}/retry={1}")
+    @MethodSource("malformedRetryConfigurations")
+    void malformedRetryIsRejectedBeforeAnySourceOrSinkLookup(int protocol, String value) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode definition = httpRetryDefinition("JDBC", protocol == 1 ? "P1_MAP" : "MAP");
+        object(definition, "/nodes/0/config").set("retry", JSON.readTree(value));
+        assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compiler.compile(definition));
+        verifyNoInteractions(compiler.sources, compiler.connections, compiler.files, compiler.artifacts);
+    }
+
+    @ParameterizedTest(name = "protocol={0}/frozen-retry={1}")
+    @MethodSource("malformedRetryConfigurations")
+    void malformedFrozenRetryRejectsBeforeCredentialsEvenWithARecomputedHash(int protocol, String value) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        String transform = protocol == 1 ? "P1_MAP" : "MAP";
+        String capability = protocol == 1 ? "http-jdbc-v1" : "http-chain-v1";
+        ObjectNode snapshot = retrySnapshot(compiler, "JDBC", transform, capability);
+        object(snapshot, "/plan/source").set("retry", JSON.readTree(value));
+        assertThrows(EtlGraphContract.ContractException.class, () -> validateHttpSnapshot(snapshot, "JDBC", transform));
+        try (RunFixture fixture = new RunFixture(compiler, snapshot, ORIGINS, "", "")) {
+            EtlFlowException failure = assertThrows(EtlFlowException.class, fixture::start);
+            assertEquals("ETL_SNAPSHOT_CORRUPT", failure.getCode());
+            verifyNoInteractions(fixture.sources, fixture.cipher, fixture.files, fixture.artifacts);
+        }
+    }
+
+    @ParameterizedTest(name = "{2}/{3}")
+    @MethodSource("httpRetryDriftCases")
+    void frozenRetryDriftRejectsWithARecomputedHashBeforeCredentialsOrOutput(
+            String output, String transform, String legacyCapability, String change) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode snapshot = retrySnapshot(compiler, output, transform, legacyCapability);
+        changeRetry(snapshot, legacyCapability, change);
+        assertThrows(EtlGraphContract.ContractException.class, () -> validateHttpSnapshot(snapshot, output, transform));
+        try (RunFixture fixture = new RunFixture(compiler, snapshot, ORIGINS, "", "")) {
+            // RunFixture.start recalculates the full hash after this semantic mutation.
+            EtlFlowException failure = assertThrows(EtlFlowException.class, fixture::start);
+            assertEquals("ETL_SNAPSHOT_CORRUPT", failure.getCode());
+            assertEquals(503, failure.getStatus());
+            verifyNoInteractions(fixture.sources, fixture.cipher, fixture.files, fixture.artifacts);
+        }
+    }
+
+    @ParameterizedTest(name = "{2}/cross-capability")
+    @MethodSource("httpRetryCapabilities")
+    void retryCannotChangeSourceKindFormatProtocolOrTransformTier(
+            String output, String transform, String legacyCapability) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode snapshot = retrySnapshot(compiler, output, transform, legacyCapability);
+        List<String> capabilities = new ArrayList<>();
+        httpRetryCapabilities().forEach(entry -> capabilities.add(entry.get()[2] + "-retry-v1"));
+        capabilities.addAll(Arrays.asList("http-jdbc-v1-retry-v2", "http-chain-v1-retry-v1-extra",
+                "file-output-v1-retry-v1", "jdbc-file-output-v7-retry-v1"));
+        for (String capability : capabilities) {
+            if (snapshot.path("capabilityVersion").asText().equals(capability)) continue;
+            ObjectNode changed = snapshot.deepCopy().put("capabilityVersion", capability);
+            try (RunFixture fixture = new RunFixture(compiler, changed, ORIGINS, "", "")) {
+                assertThrows(EtlFlowException.class, fixture::start, capability);
+                verifyNoInteractions(fixture.sources, fixture.cipher, fixture.files, fixture.artifacts);
+            }
+        }
+        for (String kind : Arrays.asList("FILE_SOURCE", "JDBC_SOURCE")) {
+            ObjectNode changed = snapshot.deepCopy();
+            object(changed, "/definition/nodes/0").put("kind", kind);
+            assertThrows(EtlGraphContract.ContractException.class, () -> validateHttpSnapshot(changed, output, transform));
+        }
+    }
+
+    @ParameterizedTest(name = "{2}/retry={3}/store")
+    @MethodSource("httpRetryConfigurations")
+    void retrySnapshotsPersistReloadAndReserveTheOriginalTargetWithExactUrlOwnership(
+            String output, String transform, String legacyCapability, Integer retries) throws Exception {
+        ObjectNode definition = httpRetryDefinition(output, transform);
+        if (retries != null) object(definition, "/nodes/0/config").set("retry", retry(retries));
+        ObjectNode snapshot = new CompilerFixture().compiler.compile(definition);
+        JdbcDataSource dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:http-retry-" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000");
+        new ResourceDatabasePopulator(new ClassPathResource("sql/schema-h2.sql")).execute(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        EtlFlowStore store = new EtlFlowStore(jdbc, new DataSourceTransactionManager(dataSource), JSON);
+        String flow = (String) store.create(7L, "create", "HTTP retry", "", definition).get("id");
+        ObjectNode corrupt = snapshot.deepCopy();
+        if (retries == null) object(corrupt, "/plan/source").set("retry", retry(0));
+        else object(corrupt, "/plan/source").remove("retry");
+        EtlFlowException failure = assertThrows(EtlFlowException.class,
+                () -> store.publish(7L, flow, 1L, "publish", ignored -> corrupt));
+        assertEquals("ETL_INVALID_SNAPSHOT", failure.getCode());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow_version", Integer.class));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_request", Integer.class));
+
+        String version = (String) store.publish(7L, flow, 1L, "publish", ignored -> snapshot).get("id");
+        Map<String, Object> loaded = store.getVersion(flow, version);
+        assertTrue(EtlChainPlanner.same(snapshot, (JsonNode) loaded.get("snapshot")));
+        assertEquals(hash(snapshot), loaded.get("snapshotHash"));
+        ObjectMapper integerMapper = new ObjectMapper().enable(DeserializationFeature.USE_BIG_INTEGER_FOR_INTS);
+        assertDoesNotThrow(() -> validateHttpSnapshot(integerMapper.readTree(snapshot.toString()), output, transform));
+        String run = (String) store.createRun(7L, flow, version, "run", () -> { }).get("id");
+        assertEquals(snapshot.at("/targetKeys/0").asText(),
+                jdbc.queryForObject("SELECT target_key FROM t_etl_target_lock WHERE run_id=?", String.class, run));
+        assertEquals(hash(snapshot), store.getRun(run).get("snapshotHash"));
+        assertEquals(legacyCapability + (retries == null ? "" : "-retry-v1"),
+                ((JsonNode) loaded.get("snapshot")).path("capabilityVersion").asText());
+    }
+
+    @ParameterizedTest(name = "{2}/admission")
+    @MethodSource("httpRetryCapabilities")
+    void retryAdmissionRechecksBindingBeforePersistingOrSchedulingAWorker(
+            String output, String transform, String legacyCapability, @TempDir Path directory) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode snapshot = retrySnapshot(compiler, output, transform, legacyCapability);
+        Path executable = Paths.get(System.getProperty("java.home"), "bin", "java.exe");
+        if (!Files.isRegularFile(executable)) executable = Paths.get(System.getProperty("java.home"), "bin", "java");
+        Path worker = Files.createFile(directory.resolve("unused-worker.jar"));
+        for (boolean valid : Arrays.asList(false, true)) {
+            ObjectNode candidate = snapshot.deepCopy();
+            if (!valid) object(candidate, "/plan/source").remove("retry");
+            try (RunFixture fixture = new RunFixture(compiler, candidate, ORIGINS, executable.toString(), worker.toString())) {
+                ReflectionTestUtils.setField(fixture.service, "recovered", true);
+                Map<String, Object> accepted = row("id", RUN, "status", "RUNNING");
+                when(fixture.admission.admitRun(any())).thenAnswer(call -> ((Supplier<?>) call.getArgument(0)).get());
+                when(fixture.store.getVersion("flow", "version")).thenReturn(Collections.singletonMap("snapshot", candidate));
+                when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+                        .thenAnswer(call -> {
+                            call.<Runnable>getArgument(4).run();
+                            assertTrue(valid, "Corrupt retry binding must fail before persistence");
+                            return accepted;
+                        });
+                when(fixture.store.getRun(RUN)).thenReturn(accepted);
+                if (valid) assertSame(accepted, fixture.service.createRun(7L, "flow", "version", "request"));
+                else {
+                    EtlFlowException failure = assertThrows(EtlFlowException.class,
+                            () -> fixture.service.createRun(7L, "flow", "version", "request"));
+                    assertEquals("ETL_SNAPSHOT_CORRUPT", failure.getCode());
+                    verify(fixture.store, never()).getRun(anyString());
+                    verifyNoInteractions(fixture.artifacts);
+                }
+                verifyNoInteractions(fixture.sources, fixture.cipher, fixture.files);
+            }
+        }
+    }
+
+    @ParameterizedTest(name = "{2}/missing-paging")
+    @MethodSource("httpRetryCapabilities")
+    void retryDoesNotRemoveTheHistoricalMaxPagesDefault(
+            String output, String transform, String legacyCapability) throws Exception {
+        CompilerFixture compiler = new CompilerFixture();
+        ObjectNode snapshot = retrySnapshot(compiler, output, transform, legacyCapability);
+        object(snapshot, "/definition/nodes/0/config").remove("maxPages");
+        object(snapshot, "/plan/source").remove("maxPages");
+        assertDoesNotThrow(() -> validateHttpSnapshot(snapshot, output, transform));
+        object(snapshot, "/plan/source").put("maxPages", 1);
+        assertDoesNotThrow(() -> validateHttpSnapshot(snapshot, output, transform));
+        object(snapshot, "/plan/source").put("maxPages", 2);
+        assertThrows(EtlGraphContract.ContractException.class, () -> validateHttpSnapshot(snapshot, output, transform));
+    }
+
+    private static ObjectNode retrySnapshot(CompilerFixture compiler, String output, String transform,
+                                            String legacyCapability) {
+        ObjectNode snapshot = compiler.compiler.compile(httpRetryDefinition(output, transform));
+        snapshot.put("capabilityVersion", legacyCapability + "-retry-v1");
+        object(snapshot, "/definition/nodes/0/config").set("retry", retry(3));
+        object(snapshot, "/plan/source").set("retry", retry(3));
+        return snapshot;
+    }
+
+    private static void validateHttpSnapshot(JsonNode snapshot, String output, String transform) {
+        if ("P1_MAP".equals(transform)) EtlHttpSourceContract.validateP1Snapshot(snapshot);
+        else validate(snapshot, output);
+    }
+
+    private static void changeRetry(ObjectNode snapshot, String legacyCapability, String change) {
+        ObjectNode config = object(snapshot, "/definition/nodes/0/config");
+        ObjectNode source = object(snapshot, "/plan/source");
+        switch (change) {
+            case "legacy-both": snapshot.put("capabilityVersion", legacyCapability); break;
+            case "legacy-config": snapshot.put("capabilityVersion", legacyCapability); source.remove("retry"); break;
+            case "legacy-source": snapshot.put("capabilityVersion", legacyCapability); config.remove("retry"); break;
+            case "missing-both": config.remove("retry"); source.remove("retry"); break;
+            case "missing-config": config.remove("retry"); break;
+            case "missing-source": source.remove("retry"); break;
+            case "different-retries": source.set("retry", retry(0)); break;
+            case "config-policy": object(snapshot, "/definition/nodes/0/config/retry").put("policyId", "http-status-retry-v2"); break;
+            case "source-policy": object(snapshot, "/plan/source/retry").put("policyId", "http-status-retry-v2"); break;
+            case "config-extra": object(snapshot, "/definition/nodes/0/config/retry").put("extra", true); break;
+            case "source-extra": object(snapshot, "/plan/source/retry").put("extra", true); break;
+            case "config-missing-policy": object(snapshot, "/definition/nodes/0/config/retry").remove("policyId"); break;
+            case "source-missing-count": object(snapshot, "/plan/source/retry").remove("maxRetries"); break;
+            case "config-null": config.putNull("retry"); break;
+            case "source-null": source.putNull("retry"); break;
+            case "config-fraction": object(snapshot, "/definition/nodes/0/config/retry").put("maxRetries", 0.0); break;
+            case "source-fraction": object(snapshot, "/plan/source/retry").put("maxRetries", 0.0); break;
+            case "config-overflow": object(snapshot, "/definition/nodes/0/config/retry").put("maxRetries", new java.math.BigInteger("9223372036854775808")); break;
+            case "source-overflow": object(snapshot, "/plan/source/retry").put("maxRetries", new java.math.BigInteger("9223372036854775808")); break;
+            default: throw new IllegalArgumentException(change);
+        }
+    }
+
+    private static ObjectNode httpRetryDefinition(String output, String transform) {
+        ObjectNode definition = definition("HTTP_SOURCE", output, "P1_MAP".equals(transform) ? "MAP" : transform);
+        if ("P1_MAP".equals(transform)) definition.put("protocolVersion", 1);
+        return definition;
+    }
+
+    private static ObjectNode retry(int retries) {
+        return JSON.createObjectNode().put("policyId", "http-status-retry-v1").put("maxRetries", retries);
     }
 
     @ParameterizedTest(name = "{0}/{1}/{2}")

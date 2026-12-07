@@ -628,6 +628,9 @@ public class EtlFlowStore {
                 else EtlChainPlanner.validateSnapshot(node);
             }
             catch (EtlGraphContract.ContractException unsafe) { throw error(code, status); }
+        } else if (EtlJdbcCompiler.httpJdbcCapability(node.path("capabilityVersion").asText())) {
+            try { EtlHttpSourceContract.validateP1Snapshot(node); }
+            catch (EtlGraphContract.ContractException unsafe) { throw error(code, status); }
         }
         TreeSet<String> targets = new TreeSet<>();
         for (JsonNode key : node.path("targetKeys")) {
@@ -666,7 +669,7 @@ public class EtlFlowStore {
                 }
             }
         } else if (scope == JsonScope.SNAPSHOT
-                && (EtlJdbcCompiler.HTTP_CAPABILITY_VERSION.equals(value.path("capabilityVersion").textValue())
+                && (EtlJdbcCompiler.httpJdbcCapability(value.path("capabilityVersion").textValue())
                 || EtlJdbcCompiler.httpChainCapability(value.path("capabilityVersion").textValue())
                 || EtlFileOutputContract.httpSource(value.path("capabilityVersion").textValue()))) {
             JsonNode source = value.path("plan").path("source");

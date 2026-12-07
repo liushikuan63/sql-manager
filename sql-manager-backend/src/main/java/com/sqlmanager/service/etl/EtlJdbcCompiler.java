@@ -46,9 +46,14 @@ public class EtlJdbcCompiler {
     public static final String HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION = "http-chain-v3";
     public static final String JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v3";
 
+    static boolean httpJdbcCapability(String capability) {
+        return HTTP_CAPABILITY_VERSION.equals(EtlHttpRetryContract.baseCapability(capability));
+    }
+
     static boolean httpChainCapability(String capability) {
-        return HTTP_CHAIN_CAPABILITY_VERSION.equals(capability) || HTTP_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(capability)
-                || HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability);
+        String base = EtlHttpRetryContract.baseCapability(capability);
+        return HTTP_CHAIN_CAPABILITY_VERSION.equals(base) || HTTP_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(base)
+                || HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(base);
     }
 
     static boolean jdbcChainCapability(String capability) {
@@ -112,7 +117,7 @@ public class EtlJdbcCompiler {
         plan.set("budgets", nodes.get("JDBC_SINK").path("config").deepCopy());
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", EtlGraphContract.PROTOCOL_VERSION)
                 .put("capabilityVersion", fileSource ? FILE_CAPABILITY_VERSION
-                        : httpSource ? HTTP_CAPABILITY_VERSION : CAPABILITY_VERSION);
+                        : httpSource ? EtlHttpRetryContract.capability(HTTP_CAPABILITY_VERSION, graph) : CAPABILITY_VERSION);
         snapshot.set("definition", definition.deepCopy());
         snapshot.set("plan", plan);
         ArrayNode refs = snapshot.putArray("connections");
@@ -296,6 +301,7 @@ public class EtlJdbcCompiler {
                 .put("format", config.get("format").textValue()).put("maxBytes", config.get("maxBytes").longValue())
                 .put("maxPages", EtlFileSchema.httpMaxPages(config));
         frozen.set("fields", fields.deepCopy());
+        if (config.has("retry")) frozen.set("retry", config.get("retry").deepCopy());
         return frozen;
     }
 

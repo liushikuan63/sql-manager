@@ -85,7 +85,7 @@ final class EtlFileOutputContract {
                 || !format.name().equals(sink.path("format").asText())
                 || !format.name().equals(sinkNode.path("config").path("format").asText())) throw invalid();
         if (http) {
-            EtlHttpSourceContract.validate(sourceNode, source);
+            EtlHttpSourceContract.validate(sourceNode, source, capability);
         } else if (jdbc) {
             EtlGraphContract.fields(source, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
                     "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition");
