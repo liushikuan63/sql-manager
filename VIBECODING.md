@@ -205,6 +205,8 @@ EXP-06B5b2 已实现 schema6 与包内受信三观测事务前置。独立 `t_et
 
 EXP-06B5c 增加专用 `file-output-v9-quality-reject-v1` 冻结合同，只允许 FILE_SOURCE→唯一 ASSERT(REJECT)→NDJSON FILE_SINK。双端严格验证六字段 snapshot、七字段 plan、十一字段 reject、完整 typed schema/单规则身份及独立四预算；发布默认与质量阈值无关，冻结非默认及 maxRows0 可读回。受信 Plan 从 owning run 的原 flow/version 字节、hash/versionNo/protocol 派生，跨 flow 借用或自洽伪造 caller context 无效。创建运行仍在安装/run插入前422，Session核owning后拒绝，worker plain/sealed START在解密/source/MAY_WRITE前拒绝；真实HELLO生产pipe只有HELLO且opens0。最终worker183/backend195全执行0失败错误跳过、162/344冻结输入及清扫0；三份真实Java21 snapshot/identity交Java8独立派生，另consumer门记录实际输入SHA/size。七参存储仍信caller Plan、Session仍两观测，须继续同结果事务内派生、协商/联合帧预算、许可/文件确认/第三ACK/下载/UI/新包，不能据本门称REJECT可运行或EXP06B完成。
 
+EXP-06B5 D1 将所属快照派生移入三观察结果的同一事务。新包内六参入口不接caller Plan，在同一可加锁的REQUIRES_NEW/READ_COMMITTED事务内先锁run、检查执行身份和终态，再读一次真实所属版本、派生原四预算Plan并写summary→diagnostics→reject；第三项实际INSERT后异常全回滚。三参读取同样持锁派生，不用read-only或嵌套rejectPlan事务；缺行返回null，不创建或修复。零行预算、nullable观测、精确long、三观察幂等及既有确认不降级保持，旧4/5入口与caller Plan测试接缝兼容。H2最终聚焦15及受影响6 suites/118项、PG16.15/MySQL8.4.11各新IT15项均实际执行0失败错误跳过，346冻结输入绑定、Java8及全部限定清扫真实退出0；双DB自有容器/匿名卷/端口清理已独立读回。受影响118与最终门仅新测试一条断言不同，产品及执行suite不变，按范围复用。Session仍两观察、首次CONFIRMED仍拒绝，runtime未激活；协商/联合帧预算、独立permit/真实确认/第三项持久ACK/下载/UI/新包及原EXP队列继续。
+
 固定93e0536质量包不含B5a/B5b1/B5b2/B5c，已独立执行27个真实run、7非法合同、3native准入；HTTP取消量具误判原exit1保留，重评27PASS且未重跑。原27历史恢复仅证明summary/diagnostics读回，未恢复源与成功产物；metadata404、toast遮标题/摘要上缘及英文页中文提示保留，原两browser与controller exit1不覆盖，本地重评缺独立进程日志。完整设计器、下载/发布及英文整体仍未验，沿后续新实体包闭环接续。
 
 写入范围为 worker 转换/协议、后端结果持久化和详情 UI。验收逐项核对 MAP/FILTER/UNION_ALL 与状态算子计数、旧帧兼容、零阈值、阈值边界/比例、空输入、样本脱敏及计数溢出。系统、批写、提交错误均保留真实失败，主目标与拒绝产物分别读回。回退保留原始新帧/结果身份，旧客户端对未知指标显示能力缺口。

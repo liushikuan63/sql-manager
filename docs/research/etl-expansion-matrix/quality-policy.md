@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2/B5c 分别增加非激活的拒绝文件内核、独立观测模型、schema6 存储前置及受信冻结计划，均不属于该固定包。**拒绝文件交付与完整 UI/实体包验收仍未完成，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2/B5c 分别增加非激活的拒绝文件内核、独立观测模型、schema6 存储前置及受信冻结计划，D1 将所属计划派生移入结果事务；这些后续改动均不属于该固定包。**拒绝文件交付与完整 UI/实体包验收仍未完成，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -89,6 +89,16 @@ Java 21 worker 与 Java 8 backend 以独立三字段对象 `schemaVersion,status
 
 最终冻结受影响门为 Java 21 worker 183 项、Java 8 backend 195 项，均实际执行且失败/错误/跳过为 0，分别冻结 162/344 份输入，限定清扫退出 0。worker 实际编码三份完整 snapshot/derived identity 字节，Java 8 重新从 snapshot 派生并比较，覆盖精确 long、完整十字段、Unicode、0/null 索引和零行预算；独立 consumer 门另记录输入路径及读前后 SHA256/大小。跨 JVM 证据不等于密封 START 成功、第三 RESULT 持久 ACK、文件确认或新包实装。
 
+## D1 所属计划与结果同事务（尚未激活）
+
+包内六参 `recordResultObservation` 不接受 caller Plan，先在允许加锁的 `REQUIRES_NEW`、`READ_COMMITTED` 事务中锁定 parent run 并校验执行身份和终态，再读取一次真实所属版本，从原 snapshot 字节派生 Plan 后写入 summary、diagnostics、reject。diagnostics 和 reject 都是必填；原冻结的四项预算参与绑定，零行预算、nullable UNKNOWN/NOT_PUBLISHED 和精确 long 沿原合同处理。跨 flow 版本、坏原始字节、自洽伪造的节点/schema/storage/主产物/预算及旧 generation/hash 均不能换绑。第三项实际写入后异常仍回滚本次全部三项，重放保留首次时间和既有服务器确认。
+
+三参 `getRejectArtifactObservation` 使用同样的 parent run 锁和所属快照派生，缺观察行返回 null，不创建或修复行。该事务没有 JDBC read-only 标志，因为 PostgreSQL 不允许在 read-only 事务中执行 `FOR UPDATE`；不调用另开事务的 `rejectPlan`，避免嵌套持锁。旧四/五参写入及带 caller Plan 的包内测试接缝保留原行为，损坏 reject 仍与公开 details、内部协调及旧入口隔离。
+
+D1 最终 H2 聚焦 15 项及受影响 6 suites/118 项均实际执行，0 失败/错误/跳过；PostgreSQL 16.15 与 MySQL 8.4.11 各执行同一新 IT 的 15 项，也均为 0 失败/错误/跳过。各门绑定 346 项冻结输入；受影响门与最终聚焦门仅新测试的一条错 hash 断言不同，产品及六个执行 suite 不变，复用该受影响结果。两数据库门使用 Java 8，原 XML、方法集合及输入 SHA 已核对，限定清扫均真实退出 0；自有双库容器、匿名卷及随机 loopback 端口已清理并独立读回。
+
+D1 只提供内部事务入口；Session 尚未调用第三观察，首次 CONFIRMED 仍拒绝，独立发布许可、真实文件确认、持久后第三项 ACK、下载和正式 REJECT UI 仍未接入。专用 capability 的 Service/Session/worker 提前拒绝继续有效，不能据本存储入口宣称 REJECT 可执行。
+
 ## B1 实际验证与后续门
 
 有效首红保留旧配置拒绝新语义，以及真实 JDBC 终态将阈值误归为读取失败的反例。最终受影响 worker 门 762 总/758 实际执行、0 失败/错误、4 个宿主文件身份条件跳过。包含最终比例、零阈值、空输入、跨运行隔离、整数极值、拒绝回调失败、事件上限、旧入口拒绝和真实 H2 批写后回滚/提交确认顺序。H2 fixture 只对方言元数据做广告适配，不称真实 PostgreSQL 验收。
@@ -103,4 +113,4 @@ B5a 有效首红包含 EOF 后取消仍 seal、空源绕过完整目的地匹配
 
 固定 `93e0536` B4 包已有 27 个真实 FILE/HTTP/JDBC 运行、7 个非法合同及 3 个 native 准入检查；取消量具误判通过独立重评纠正，无重复运行。恢复副本只读回原 27 个历史，没有恢复源文件或成功产物；浏览器历史 summary/diagnostics 限定通过，metadata 404、toast 遮标题/摘要上缘及英文页中文提示仍保留，两轮浏览器和恢复控制器原 exit1 不覆盖。该结果不证明完整设计器、下载/发布或英文整体通过，也不包含 B5a/B5b1/B5b2/B5c。
 
-下一步在同一个结果事务内从 owning 冻结计划派生拒绝身份，定义显式协商及联合 UTF-8 帧预算，再接独立发布许可/服务器确认、第三观测持久后 ACK、授权下载与正式 REJECT UI、新实体包验收。主目标与拒绝产物分别保留 UNKNOWN。EXP06C 跨记录规则继续依赖 EXP10。
+下一步定义显式协商及联合 UTF-8 帧预算，再接独立发布许可/服务器确认、第三观测持久后 ACK、授权下载与正式 REJECT UI、新实体包验收。主目标与拒绝产物分别保留 UNKNOWN。EXP06C 跨记录规则继续依赖 EXP10。
