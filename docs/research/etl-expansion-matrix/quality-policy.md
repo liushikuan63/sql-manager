@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2/B5c 分别增加非激活的拒绝文件内核、独立观测模型、schema6 存储前置及受信冻结计划，D1 将所属计划派生移入结果事务；这些后续改动均不属于该固定包。**拒绝文件交付与完整 UI/实体包验收仍未完成，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2/B5c 分别增加非激活的拒绝文件内核、独立观测模型、schema6 存储前置及受信冻结计划，D1 将所属计划派生移入结果事务；这些后续改动均不属于该固定包。**专用 `file-output-v9-quality-reject-v1` 的拒绝文件交付、独立授权下载、正式 UI 与 `reject-packages-r2` / `reject-install-r6` 实体包实装及 30 张截图目视验收现已完成，EXP06B 本阶段正式收口（跨记录规则属 EXP06C，依赖 EXP10）。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -198,3 +198,9 @@ worker `stage-worker-selected-r2` 的 62 项全执行通过，174 份输入冻�
 后端最终证据分别为原 `download-backend-focused-r1` 中 Controller20、PRIMARY Access30 和 i18n7 的 57 条真正绿色子集、修复 fixture 后 `focused-r2` 的 REJECT Access16，以及 `affected-r2` 的 NativePublication7、RejectStore15、OwningResult15、Summary9、Diagnostics8 共54项；后两门均0失败/错误/跳过、Maven/容器/CLI退出0，368项冻结输入及限定清扫退出0。原 focused-r1 整门73项/5 errors/exit1与 affected-r1 整门54项/3 errors/exit1保持 FAILED，原因是测试循环复用固定 storage identity 触发既有根锁；仅隔离测试身份，锁、同hash另一flow反例和原四预算未放宽。不同冻结输入间只批准 Access/Owning 两个测试的精确变化，不重跑已通过的旧门。
 
 前端最终冻结门 focused865、full1282均实际通过且0失败/错误/跳过，lint/i18n/build退出0；两测试门有交集，不相加。96项源输入和52文件dist逐字节绑定，dist identity 为 `78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`。这些自动门尚不证明正式HTTP、同一dist真实键盘/窄矮屏交互或新两JAR实体包实装；以上验收仍待接续，所有原EXP与平台未验范围继续保留，不能据本节宣布EXP06B或整体ETL完成。
+
+## D3 新实体包独立实装与真实浏览器验收（EXP06B 收口，2026-12-09）
+
+实装验收暴露并修复生产 `spring.jackson.default-property-inclusion=non_null` 下 `GET /etl/runs/{runId}/reject-artifact` 返回 `null` 时省略 `data` 键的集成差异：补 `EtlRunControllerTest` 非空 Jackson 用例先 RED（21 项 1 失败）再由 `ExplicitDataResult` 局部保留 `data:null` 转 GREEN（提交 `2a001f9da107eae3907cd7a5ce33f2c7c4622ab7`）。
+
+`reject-packages-r2` 绑定 worker 174 项、backend 368 项、frontend 96 项源码输入与 52 文件 `dist`（`78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`）。`reject-install-r6` 在本机隔离 Linux Docker（PostgreSQL 16、MySQL 8、Java 8 backend `1aa79ab1...`、Java 21 worker `473694a3...`）与生产静态前端上退出 0：通过 4 个真实运行正例、11 项拓扑/跨角色/篡改/缺 sidecar 负例、26 次角色权限断言、独立 SQL 三观察与容器原件/宿主原件核对；无头 Chromium 核对 5 次原始 Blob 下载、12 组双语亮暗多视口与键盘焦点、编辑器非法改图保留并阻断、5 个显式标注的展示覆盖、陈旧响应/storage 失效边界和 URL 释放，30 张截图经逐张人工目检零视觉问题。历史 `reject-install-r1`～`r5` 量具与集成首红完整保留。其他源/汇拓扑的 REJECT 扩展及跨记录质量规则（EXP06C）按各自任务卡边界继续保留。

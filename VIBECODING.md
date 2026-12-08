@@ -167,7 +167,7 @@ M1 的新增结果值和 envelope 复用现有列，该阶段没有结构迁移�
 | ID | 最小完整目标 | 前置依赖 | 状态 |
 | --- | --- | --- | --- |
 | EXP-05 | 逐连接器配置发现、连接检查与读写，格式、HTTP认证/分页/重试 | 现有source/sink capability | 部分完成：NDJSON 与受控 HTTP 重试已验；其他连接器/认证/分页待执行 |
-| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | A 本阶段已验；B 内核/双端合同/正式 UI 已验，固定B4包限定已验，B5拒绝产物及完整UI/新包待验；C 跨记录待执行 |
+| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | A 本阶段已验；B 已完成（九能力WARN/DROP与专用FILE→ASSERT(REJECT)→NDJSON实体包、授权下载、正式UI及30截图实装通过）；C 跨记录依赖EXP-10待执行 |
 | EXP-07 | 节点样本预览与独立PREVIEW执行 | 源策略、typed runtime、EXP-06适用归属 | 待执行 |
 | EXP-08 | 类型化参数、环境引用重绑和Git/CI推广 | EXP-02定义包 | 待执行 |
 | EXP-09 | 输入完成语义、有界稳定SORT、精确FIRST DEDUP | 比较键、取消、缓冲预算 | 待执行 |
@@ -363,3 +363,11 @@ worker JAR 为10241054字节/SHA256 `338e3e8f2e56ad6b658fe8c876043e2614ddce7deb7
 新增独立拒绝观察与下载API，ADMIN可读、DBA限所属run，授权先于文件访问。CONFIRMED不随主FAILED/ROLLED_BACK/UNKNOWN降级；null、NOT_PUBLISHED、UNKNOWN与真实零字节确认分别保留。下载从所属冻结Plan核独立sidecar、typed内容、身份和hash/size/行数/四预算，返回原已验证句柄，不修复或更新历史。PRIMARY新capability读取桥接仍输出原六字段metadata。正式设计器配置严格FILE_SOURCE→ASSERT(REJECT)→NDJSON FILE_SINK，非法改图保留策略并阻断；详情独立面板支持双语状态、主失败下载、零值、身份/运行切换撤销与MIME/size/SHA256下载校验。详细安全与兼容边界见 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的独立授权下载节。
 
 后端复用原focused-r1中真正绿色的57项子集，Access修复fixture后16项和最终affected-r2的54项均实际执行通过，0失败/错误/跳过，368冻结输入、真实Maven/容器/CLI及限定清扫退出0。原73项/5errors和54项/3errors的两个整门仍FAILED；只修固定storage identity循环冲突的测试fixture，保留生产根锁、同hash另一flow负例与原四预算。前端focused865/full1282均0失败/错误/跳过，lint/i18n/build退出0，两测试门不相加；96源输入与52文件dist身份`78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`绑定。正式HTTP、新dist实际交互/截图与新两JAR独立实装尚未执行，本阶段仍不关闭EXP06B、其余EXP或整体ETL目标。
+
+### 2026-12-09 EXP-06B 新实体包独立实装、真实浏览器与最终收口
+
+实装阶段复现并修复生产 `spring.jackson.default-property-inclusion=non_null` 下 `GET /etl/runs/{runId}/reject-artifact` 返回 `null` 时省略 `data` 字段导致前端解包为 `undefined` 的真实集成边界缺陷：先补 `EtlRunControllerTest` 非空 Jackson 回归取得有效首红（21 项中 1 失败），再由局部 `ExplicitDataResult` 显式保留 `data:null` 并 21/21 通过（提交 `2a001f9da107eae3907cd7a5ce33f2c7c4622ab7`）。
+
+基于该干净提交离线打包 `reject-packages-r2`：backend JAR `1aa79ab17065d22219bc2179174b65e358b5a04385a45c0d41021df777d4ba0f`（53913829 字节）、worker JAR `473694a309a972c8edb2b6fb84147c91ad79263008aa54657861ed04e4287c53`（10241057 字节）、正式前端 52 文件 `78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`（已同步本地 `sql-manager-frontend/dist`），双模块构建清扫均退出 0。
+
+独立 Docker Linux 环境 `reject-install-r6` 全程退出 0：4 项真实 worker 正例（`partial-reject-success`、`threshold-zero-failed` 主回滚仍保留 CONFIRMED 拒绝下载、`zero-reject-confirmed` 零字节确认、`legacy-cap-new-run` 独立 `null`）、5 项非法拓扑 422 零副作用、跨角色/缺失 409/404、26 项角色授权检查（ADMIN/owner 可读，foreign DBA/VIEWER 403）及 `owned-safety-fixture` 内容篡改与缺 sidecar 拒绝且不改写历史观察全部通过。无头 Chromium 真实浏览器完成 5 次原始 XHR Blob 逐字节核对下载、中英×亮暗×桌面/390×640/1280×400 共 12 组布局与真实 Tab 焦点几何、设计器拓扑阻断/恢复、5 项标注 PRESENTATION_ONLY 展示覆盖、陈旧响应与同账号 storage A→B→A 失效及离开页签撤销 Blob URL；控制台错误、运行异常与产品写尝试均为 0，容器与网络精确清理零失败。root 逐张目检全部 30 张截图（`reject-install-r6-visual-review.md`），开放视觉问题为 0。前序 `reject-install-r1`～`r5` 首红原样保留。至此 EXP-06B 正式收口；EXP-06C 跨记录规则继续依赖 EXP-10，下一波推进 EXP-07 节点样本预览与后续队列。

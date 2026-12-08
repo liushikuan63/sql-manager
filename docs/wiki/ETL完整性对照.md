@@ -204,3 +204,9 @@ RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 sche
 前端旧全量门 1038 实际通过作为既有证据；本次最终冻结 88 个生产输入，相关门 394 实际通过、0 失败/跳过，lint/i18n/build 均退出 0。52 文件新 dist 身份为 `7b564bc3ec0c917088bc7afda8e72df1753ae19c7cffb7cc3b0475960a0cd843`。同产物浏览器 27 项检查和中英文各 1280×600、390×640、1280×400 共 6 组键盘焦点序列通过，控制台/运行异常 0；已查看窄屏、短屏、未决失败、取消、暗色零值、历史和安全事件实图。焦点遮挡首红、仅 margin/同步 focus 不足的中间失败均保留；最终随响应式重排保持表头可见，离开表格不抢焦点，移除表格释放观察器。
 
 证据沿 `etl-metrics-package-r1/runtime/{metrics-api-1796674699875,focus-bilingual-new-r11,browser-formal-new-r12}/` 与 `etl-metrics-ui/focus-r11/`。历史无诊断用受控 schema5 行夹具，非旧 binary 执行；future/invalid/8-events 仅 presentation-only response override，不称协议或持久化实装。backend/worker 原 JAR 未变；打包 skipTests 不计测试执行。原 Windows POSIX/ACL skip、同制品 admission/pinned、COUNT/records NOT_RUN、其他连接器和 EXP-06B/06C、EXP-07～16 仍开放，本阶段验收不代表完整 ETL 交付。
+
+### 2026-12-09 EXP-06B 质量策略、独立拒绝产物与新包实装验收
+
+九类源汇组合已支持版本化 `WARN`/`DROP` 及精确次数/基点比例阈值；专用 `file-output-v9-quality-reject-v1` 支持 `FILE_SOURCE → ASSERT(REJECT) → NDJSON FILE_SINK` 双暂存、单次发布许可、同句柄 typed 内容核验、schema6 `t_etl_run_reject` 三观察同事务持久化、独立角色授权下载与正式设计器/详情面板。生产 `non_null` Jackson 下缺失拒绝观察的 `data:null` 显式保留已完成先 RED 后 GREEN 修复（提交 `2a001f9da107eae3907cd7a5ce33f2c7c4622ab7`）。
+
+冻结实体包 `reject-packages-r2`（backend `1aa79ab17065d22219bc2179174b65e358b5a04385a45c0d41021df777d4ba0f`、worker `473694a309a972c8edb2b6fb84147c91ad79263008aa54657861ed04e4287c53`、52 文件 dist `78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`）在隔离 Linux Docker 环境 `reject-install-r6` 完成 4 正例、11 负例、26 权限检查、5 次真实浏览器原始 Blob 下载、12 组中英亮暗响应式焦点矩阵与 30 张截图逐张目检，退出码与视觉问题均为 0。证据与保留首红见 `etl-quality-reject-delivery/` 及 [质量策略合同](../research/etl-expansion-matrix/quality-policy.md)。
