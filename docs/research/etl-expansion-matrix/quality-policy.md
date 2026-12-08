@@ -59,6 +59,14 @@ B5a 为该内部回调增加独立 NDJSON 文件目的地，仍未接入外部 c
 
 本地状态为 WRITING、SEALED、PUBLISHED_LOCAL、FAILED_UNPUBLISHED、DISCARDED 或 UNKNOWN。seal 必须核对实际文件大小和 hash；publish 在调用文件副作用前先进入 UNKNOWN，异常不自动重放、不删除可能已发布的对象。只有可证明未发布的临时文件可以清理，清理结果不明继续保留 UNKNOWN。严格十六字段 descriptor 绑定身份和预算，但只是本地候选事实，没有服务器 CONFIRMED 语义。主目标与拒绝产物的独立结果、持久化后 ACK、恢复及分别授权下载仍须由 B5b 实现，外部 REJECT 继续拒绝。
 
+## B5b1 独立观测模型（尚未激活）
+
+Java 21 worker 与 Java 8 backend 以独立三字段对象 `schemaVersion,status,artifact` 表示拒绝产物观测。`CONFIRMED` 必须有完整且身份重算一致的十六字段 descriptor；`UNKNOWN` 允许没有 descriptor，例如创建、清理或 seal 前已经出现不明结果。只有已证明清理成功才允许 `NOT_PUBLISHED`，此时 artifact 必须为 null。SEALED/PUBLISHED_LOCAL 等本地状态不能生成 CONFIRMED；shape 验证接受 CONFIRMED 不等于获得持久确认或文件权限。
+
+两端重算同一角色命名空间、run/generation/hash、完整字段 schema hash 和预算，保留 generation 的 long 极值。Java 8 合同局部固定 Java 21 的空白字符集合：纯 U+2003 等空白字段名拒绝，U+180E 等非空白字段名保持一致接受，不修改其他既有 schema 接受域。
+
+本批真实两 JVM 门为 worker 40 项、backend 52 项，均全部执行、0 失败/错误/跳过；160/336 项冻结输入与限定清扫退出 0。三个模型文件由实际 Java 21 测试编码后交 Java 8 消费，包含 nullable UNKNOWN、空拒绝集合、2^53+1/Long.MAX_VALUE 及 Unicode 分类边界。独审先发现的纯 Unicode 空白差异已有有效 backend 52 总/1 失败首红及修复后绿，原证保留。这些是独立模型字节兼容证据；还没有协商 START/RESULT 新帧、拒绝发布许可、同事务持久 ACK、授权下载或正式 REJECT UI，外部 REJECT 继续拒绝。
+
 ## B1 实际验证与后续门
 
 有效首红保留旧配置拒绝新语义，以及真实 JDBC 终态将阈值误归为读取失败的反例。最终受影响 worker 门 762 总/758 实际执行、0 失败/错误、4 个宿主文件身份条件跳过。包含最终比例、零阈值、空输入、跨运行隔离、整数极值、拒绝回调失败、事件上限、旧入口拒绝和真实 H2 批写后回滚/提交确认顺序。H2 fixture 只对方言元数据做广告适配，不称真实 PostgreSQL 验收。

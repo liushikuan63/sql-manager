@@ -199,6 +199,8 @@ EXP-06B4 修复正式 FILE/HTTP/JDBC→FILE 包装遗漏质量 Execution/EOF 完
 
 EXP-06B5a 增加非激活的独立拒绝 NDJSON 内核，冻结完整字段声明、单 REJECT ASSERT 身份及行/字节预算，完整写成功才确认 rejected。源关闭和最终取消检查后才 seal；失败后不能再 seal 部分集合，preflight 关闭独占源，同线程重入不能绕预算。发布调用前置 UNKNOWN，不自动重放或删除可能已发布文件，本地 descriptor 不代表服务器 CONFIRMED。有效首红和独审 R1～R4 均保留；最终 Windows 1101总/1078执行/23平台跳过，Linux/POSIX 1101全部执行，均0失败错误，158冻结输入一致及限定清扫0；POSIX五例核实际字节/0600/空文件/清理/碰撞/丢回执。外部 REJECT 仍双端拒绝，协议/持久 ACK/独立授权下载/失败运行 UI/真实双目标 UNKNOWN 与新包验收留给 B5b，不计作 EXP-06B 或整体完成。
 
+EXP-06B5b1 增加尚未激活的双端严格拒绝产物观测模型，固定三字段版本对象与独立 CONFIRMED/UNKNOWN/NOT_PUBLISHED。UNKNOWN 可无 descriptor；完整 descriptor 重算独立角色身份，已 seal 或本地发布不晋升服务器确认，模型校验不授予下载。真实 Java21→Java8 三份模型字节覆盖 nullable/空集合/精确 long/Unicode 接受域；独审 Unicode 空白差异已有52总1失败首红，局部固定字符集合后 worker40/backend52全执行0失败错误跳过，160/336冻结输入不变及两清扫0。START/RESULT 协商、发布许可、DB 同事务 ACK、独立角色授权与正式 REJECT 实装仍在后续，不把本模型门称作运行协议或整体完成。
+
 写入范围为 worker 转换/协议、后端结果持久化和详情 UI。验收逐项核对 MAP/FILTER/UNION_ALL 与状态算子计数、旧帧兼容、零阈值、阈值边界/比例、空输入、样本脱敏及计数溢出。系统、批写、提交错误均保留真实失败，主目标与拒绝产物分别读回。回退保留原始新帧/结果身份，旧客户端对未知指标显示能力缺口。
 
 ### EXP-07 节点样本预览
