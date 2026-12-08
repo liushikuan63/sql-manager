@@ -104,6 +104,7 @@ final class EtlRejectArtifactContract {
             this.maxRows = maxRows; this.maxBytes = maxBytes;
         }
         ObjectNode identity() { return identity.deepCopy(); }
+        ObjectNode budget() { return budget.deepCopy(); }
         /** Internal storage binding, including raw normalized budgets even when observation.artifact is null. */
         String storageBindingHash() {
             ObjectNode binding = identity.deepCopy(); binding.set("budget", budget.deepCopy());

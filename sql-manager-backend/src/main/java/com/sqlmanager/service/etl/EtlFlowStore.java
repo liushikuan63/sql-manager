@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.DecimalNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.config.RuntimeExecutionGate;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -355,6 +356,93 @@ public class EtlFlowStore {
     private static EtlRejectArtifactContract.Plan deriveRejectPlan(JsonNode snapshot, String id, long generation, String hash) {
         try { return EtlRejectSnapshotContract.derive(snapshot, id, generation, hash); }
         catch (EtlGraphContract.ContractException unsafe) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+    }
+
+    /** Non-activated role permit. The typed value cannot be deserialized from a worker frame. */
+    RejectPermit permitRejectPublication(String runId, long generation, String hash, String nonce, long sequence,
+                                          JsonNode candidate, EtlRejectArtifactStore artifacts,
+                                          EtlAdmissionGuard admission, RuntimeExecutionGate gate) {
+        final String id = identifier(runId);
+        if (generation < 1 || hash == null || !hash.matches("[0-9a-f]{64}")
+                || nonce == null || !nonce.matches("[0-9a-f]{64}") || sequence < 1
+                || artifacts == null || admission == null || gate == null) throw error("ETL_STATE_CONFLICT", 409);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            rejectFence(current, generation, hash, false);
+            JsonNode snapshot = owningSnapshot(current, hash);
+            EtlRejectArtifactContract.Plan plan = deriveRejectPlan(snapshot, id, generation, hash);
+            validateStepsAndLocks(id, current, inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503), "RUNNING", generation);
+            if (!rejectObservations(current, plan).isEmpty()) throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+            final ObjectNode descriptor;
+            try { descriptor = EtlRejectArtifactContract.descriptor(candidate, plan); }
+            catch (EtlGraphContract.ContractException invalid) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
+            admission.checkWorkerMayWrite();
+            gate.assertReady();
+            EtlRejectArtifactStore.Authority authority = artifacts.authorize(plan, descriptor);
+            gate.assertReady();
+            return new RejectPermit(this, artifacts, authority, id, generation, hash, nonce, sequence,
+                    plan.storageBindingHash(), descriptor);
+        }));
+    }
+
+    /**
+     * The run row lock spans physical sidecar durability, first observation INSERT and commit.
+     * A racing terminal transition cannot release the shared root reservation during this gap.
+     * A later SQL failure leaves durable files intact and causes no confirmation ACK.
+     */
+    ObjectNode confirmRejectPublication(RejectPermit permit, String nonce, long permitSequence) {
+        if (permit == null || permit.owner != this || !permit.nonce.equals(nonce)
+                || permit.sequence != permitSequence) throw error("ETL_STATE_CONFLICT", 409);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(permit.runId, true);
+            rejectFence(current, permit.generation, permit.snapshotHash, true);
+            JsonNode snapshot = owningSnapshot(current, permit.snapshotHash);
+            EtlRejectArtifactContract.Plan plan = deriveRejectPlan(snapshot, permit.runId, permit.generation, permit.snapshotHash);
+            if (!plan.storageBindingHash().equals(permit.planHash)) throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+            String phase = (String) current.get("status");
+            validateStepsAndLocks(permit.runId, current, inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503), phase, permit.generation);
+            ObjectNode candidate = EtlRejectArtifactContract.descriptor(permit.candidate, plan);
+            List<ObjectNode> previous = rejectObservations(current, plan);
+            ObjectNode observation = JsonNodeFactory.instance.objectNode().put("schemaVersion", 1).put("status", "CONFIRMED");
+            observation.set("artifact", candidate);
+            observation = normalizeReject(observation, plan);
+            if (!previous.isEmpty() && !sameRejectValue(previous.get(0), observation)) {
+                throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+            }
+            // The fixed verifier is not a caller-supplied boolean, receipt, Plan or callback.
+            ObjectNode verified = permit.artifacts.confirm(permit.authority, plan, candidate);
+            if (!sameRejectValue(candidate, verified)) throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+            if (previous.isEmpty() && jdbc.update(
+                    "INSERT INTO t_etl_run_reject (id,execution_generation,snapshot_hash,plan_hash,observation_json,create_time) VALUES(?,?,?,?,?,?)",
+                    permit.runId, permit.generation, permit.snapshotHash, plan.storageBindingHash(), observation.toString(), now()) != 1) {
+                throw error("ETL_STORE_UNAVAILABLE", 503);
+            }
+            return observation;
+        }));
+    }
+
+    private static void rejectFence(Map<String, Object> current, long generation, String hash, boolean existingPermit) {
+        String phase = (String) current.get("status");
+        if (number(current, "executionGeneration") != generation || !hash.equals(current.get("snapshotHash"))
+                || !("RUNNING".equals(phase) || existingPermit && "CANCEL_REQUESTED".equals(phase))) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+    }
+
+    static final class RejectPermit {
+        private final EtlFlowStore owner;
+        private final EtlRejectArtifactStore artifacts;
+        private final EtlRejectArtifactStore.Authority authority;
+        private final String runId, snapshotHash, nonce, planHash;
+        private final long generation, sequence;
+        private final ObjectNode candidate;
+        private RejectPermit(EtlFlowStore owner, EtlRejectArtifactStore artifacts, EtlRejectArtifactStore.Authority authority,
+                             String runId, long generation, String snapshotHash, String nonce, long sequence,
+                             String planHash, ObjectNode candidate) {
+            this.owner = owner; this.artifacts = artifacts; this.authority = authority;
+            this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
+            this.nonce = nonce; this.sequence = sequence; this.planHash = planHash; this.candidate = candidate.deepCopy();
+        }
     }
 
     /** Public detail only. A damaged observation must not break internal run coordination. */

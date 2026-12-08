@@ -329,3 +329,11 @@ D2 增加不可执行的 REJECT protocol context、4096 字节诊断/拒绝 payl
 新增不可执行的 `RejectFileArtifactStager`：严格 FILE metadata 与真实 raw 生命周期保护进入唯一 REJECT execution，通过行写主 NDJSON、违规行写独立 envelope。完整 EOF/阈值判定、源关闭及最终检查后 seal reject，再完成主 writer 与主文件 force/hash；主 finish 失败不能保留已 seal 的完整暂存。返回值只拥有两份未发布资源，无 permit/publish/commit/rollback 方法；两角色清理各一次，失败或无 handle 的 UNKNOWN 只归所属角色，另一角色仍执行清理。旧 FILE 源创建复用同一不可变 metadata，原转换与 finish 语义保持。
 
 Linux/POSIX 最终受影响 14 suites/440 项全执行通过，0 失败/错误/跳过，169 冻结输入与限定 sweeper 退出 0；包含真实两份 0600 临时文件及全文 bytes/size/hash、空/全通过/全拒绝/混合/long 极值、完整阈值尾集、raw hash/EOF 后替换/close/取消、主 force/hash 后丢回执、两 role discard 抛异常与重复清理。首轮24/168及native33/169为历史子集，不相加。当前 Service/Session/plain 与 sealed START 仍拒绝 REJECT，联合根预算、独立许可/真实服务器确认/第三 RESULT 持久 ACK/授权下载/正式 UI/新包及原 EXP 队列继续，不能据双暂存门计作 EXP-06B 或整体完成。
+
+### 2026-12-08 EXP-06B D3 后端可信首次确认前置（阶段）
+
+新增包内单候选确认协作者与独立 REJECT sidecar。许可从同 run 锁内的真实所属 snapshot 派生 Plan，绑定 run/generation/hash、nonce/seq、完整候选深拷贝和实际存储根；首次确认在同一锁与事务内完成物理文件校验、durable sidecar 和 schema6 首次 CONFIRMED INSERT，事务返回后才写原格式 ACK。许可 ACK 首字节前即记录“可能已到 worker”；write/flush 丢失不重发。确认失败不发 ACK，SQL 失败保留已经持久的文件，后续主 ROLLED_BACK/UNKNOWN 不降级独立确认事实。
+
+四峰联合容量与五目录项边界已实现为内部预检，正式 Service 尚未调用。此版本只核实际 size/hash/文件身份，不声称逐行 typed envelope、真实行数或 field/envelope 预算已验；内部 open 也未成为用户授权下载。正式 selected 帧、MAY_WRITE 与双 stage/publish 顺序、第三 RESULT 生产接线、REJECT UI 及新包仍待后续完成，Service/Session/plain/sealed START 继续拒绝 REJECT。详细不变量沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的 D3 首次确认前置说明。
+
+验证记录：Linux `focused-r1` 实际 14 项与 `native-affected-r1` 实际 315 项均为 0 失败/错误/跳过；315 的原 script exit1 是 nested selector 的 suite 名量具误判，独立按 testcase.classname 重评通过，原 FAILED 不覆盖。测试 DataSource fixture 通用化后，`focused-r2` 从 357 输入重验确认 12 项全部通过。数据库 IT 再补 CREATE 成功才取得清理所有权的标志，单独冻结这一 IT 变化；冻结本身未跑测试，之后 `db-r2` 在 PostgreSQL 16.15/MySQL 8.4.11 各实际执行同 12 方法，全部通过，无跳过，真实 Maven/容器/限定清扫均退出 0，任务自有容器、匿名卷和 internal network 已精确清理。原 `db-r1` 在容器 created 阶段被 NetworkID 量具误拦、0 项测试，首错保留。commit 异常仍是实际 JDBC commit 前注入，没有据此声称驱动提交后断链的未知结果已验。

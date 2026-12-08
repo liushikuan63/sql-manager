@@ -136,3 +136,21 @@ Java 21 producer `producer-r2` 与 Java 8 consumer `consumer-wire-final-r2` 对�
 本批 Linux/POSIX `affected-r1` 的 14 suites、440 项全部实际执行，0 失败/错误/跳过，169 项 worker 输入保持冻结，限定清扫退出 0。包含真实两份 0600 私有文件的全文 bytes/size/hash、空/全通过/全拒绝/混合/long 极值、同长合法 JSON 错 hash、EOF 后替换 asset 导致 close 失败、关闭后取消和主文件 force/hash 后丢回执；故障接缝另验两角色清理抛异常、吞回调失败和主 finish 失败。首轮 focused 24 项对应当时 168 项输入；之后添加 POSIX 测试的 native 首轮为 33 项/169 输入，最终 440 项包含新增清理回归，三个门存在交集，不相加。
 
 本子切片不请求独立 role permit，不发布任一文件，不写服务器 sidecar 或首次 CONFIRMED，不调用主目标 commit/rollback/outcome hook，也未接第三 RESULT、下载、正式 REJECT UI 或新实体包。Service/Session/plain 与 sealed START 的 runtime guard 保持关闭；同根联合峰值预算及后续独立确认链仍须完成，不据暂存门宣布 EXP06B 或整体 ETL 完成。
+
+## D3 后端首次确认前置（执行入口仍关闭）
+
+包内 `EtlRejectConfirmation` 只拥有一个候选和一次许可、一次确认尝试。许可事务锁定 run，校验 RUNNING、generation/hash、步骤及全部目标锁，再从一次真实所属 snapshot 派生 Plan，经过 admission/ownership gate 后由固定 `EtlRejectArtifactStore` 签发私有 Authority。typed Permit 绑定签发 store、真实根身份、完整候选深拷贝、Plan hash、run/generation/hash、nonce 和许可序号；调用方修改原 descriptor 不能改变已获许可的候选。该对象不是可由 worker JSON 构造的凭证。
+
+许可 ACK 第一个字节写出前，协作者即记录许可可能已到 worker；write 或 flush 丢失不撤销该事实，也不允许再次许可。后续同候选确认可以保留独立文件事实。确认重新取得同一 run 锁并派生所属 Plan，校验候选、步骤及目标锁后，固定文件 verifier 完成 sidecar，再写首次 `t_etl_run_reject` CONFIRMED；锁一直保持到 SQL 事务提交。已获许可的同一执行处于 CANCEL_REQUESTED 时可以确认，不能新发许可或凭此改变主终态、释放锁、提前写 summary/diagnostics。其他终态、旧 generation/hash 或缺锁均在文件确认前拒绝。
+
+REJECT 文件使用独立 `<artifactId>.reject-confirmed`，内容为严格三字段 `{schemaVersion,planHash,artifact}`，上限 5120 字节。先校验真实私有 regular 文件的 NOFOLLOW、单链接、权限、fileKey、size 和 SHA256，再以 CREATE_NEW/0600 临时文件、force、无覆盖 hard link、unlink、目录 force 和严格回读确认。已有相同 sidecar 幂等，冲突不覆盖、不删除；SQL 失败保留已 durable 的文件与 sidecar，且不发送确认 ACK。确认 ACK 复用原八字段 envelope，仅在事务完整返回后发送；ACK 丢失不能擦除已提交事实。正式接线必须使用现有 ownership-wrapped DataSource，租约丢失不能绕过 SQL/commit 检查。
+
+本切片的 verifier 只证明物理 size/hash/身份与冻结声明一致；没有独立解析 typed envelope、核实实际 rowCount、逐字段类型或 field/envelope 预算，也不重新执行 ASSERT。`inspect/open` 仍是包内字节访问，尚未提供 HTTP 或用户权限下载。文件存在、物理确认和本协作者的 ACK 都不能代替正式 selected 帧的身份、连续 seq、MAY_WRITE、双暂存完成及单次发布顺序验证。
+
+同根容量方法按实际目录扫描收费。以主文件预算 M、拒绝预算 R、主 metadata 上限 Km 和拒绝 metadata 上限 Kr，预检取 `max(M+2R, M+R+2Kr, 2M+R+Kr, M+R+Kr+2Km)`，保留五个额外目录项并使用 exact long 算术。许可阶段两份 sealed temp 已计入实际目录，只增 R/一个 data hard link，避免重复整批预留；sidecar 阶段再核自己的临时与 final 峰值。联合 `checkReady` 尚未接正式 Service，方法与目录边界测试通过不表示生产联合容量门已经生效。
+
+Linux 首门 `focused-r1` 实际执行 14 项（确认协作者 12 项、容量外层 2 项），没有发现或执行 nested 物理测试；另一个 `native-affected-r1` 的 14 份 XML、315 项全部实际执行，包含 9 项 NativeStorage 和 7 项 NativePublication，0 失败/错误/跳过。后者 Maven 与容器退出均为 0，原验证脚本因只按 suite 名识别 nested selector 而退出 1；原 FAILED 回执保留，独审按真实 testcase.classname 重评全部通过，没有重跑 315 项或把量具失败改写为原脚本通过。两门使用同一 356 输入且实际 case 无交集；后续通用化测试 fixture 后的 `focused-r2` 从 357 输入重验确认 12 项全部通过，不重复累计这些确认用例。
+
+最终数据库 fixture 只在 CREATE 成功返回后建立 namespace 清理所有权，失败或未知 CREATE 不执行 DROP。针对这一唯一 IT 变化单独冻结 357 输入，冻结本身明确未执行测试；`db-r2` 再用相同输入在独立 Linux Java 8 Maven 容器中执行 PostgreSQL 16.15 和 MySQL 8.4.11，每库均为同一继承方法集 12 项，0 失败/错误/跳过。每库原始 XML、实际 Maven/容器退出 0、输入和 settings 前后 SHA/size、限定清扫退出 0，以及任务自有容器/匿名卷/internal network 的精确清理均有记录。`db-r1` 在 created 容器的 NetworkID 尚空时被网络量具拦截，0 项测试且资源清理完成；修正只区分 created 前态与启动后严格网络 ID，原失败证据不覆盖。
+
+这些用例验证真实文件、事务锁、独立连接可见性及 ACK 丢失；commit 失败用例是在实际 JDBC commit 前注入异常，不代表已经覆盖驱动提交后断链所致的提交结果未知。Service/Session/plain/sealed START 继续提前拒绝 REJECT。内容语义 verifier、正式 role 帧/双发布及第三 RESULT 接线、授权下载、正式 REJECT UI、新实体包与 EXP 队列仍未完成。

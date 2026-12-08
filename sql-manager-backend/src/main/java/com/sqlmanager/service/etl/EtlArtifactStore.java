@@ -27,7 +27,7 @@ import java.util.UUID;
 /** Server-confirmed run artifacts, in an operator-provisioned root distinct from uploaded assets. */
 @Component
 public class EtlArtifactStore {
-    private static final int METADATA_BYTES = 4096;
+    static final int METADATA_BYTES = 4096;
     static final long MAX_STORE_BYTES = 512L * 1024 * 1024;
     static final int MAX_ENTRIES = 256;
     private final String configuredRoot;
@@ -210,17 +210,17 @@ public class EtlArtifactStore {
         }
     }
 
-    private static BasicFileAttributes attributes(Path path) throws IOException {
+    static BasicFileAttributes attributes(Path path) throws IOException {
         return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
     }
 
-    private static void unchanged(EtlFileRoot root, Path path, BasicFileAttributes before) throws IOException {
+    static void unchanged(EtlFileRoot root, Path path, BasicFileAttributes before) throws IOException {
         root.verifyFile(path);
         BasicFileAttributes after = attributes(path);
         if (before.fileKey() == null || !before.fileKey().equals(after.fileKey()) || before.size() != after.size()) throw unavailable();
     }
 
-    private static void forceDirectory(EtlFileRoot root) throws IOException {
+    static void forceDirectory(EtlFileRoot root) throws IOException {
         root.verify();
         try (FileChannel directory = FileChannel.open(root.path(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) { directory.force(true); }
         root.verify();
@@ -234,7 +234,7 @@ public class EtlArtifactStore {
         capacity(root, peakBytes, 3);
     }
 
-    private static void capacity(EtlFileRoot root, long additionalBytes, int additionalEntries) throws IOException {
+    static void capacity(EtlFileRoot root, long additionalBytes, int additionalEntries) throws IOException {
         if (additionalBytes < 1 || additionalBytes > MAX_STORE_BYTES || additionalEntries < 1
                 || additionalEntries > MAX_ENTRIES) throw unavailable();
         long total = 0;
@@ -245,8 +245,8 @@ public class EtlArtifactStore {
                 BasicFileAttributes attrs = attributes(file);
                 if (!attrs.isRegularFile() || attrs.isSymbolicLink() || attrs.isOther()) throw unavailable();
                 String name = file.getFileName().toString();
-                if (!(name.matches("[0-9a-f]{64}\\.(csv|json|ndjson|confirmed)")
-                        || name.matches("\\.(confirm|output)-[0-9a-f-]{36}"))) {
+                if (!(name.matches("[0-9a-f]{64}\\.(csv|json|ndjson|confirmed|reject-confirmed)")
+                        || name.matches("\\.(confirm|output|reject-confirm)-[0-9a-f-]{36}"))) {
                     throw unavailable();
                 }
                 root.verifyFile(file);
