@@ -55,6 +55,8 @@ final class WorkerStart {
     final String rejectFileRoot;
     final String rejectOutputRoot;
     final int rejectArtifactVersion;
+    final PreviewSnapshotPlan previewPlan;
+    final int previewVersion;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -66,6 +68,24 @@ final class WorkerStart {
                         Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics,
                         RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
                         String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion) {
+        this(runId, generation, snapshotHash, nonce, plan, filePlan, fileRoot, httpPlan, httpPolicy,
+                jdbcChainPlan, fileDagPlan, fileDagRoots, fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
+                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
+                metrics, rejectExecutionPlan, rejectArtifactPlan, rejectFileRoot, rejectOutputRoot,
+                rejectArtifactVersion, null, 0);
+    }
+
+    private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
+                        SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
+                        HttpSnapshotPlan httpPlan, HttpEndpointPolicy httpPolicy, JdbcChainSnapshotPlan jdbcChainPlan,
+                        FileDagSnapshotPlan fileDagPlan, Map<String, String> fileDagRoots,
+                        FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
+                        JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
+                        String jdbcFileOutputArtifactId,
+                        Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics,
+                        RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
+                        String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion,
+                        PreviewSnapshotPlan previewPlan, int previewVersion) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
@@ -81,6 +101,8 @@ final class WorkerStart {
         this.rejectFileRoot = rejectFileRoot;
         this.rejectOutputRoot = rejectOutputRoot;
         this.rejectArtifactVersion = rejectArtifactVersion;
+        this.previewPlan = previewPlan;
+        this.previewVersion = previewVersion;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -98,7 +120,13 @@ final class WorkerStart {
     }
 
     static ObjectNode hello(PublicKey key, boolean diagnosticsRequested, boolean rejectRequested) throws IOException {
-        if (rejectRequested && !diagnosticsRequested) throw WorkerJson.invalid();
+        return hello(key, diagnosticsRequested, rejectRequested, false);
+    }
+
+    static ObjectNode hello(PublicKey key, boolean diagnosticsRequested, boolean rejectRequested,
+                            boolean previewRequested) throws IOException {
+        if ((rejectRequested && !diagnosticsRequested)
+                || (previewRequested && (!diagnosticsRequested || rejectRequested))) throw WorkerJson.invalid();
         if (!(key instanceof RSAPublicKey)) throw WorkerJson.invalid();
         RSAPublicKey rsa = (RSAPublicKey) key;
         if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) {
@@ -109,6 +137,7 @@ final class WorkerStart {
                 .put("publicKey", Base64.getEncoder().encodeToString(key.getEncoded()));
         if (diagnosticsRequested) result.putArray("diagnosticsVersions").add(NodeMetrics.VERSION);
         if (rejectRequested) result.putArray("rejectArtifactVersions").add(RejectArtifactObservation.VERSION);
+        if (previewRequested) result.putArray("previewVersions").add(PreviewSnapshotPlan.VERSION);
         return result;
     }
 
@@ -122,23 +151,37 @@ final class WorkerStart {
 
     static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered,
                                    boolean rejectOffered) throws IOException {
+        return parseSealed(frame, workerKey, diagnosticsOffered, rejectOffered, false);
+    }
+
+    static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered,
+                                   boolean rejectOffered, boolean previewOffered) throws IOException {
+        if (previewOffered && (!diagnosticsOffered || rejectOffered)) throw WorkerJson.invalid();
         ObjectNode authenticatedStart = frame;
-        RejectProtocolContext selection = rejectSelection(frame, diagnosticsOffered, rejectOffered);
+        boolean previewSelected = previewSelection(frame, diagnosticsOffered, previewOffered);
+        if (previewSelected && frame.has("rejectArtifactVersion")) throw WorkerJson.invalid();
+        RejectProtocolContext selection = previewSelected ? null : rejectSelection(frame, diagnosticsOffered, rejectOffered);
         WorkerStart selected = selection == null ? null : parseReject(frame, selection, true);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
-        if (diagnosticsVersion != 0 && selected == null) {
+        if (previewSelected && diagnosticsVersion != NodeMetrics.VERSION) throw WorkerJson.invalid();
+        if (!previewSelected && (frame.has("previewVersion")
+                || PreviewSnapshotPlan.supports(WorkerJson.object(frame, "snapshot").path("capabilityVersion").asText()))) {
+            throw WorkerJson.invalid();
+        }
+        if (diagnosticsVersion != 0 && selected == null && !previewSelected) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
         }
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
-        if (selected == null) RejectFileOutputSnapshotPlan.refuseStart(frame);
-        boolean file = FileSnapshotPlan.supports(capability);
-        boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
-        boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
-        boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
-        boolean fileDag = FileDagProgram.supports(capability);
-        boolean http = HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability);
+        if (selected == null && !previewSelected) RejectFileOutputSnapshotPlan.refuseStart(frame);
+        boolean file = !previewSelected && FileSnapshotPlan.supports(capability);
+        boolean fileOutput = !previewSelected && FileOutputSnapshotPlan.supports(capability);
+        boolean jdbcFileOutput = !previewSelected && JdbcFileOutputSnapshotPlan.supports(capability);
+        boolean httpOutput = !previewSelected && FileOutputSnapshotPlan.httpSource(capability);
+        boolean fileDag = !previewSelected && FileDagProgram.supports(capability);
+        boolean http = !previewSelected && (HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability));
         if (selected != null) { /* parseReject validated the complete selected shape before decrypt. */ }
+        else if (previewSelected) validatePreviewStartShape(frame, capability, true);
         else if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http", "output");
@@ -186,6 +229,9 @@ final class WorkerStart {
             ObjectNode internal = frame.deepCopy();
             internal.remove("sealedConnections");
             internal.set("connections", payload.get("connections").deepCopy());
+            if (previewSelected) {
+                return parsePreview(internal, runId, generation, hash, nonce);
+            }
             return parseLegacy(internal, diagnosticsVersion);
         } catch (GeneralSecurityException | RuntimeException unsafe) {
             throw WorkerJson.invalid();
@@ -225,6 +271,14 @@ final class WorkerStart {
                         .getBytes(StandardCharsets.UTF_8);
                 output.writeInt(value.length);
                 output.write(value);
+            } else if (frame.has("previewVersion")) {
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                byte[] value = ("etl-preview-start-v1\0" + WorkerJson.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
             }
         }
         return bytes.toByteArray();
@@ -239,6 +293,33 @@ final class WorkerStart {
     }
 
     static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered) throws IOException {
+        return parse(frame, diagnosticsOffered, rejectOffered, false);
+    }
+
+    static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered,
+                             boolean previewOffered) throws IOException {
+        if (previewOffered && (!diagnosticsOffered || rejectOffered)) throw WorkerJson.invalid();
+        if (previewSelection(frame, diagnosticsOffered, previewOffered)) {
+            if (frame.has("rejectArtifactVersion")) throw WorkerJson.invalid();
+            if (diagnosticsVersion(frame, diagnosticsOffered) != NodeMetrics.VERSION) throw WorkerJson.invalid();
+            JsonNode snapshot = WorkerJson.object(frame, "snapshot");
+            String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+            validatePreviewStartShape(frame, capability, false);
+            if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
+                    || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
+            String runId = WorkerJson.text(frame, "runId", 36, false);
+            if (!runId.matches("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")) throw WorkerJson.invalid();
+            try { UUID.fromString(runId); } catch (IllegalArgumentException failure) { throw WorkerJson.invalid(); }
+            long generation = WorkerJson.integer(frame, "generation", 1, Long.MAX_VALUE);
+            String hash = WorkerJson.hex(frame, "snapshotHash");
+            String nonce = WorkerJson.hex(frame, "nonce");
+            if (!WorkerJson.sameHash(hash, WorkerJson.snapshotHash(snapshot))) throw WorkerJson.invalid();
+            return parsePreview(frame, runId, generation, hash, nonce);
+        }
+        if (frame != null && (frame.has("previewVersion")
+                || PreviewSnapshotPlan.supports(frame.path("snapshot").path("capabilityVersion").asText()))) {
+            throw WorkerJson.invalid();
+        }
         RejectProtocolContext selection = rejectSelection(frame, diagnosticsOffered, rejectOffered);
         if (selection != null) return parseReject(frame, selection, false);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
@@ -246,6 +327,64 @@ final class WorkerStart {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
         }
         return parseLegacy(frame, diagnosticsVersion);
+    }
+
+    private static boolean previewSelection(ObjectNode frame, boolean diagnosticsOffered, boolean previewOffered) throws IOException {
+        if (frame == null) throw WorkerJson.invalid();
+        if (!frame.has("previewVersion")) return false;
+        if (!previewOffered || !diagnosticsOffered
+                || WorkerJson.integer(frame, "previewVersion", 1, 1) != PreviewSnapshotPlan.VERSION) {
+            throw WorkerJson.invalid();
+        }
+        return true;
+    }
+
+    private static void validatePreviewStartShape(ObjectNode frame, String capability, boolean sealed) throws IOException {
+        if (!PreviewSnapshotPlan.supports(capability)) throw WorkerJson.invalid();
+        String connField = sealed ? "sealedConnections" : "connections";
+        if ("file-preview-v1".equals(capability)) {
+            WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce",
+                    "diagnosticsVersion", "previewVersion", "snapshot", connField, "file");
+        } else if ("http-preview-v1".equals(capability) || "http-preview-v1-retry-v1".equals(capability)) {
+            WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce",
+                    "diagnosticsVersion", "previewVersion", "snapshot", connField, "http");
+        } else if ("jdbc-preview-v1".equals(capability)) {
+            WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce",
+                    "diagnosticsVersion", "previewVersion", "snapshot", connField);
+        } else {
+            throw WorkerJson.invalid();
+        }
+    }
+
+    private static WorkerStart parsePreview(ObjectNode frame, String runId, long generation, String hash, String nonce)
+            throws IOException {
+        if (generation != 1L) throw WorkerJson.invalid();
+        PreviewSnapshotPlan preview = PreviewSnapshotPlan.parse(WorkerJson.object(frame, "snapshot"));
+        String fileRoot = preview.fileSource != null ? preview.fileRoot(WorkerJson.object(frame, "file")) : null;
+        HttpEndpointPolicy httpPolicy = preview.httpSource != null ? preview.httpPolicy(WorkerJson.object(frame, "http")) : null;
+        Map<Long, Credentials> connections = new HashMap<>();
+        int expectedConnections = preview.jdbcSource != null ? 1 : 0;
+        for (JsonNode connection : WorkerJson.array(frame, "connections", expectedConnections, expectedConnections)) {
+            WorkerJson.fields(connection, "id", "url", "username", "password");
+            long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
+            if (preview.jdbcSource == null || id != preview.jdbcSource.connectionId) throw WorkerJson.invalid();
+            JdbcDialect dialect = preview.jdbcSource.jdbc.dialect();
+            String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
+            String prefix = dialect == JdbcDialect.MYSQL8 ? "jdbc:mysql:" : "jdbc:postgresql:";
+            if (!url.startsWith(prefix) || url.length() == prefix.length()) throw WorkerJson.invalid();
+            for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
+            Credentials credentials = new Credentials(id, url,
+                    WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
+                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true), dialect);
+            if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
+        }
+        if (!connections.keySet().equals(preview.connectionHashes.keySet())) throw WorkerJson.invalid();
+        return new WorkerStart(runId, generation, hash, nonce,
+                null, null, fileRoot, null, httpPolicy, null, null, null,
+                null, null, null, null, null, null,
+                connections, NodeMetrics.VERSION, preview.createMetrics(),
+                null, null, null, null, 0,
+                preview, PreviewSnapshotPlan.VERSION);
     }
 
     private static RejectProtocolContext rejectSelection(ObjectNode frame, boolean diagnosticsOffered,

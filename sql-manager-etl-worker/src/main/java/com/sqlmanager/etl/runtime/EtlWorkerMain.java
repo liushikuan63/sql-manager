@@ -46,7 +46,8 @@ public final class EtlWorkerMain {
             } else {
                 exit = run(input, output, errors, EtlWorkerMain::openConnection,
                         "1".equals(System.getenv("SQL_MANAGER_ETL_NODE_DIAGNOSTICS")),
-                        "1".equals(System.getenv("SQL_MANAGER_ETL_REJECT_ARTIFACT")));
+                        "1".equals(System.getenv("SQL_MANAGER_ETL_REJECT_ARTIFACT")),
+                        "1".equals(System.getenv("SQL_MANAGER_ETL_PREVIEW")));
             }
         } catch (Throwable failure) {
             errors.println("WORKER_INTERNAL_ERROR");
@@ -66,23 +67,33 @@ public final class EtlWorkerMain {
 
     static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener,
                    boolean diagnosticsRequested, boolean rejectRequested) {
+        return run(input, output, errors, opener, diagnosticsRequested, rejectRequested, false);
+    }
+
+    static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener,
+                   boolean diagnosticsRequested, boolean rejectRequested, boolean previewRequested) {
         long started = System.nanoTime();
         BufferedInputStream pipe = new BufferedInputStream(input, 8192);
         WorkerStart start;
         try {
             KeyPair handshake = WorkerStart.newHandshakeKeyPair();
-            byte[] hello = WorkerStart.hello(handshake.getPublic(), diagnosticsRequested, rejectRequested).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] hello = WorkerStart.hello(handshake.getPublic(), diagnosticsRequested, rejectRequested, previewRequested)
+                    .toString().getBytes(StandardCharsets.UTF_8);
             if (hello.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
             output.write(hello);
             output.write('\n');
             output.flush();
-            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES), handshake.getPrivate(), diagnosticsRequested, rejectRequested);
+            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES),
+                    handshake.getPrivate(), diagnosticsRequested, rejectRequested, previewRequested);
         } catch (Exception failure) {
             errors.println("WORKER_PROTOCOL_ERROR");
             return 1;
         }
         PipeExecutionHooks hooks = new PipeExecutionHooks(start, pipe, output);
         NodeMetrics nodes = start.metrics;
+        if (start.previewPlan != null) {
+            return runPreview(start, hooks, opener, errors, started, nodes);
+        }
         Connection source = null;
         Connection target = null;
         ExecutionResult result;
@@ -197,6 +208,40 @@ public final class EtlWorkerMain {
             case FAILED -> 1;
             case ROLLBACK_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN -> 2;
         };
+    }
+
+    private static int runPreview(WorkerStart start, PipeExecutionHooks hooks, ConnectionOpener opener,
+                                  PrintStream errors, long started, NodeMetrics nodes) {
+        Connection source = null;
+        PreviewExecutor.PreviewOutcome outcome;
+        try {
+            hooks.checkMayWrite();
+            if (start.previewPlan.jdbcSource != null) {
+                source = opener.open(start.connections.get(start.previewPlan.jdbcSource.connectionId));
+            }
+            outcome = new PreviewExecutor().execute(start.previewPlan, start.fileRoot, start.httpPolicy,
+                    source, hooks, started, nodes);
+        } catch (Exception failure) {
+            FailureCode code = failure instanceof ExecutionHooks.Halt halt ? halt.code()
+                    : failure instanceof PhysicalConnectionVerifier.PreflightFailure preflight ? preflight.code
+                    : failure instanceof java.io.IOException ? FailureCode.HOOK_FAILED : FailureCode.INVALID_CONNECTION;
+            outcome = new PreviewExecutor.PreviewOutcome("FAILED", code, start.previewPlan.targetNodeId,
+                    0L, 0, 0L, Math.max(0L, (System.nanoTime() - started) / 1_000_000L),
+                    false, com.sqlmanager.etl.connector.jdbc.PreviewLimitReached.Reason.NONE,
+                    start.previewPlan.outputFieldsJson.deepCopy(), WorkerJson.JSON.createArrayNode());
+        } catch (Throwable failure) {
+            errors.println("WORKER_INTERNAL_ERROR");
+            return 2;
+        } finally {
+            close(source);
+        }
+        try {
+            hooks.previewResult(outcome, nodes);
+        } catch (Exception failure) {
+            errors.println("WORKER_ACK_FAILED");
+            return 2;
+        }
+        return "SUCCEEDED".equals(outcome.status()) ? 0 : 1;
     }
 
     private static Connection openConnection(WorkerStart.Credentials credentials) throws Exception {

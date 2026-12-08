@@ -125,6 +125,64 @@ final class PipeExecutionHooks implements ExecutionHooks {
         if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics, observation))) throw WorkerJson.invalid();
     }
 
+    synchronized void previewResult(PreviewExecutor.PreviewOutcome outcome, NodeMetrics metrics) throws Exception {
+        if (start == null || start.previewPlan == null || start.previewVersion != PreviewSnapshotPlan.VERSION
+                || diagnosticsVersion != NodeMetrics.VERSION || metrics == null || outcome == null) {
+            throw WorkerJson.invalid();
+        }
+        if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
+        boolean succeeded = "SUCCEEDED".equals(outcome.status());
+        boolean failed = "FAILED".equals(outcome.status());
+        if ((!succeeded && !failed)
+                || (succeeded != (outcome.code() == FailureCode.NONE))
+                || (!succeeded && (outcome.sampleRows() != 0 || !outcome.rows().isEmpty()
+                        || outcome.truncated() || outcome.truncationReason() != com.sqlmanager.etl.connector.jdbc.PreviewLimitReached.Reason.NONE))
+                || (outcome.truncated() == (outcome.truncationReason() == com.sqlmanager.etl.connector.jdbc.PreviewLimitReached.Reason.NONE))
+                || outcome.readRows() < 0 || outcome.sampleRows() < 0 || outcome.rows().size() != outcome.sampleRows()
+                || outcome.valueBytes() < 0 || outcome.elapsedMillis() < 0) {
+            throw WorkerJson.invalid();
+        }
+        ObjectNode diagnostics = NodeDiagnostics.encode(metrics);
+        long seq = sequence + 1;
+        ObjectNode frame = WorkerJson.JSON.createObjectNode()
+                .put("protocolVersion", 1)
+                .put("type", "PREVIEW_RESULT")
+                .put("runId", runId)
+                .put("generation", generation)
+                .put("snapshotHash", snapshotHash)
+                .put("nonce", nonce)
+                .put("seq", seq)
+                .put("status", outcome.status())
+                .put("code", outcome.code().name())
+                .put("targetNodeId", outcome.targetNodeId())
+                .put("readRows", outcome.readRows())
+                .put("sampleRows", outcome.sampleRows())
+                .put("valueBytes", outcome.valueBytes())
+                .put("elapsedMillis", outcome.elapsedMillis())
+                .put("truncated", outcome.truncated())
+                .put("truncationReason", outcome.truncationReason().name());
+        frame.set("fields", outcome.fields().deepCopy());
+        frame.set("rows", outcome.rows().deepCopy());
+        frame.set("diagnostics", diagnostics);
+        byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > PreviewSnapshotPlan.PREVIEW_FRAME_BYTES) throw WorkerJson.invalid();
+        sequence = seq;
+        output.write(bytes);
+        output.write('\n');
+        output.flush();
+        ObjectNode ack = WorkerJson.readFrame(input, WorkerJson.FRAME_BYTES);
+        WorkerJson.fields(ack, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "decision");
+        boolean valid = WorkerJson.same(WorkerJson.integer(ack, "protocolVersion", 1, Long.MAX_VALUE), 1L);
+        valid &= WorkerJson.same(WorkerJson.text(ack, "type", 32, false), "ACK");
+        valid &= WorkerJson.same(WorkerJson.text(ack, "runId", 36, false), runId);
+        valid &= WorkerJson.same(WorkerJson.integer(ack, "generation", 1, Long.MAX_VALUE), generation);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "snapshotHash"), snapshotHash);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "nonce"), nonce);
+        valid &= WorkerJson.same(WorkerJson.integer(ack, "seq", 1, Long.MAX_VALUE), seq);
+        String decision = WorkerJson.text(ack, "decision", 32, false);
+        if (!valid || !"ACKNOWLEDGED".equals(decision)) throw WorkerJson.invalid();
+    }
+
     private void acknowledged(String type, ExecutionResult result) throws Exception {
         if (!"ACKNOWLEDGED".equals(request(type, result))) throw WorkerJson.invalid();
     }

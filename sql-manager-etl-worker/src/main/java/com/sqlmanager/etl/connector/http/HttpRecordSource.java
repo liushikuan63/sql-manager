@@ -6,6 +6,7 @@ import com.sqlmanager.etl.connector.file.JsonRecordCodec;
 import com.sqlmanager.etl.connector.file.RecordFileLimits;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
 import com.sqlmanager.etl.connector.jdbc.FailureCode;
+import com.sqlmanager.etl.connector.jdbc.PreviewLimitReached;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
 import com.sqlmanager.etl.core.RecordSchema;
 
@@ -28,6 +29,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.BooleanSupplier;
 
 public final class HttpRecordSource implements RecordSource {
     private static final long POLL_NANOS = TimeUnit.MILLISECONDS.toNanos(200);
@@ -42,6 +44,8 @@ public final class HttpRecordSource implements RecordSource {
     private final ExecutionHooks hooks;
     private final long deadlineNanos;
     private final TransportFactory factory;
+    private final int previewMaxPages;
+    private final BooleanSupplier sampleFull;
     private final Object lifecycle = new Object();
     private final AtomicReference<Stop> stop = new AtomicReference<>();
     private final AtomicBoolean guardsStopped = new AtomicBoolean();
@@ -71,6 +75,12 @@ public final class HttpRecordSource implements RecordSource {
     public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
                             long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy,
                             ExecutionHooks hooks, long deadlineNanos) {
+        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, 0, () -> false);
+    }
+
+    public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
+                            long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy,
+                            ExecutionHooks hooks, long deadlineNanos, int previewMaxPages, BooleanSupplier sampleFull) {
         this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, (target, timeout) -> {
             PinnedHttpTransport delegate = new PinnedHttpTransport(target, timeout);
             return new Transport() {
@@ -78,7 +88,7 @@ public final class HttpRecordSource implements RecordSource {
                 @Override public void cancel() { delegate.cancel(); }
                 @Override public void close() throws IOException { delegate.close(); }
             };
-        });
+        }, previewMaxPages, sampleFull);
     }
 
     HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
@@ -96,11 +106,20 @@ public final class HttpRecordSource implements RecordSource {
     HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
                      long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy, ExecutionHooks hooks,
                      long deadlineNanos, TransportFactory factory) {
+        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, factory, 0, () -> false);
+    }
+
+    HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
+                     long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy, ExecutionHooks hooks,
+                     long deadlineNanos, TransportFactory factory, int previewMaxPages, BooleanSupplier sampleFull) {
         if (url == null || url.isEmpty() || schema == null || limits == null || format == null
                 || maxBytes < 1 || maxBytes > RecordFileLimits.MAX_BYTES || maxBytes > limits.maxBytes()
                 || maxPages < 1 || maxPages > 100
                 || maxRetries < 0 || maxRetries > 3
-                || policy == null || hooks == null || factory == null) throw new IllegalArgumentException("HTTP_ARGUMENT");
+                || previewMaxPages < 0 || previewMaxPages > 5
+                || policy == null || hooks == null || factory == null || sampleFull == null) {
+            throw new IllegalArgumentException("HTTP_ARGUMENT");
+        }
         this.url = url;
         this.schema = schema;
         this.limits = limits;
@@ -112,6 +131,8 @@ public final class HttpRecordSource implements RecordSource {
         this.hooks = hooks;
         this.deadlineNanos = deadlineNanos;
         this.factory = factory;
+        this.previewMaxPages = previewMaxPages;
+        this.sampleFull = sampleFull;
     }
 
     @Override public void read(RowConsumer consumer) throws Exception {
@@ -139,6 +160,14 @@ public final class HttpRecordSource implements RecordSource {
                 String next = readPage(current, origin, consumer, bodyHashes);
                 if (next == null) break;
                 if (visited.contains(next)) throw io("HTTP_PAGE_CYCLE");
+                if (sampleFull.getAsBoolean()) {
+                    closePage();
+                    throw new PreviewLimitReached(PreviewLimitReached.Reason.SAMPLE_ROW_LIMIT);
+                }
+                if (previewMaxPages > 0 && page >= previewMaxPages) {
+                    closePage();
+                    throw new PreviewLimitReached(PreviewLimitReached.Reason.HTTP_PAGE_LIMIT);
+                }
                 if (page >= maxPages) throw io("HTTP_PAGE_LIMIT");
                 closePage(); // A failed close must prevent another request and prevent commit.
                 checkActive();
