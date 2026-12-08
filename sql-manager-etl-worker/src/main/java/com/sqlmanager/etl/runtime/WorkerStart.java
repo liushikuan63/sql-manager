@@ -105,6 +105,7 @@ final class WorkerStart {
         }
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        RejectFileOutputSnapshotPlan.refuseStart(frame);
         boolean file = FileSnapshotPlan.supports(capability);
         boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
         boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
@@ -211,6 +212,7 @@ final class WorkerStart {
     private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion) throws IOException {
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        RejectFileOutputSnapshotPlan.refuseStart(frame);
         boolean file = FileSnapshotPlan.supports(capability);
         boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
         boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);

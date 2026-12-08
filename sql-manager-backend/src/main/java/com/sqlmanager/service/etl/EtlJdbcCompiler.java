@@ -95,6 +95,13 @@ public class EtlJdbcCompiler {
         gate.assertReady();
         ObjectNode graph = EtlGraphContract.validate(definition);
         if (graph.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
+            if (EtlRejectSnapshotContract.applies(graph)) {
+                JsonNode source = null;
+                for (JsonNode node : graph.get("nodes")) if ("FILE_SOURCE".equals(node.path("kind").asText())) source = node;
+                ObjectNode snapshot = EtlRejectSnapshotContract.compile(definition, inspectFile(source), artifacts.storageIdentity());
+                gate.assertReady();
+                return snapshot;
+            }
             return EtlDagContract.applies(graph) ? compileDag(definition, graph) : compileChain(definition, graph);
         }
         Map<String, JsonNode> nodes = new HashMap<>();

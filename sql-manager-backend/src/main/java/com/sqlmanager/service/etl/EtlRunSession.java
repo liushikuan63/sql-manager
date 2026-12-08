@@ -43,6 +43,12 @@ final class EtlRunSession {
         this.runId = runId;
         this.generation = generation;
         this.snapshotHash = snapshotHash;
+        if (snapshot != null && EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+            // Even a queued/internal run must resolve its owning version before START. The
+            // separate permit/confirmation protocol is not active, so no MAY_WRITE is possible.
+            store.rejectPlan(runId, generation, snapshotHash);
+            throw new EtlFlowException("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
+        }
         boolean fileOutput = snapshot != null
                 && EtlFileOutputContract.supports(snapshot.path("capabilityVersion").asText());
         if (fileOutput) {

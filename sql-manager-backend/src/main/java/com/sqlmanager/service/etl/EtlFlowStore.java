@@ -329,6 +329,23 @@ public class EtlFlowStore {
         return safely(() -> transaction(() -> run(id, false)));
     }
 
+    /** Owning persisted bytes and version identity establish trust; a caller-supplied Plan cannot. */
+    EtlRejectArtifactContract.Plan rejectPlan(String runId, long expectedGeneration, String expectedSnapshotHash) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (expectedGeneration < 1 || number(current, "executionGeneration") != expectedGeneration
+                    || !Objects.equals(expectedSnapshotHash, current.get("snapshotHash"))) throw error("ETL_STATE_CONFLICT", 409);
+            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+            if (!Objects.equals(expectedSnapshotHash, published.get("snapshotHash"))
+                    || number(current, "versionNo") != number(published, "versionNo")
+                    || number(current, "protocolVersion") != number(published, "protocolVersion")) throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            JsonNode snapshot = (JsonNode) published.get("snapshot");
+            try { return EtlRejectSnapshotContract.derive(snapshot, id, expectedGeneration, expectedSnapshotHash); }
+            catch (EtlGraphContract.ContractException unsafe) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+        }));
+    }
+
     /** Public detail only. A damaged observation must not break internal run coordination. */
     public Map<String, Object> getRunDetails(String runId) {
         final String id = identifier(runId);
@@ -775,7 +792,8 @@ public class EtlFlowStore {
                 || node.path("targetKeys").size() == 0 || node.path("targetKeys").size() > MAX_TARGETS) { throw error(code, status); }
         if (node.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
             try {
-                if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) EtlDagPlanner.validateSnapshot(node);
+                if (EtlRejectSnapshotContract.supports(node.path("capabilityVersion").asText())) EtlRejectSnapshotContract.validateSnapshot(node);
+                else if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) EtlDagPlanner.validateSnapshot(node);
                 else if (EtlFileOutputContract.supports(node.path("capabilityVersion").asText())) EtlFileOutputContract.validateSnapshot(node);
                 else EtlChainPlanner.validateSnapshot(node);
             }

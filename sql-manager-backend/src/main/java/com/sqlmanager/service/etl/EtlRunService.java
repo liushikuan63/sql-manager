@@ -125,9 +125,12 @@ public class EtlRunService {
         if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
         Map<String, Object> accepted = admission.admitRun(() -> store.createRun(actorId, flowId, versionId, idempotencyKey, () -> {
             admission.checkNewRun();
-            installation();
             JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
             if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+                throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
+            }
+            installation();
             if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
                     || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
                     || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {

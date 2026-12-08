@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2 分别增加非激活的拒绝文件内核、独立观测模型及 schema6 存储前置，均不属于该固定包。**拒绝文件交付与完整 UI/实体包验收仍未完成，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；固定 B4 包已有真实运行及限定历史 UI 验收。B5a/B5b1/B5b2/B5c 分别增加非激活的拒绝文件内核、独立观测模型、schema6 存储前置及受信冻结计划，均不属于该固定包。**拒绝文件交付与完整 UI/实体包验收仍未完成，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -45,7 +45,7 @@ FILE/HTTP/JDBC 到文件的正式 `plan.source(...)` 包装也为每次创建保
 - DROP：违规行不交下游，节点只计 dropped，记录安全事件。
 - REJECT：违规行交给显式拒绝目的地，接受成功后才计 rejected。没有目的地或写入失败时运行失败，保留 input 大于已确认结果，不能当 DROP 或虚构拒绝成功。
 
-B5a 为该内部回调增加独立 NDJSON 文件目的地；B5b2 另提供包内受信调用的独立存储前置，外部 capability、START、RESULT、下载及正式 REJECT UI 仍未接入。回调接收原 typed row；计划和计数状态不保存行值。拒绝文件包含原行值，必须沿独立数据授权访问，不能塞入安全诊断；本地写入或发布成功不等于服务器已确认、已持久化或可下载。
+B5a 为该内部回调增加独立 NDJSON 文件目的地；B5b2 另提供包内受信调用的独立存储前置，B5c 增加专用冻结合同并保持执行拒绝；RESULT、发布确认、下载及正式 REJECT UI 仍未接入。回调接收原 typed row；计划和计数状态不保存行值。拒绝文件包含原行值，必须沿独立数据授权访问，不能塞入安全诊断；本地写入或发布成功不等于服务器已确认、已持久化或可下载。
 
 现阶段安全事件沿已有 TRANSFORM_VALUE_INVALID 枚举和 numeric rule/field 索引，最多 8 条并带截断事实。旧七字段摘要、独立诊断 schema5、RESULT/ACK/nonce/seq/generation/hash/fencing 不变。节点 output/rejected 只表示对应回调成功，不能证明主目标或拒绝产物已经提交。
 
@@ -77,6 +77,18 @@ Java 21 worker 与 Java 8 backend 以独立三字段对象 `schemaVersion,status
 
 已有 schema5 必须显式升级；前置检查只允许新拒绝表缺失，旧表缺失或已存在的新表损坏均拒绝，DDL 中断可重入，完整结构验证及 ledger CAS 成功后才记录版本 6，无历史回填。H2 受影响 18 suites/228 项、PostgreSQL 16.15 与 MySQL 8.4.11 各 2 suites/16 项均实际执行、0 失败/错误/跳过；341 项冻结输入一致，各限定清扫退出 0，自有双 DB 容器/匿名卷/端口已清理并独立读回。有效数值幂等首红、编译量具失败与原证均保留。旧固定 v5 JAR 提取的 Manager/DataInitializer 字节及 DDL 证明旧类在 schema6 前置拒绝，不等于完整旧 Boot 进程启动或新实体包实装。
 
+## B5c 受信冻结计划（执行入口仍关闭）
+
+专用 `file-output-v9-quality-reject-v1` 只允许三个节点：`FILE_SOURCE → ASSERT(REJECT) → NDJSON FILE_SINK`。唯一 ASSERT 的完整配置及阈值先按原 REJECT 语义验证，私有 DROP 视图仅复用既有 source/schema/graph 绑定检查，不返回该视图或传给执行器。其他 source、额外转换、分支、多规则节点及 DAG 均不在本批合同内；旧 capability 不接受 REJECT。
+
+快照顶层固定六个字段，plan 固定七个字段，独立 reject 固定十一个字段。冻结单规则身份、直接字段索引 0 或复合谓词的显式 null、完整 typed 字段及 schema hash、同 storage 和独立四项预算。`server-reject-budget-v1` 的发布默认值为 maxRows=10000、maxBytes=67108864、maxFieldBytes=65536、maxEnvelopeBytes=1048576，与 ASSERT 失败阈值无关；读回使用原冻结值，maxRows=0 有效。字段长度、DECIMAL 精度/小数位、时间小数精度及字段顺序都参与绑定；重新计算外层 hash 不能绕过内部不一致。
+
+两端均从完整快照重算 snapshot hash、主 artifact ID 及独立 REJECT Plan，不接收额外调用方 context。服务器 `EtlFlowStore.rejectPlan` 锁定 owning run，从其真实 flow/version 的原持久字节、hash、versionNo 和 protocolVersion 派生；跨 flow 借用版本、版本号不符及字节损坏拒绝。该独立读取入口尚未代替 B5b2 七参存储入口中的 caller Plan，生产 RESULT 仍只有原两观测，下一批须在同一个结果事务内完成派生与第三写入。
+
+编译器可以冻结该专用合同，但创建执行前返回 `ETL_REJECT_RUNTIME_UNAVAILABLE` 422，先于 worker 安装检查和 run 插入。内部 Session 也先核 owning 版本再拒绝；worker 的 plain/sealed START 在解密、source 打开或 MAY_WRITE 前返回 `QUALITY_REJECT_RUNTIME_UNAVAILABLE`。真实 HELLO 后密封的生产 pipe 回归只有 HELLO、exit1、connection opens=0 且无 MAY_WRITE；这证明提前拒绝，不是新版本已成功准入或已执行拒绝文件。
+
+最终冻结受影响门为 Java 21 worker 183 项、Java 8 backend 195 项，均实际执行且失败/错误/跳过为 0，分别冻结 162/344 份输入，限定清扫退出 0。worker 实际编码三份完整 snapshot/derived identity 字节，Java 8 重新从 snapshot 派生并比较，覆盖精确 long、完整十字段、Unicode、0/null 索引和零行预算；独立 consumer 门另记录输入路径及读前后 SHA256/大小。跨 JVM 证据不等于密封 START 成功、第三 RESULT 持久 ACK、文件确认或新包实装。
+
 ## B1 实际验证与后续门
 
 有效首红保留旧配置拒绝新语义，以及真实 JDBC 终态将阈值误归为读取失败的反例。最终受影响 worker 门 762 总/758 实际执行、0 失败/错误、4 个宿主文件身份条件跳过。包含最终比例、零阈值、空输入、跨运行隔离、整数极值、拒绝回调失败、事件上限、旧入口拒绝和真实 H2 批写后回滚/提交确认顺序。H2 fixture 只对方言元数据做广告适配，不称真实 PostgreSQL 验收。
@@ -89,6 +101,6 @@ B4 的有效首红直接调用解析后的正式 JDBC→FILE 包装：18 个实�
 
 B5a 有效首红包含 EOF 后取消仍 seal、空源绕过完整目的地匹配，以及独审发现的失败后继续 seal、preflight 漏 close、同线程重入预算和 open checkpoint 错误清洗。修复后受影响门两端均为 1101 总：Windows 实际执行 1078、23 平台跳过（本批 POSIX 文件 5 项及 B4 文件 18 项）；Linux/POSIX 1101 项全部执行，均 0 失败/错误。两门 158 项冻结输入一致且与源码逐项相符，限定清扫退出 0。POSIX 五项真实文件用例核全文字节、0600、空文件、部分输入清理、碰撞不覆盖及实际发布后丢回执保留 UNKNOWN。新层专测 INT64/STRING/DECIMAL，其他 typed 编码复用既有 codec；这些不是生产双目标事务、RESULT/ACK 或恢复验收。
 
-固定 `93e0536` B4 包已有 27 个真实 FILE/HTTP/JDBC 运行、7 个非法合同及 3 个 native 准入检查；取消量具误判通过独立重评纠正，无重复运行。恢复副本只读回原 27 个历史，没有恢复源文件或成功产物；浏览器历史 summary/diagnostics 限定通过，metadata 404、toast 遮标题/摘要上缘及英文页中文提示仍保留，两轮浏览器和恢复控制器原 exit1 不覆盖。该结果不证明完整设计器、下载/发布或英文整体通过，也不包含 B5a/B5b1/B5b2。
+固定 `93e0536` B4 包已有 27 个真实 FILE/HTTP/JDBC 运行、7 个非法合同及 3 个 native 准入检查；取消量具误判通过独立重评纠正，无重复运行。恢复副本只读回原 27 个历史，没有恢复源文件或成功产物；浏览器历史 summary/diagnostics 限定通过，metadata 404、toast 遮标题/摘要上缘及英文页中文提示仍保留，两轮浏览器和恢复控制器原 exit1 不覆盖。该结果不证明完整设计器、下载/发布或英文整体通过，也不包含 B5a/B5b1/B5b2/B5c。
 
-下一步从受信冻结计划派生拒绝身份，定义显式协商及联合 UTF-8 帧预算，再接独立发布许可/服务器确认、第三观测持久后 ACK、授权下载与正式 REJECT UI、新实体包验收。主目标与拒绝产物分别保留 UNKNOWN。EXP06C 跨记录规则继续依赖 EXP10。
+下一步在同一个结果事务内从 owning 冻结计划派生拒绝身份，定义显式协商及联合 UTF-8 帧预算，再接独立发布许可/服务器确认、第三观测持久后 ACK、授权下载与正式 REJECT UI、新实体包验收。主目标与拒绝产物分别保留 UNKNOWN。EXP06C 跨记录规则继续依赖 EXP10。
