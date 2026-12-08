@@ -114,3 +114,13 @@ B5a 有效首红包含 EOF 后取消仍 seal、空源绕过完整目的地匹配
 固定 `93e0536` B4 包已有 27 个真实 FILE/HTTP/JDBC 运行、7 个非法合同及 3 个 native 准入检查；取消量具误判通过独立重评纠正，无重复运行。恢复副本只读回原 27 个历史，没有恢复源文件或成功产物；浏览器历史 summary/diagnostics 限定通过，metadata 404、toast 遮标题/摘要上缘及英文页中文提示仍保留，两轮浏览器和恢复控制器原 exit1 不覆盖。该结果不证明完整设计器、下载/发布或英文整体通过，也不包含 B5a/B5b1/B5b2/B5c。
 
 下一步定义显式协商及联合 UTF-8 帧预算，再接独立发布许可/服务器确认、第三观测持久后 ACK、授权下载与正式 REJECT UI、新实体包验收。主目标与拒绝产物分别保留 UNKNOWN。EXP06C 跨记录规则继续依赖 EXP10。
+
+## D2 RESULT 协议预算与不可执行边界（2026-12-08）
+
+D2 只增加协议层的拒绝产物 context、双 payload 的原始 UTF-8 字节预算和条件性持久 ACK 协作者，尚未开放生产 REJECT 执行入口。diagnostics 必须先协商；selected RESULT 严格为 16 个字段，diagnostics-only 为 15 个字段，旧路径保持 14 个字段。拒绝 payload 与诊断 payload 分别最多 4096 字节，协商 envelope 最多 1024 字节，完整 frame 仍最多 16384 字节；预算按原始 UTF-8 字节计算，不按字符数或重新序列化结果计算。
+
+worker 在本地 payload、身份、预算和四条件协商检查完成后、第一次 `output.write` 前提交序号；本地拒绝不消耗序号，partial write、flush 或 ACK 失败不回退已提交序号。backend 只有 summary、diagnostics 和 reject 三项持久化成功后才发送 RESULT ACK；失败时不发送该 ACK。D2 的协作者仍由 `EtlRunSession` 的 REJECT runtime guard 保护，`EtlRunService` 不请求该 capability；plain/sealed START、source 打开、permit、MAY_WRITE、文件确认、下载和正式 REJECT UI 均未接入。
+
+worker `focused-r2` 32 项全执行通过；backend `ack-final-r2` 将 REJECT 协议/预算、Session/RESULT 兼容、FILE 输出与 ACK 协作者合并冻结，77 项全执行通过，其中独立 H2 回归验证三项观察可由另一连接读到后才写首个 ACK 字节、第三项写入失败回滚且不发 ACK、ACK 写入/flush 失败时保留已提交观察，以及 UNKNOWN 主结果不改变锁和终态。该 receipt 冻结 352 个 backend 输入；worker focused 与 producer receipt 分别冻结 166 个输入，均与当前 integration 源逐文件 SHA 匹配。
+
+Java 21 producer `producer-r2` 与 Java 8 consumer `consumer-wire-final-r2` 对应同一 `protocol-wire-worker-r3` 目录：9 个原始 JSON 的成员、SHA256 和字节数在 consumer 前后均一致。`protocol-wire-manifest-final-r1.json` 绑定两份 verification receipt 的 SHA，并核对生产者输出与消费者输入逐项相同；producer 和 consumer 各执行 1 项，限定清扫均退出 0。首轮 `ack-final-r1` 是测试源码编译失败、0 项执行，修正继承方法名后由 `ack-final-r2` 验证；较早 worker focused-r1 的 32 项中 2 项失败，backend focused-r1 在编译阶段退出且 0 项执行，原始记录保留。当前保存的证据未找到“缺 wire”首次失败回执，不将该说法当作已验证首红。以上证据只证明协议解析、预算、ACK 协作者和字节兼容性，不证明 REJECT 运行、双产物发布、服务器 CONFIRMED 或完整 EXP06B/ETL 交付。

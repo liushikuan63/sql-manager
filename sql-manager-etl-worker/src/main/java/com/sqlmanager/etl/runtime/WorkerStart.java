@@ -82,6 +82,11 @@ final class WorkerStart {
     }
 
     static ObjectNode hello(PublicKey key, boolean diagnosticsRequested) throws IOException {
+        return hello(key, diagnosticsRequested, false);
+    }
+
+    static ObjectNode hello(PublicKey key, boolean diagnosticsRequested, boolean rejectRequested) throws IOException {
+        if (rejectRequested && !diagnosticsRequested) throw WorkerJson.invalid();
         if (!(key instanceof RSAPublicKey)) throw WorkerJson.invalid();
         RSAPublicKey rsa = (RSAPublicKey) key;
         if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) {
@@ -91,6 +96,7 @@ final class WorkerStart {
                 .put("keyAlgorithm", "RSA-OAEP-SHA256-MGF1-SHA256").put("keyBits", 2048)
                 .put("publicKey", Base64.getEncoder().encodeToString(key.getEncoded()));
         if (diagnosticsRequested) result.putArray("diagnosticsVersions").add(NodeMetrics.VERSION);
+        if (rejectRequested) result.putArray("rejectArtifactVersions").add(RejectArtifactObservation.VERSION);
         return result;
     }
 
@@ -99,6 +105,12 @@ final class WorkerStart {
     }
 
     static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered) throws IOException {
+        return parseSealed(frame, workerKey, diagnosticsOffered, false);
+    }
+
+    static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered,
+                                   boolean rejectOffered) throws IOException {
+        rejectSelection(frame, diagnosticsOffered, rejectOffered);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
         if (diagnosticsVersion != 0) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
@@ -195,11 +207,25 @@ final class WorkerStart {
     }
 
     static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered) throws IOException {
+        return parse(frame, diagnosticsOffered, false);
+    }
+
+    static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered) throws IOException {
+        rejectSelection(frame, diagnosticsOffered, rejectOffered);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
         if (diagnosticsVersion != 0) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
         }
         return parseLegacy(frame, diagnosticsVersion);
+    }
+
+    private static void rejectSelection(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered) throws IOException {
+        if (frame == null) throw WorkerJson.invalid();
+        if (frame.has("rejectArtifactVersion")) {
+            RejectProtocolContext.select(frame, diagnosticsOffered, rejectOffered);
+            // A valid selection is metadata, not execution admission. Keep this before decrypt.
+            RejectFileOutputSnapshotPlan.refuseStart(frame);
+        }
     }
 
     private static int diagnosticsVersion(ObjectNode frame, boolean offered) throws IOException {

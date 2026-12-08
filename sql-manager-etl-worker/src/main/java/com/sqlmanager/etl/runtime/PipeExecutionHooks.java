@@ -17,10 +17,25 @@ final class PipeExecutionHooks implements ExecutionHooks {
     private final WorkerStart start;
     private final InputStream input;
     private final OutputStream output;
+    private final String runId, snapshotHash, nonce;
+    private final long generation;
+    private final int diagnosticsVersion;
+    private final RejectArtifactPlan rejectPlan;
     private long sequence;
 
     PipeExecutionHooks(WorkerStart start, InputStream input, OutputStream output) {
         this.start = start; this.input = input; this.output = output;
+        this.runId = start.runId; this.generation = start.generation;
+        this.snapshotHash = start.snapshotHash; this.nonce = start.nonce;
+        this.diagnosticsVersion = start.diagnosticsVersion; this.rejectPlan = null;
+    }
+
+    /** Protocol-only context cannot issue execution permits or open sources. */
+    PipeExecutionHooks(RejectProtocolContext context, InputStream input, OutputStream output) {
+        this.start = null; this.input = input; this.output = output;
+        this.runId = context.runId; this.generation = context.generation;
+        this.snapshotHash = context.snapshotHash; this.nonce = context.nonce;
+        this.diagnosticsVersion = NodeMetrics.VERSION; this.rejectPlan = context.plan;
     }
 
     @Override public void checkMayWrite() throws Exception {
@@ -77,10 +92,15 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     void result(ExecutionResult result, NodeMetrics metrics) throws Exception {
+        result(result, metrics, null);
+    }
+
+    void result(ExecutionResult result, NodeMetrics metrics, RejectArtifactObservation reject) throws Exception {
         validateResult(result);
-        if ((start.diagnosticsVersion == 0) != (metrics == null)) throw WorkerJson.invalid();
+        if ((diagnosticsVersion == 0) != (metrics == null) || (rejectPlan == null) != (reject == null)) throw WorkerJson.invalid();
         ObjectNode diagnostics = metrics == null ? null : NodeDiagnostics.encode(metrics);
-        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics))) throw WorkerJson.invalid();
+        ObjectNode observation = reject == null ? null : RejectArtifactObservation.parse(rejectPlan, reject.json()).json();
+        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics, observation))) throw WorkerJson.invalid();
     }
 
     private void acknowledged(String type, ExecutionResult result) throws Exception {
@@ -96,13 +116,20 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics) throws IOException {
+        return request(type, result, artifact, diagnostics, null);
+    }
+
+    private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics,
+                                        ObjectNode reject) throws IOException {
+        if (start == null && !"RESULT".equals(type)) throw WorkerJson.invalid();
         if (artifact != null && (!"AFTER_COMMIT".equals(type) || !fileOutputEnabled())) throw WorkerJson.invalid();
-        if (diagnostics != null && (!"RESULT".equals(type) || start.diagnosticsVersion != NodeMetrics.VERSION)) throw WorkerJson.invalid();
+        if (diagnostics != null && (!"RESULT".equals(type) || diagnosticsVersion != NodeMetrics.VERSION)) throw WorkerJson.invalid();
+        if ((rejectPlan == null) != (reject == null) && "RESULT".equals(type)) throw WorkerJson.invalid();
         if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
-        long seq = ++sequence;
+        long seq = sequence + 1;
         ObjectNode frame = WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", type)
-                .put("runId", start.runId).put("generation", start.generation).put("snapshotHash", start.snapshotHash)
-                .put("nonce", start.nonce).put("seq", seq);
+                .put("runId", runId).put("generation", generation).put("snapshotHash", snapshotHash)
+                .put("nonce", nonce).put("seq", seq);
         if (result != null) {
             frame.put("status", result.status().name()).put("code", result.code().name())
                     .put("targetState", result.targetState().name()).put("readRows", result.readRows())
@@ -111,8 +138,13 @@ final class PipeExecutionHooks implements ExecutionHooks {
         }
         if (artifact != null) frame.set("artifact", artifact.deepCopy());
         if (diagnostics != null) frame.set("diagnostics", diagnostics.deepCopy());
+        if (reject != null) frame.set("rejectArtifact", reject.deepCopy());
         byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
+        if (rejectPlan != null) ResultFrameBudget.validate(bytes);
+        // Local rejection is still invisible to the parent. Once any write can begin, even
+        // a partial write/flush/lost ACK may have been observed: never roll this value back.
+        sequence = seq;
         output.write(bytes);
         output.write('\n');
         output.flush();
@@ -120,10 +152,10 @@ final class PipeExecutionHooks implements ExecutionHooks {
         WorkerJson.fields(ack, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "decision");
         boolean valid = WorkerJson.same(WorkerJson.integer(ack, "protocolVersion", 1, Long.MAX_VALUE), 1L);
         valid &= WorkerJson.same(WorkerJson.text(ack, "type", 32, false), "ACK");
-        valid &= WorkerJson.same(WorkerJson.text(ack, "runId", 36, false), start.runId);
-        valid &= WorkerJson.same(WorkerJson.integer(ack, "generation", 1, Long.MAX_VALUE), start.generation);
-        valid &= WorkerJson.same(WorkerJson.hex(ack, "snapshotHash"), start.snapshotHash);
-        valid &= WorkerJson.same(WorkerJson.hex(ack, "nonce"), start.nonce);
+        valid &= WorkerJson.same(WorkerJson.text(ack, "runId", 36, false), runId);
+        valid &= WorkerJson.same(WorkerJson.integer(ack, "generation", 1, Long.MAX_VALUE), generation);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "snapshotHash"), snapshotHash);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "nonce"), nonce);
         valid &= WorkerJson.same(WorkerJson.integer(ack, "seq", 1, Long.MAX_VALUE), seq);
         String decision = WorkerJson.text(ack, "decision", 32, false);
         if (!valid || !DECISIONS.contains(decision)) throw WorkerJson.invalid();
@@ -131,7 +163,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     private boolean fileOutputEnabled() {
-        return start.fileOutputPlan != null || start.jdbcFileOutputPlan != null;
+        return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null);
     }
 
     private static void validateResult(ExecutionResult result) throws IOException {

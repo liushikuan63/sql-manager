@@ -317,3 +317,9 @@ RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 sche
 前端旧全量门 1038 实际通过作为既有证据；本次最终冻结 88 个生产输入，相关门 394 实际通过、0 失败/跳过，lint/i18n/build 均退出 0。52 文件新 dist 身份为 `7b564bc3ec0c917088bc7afda8e72df1753ae19c7cffb7cc3b0475960a0cd843`。同产物浏览器 27 项检查和中英文各 1280×600、390×640、1280×400 共 6 组键盘焦点序列通过，控制台/运行异常 0；已查看窄屏、短屏、未决失败、取消、暗色零值、历史和安全事件实图。焦点遮挡首红、仅 margin/同步 focus 不足的中间失败均保留；最终随响应式重排保持表头可见，离开表格不抢焦点，移除表格释放观察器。
 
 证据沿 `etl-metrics-package-r1/runtime/{metrics-api-1796674699875,focus-bilingual-new-r11,browser-formal-new-r12}/` 与 `etl-metrics-ui/focus-r11/`。历史无诊断用受控 schema5 行夹具，非旧 binary 执行；future/invalid/8-events 仅 presentation-only response override，不称协议或持久化实装。backend/worker 原 JAR 未变；打包 skipTests 不计测试执行。原 Windows POSIX/ACL skip、同制品 admission/pinned、COUNT/records NOT_RUN、其他连接器和 EXP-06B/06C、EXP-07～16 仍开放，本阶段验收不代表完整 ETL 交付。
+
+### 2026-12-08 EXP-06B D2 RESULT 协议边界（阶段）
+
+D2 增加不可执行的 REJECT protocol context、4096 字节诊断/拒绝 payload 预算、1024 字节协商 envelope 预算和 16384 字节完整 frame 上限。selected RESULT 严格 16 字段，diagnostics-only 15 字段，旧 14 字段路径保持兼容；diagnostics 必须先协商。worker 在本地验证完成且首个 `output.write` 之前提交序号，本地拒绝不消耗序号，partial write/flush/ACK 失败不回退序号；backend 三项结果持久化成功后才发送 RESULT ACK。
+
+本阶段 worker `focused-r2` 32 项全执行通过；backend `ack-final-r2` 将协议/预算、Session/RESULT 兼容、FILE 输出和 ACK 协作者合并冻结，77 项全执行通过，包含真实 H2 事务与独立连接首 ACK 读回；Java 21 producer `producer-r2` 和 Java 8 consumer `consumer-wire-final-r2` 各执行 1 项。consumer 读取 producer 同一 `protocol-wire-worker-r3` 目录中的 9 个原始 JSON 文件，前后成员、SHA256、字节数一致；`protocol-wire-manifest-final-r1.json` 绑定两份回执并逐项核对 producer output/consumer input。各限定 sweeper 退出 0，worker 166 与 backend 352 个冻结输入均与当前 integration 源逐文件 SHA 匹配。测试源码首轮编译失败与旧 worker/backend 首轮失败回执仍保留；当前证据目录未找到“缺 wire”首次失败回执，因此不将其记作已验证首红。当前 `EtlRunService` 仍只请求 diagnostics，Session/Service/worker 的 REJECT runtime guard、permit、MAY_WRITE、双产物发布、服务器确认、第三观测 ACK、下载和正式 UI 均未开放；因此本阶段不计作 EXP-06B 完成，也不代表整体 ETL 目标完成。

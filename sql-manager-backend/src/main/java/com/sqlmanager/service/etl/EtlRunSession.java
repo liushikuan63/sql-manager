@@ -79,18 +79,12 @@ final class EtlRunSession {
                 writesPossible = true;
             }
             if ("RESULT".equals(type)) {
-                // Both observations must commit in one transaction before even the first ACK byte.
-                if (frame.has("diagnostics")) {
-                    store.recordResultObservation(runId, generation, snapshotHash, EtlResultSummary.fromFrame(frame), frame.get("diagnostics"));
-                } else {
-                    store.recordResultSummary(runId, generation, snapshotHash, EtlResultSummary.fromFrame(frame));
-                }
-            }
-            protocol.acknowledge(frame, decision, output);
-            if ("RESULT".equals(type)) {
+                EtlResultAcknowledgement.persistAndAcknowledge(store, protocol, runId, generation, snapshotHash,
+                        frame, decision, output);
                 completed = true;
                 return;
             }
+            protocol.acknowledge(frame, decision, output);
         }
     }
 

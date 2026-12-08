@@ -45,6 +45,7 @@ final class EtlWorkerProtocol {
     private final String nonce;
     private final EtlArtifactFormat fileOutputFormat;
     private JsonNode diagnosticsSnapshot;
+    private EtlRejectArtifactContract.Plan rejectPlan;
     private long sequence;
 
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce) {
@@ -70,13 +71,22 @@ final class EtlWorkerProtocol {
     static final class Handshake {
         final PublicKey key;
         final int diagnosticsVersion;
-        Handshake(PublicKey key, int diagnosticsVersion) { this.key = key; this.diagnosticsVersion = diagnosticsVersion; }
+        final int rejectArtifactVersion;
+        private Handshake(PublicKey key, int diagnosticsVersion, int rejectArtifactVersion) {
+            this.key = key; this.diagnosticsVersion = diagnosticsVersion; this.rejectArtifactVersion = rejectArtifactVersion;
+        }
     }
 
     static Handshake readHandshake(InputStream input, boolean diagnosticsRequested) throws IOException {
+        return readHandshake(input, diagnosticsRequested, false);
+    }
+
+    static Handshake readHandshake(InputStream input, boolean diagnosticsRequested, boolean rejectRequested) throws IOException {
+        if (rejectRequested && !diagnosticsRequested) throw invalid();
         ObjectNode frame = readFrame(input, FRAME_BYTES);
         try {
-            if (diagnosticsRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions");
+            if (rejectRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions", "rejectArtifactVersions");
+            else if (diagnosticsRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions");
             else EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey");
             if (number(frame, "protocolVersion", 1) != 1 || !"HELLO".equals(string(frame, "type"))
                     || !"RSA-OAEP-SHA256-MGF1-SHA256".equals(string(frame, "keyAlgorithm"))
@@ -88,21 +98,26 @@ final class EtlWorkerProtocol {
             if (!(key instanceof RSAPublicKey) || !MessageDigest.isEqual(der, key.getEncoded())) throw invalid();
             RSAPublicKey rsa = (RSAPublicKey) key;
             if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) throw invalid();
-            int diagnosticsVersion = 0;
-            if (frame.has("diagnosticsVersions")) {
-                JsonNode versions = frame.get("diagnosticsVersions");
-                if (!versions.isArray() || versions.size() < 1 || versions.size() > 16) throw invalid();
-                Set<Long> seen = new HashSet<>();
-                for (JsonNode version : versions) {
-                    if (!version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 1
-                            || version.longValue() > 16 || !seen.add(version.longValue())) throw invalid();
-                    if (version.longValue() == EtlNodeDiagnostics.VERSION) diagnosticsVersion = EtlNodeDiagnostics.VERSION;
-                }
-            }
-            return new Handshake(key, diagnosticsVersion);
+            int diagnosticsVersion = offered(frame, "diagnosticsVersions", EtlNodeDiagnostics.VERSION);
+            int rejectVersion = offered(frame, "rejectArtifactVersions", EtlRejectArtifactContract.VERSION);
+            return new Handshake(key, diagnosticsVersion, rejectVersion);
         } catch (Exception unsafe) {
             throw invalid();
         }
+    }
+
+    private static int offered(ObjectNode frame, String field, int supported) throws IOException {
+        if (!frame.has(field)) return 0;
+        JsonNode versions = frame.get(field);
+        if (!versions.isArray() || versions.size() < 1 || versions.size() > 16) throw invalid();
+        int selected = 0;
+        Set<Long> seen = new HashSet<>();
+        for (JsonNode version : versions) {
+            if (!version.isIntegralNumber() || !version.canConvertToLong() || version.longValue() < 1
+                    || version.longValue() > 16 || !seen.add(version.longValue())) throw invalid();
+            if (version.longValue() == supported) selected = supported;
+        }
+        return selected;
     }
 
     /** Selected only after an explicitly requested HELLO offer, before any execution event is read. */
@@ -111,6 +126,25 @@ final class EtlWorkerProtocol {
                 || !snapshotHash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) throw invalid();
         diagnosticsSnapshot = snapshot.deepCopy();
     }
+
+    /** No execution admission: bind a selected START to the requested HELLO and full trusted snapshot. */
+    void enableRejectArtifact(Handshake hello, JsonNode start) throws IOException {
+        try {
+            if (sequence != 0 || rejectPlan != null || diagnosticsSnapshot == null || hello == null
+                    || hello.diagnosticsVersion != EtlNodeDiagnostics.VERSION
+                    || hello.rejectArtifactVersion != EtlRejectArtifactContract.VERSION
+                    || number(start, "protocolVersion", 1) != 1 || !"START".equals(string(start, "type"))
+                    || number(start, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION
+                    || number(start, "rejectArtifactVersion", 1) != EtlRejectArtifactContract.VERSION
+                    || !runId.equals(string(start, "runId")) || generation != number(start, "generation", 1)
+                    || !snapshotHash.equals(string(start, "snapshotHash")) || !same(nonce, string(start, "nonce"))
+                    || !EtlGraphContract.canonical(diagnosticsSnapshot).toString().equals(
+                            EtlGraphContract.canonical(start.get("snapshot")).toString())) throw invalid();
+            rejectPlan = EtlRejectSnapshotContract.derive(diagnosticsSnapshot, runId, generation, snapshotHash);
+        } catch (IOException | RuntimeException rejected) { throw invalid(); }
+    }
+
+    boolean rejectArtifactSelected() { return rejectPlan != null; }
 
     static ObjectNode sealStart(ObjectNode frame, PublicKey workerKey, SecureRandom random) throws IOException {
         JsonNode connections = frame.get("connections");
@@ -205,11 +239,18 @@ final class EtlWorkerProtocol {
             line.write(value);
         }
         try {
-            ObjectNode frame = EtlGraphContract.readObject(new ByteArrayInputStream(line.toByteArray()));
+            byte[] raw = line.toByteArray();
+            ObjectNode frame = EtlGraphContract.readObject(new ByteArrayInputStream(raw));
             String type = string(frame, "type");
             if (!TYPES.contains(type)) throw invalid();
             if ("RESULT".equals(type)) {
-                if (diagnosticsSnapshot != null) {
+                if (rejectPlan != null) {
+                    requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                            "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis", "diagnostics", "rejectArtifact");
+                    EtlResultFrameBudget.validate(raw);
+                    frame.set("diagnostics", EtlNodeDiagnostics.normalize(frame.get("diagnostics"), diagnosticsSnapshot));
+                    frame.set("rejectArtifact", EtlRejectArtifactContract.normalize(frame.get("rejectArtifact"), rejectPlan));
+                } else if (diagnosticsSnapshot != null) {
                     EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
                             "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis", "diagnostics");
                     frame.set("diagnostics", EtlNodeDiagnostics.normalize(frame.get("diagnostics"), diagnosticsSnapshot));
@@ -233,6 +274,12 @@ final class EtlWorkerProtocol {
         } catch (EtlGraphContract.ContractException | IllegalArgumentException | EtlFlowException unsafe) {
             throw invalid();
         }
+    }
+
+    private static void requiredFields(JsonNode frame, String... names) throws IOException {
+        EtlGraphContract.fields(frame, names);
+        if (frame.size() != names.length) throw invalid();
+        for (String name : names) if (!frame.has(name)) throw invalid();
     }
 
     void acknowledge(ObjectNode frame, String decision, OutputStream output) throws IOException {

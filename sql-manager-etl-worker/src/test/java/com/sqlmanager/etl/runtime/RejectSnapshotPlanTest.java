@@ -213,7 +213,7 @@ class RejectSnapshotPlanTest {
         }
     }
 
-    private static ObjectNode frame(boolean compound) {
+    static ObjectNode frame(boolean compound) {
         return frame(compound, Path.of(System.getProperty("java.io.tmpdir"), "reject-input").toAbsolutePath().toString(),
                 Path.of(System.getProperty("java.io.tmpdir"), "reject-output").toAbsolutePath().toString(), "[]");
     }

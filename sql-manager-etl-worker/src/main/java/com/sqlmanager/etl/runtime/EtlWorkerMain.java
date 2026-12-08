@@ -45,7 +45,8 @@ public final class EtlWorkerMain {
                 exit = 1;
             } else {
                 exit = run(input, output, errors, EtlWorkerMain::openConnection,
-                        "1".equals(System.getenv("SQL_MANAGER_ETL_NODE_DIAGNOSTICS")));
+                        "1".equals(System.getenv("SQL_MANAGER_ETL_NODE_DIAGNOSTICS")),
+                        "1".equals(System.getenv("SQL_MANAGER_ETL_REJECT_ARTIFACT")));
             }
         } catch (Throwable failure) {
             errors.println("WORKER_INTERNAL_ERROR");
@@ -60,17 +61,22 @@ public final class EtlWorkerMain {
     }
 
     static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener, boolean diagnosticsRequested) {
+        return run(input, output, errors, opener, diagnosticsRequested, false);
+    }
+
+    static int run(InputStream input, OutputStream output, PrintStream errors, ConnectionOpener opener,
+                   boolean diagnosticsRequested, boolean rejectRequested) {
         long started = System.nanoTime();
         BufferedInputStream pipe = new BufferedInputStream(input, 8192);
         WorkerStart start;
         try {
             KeyPair handshake = WorkerStart.newHandshakeKeyPair();
-            byte[] hello = WorkerStart.hello(handshake.getPublic(), diagnosticsRequested).toString().getBytes(StandardCharsets.UTF_8);
+            byte[] hello = WorkerStart.hello(handshake.getPublic(), diagnosticsRequested, rejectRequested).toString().getBytes(StandardCharsets.UTF_8);
             if (hello.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
             output.write(hello);
             output.write('\n');
             output.flush();
-            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES), handshake.getPrivate(), diagnosticsRequested);
+            start = WorkerStart.parseSealed(WorkerJson.readFrame(pipe, WorkerJson.START_BYTES), handshake.getPrivate(), diagnosticsRequested, rejectRequested);
         } catch (Exception failure) {
             errors.println("WORKER_PROTOCOL_ERROR");
             return 1;
