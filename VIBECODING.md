@@ -334,6 +334,16 @@ Linux/POSIX 最终受影响 14 suites/440 项全执行通过，0 失败/错误/�
 
 新增包内单候选确认协作者与独立 REJECT sidecar。许可从同 run 锁内的真实所属 snapshot 派生 Plan，绑定 run/generation/hash、nonce/seq、完整候选深拷贝和实际存储根；首次确认在同一锁与事务内完成物理文件校验、durable sidecar 和 schema6 首次 CONFIRMED INSERT，事务返回后才写原格式 ACK。许可 ACK 首字节前即记录“可能已到 worker”；write/flush 丢失不重发。确认失败不发 ACK，SQL 失败保留已经持久的文件，后续主 ROLLED_BACK/UNKNOWN 不降级独立确认事实。
 
-四峰联合容量与五目录项边界已实现为内部预检，正式 Service 尚未调用。此版本只核实际 size/hash/文件身份，不声称逐行 typed envelope、真实行数或 field/envelope 预算已验；内部 open 也未成为用户授权下载。正式 selected 帧、MAY_WRITE 与双 stage/publish 顺序、第三 RESULT 生产接线、REJECT UI 及新包仍待后续完成，Service/Session/plain/sealed START 继续拒绝 REJECT。详细不变量沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的 D3 首次确认前置说明。
+四峰联合容量与五目录项边界已实现为内部预检，正式 Service 尚未调用。首次确认前置版本只核实际 size/hash/文件身份，后续内容校验见下一节；内部 open 也未成为用户授权下载。正式 selected 帧、MAY_WRITE 与双 stage/publish 顺序、第三 RESULT 生产接线、REJECT UI 及新包仍待后续完成，Service/Session/plain/sealed START 继续拒绝 REJECT。详细不变量沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的 D3 首次确认前置说明。
 
 验证记录：Linux `focused-r1` 实际 14 项与 `native-affected-r1` 实际 315 项均为 0 失败/错误/跳过；315 的原 script exit1 是 nested selector 的 suite 名量具误判，独立按 testcase.classname 重评通过，原 FAILED 不覆盖。测试 DataSource fixture 通用化后，`focused-r2` 从 357 输入重验确认 12 项全部通过。数据库 IT 再补 CREATE 成功才取得清理所有权的标志，单独冻结这一 IT 变化；冻结本身未跑测试，之后 `db-r2` 在 PostgreSQL 16.15/MySQL 8.4.11 各实际执行同 12 方法，全部通过，无跳过，真实 Maven/容器/限定清扫均退出 0，任务自有容器、匿名卷和 internal network 已精确清理。原 `db-r1` 在容器 created 阶段被 NetworkID 量具误拦、0 项测试，首错保留。commit 异常仍是实际 JDBC commit 前注入，没有据此声称驱动提交后断链的未知结果已验。
+
+### 2026-12-08 EXP-06B D3 同句柄内容校验（阶段）
+
+REJECT Plan 深拷贝保存所属字段声明，identity、十六字段 descriptor 及 storageBindingHash 公式保持。`confirm/inspect/open` 在同一 FileChannel 的有界分块读取中同时核真实 SHA/size/行数、严格 UTF-8 五字段 envelope、冻结归属、九种 typed 值和四预算，保留 NOFOLLOW/权限/单链接/前后文件身份检查，返回流归零。LF 计预算且每行必须完整；缺字段、重复、错误 token、非 canonical Base64、精度/长度/预算越界均拒绝。合法 `0`、compound null、空 maxRows=0 和 decimal MIN_SCALE 零保留。内容错误在 sidecar、SQL CONFIRMED 与确认 ACK 之前失败，不暴露原行或 cause，不重新执行 ASSERT。
+
+有效首红是旧物理实现未拒真实 hash/size 正确的 `{}+LF`，原 1 项失败保留。最终 Linux 聚焦 26、显式 NativeStorage 10、大边界新增方法 1，共 37 项实际执行，0 失败/错误/跳过，359 个冻结输入按仅新增大边界方法的差异绑定；Maven/容器/限定清扫均退出 0。大边界真实验证 8 MiB envelope 和 1 MiB field 的精确值与 +1。
+
+Java 21 producer 与 Java 8 consumer 各实际执行 1 项，分别冻结 170/360 输入。正式 TransformChain/writer seal 生成三对 control/NDJSON 及 manifest，Java 8 从 owning snapshot 独立派生 Plan 后由正式 verifier 消费冻结副本；全部九类型、nullable、long 两端、decimal trailing zero/MIN_SCALE 零、Unicode/转义、binary/时间 nanos、fieldIndex=0/null 与空内容均有断言，七份原始文件及副本前后 SHA/size 保持。两份原 XML、Maven 和限定清扫均通过；consumer 原 runner exit1 来自 C 盘 junction 与 D 盘 resolved JDK 路径的词法误判，原 FAILED 保留，按两侧真实路径核验。MemoryOutput 不能据此称物理 publish。详细说明及证据入口沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的 D3 同句柄内容节。
+
+本切片不开放 Service/Session/plain/sealed START。联合容量生产接线、正式 role 帧/双发布/第三 RESULT、授权下载/REJECT UI、新实体包和原 EXP 队列仍待继续，不计作 EXP06B 或整体 ETL 完成。

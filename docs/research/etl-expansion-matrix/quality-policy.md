@@ -145,7 +145,7 @@ Java 21 producer `producer-r2` 与 Java 8 consumer `consumer-wire-final-r2` 对�
 
 REJECT 文件使用独立 `<artifactId>.reject-confirmed`，内容为严格三字段 `{schemaVersion,planHash,artifact}`，上限 5120 字节。先校验真实私有 regular 文件的 NOFOLLOW、单链接、权限、fileKey、size 和 SHA256，再以 CREATE_NEW/0600 临时文件、force、无覆盖 hard link、unlink、目录 force 和严格回读确认。已有相同 sidecar 幂等，冲突不覆盖、不删除；SQL 失败保留已 durable 的文件与 sidecar，且不发送确认 ACK。确认 ACK 复用原八字段 envelope，仅在事务完整返回后发送；ACK 丢失不能擦除已提交事实。正式接线必须使用现有 ownership-wrapped DataSource，租约丢失不能绕过 SQL/commit 检查。
 
-本切片的 verifier 只证明物理 size/hash/身份与冻结声明一致；没有独立解析 typed envelope、核实实际 rowCount、逐字段类型或 field/envelope 预算，也不重新执行 ASSERT。`inspect/open` 仍是包内字节访问，尚未提供 HTTP 或用户权限下载。文件存在、物理确认和本协作者的 ACK 都不能代替正式 selected 帧的身份、连续 seq、MAY_WRITE、双暂存完成及单次发布顺序验证。
+首次确认前置版本的 verifier 只证明物理 size/hash/身份与冻结声明一致；后续同句柄内容校验见下节。`inspect/open` 仍是包内字节访问，尚未提供 HTTP 或用户权限下载。文件存在、物理确认和本协作者的 ACK 都不能代替正式 selected 帧的身份、连续 seq、MAY_WRITE、双暂存完成及单次发布顺序验证。
 
 同根容量方法按实际目录扫描收费。以主文件预算 M、拒绝预算 R、主 metadata 上限 Km 和拒绝 metadata 上限 Kr，预检取 `max(M+2R, M+R+2Kr, 2M+R+Kr, M+R+Kr+2Km)`，保留五个额外目录项并使用 exact long 算术。许可阶段两份 sealed temp 已计入实际目录，只增 R/一个 data hard link，避免重复整批预留；sidecar 阶段再核自己的临时与 final 峰值。联合 `checkReady` 尚未接正式 Service，方法与目录边界测试通过不表示生产联合容量门已经生效。
 
@@ -153,4 +153,18 @@ Linux 首门 `focused-r1` 实际执行 14 项（确认协作者 12 项、容量�
 
 最终数据库 fixture 只在 CREATE 成功返回后建立 namespace 清理所有权，失败或未知 CREATE 不执行 DROP。针对这一唯一 IT 变化单独冻结 357 输入，冻结本身明确未执行测试；`db-r2` 再用相同输入在独立 Linux Java 8 Maven 容器中执行 PostgreSQL 16.15 和 MySQL 8.4.11，每库均为同一继承方法集 12 项，0 失败/错误/跳过。每库原始 XML、实际 Maven/容器退出 0、输入和 settings 前后 SHA/size、限定清扫退出 0，以及任务自有容器/匿名卷/internal network 的精确清理均有记录。`db-r1` 在 created 容器的 NetworkID 尚空时被网络量具拦截，0 项测试且资源清理完成；修正只区分 created 前态与启动后严格网络 ID，原失败证据不覆盖。
 
-这些用例验证真实文件、事务锁、独立连接可见性及 ACK 丢失；commit 失败用例是在实际 JDBC commit 前注入异常，不代表已经覆盖驱动提交后断链所致的提交结果未知。Service/Session/plain/sealed START 继续提前拒绝 REJECT。内容语义 verifier、正式 role 帧/双发布及第三 RESULT 接线、授权下载、正式 REJECT UI、新实体包与 EXP 队列仍未完成。
+这些用例验证真实文件、事务锁、独立连接可见性及 ACK 丢失；commit 失败用例是在实际 JDBC commit 前注入异常，不代表已经覆盖驱动提交后断链所致的提交结果未知。Service/Session/plain/sealed START 继续提前拒绝 REJECT。正式 role 帧/双发布及第三 RESULT 接线、授权下载、正式 REJECT UI、新实体包与 EXP 队列仍未完成。
+
+## D3 同句柄 typed REJECT 内容校验（执行入口仍关闭）
+
+Plan 额外保留所属 snapshot 派生字段声明的深拷贝，不改变十六字段 descriptor、identity 或 storageBindingHash 公式。`confirm/inspect/open` 共用同一内容 verifier：先沿原 NOFOLLOW、私有权限、单链接和文件身份门打开 FileChannel，再用该句柄分块读取并同时核 SHA256、size、实际行数和每行内容，结束后复验文件身份并把返回流位置归零。不会另开路径读取内容，也不把整个文件留在内存；单行缓存受 envelope 预算限制。
+
+内容必须是严格 UTF-8 NDJSON，每行都有末尾 LF，LF 计入 envelope 和累计字节预算；拒绝 CR、空行、重复字段、额外字段、缺字段和嵌套值。每行完整五字段 envelope 的 schemaVersion、nodeId、ruleIndex、fieldIndex 必须匹配所属 Plan，`0` 与 compound `null` 分别保留。record 必须恰好包含冻结字段，逐项核对 nullable、九种 typed token/range/schema、字符串长度、canonical Base64、时间精度及字段格式化字节预算。decimal 按 coefficient 与最终 scale 解析，保留 trailing zero，并接受合法的 MIN_SCALE 零 `0E+2147483648`；不经普通 JsonNode 数值树转换。四预算、真实 rowCount、size 和 hash 必须同时一致，空文件及 maxRows=0 仍合法。
+
+失败对外只返回固定安全码，不附带原行、字段值或解析 cause。确认链会在 sidecar 创建、SQL 首次 CONFIRMED 和确认 ACK 之前拒绝内容错误，且不改变主 summary、diagnostics、目标控制或 RUNNING 状态；许可 ACK 与确认 ACK 的先后含义不合并。本校验不重新执行 ASSERT，也不证明 source EOF、publish、生产准入或用户下载授权。
+
+有效首红为旧实现接受真实 hash/size 正确的 `{}+LF`，实际 1 项失败，原证保留。修复后的 Linux `content-focused-r1` 实际 26 项（verifier 11、外层容量 2、H2 确认 13），显式 `$NativeStorage` 的 `content-native-r1` 实际 10 项，`content-large-r1` 单独执行新增大边界方法 1 项，三门均 0 失败/错误/跳过、Maven/容器/限定清扫退出 0。大边界覆盖 8 MiB envelope 和 1 MiB field 的精确值与 +1，跨多个读取块；相对前两门只新增此完整方法，其余输入与原方法字节不变，不重复累计旧门。
+
+Java 21 `producer-r1` 从 170 个冻结输入执行 1 项正式 writer/TransformChain 编码测试，生成三对 control/NDJSON 及 manifest；Java 8 `consumer-r1` 从 360 个冻结输入执行 1 项，从 owning snapshot 独立派生 Plan，再用正式 verifier 消费原始字节的冻结副本。三场景覆盖全部九类型、nullable、INT64 两端、decimal trailing zero/MIN_SCALE 零、Unicode/转义、binary、temporal nanos、fieldIndex=0/compound null 和空 maxRows=0；七文件原始集合、SHA/size 与消费副本前后保持。两端原 XML 均为 1 项通过，Maven 和限定清扫退出 0。consumer 原 runner exit1 保留：其唯一 false check 把已 resolve 的 D 盘 JDK 配置路径与 XML 中未 resolve 的 C 盘 junction 路径直接比较；两侧真实路径指向同一 Java 8 JDK，按真实路径复核，不将原 FAILED 改写为原 runner 通过。MemoryOutput seal 只证明编码互操作，不证明物理发布或 RESULT/ACK。
+
+证据沿外部 `etl-quality-reject-delivery/confirmation-backend-content-{red-r1,focused-r1,native-r1,large-r1}/`、`content-wire-{worker-producer-r1,backend-consumer-r1}/` 与 `content-wire-r1/`，原始回执、XML 和失败证据均保留。联合 `checkReady` 的 Service 接线、正式 role 帧/双 publish/第三 RESULT、授权下载、正式 UI、新实体包和 EXP 余项继续开放；不能据本内容门关闭 EXP06B 或整体 ETL。

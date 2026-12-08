@@ -22,7 +22,7 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-/** Native physical confirmation and directory capacity; does not claim typed-envelope validation. */
+/** Native physical/typed confirmation and directory capacity; never re-runs ASSERT or proves EOF. */
 class EtlRejectArtifactCapacityTest {
     @TempDir Path temporary;
 
@@ -80,16 +80,27 @@ class EtlRejectArtifactCapacityTest {
             assertDoesNotThrow(() -> artifacts.checkReady(snapshot));
         }
 
-        @Test void authorityBindsOneCopiedCandidateAndItsIssuingStore() throws Exception {
+        @Test void physicalHashCannotAuthorizeMalformedTypedEnvelopes() throws Exception {
+            // Actual size/hash agree with the file: only content verification can reject it.
             ObjectNode candidate = descriptor(plan, "{}\n");
+            EtlRejectArtifactStore.Authority authority = artifacts.authorize(plan, candidate);
+            write(data(root, candidate), "{}\n");
+            assertThrows(EtlFlowException.class, () -> artifacts.confirm(authority, plan, candidate));
+            assertFalse(Files.exists(sidecar(root, candidate)));
+        }
+
+        @Test void authorityBindsOneCopiedCandidateAndItsIssuingStore() throws Exception {
+            String first = envelope(plan, 0), second = envelope(plan, 1);
+            assertEquals(first.length(), second.length());
+            ObjectNode candidate = descriptor(plan, first);
             ObjectNode original = candidate.deepCopy();
             EtlRejectArtifactStore.Authority authority = artifacts.authorize(plan, candidate);
-            candidate.put("sha256", EtlJdbcCompiler.hash("[]\n"));
-            // The file really matches D2: only the D1-bound Authority can reject this substitution.
-            write(data(root, original), "[]\n");
+            candidate.put("sha256", EtlJdbcCompiler.hash(second));
+            // Both bodies are valid typed envelopes; only the D1-bound Authority rejects D2.
+            write(data(root, original), second);
             assertThrows(EtlFlowException.class, () -> artifacts.confirm(authority, plan, candidate));
             assertFalse(Files.exists(sidecar(root, original)));
-            Files.write(data(root, original), "{}\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.TRUNCATE_EXISTING);
+            Files.write(data(root, original), first.getBytes(StandardCharsets.UTF_8), StandardOpenOption.TRUNCATE_EXISTING);
             EtlRejectArtifactStore other = new EtlRejectArtifactStore(root.toString());
             assertThrows(EtlFlowException.class, () -> other.confirm(authority, plan, original));
             assertFalse(Files.exists(sidecar(root, original)));
@@ -110,15 +121,17 @@ class EtlRejectArtifactCapacityTest {
         }
 
         @Test void sameLengthDataTamperingFailsAtConfirmationAndEveryLaterRead() throws Exception {
-            ObjectNode candidate = descriptor(plan, "{}\n");
+            String first = envelope(plan, 0), second = envelope(plan, 1);
+            assertEquals(first.length(), second.length());
+            ObjectNode candidate = descriptor(plan, first);
             EtlRejectArtifactStore.Authority authority = artifacts.authorize(plan, candidate);
             Path file = data(root, candidate);
-            write(file, "[]\n");
+            write(file, second);
             assertThrows(EtlFlowException.class, () -> artifacts.confirm(authority, plan, candidate));
             assertFalse(Files.exists(sidecar(root, candidate)));
-            Files.write(file, "{}\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
+            Files.write(file, first.getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
             artifacts.confirm(authority, plan, candidate);
-            Files.write(file, "[]\n".getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
+            Files.write(file, second.getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
             assertThrows(EtlFlowException.class, () -> artifacts.inspect(plan, candidate.path("artifactId").asText()));
             assertThrows(EtlFlowException.class, () -> artifacts.open(plan, candidate));
         }
@@ -216,6 +229,14 @@ class EtlRejectArtifactCapacityTest {
         ObjectNode snapshot = EtlRejectSnapshotContractTest.snapshot();
         return EtlRejectSnapshotContract.compile((ObjectNode)snapshot.get("definition"),
                 (ObjectNode)snapshot.at("/plan/source"), EtlFileRoot.open(root.toString()).storageIdentity());
+    }
+    static String envelope(EtlRejectArtifactContract.Plan plan, long value) {
+        ObjectNode identity = plan.identity();
+        ObjectNode line = EtlFileOutputTestSupport.JSON.createObjectNode().put("schemaVersion", 1)
+                .put("nodeId", identity.path("nodeId").textValue()).put("ruleIndex", 0);
+        line.set("fieldIndex", identity.get("fieldIndex"));
+        line.putObject("record").put("id", value);
+        return line.toString() + "\n";
     }
     static ObjectNode descriptor(EtlRejectArtifactContract.Plan plan, String body) {
         return plan.identity().put("rowCount", body.isEmpty()?0:1).put("sizeBytes", body.getBytes(StandardCharsets.UTF_8).length)

@@ -56,6 +56,30 @@ class EtlRejectConfirmationTest extends EtlResultSummaryFixture {
         assumeTrue(nativeHost(), "Confirmation requires actual POSIX files; skipped is not a passed confirmation");
     }
 
+    @Test void malformedTypedContentAndFalseRowCountFailBeforeSidecarSqlAckOrControlChanges() throws Exception {
+        for (String damage : Arrays.asList("missing-envelope", "wrong-type", "row-count")) {
+            Case value = fixture(store);
+            String body = "missing-envelope".equals(damage) ? "{}\n" : envelope(value.plan, 0);
+            if ("wrong-type".equals(damage)) body = body.replace("\"id\":0", "\"id\":\"private-row\"");
+            ObjectNode candidate = descriptor(value.plan, body);
+            if ("row-count".equals(damage)) candidate.put("rowCount", 2);
+            Object before = controls();
+            value.session.permit(candidate, 1L);
+            write(data(value.root, candidate), body);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> value.session.confirmAndAcknowledge(2L, output));
+            assertEquals(0, output.size());
+            assertFalse(Files.exists(sidecar(value.root, candidate)));
+            assertTrue(Files.exists(data(value.root, candidate)));
+            assertEquals(0, rejectCount(observer(), value.run));
+            assertNoPrimaryObservations(observer(), value.run);
+            assertEquals(before, controls());
+            assertEquals("RUNNING", store.getRun(value.run).get("status"));
+            assertThrows(IOException.class, () -> value.session.confirmAndAcknowledge(2L, output));
+            assertEquals(0, output.size());
+        }
+    }
+
     @Test void independentConnectionSeesOnlyConfirmedFactBeforeFirstAckByte() throws Exception {
         Case value = fixture(store);
         Object before = controls();

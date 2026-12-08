@@ -19,14 +19,13 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
-import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.UUID;
 
 /**
- * Private REJECT storage domain. This verifies physical bytes and their frozen declarations;
- * it does not re-evaluate ASSERT or independently parse typed envelopes/row counts.
+ * Private REJECT storage domain. This verifies physical bytes, actual typed envelopes/row counts
+ * and their frozen budgets; it does not re-evaluate ASSERT or prove source EOF.
  * Filesystem durability is independent of the later SQL transaction and is never rolled back
  * by deleting a published sidecar. Runtime admission and download authorization are separate.
  */
@@ -187,19 +186,7 @@ final class EtlRejectArtifactStore {
                 || before.size() > plan.budget().get("maxBytes").longValue()) throw unavailable();
         FileChannel input = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
         try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            ByteBuffer buffer = ByteBuffer.allocate(8192);
-            long count = 0;
-            while (input.read(buffer) != -1) {
-                int size = buffer.position();
-                count += size;
-                if (count > before.size()) throw unavailable();
-                digest.update(buffer.array(), 0, size);
-                buffer.clear();
-            }
-            StringBuilder hex = new StringBuilder(64);
-            for (byte value : digest.digest()) hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
-            if (count != before.size() || !hex.toString().equals(descriptor.path("sha256").asText())) throw unavailable();
+            EtlRejectContentVerifier.verify(input, plan, descriptor);
             EtlArtifactStore.unchanged(root, path, before);
             input.position(0);
             return input;
