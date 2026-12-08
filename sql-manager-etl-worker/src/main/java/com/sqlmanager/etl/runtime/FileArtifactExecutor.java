@@ -229,7 +229,7 @@ final class FileArtifactExecutor {
 
     private long elapsed(long started) { return Math.max(0, (clock.nanoTime() - started) / 1_000_000L); }
 
-    private RowWriter beginWrite(OutputSpec plan, java.io.OutputStream output) throws IOException {
+    RowWriter beginWrite(OutputSpec plan, java.io.OutputStream output) throws IOException {
         RecordFileLimits limits = new RecordFileLimits(plan.maxBytes, plan.maxRows, plan.maxValueBytes,
                 RecordFileLimits.MAX_RECORD_BYTES);
         return switch (plan.outputFormat) {
@@ -253,12 +253,12 @@ final class FileArtifactExecutor {
         };
     }
 
-    private interface RowWriter {
+    interface RowWriter {
         void write(TypedRecord record) throws IOException;
         long finish() throws IOException;
     }
 
-    private static ArtifactOutput createOutput(Path root, String storageIdentity, String artifactId, long maxBytes,
+    static ArtifactOutput createOutput(Path root, String storageIdentity, String artifactId, long maxBytes,
                                                FileOutputFormat format) throws IOException {
         TrustedFileOutput output = TrustedFileOutput.create(root, storageIdentity, artifactId, maxBytes, format);
         return new ArtifactOutput() {
@@ -275,7 +275,7 @@ final class FileArtifactExecutor {
         try { source.close(); } catch (Exception ignored) { /* Unpublished output cleanup remains authoritative. */ }
     }
 
-    private record OutputSpec(RecordSchema outputSchema, List<FieldSpec> outputFields, long maxRows,
+    record OutputSpec(RecordSchema outputSchema, List<FieldSpec> outputFields, long maxRows,
                               int timeoutSeconds, int maxValueBytes, long maxBytes, String nodeId,
                               String outputStorageIdentity, FileOutputFormat outputFormat) {
         static OutputSpec from(FileOutputSnapshotPlan plan) {

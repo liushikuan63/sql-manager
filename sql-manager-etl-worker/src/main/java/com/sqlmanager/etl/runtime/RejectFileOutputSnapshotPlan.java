@@ -5,18 +5,25 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.io.IOException;
+import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.RecordSource;
 
-/** Independently verified frozen destination; deliberately has no source/output execution API. */
+/** Independently verified frozen FILE plan. START remains closed until both roles are admitted. */
 final class RejectFileOutputSnapshotPlan {
     static final String CAPABILITY = "file-output-v9-quality-reject-v1";
     private final ObjectNode snapshot;
     private final TransformChain transform;
     private final RejectArtifactPlan.Budget budget;
+    private final FileOutputSnapshotPlan.FileInput input;
+    private final FileArtifactExecutor.OutputSpec output;
 
-    private RejectFileOutputSnapshotPlan(ObjectNode snapshot, TransformChain transform, RejectArtifactPlan.Budget budget) {
+    private RejectFileOutputSnapshotPlan(ObjectNode snapshot, TransformChain transform, RejectArtifactPlan.Budget budget,
+                                         FileOutputSnapshotPlan.FileInput input, FileArtifactExecutor.OutputSpec output) {
         this.snapshot = snapshot.deepCopy();
         this.transform = transform;
         this.budget = budget;
+        this.input = input;
+        this.output = output;
     }
 
     static boolean supports(String capability) { return CAPABILITY.equals(capability); }
@@ -63,7 +70,7 @@ final class RejectFileOutputSnapshotPlan {
                 ((ObjectNode) node.at("/config/quality")).put("action", "DROP");
             }
             ((ObjectNode) view.at("/plan/steps/0/config/quality")).put("action", "DROP");
-            FileOutputSnapshotPlan.parse(view);
+            FileOutputSnapshotPlan checked = FileOutputSnapshotPlan.parse(view);
             ArrayNode fields = WorkerJson.array(WorkerJson.object(plan, "source"), "fields", 1, 256);
             TransformChain transform = TransformChain.compileQuality(fields, steps,
                     (int) WorkerJson.integer(WorkerJson.object(plan, "budgets"), "maxValueBytes", 1024, 1048576));
@@ -90,7 +97,9 @@ final class RejectFileOutputSnapshotPlan {
                     (int) WorkerJson.integer(frozenBudget, "maxEnvelopeBytes", 1, 8388608));
             if (!transform.matchesRejectDestination(SnapshotPlan.nodeId(reject, "nodeId"), 0, index,
                     RecordSnapshotSupport.fields(fields))) throw WorkerJson.invalid();
-            return new RejectFileOutputSnapshotPlan(snapshot, transform, budget);
+            // Retain only immutable FILE and output metadata. The DROP execution plan is discarded.
+            return new RejectFileOutputSnapshotPlan(snapshot, transform, budget, checked.fileInput(),
+                    FileArtifactExecutor.OutputSpec.from(checked));
         } catch (IOException | RuntimeException rejected) {
             throw new IOException("QUALITY_REJECT_SNAPSHOT_INVALID");
         }
@@ -108,6 +117,25 @@ final class RejectFileOutputSnapshotPlan {
         if (!plan.matches(transform)) throw WorkerJson.invalid();
         return plan;
     }
+
+    String fileRoot(JsonNode file) throws IOException { return input.root(file); }
+    String fileRoot(String root) throws IOException { return input.root(root); }
+    String outputRoot(JsonNode value, String runId, long generation, String hash) throws IOException {
+        return FileOutputSnapshotPlan.outputRoot(value, runId, generation, hash, output.nodeId(), output.outputStorageIdentity());
+    }
+    String outputRoot(String value) throws IOException {
+        java.nio.file.Path root = java.nio.file.Path.of(value);
+        if (!root.isAbsolute() || !root.normalize().equals(root) || !value.equals(root.toString())
+                || !WorkerJson.same(output.outputStorageIdentity(), WorkerJson.hash(value))) throw WorkerJson.invalid();
+        return value;
+    }
+    RecordSource rawSource(String root, ExecutionHooks hooks, long startedNanos, FileOutputSnapshotPlan.Metrics metrics)
+            throws IOException {
+        return input.source(root, hooks, startedNanos, metrics);
+    }
+    FileOutputSnapshotPlan.FileInput input() { return input; }
+    FileArtifactExecutor.OutputSpec output() { return output; }
+    TransformChain transform() { return transform; }
 
     /** Both sealed and local START reject before credentials, source open, or any MAY_WRITE. */
     static void refuseStart(JsonNode frame) throws IOException {

@@ -176,23 +176,22 @@ final class FileOutputSnapshotPlan {
 
     String fileRoot(JsonNode file) throws IOException {
         if (httpInput != null) throw WorkerJson.invalid();
-        WorkerJson.fields(file, "root", "assetId", "sizeBytes", "sha256", "storageIdentity");
-        if (!assetId.equals(assetId(file)) || sizeBytes != WorkerJson.integer(file, "sizeBytes", 1, RecordFileLimits.MAX_BYTES)
-                || !WorkerJson.same(sha256, lowerHash(file, "sha256"))
-                || !WorkerJson.same(sourceStorageIdentity, lowerHash(file, "storageIdentity"))) throw WorkerJson.invalid();
-        String root = absoluteRoot(WorkerJson.text(file, "root", 4096, false));
-        if (!WorkerJson.same(sourceStorageIdentity, WorkerJson.hash(root))) throw WorkerJson.invalid();
-        return root;
+        return fileInput().root(file);
     }
 
     String outputRoot(JsonNode output, String runId, long generation, String snapshotHash) throws IOException {
+        return outputRoot(output, runId, generation, snapshotHash, nodeId, outputStorageIdentity);
+    }
+
+    static String outputRoot(JsonNode output, String runId, long generation, String snapshotHash,
+                             String nodeId, String storageIdentity) throws IOException {
         WorkerJson.fields(output, "root", "storageIdentity", "artifactId");
-        if (!WorkerJson.same(outputStorageIdentity, lowerHash(output, "storageIdentity"))) throw WorkerJson.invalid();
+        if (!WorkerJson.same(storageIdentity, lowerHash(output, "storageIdentity"))) throw WorkerJson.invalid();
         String expectedArtifact = WorkerJson.hash("file-artifact-v1\n" + runId + "\n" + generation + "\n"
                 + snapshotHash + "\n" + nodeId);
         if (!WorkerJson.same(expectedArtifact, lowerHash(output, "artifactId"))) throw WorkerJson.invalid();
         String root = absoluteRoot(WorkerJson.text(output, "root", 4096, false));
-        if (!WorkerJson.same(outputStorageIdentity, WorkerJson.hash(root))) throw WorkerJson.invalid();
+        if (!WorkerJson.same(storageIdentity, WorkerJson.hash(root))) throw WorkerJson.invalid();
         return root;
     }
 
@@ -209,12 +208,9 @@ final class FileOutputSnapshotPlan {
         if (isHttpSource() ? root != null || policy == null : root == null || policy != null) {
             throw new IllegalArgumentException("INVALID_SOURCE_BOOTSTRAP");
         }
-        RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, maxRows,
-                maxValueBytes, RecordFileLimits.MAX_RECORD_BYTES);
         RecordSource checked = httpInput != null
                 ? httpInput.source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds)
-                : new FileRecordSource(root, assetId, sizeBytes, sha256, sourceStorageIdentity,
-                        sourceSchema, limits, sourceFormat);
+                : fileInput().open(root);
         checked = ObservedRecordSource.wrap(checked, nodeMetrics, sourceNodeId, isHttpSource() ? "HTTP_SOURCE" : "FILE_SOURCE");
         TransformChain.Execution execution = transform.execution(nodeMetrics);
         return ChainRecordSource.route(checked, (row, consumer) -> {
@@ -229,6 +225,57 @@ final class FileOutputSnapshotPlan {
                 metrics.outputRows = Math.addExact(metrics.outputRows, 1);
             }
         }, execution::finish, hooks, startedNanos, timeoutSeconds);
+    }
+
+    /** Pure FILE metadata only: no transform, quality action, credentials or publication API. */
+    FileInput fileInput() {
+        if (httpInput != null) throw new IllegalStateException("INVALID_SOURCE_BOOTSTRAP");
+        return new FileInput(assetId, sizeBytes, sha256, sourceStorageIdentity, sourceFormat,
+                sourceSchema, sourceFields, sourceNodeId, maxRows, maxValueBytes, timeoutSeconds);
+    }
+
+    record FileInput(String assetId, long sizeBytes, String sha256, String storageIdentity,
+                     FileRecordSource.Format format, RecordSchema schema, List<FieldSpec> fields,
+                     String nodeId, long maxRows, int maxValueBytes, int timeoutSeconds) {
+        FileInput { fields = List.copyOf(fields); }
+
+        String root(JsonNode file) throws IOException {
+            WorkerJson.fields(file, "root", "assetId", "sizeBytes", "sha256", "storageIdentity");
+            if (!assetId.equals(FileOutputSnapshotPlan.assetId(file))
+                    || sizeBytes != WorkerJson.integer(file, "sizeBytes", 1, RecordFileLimits.MAX_BYTES)
+                    || !WorkerJson.same(sha256, lowerHash(file, "sha256"))
+                    || !WorkerJson.same(storageIdentity, lowerHash(file, "storageIdentity"))) throw WorkerJson.invalid();
+            return root(WorkerJson.text(file, "root", 4096, false));
+        }
+
+        String root(String value) throws IOException {
+            String root = absoluteRoot(value);
+            if (!WorkerJson.same(storageIdentity, WorkerJson.hash(root))) throw WorkerJson.invalid();
+            return root;
+        }
+
+        RecordSource open(String root) {
+            RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, maxRows,
+                    maxValueBytes, RecordFileLimits.MAX_RECORD_BYTES);
+            return new FileRecordSource(root, assetId, sizeBytes, sha256, storageIdentity, schema, limits, format);
+        }
+
+        RecordSource source(String root, ExecutionHooks hooks, long startedNanos, Metrics metrics) throws IOException {
+            root(root); // Check the frozen physical identity before allocating or opening any source.
+            RecordSource observed = ObservedRecordSource.wrap(open(root), metrics.nodes, nodeId, "FILE_SOURCE");
+            return protect(observed, hooks, startedNanos, metrics);
+        }
+
+        RecordSource protect(RecordSource observed, ExecutionHooks hooks, long startedNanos, Metrics metrics) {
+            // The outer REJECT stager owns the only TransformChain.Execution and quality finish.
+            // This pass-through gate retains raw-row validation, sticky callback failures and close.
+            return ChainRecordSource.route(observed, (row, consumer) -> {
+                metrics.readRows = Math.addExact(metrics.readRows, 1);
+                if (metrics.readRows > maxRows) throw new IOException("FILE_SOURCE_ROW_LIMIT");
+                RecordSnapshotSupport.checkRow(schema, fields, row, "FILE_FIELD_LIMIT");
+                consumer.accept(row);
+            }, hooks, startedNanos, timeoutSeconds);
+        }
     }
 
     static final class Metrics {

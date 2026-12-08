@@ -124,3 +124,15 @@ worker 在本地 payload、身份、预算和四条件协商检查完成后、�
 worker `focused-r2` 32 项全执行通过；backend `ack-final-r2` 将 REJECT 协议/预算、Session/RESULT 兼容、FILE 输出与 ACK 协作者合并冻结，77 项全执行通过，其中独立 H2 回归验证三项观察可由另一连接读到后才写首个 ACK 字节、第三项写入失败回滚且不发 ACK、ACK 写入/flush 失败时保留已提交观察，以及 UNKNOWN 主结果不改变锁和终态。该 receipt 冻结 352 个 backend 输入；worker focused 与 producer receipt 分别冻结 166 个输入，均与当前 integration 源逐文件 SHA 匹配。
 
 Java 21 producer `producer-r2` 与 Java 8 consumer `consumer-wire-final-r2` 对应同一 `protocol-wire-worker-r3` 目录：9 个原始 JSON 的成员、SHA256 和字节数在 consumer 前后均一致。`protocol-wire-manifest-final-r1.json` 绑定两份 verification receipt 的 SHA，并核对生产者输出与消费者输入逐项相同；producer 和 consumer 各执行 1 项，限定清扫均退出 0。首轮 `ack-final-r1` 是测试源码编译失败、0 项执行，修正继承方法名后由 `ack-final-r2` 验证；较早 worker focused-r1 的 32 项中 2 项失败，backend focused-r1 在编译阶段退出且 0 项执行，原始记录保留。当前保存的证据未找到“缺 wire”首次失败回执，不将该说法当作已验证首红。以上证据只证明协议解析、预算、ACK 协作者和字节兼容性，不证明 REJECT 运行、双产物发布、服务器 CONFIRMED 或完整 EXP06B/ETL 交付。
+
+## D3 worker 双暂存（执行入口仍关闭）
+
+`RejectFileOutputSnapshotPlan` 从严格验证后的 FILE 计划只提取不可变 `FileInput` 与输出 metadata，丢弃私有 DROP 执行视图；raw source 保留文件身份、全文 hash、字段、行数、EOF、回调及关闭保护，不执行转换。`RejectFileArtifactStager` 将该源交给唯一 `RejectArtifactStager` 和唯一 REJECT `Execution`；主输出回调只校验与编码通过行，拒绝行在完整 envelope 写成功后才计 rejected。旧 FILE/HTTP/JDBC 输出路径继续使用各自原转换与完成门。
+
+双暂存成功要求完整 EOF、最终质量阈值判定、源关闭、取消/超时检查、reject seal、主 writer finish、主文件 force/hash 和最后一次检查全部成功。完整阈值失败仍收集尾部拒绝行并完成两个文件；任何读取、关闭、晚回调、写入或 finish 失败均不能返回完整暂存。reject 已 SEALED 不代表主文件已完成，主 finish 失败必须清理已 seal 的拒绝暂存。`Prepared` 只持有两份 sealed、unpublished 文件和观测，没有许可、发布、确认或运行终态方法。
+
+两份资源分别清理一次。discard 返回 false、抛异常或创建失败且无 handle 时，只将不能证明不存在的所属角色记为未知；仍尝试另一角色的清理，不推导主事务回滚。相同暂存对象的重复 discard/close 不重做清理，完成后的晚回调不能增加计数。
+
+本批 Linux/POSIX `affected-r1` 的 14 suites、440 项全部实际执行，0 失败/错误/跳过，169 项 worker 输入保持冻结，限定清扫退出 0。包含真实两份 0600 私有文件的全文 bytes/size/hash、空/全通过/全拒绝/混合/long 极值、同长合法 JSON 错 hash、EOF 后替换 asset 导致 close 失败、关闭后取消和主文件 force/hash 后丢回执；故障接缝另验两角色清理抛异常、吞回调失败和主 finish 失败。首轮 focused 24 项对应当时 168 项输入；之后添加 POSIX 测试的 native 首轮为 33 项/169 输入，最终 440 项包含新增清理回归，三个门存在交集，不相加。
+
+本子切片不请求独立 role permit，不发布任一文件，不写服务器 sidecar 或首次 CONFIRMED，不调用主目标 commit/rollback/outcome hook，也未接第三 RESULT、下载、正式 REJECT UI 或新实体包。Service/Session/plain 与 sealed START 的 runtime guard 保持关闭；同根联合峰值预算及后续独立确认链仍须完成，不据暂存门宣布 EXP06B 或整体 ETL 完成。

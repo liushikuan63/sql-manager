@@ -323,3 +323,9 @@ RESULT 在原 nonce/seq/generation/hash/fencing 校验后，摘要与独立 sche
 D2 增加不可执行的 REJECT protocol context、4096 字节诊断/拒绝 payload 预算、1024 字节协商 envelope 预算和 16384 字节完整 frame 上限。selected RESULT 严格 16 字段，diagnostics-only 15 字段，旧 14 字段路径保持兼容；diagnostics 必须先协商。worker 在本地验证完成且首个 `output.write` 之前提交序号，本地拒绝不消耗序号，partial write/flush/ACK 失败不回退序号；backend 三项结果持久化成功后才发送 RESULT ACK。
 
 本阶段 worker `focused-r2` 32 项全执行通过；backend `ack-final-r2` 将协议/预算、Session/RESULT 兼容、FILE 输出和 ACK 协作者合并冻结，77 项全执行通过，包含真实 H2 事务与独立连接首 ACK 读回；Java 21 producer `producer-r2` 和 Java 8 consumer `consumer-wire-final-r2` 各执行 1 项。consumer 读取 producer 同一 `protocol-wire-worker-r3` 目录中的 9 个原始 JSON 文件，前后成员、SHA256、字节数一致；`protocol-wire-manifest-final-r1.json` 绑定两份回执并逐项核对 producer output/consumer input。各限定 sweeper 退出 0，worker 166 与 backend 352 个冻结输入均与当前 integration 源逐文件 SHA 匹配。测试源码首轮编译失败与旧 worker/backend 首轮失败回执仍保留；当前证据目录未找到“缺 wire”首次失败回执，因此不将其记作已验证首红。当前 `EtlRunService` 仍只请求 diagnostics，Session/Service/worker 的 REJECT runtime guard、permit、MAY_WRITE、双产物发布、服务器确认、第三观测 ACK、下载和正式 UI 均未开放；因此本阶段不计作 EXP-06B 完成，也不代表整体 ETL 目标完成。
+
+### 2026-12-08 EXP-06B D3 worker 双暂存（阶段）
+
+新增不可执行的 `RejectFileArtifactStager`：严格 FILE metadata 与真实 raw 生命周期保护进入唯一 REJECT execution，通过行写主 NDJSON、违规行写独立 envelope。完整 EOF/阈值判定、源关闭及最终检查后 seal reject，再完成主 writer 与主文件 force/hash；主 finish 失败不能保留已 seal 的完整暂存。返回值只拥有两份未发布资源，无 permit/publish/commit/rollback 方法；两角色清理各一次，失败或无 handle 的 UNKNOWN 只归所属角色，另一角色仍执行清理。旧 FILE 源创建复用同一不可变 metadata，原转换与 finish 语义保持。
+
+Linux/POSIX 最终受影响 14 suites/440 项全执行通过，0 失败/错误/跳过，169 冻结输入与限定 sweeper 退出 0；包含真实两份 0600 临时文件及全文 bytes/size/hash、空/全通过/全拒绝/混合/long 极值、完整阈值尾集、raw hash/EOF 后替换/close/取消、主 force/hash 后丢回执、两 role discard 抛异常与重复清理。首轮24/168及native33/169为历史子集，不相加。当前 Service/Session/plain 与 sealed START 仍拒绝 REJECT，联合根预算、独立许可/真实服务器确认/第三 RESULT 持久 ACK/授权下载/正式 UI/新包及原 EXP 队列继续，不能据双暂存门计作 EXP-06B 或整体完成。
