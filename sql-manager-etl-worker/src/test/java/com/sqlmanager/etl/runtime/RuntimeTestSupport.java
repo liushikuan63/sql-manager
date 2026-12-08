@@ -185,6 +185,15 @@ final class RuntimeTestSupport {
                 output.writeInt(field.length);
                 output.write(field);
             }
+            if (frame.has("rejectArtifactVersion")) {
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                byte[] value = ("etl-reject-start-v1\0" + WorkerJson.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
+            }
         }
         return bytes.toByteArray();
     }

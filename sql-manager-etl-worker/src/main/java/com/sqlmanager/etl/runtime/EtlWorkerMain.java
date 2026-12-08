@@ -86,10 +86,18 @@ public final class EtlWorkerMain {
         Connection source = null;
         Connection target = null;
         ExecutionResult result;
+        RejectArtifactObservation reject = null;
         boolean executorEntered = false;
         try {
             hooks.checkMayWrite(); // No connection is opened without current ownership/admission.
-            if (start.fileOutputPlan != null) {
+            if (start.rejectExecutionPlan != null) {
+                executorEntered = true;
+                RejectFileArtifactExecutor.Outcome outcome = new RejectFileArtifactExecutor().execute(start.rejectExecutionPlan,
+                        start.runId, start.generation, start.snapshotHash, start.rejectFileRoot, start.rejectOutputRoot,
+                        hooks, started, nodes);
+                result = outcome.primary();
+                reject = outcome.reject();
+            } else if (start.fileOutputPlan != null) {
                 executorEntered = true;
                 result = new FileArtifactExecutor().execute(start.fileOutputPlan, start.fileRoot, start.httpPolicy, start.fileOutputRoot,
                         start.fileOutputArtifactId, hooks, hooks, started, nodes);
@@ -159,6 +167,15 @@ public final class EtlWorkerMain {
                     : failure instanceof java.io.IOException ? FailureCode.HOOK_FAILED : FailureCode.INVALID_CONNECTION;
             result = new ExecutionResult(ExecutionResult.Status.FAILED, code, ExecutionResult.TargetState.NOT_STARTED,
                     0, 0, 0, Math.max(0, (System.nanoTime() - started) / 1_000_000));
+            if (start.rejectArtifactPlan != null) {
+                try {
+                    reject = RejectArtifactObservation.parse(start.rejectArtifactPlan, WorkerJson.JSON.createObjectNode()
+                            .put("schemaVersion", 1).put("status", "NOT_PUBLISHED").putNull("artifact"));
+                } catch (java.io.IOException impossible) {
+                    errors.println("WORKER_INTERNAL_ERROR");
+                    return 2;
+                }
+            }
         } catch (Throwable failure) {
             if (executorEntered) bestEffortUnknown(hooks);
             errors.println("WORKER_INTERNAL_ERROR");
@@ -169,7 +186,7 @@ public final class EtlWorkerMain {
             if (source != target) close(source);
         }
         try {
-            hooks.result(result, nodes); // Exit 0 is impossible without the durable RESULT ACK.
+            hooks.result(result, nodes, reject); // Exit 0 is impossible without the durable RESULT ACK.
         } catch (Exception failure) {
             if (result.targetState() != ExecutionResult.TargetState.NOT_STARTED) bestEffortUnknown(hooks);
             errors.println("WORKER_ACK_FAILED");

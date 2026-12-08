@@ -307,7 +307,7 @@ class EtlRejectConfirmationTest extends EtlResultSummaryFixture {
             assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=?",Integer.class,value.run));
             commitRelease.countDown(); confirm.get(5,TimeUnit.SECONDS); terminal.get(5,TimeUnit.SECONDS);
             assertEquals("FAILED",store.getRun(value.run).get("status")); assertEquals(1,rejectCount(observer(),value.run));
-            assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=?",Integer.class,value.run));
+            assertEquals(1,jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=?",Integer.class,value.run));
             assertTrue(Files.exists(sidecar(value.root,value.candidate)));
         } finally { release.countDown(); commitRelease.countDown(); threads.shutdownNow(); assertTrue(threads.awaitTermination(5,TimeUnit.SECONDS)); }
     }
@@ -327,7 +327,7 @@ class EtlRejectConfirmationTest extends EtlResultSummaryFixture {
         assertEquals(before,jdbc.queryForList("SELECT * FROM t_etl_run_reject WHERE id=?",value.run));
         assertJson(confirmed,store.getRejectArtifactObservation(value.run,2L,value.hash));
         assertEquals("FAILED",store.getRun(value.run).get("status")); assertEquals("ROLLED_BACK",summary(value.run).path("targetState").asText());
-        assertFalse(store.hasTargetLocks());
+        assertTrue(store.hasTargetLocks(), "A durable role fact alone does not prove that the child has exited");
     }
 
     @Test void actualOwnershipDataSourceDeniesLostLeaseBeforeIoAfterSidecarAndBeforeCommit() throws Exception {

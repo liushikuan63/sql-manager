@@ -112,7 +112,7 @@ final class RejectFileArtifactStager {
             Cleanup cleanup = discard(rejectPlan, primary, rejected,
                     primary == null && !creatingReject && creationUncertain,
                     rejected == null && creatingReject && creationUncertain);
-            throw new StageFailure(code(failure), cleanup);
+            throw new StageFailure(code(failure), cleanup, metrics.readRows, metrics.outputRows, metrics.valueBytes);
         }
     }
 
@@ -151,7 +151,7 @@ final class RejectFileArtifactStager {
                 : failure instanceof java.sql.SQLTimeoutException ? FailureCode.TIMEOUT : FailureCode.WRITE_FAILED;
     }
 
-    /** Owns only unpublished staging resources; no method requests a permit or changes run state. */
+    /** One owner and one attempt per publication; permits and durable confirmation belong to the executor. */
     static final class Prepared implements AutoCloseable {
         private final Thread owner = Thread.currentThread();
         private final RejectArtifactPlan plan;
@@ -161,6 +161,7 @@ final class RejectFileArtifactStager {
         private final RejectArtifactStager.Completion completion;
         private final FileOutputSnapshotPlan.Metrics metrics;
         private Cleanup cleanup;
+        private boolean rejectPublishAttempted, mainPublishAttempted;
 
         private Prepared(RejectArtifactPlan plan, FileArtifactExecutor.ArtifactOutput main, RejectArtifactWriter reject,
                          ObjectNode descriptor, RejectArtifactStager.Completion completion, FileOutputSnapshotPlan.Metrics metrics) {
@@ -174,6 +175,31 @@ final class RejectFileArtifactStager {
         long readRows() { return metrics.readRows; }
         long outputRows() { return metrics.outputRows; }
         long valueBytes() { return metrics.valueBytes; }
+
+        void publishReject() throws Exception {
+            requireOpen();
+            if (rejectPublishAttempted) throw new IOException("QUALITY_REJECT_STAGE_STATE");
+            rejectPublishAttempted = true;
+            reject.publish();
+        }
+
+        void publishMain() throws IOException {
+            requireOpen();
+            if (mainPublishAttempted || !rejectPublishAttempted
+                    || reject.observation().state() != RejectArtifactWriter.State.PUBLISHED_LOCAL
+                    || completion != RejectArtifactStager.Completion.PASSED) throw new IOException("QUALITY_REJECT_STAGE_STATE");
+            mainPublishAttempted = true;
+            main.publish();
+        }
+
+        boolean mainPublishAttempted() { return mainPublishAttempted || main.publishAttempted(); }
+        RejectArtifactObservation rejectObservation() throws IOException {
+            return RejectArtifactObservation.fromLocal(plan, reject.observation());
+        }
+
+        private void requireOpen() throws IOException {
+            if (Thread.currentThread() != owner || cleanup != null) throw new IOException("QUALITY_REJECT_STAGE_STATE");
+        }
 
         Cleanup discard() throws IOException {
             if (Thread.currentThread() != owner) throw new IOException("QUALITY_REJECT_STAGE_STATE");
@@ -194,12 +220,17 @@ final class RejectFileArtifactStager {
     static final class StageFailure extends IOException {
         private final FailureCode code;
         private final Cleanup cleanup;
-        StageFailure(FailureCode code, Cleanup cleanup) {
+        private final long readRows, outputRows, valueBytes;
+        StageFailure(FailureCode code, Cleanup cleanup, long readRows, long outputRows, long valueBytes) {
             super("QUALITY_REJECT_STAGE_FAILED");
             this.code = code; this.cleanup = cleanup;
+            this.readRows = readRows; this.outputRows = outputRows; this.valueBytes = valueBytes;
         }
         FailureCode code() { return code; }
         Cleanup cleanup() { return cleanup; }
+        long readRows() { return readRows; }
+        long outputRows() { return outputRows; }
+        long valueBytes() { return valueBytes; }
     }
 
     @FunctionalInterface interface RejectFactory {

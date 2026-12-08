@@ -56,10 +56,28 @@ public class EtlArtifactStore {
                 .put("artifactId", EtlFileOutputContract.artifactId(runId, generation, hash, nodeId));
     }
 
+    /** Dedicated bridge: the strict REJECT snapshot is never passed through the legacy executor. */
+    ObjectNode bootstrapRejectPrimary(JsonNode snapshot, String runId, long generation, String hash) {
+        EtlRejectArtifactContract.Plan plan = EtlRejectSnapshotContract.derive(snapshot, runId, generation, hash);
+        EtlFileRoot root = boundRoot(snapshot);
+        return com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                .put("root", root.path().toString()).put("storageIdentity", root.storageIdentity())
+                .put("artifactId", plan.identity().path("mainArtifactId").textValue());
+    }
+
+    ObjectNode confirmRejectPrimary(JsonNode snapshot, String runId, long generation, String hash, JsonNode descriptor) {
+        EtlRejectSnapshotContract.derive(snapshot, runId, generation, hash);
+        ObjectNode expected = metadata(snapshot, runId, generation, hash, descriptor, EtlArtifactFormat.NDJSON);
+        return confirm(expected, boundRoot(snapshot));
+    }
+
     /** Called before the successful run transition and its ACK; failures leave COMMITTING unresolved. */
     ObjectNode confirm(JsonNode snapshot, String runId, long generation, String hash, JsonNode descriptor) {
         ObjectNode expected = metadata(snapshot, runId, generation, hash, descriptor);
-        EtlFileRoot root = boundRoot(snapshot);
+        return confirm(expected, boundRoot(snapshot));
+    }
+
+    private ObjectNode confirm(ObjectNode expected, EtlFileRoot root) {
         Path temporary = null;
         try (FileChannel ignored = verifiedData(root, expected)) {
             Path destination = root.path().resolve(expected.get("artifactId").textValue() + ".confirmed");
@@ -133,6 +151,11 @@ public class EtlArtifactStore {
 
     private static ObjectNode metadata(JsonNode snapshot, String runId, long generation, String hash, JsonNode descriptor) {
         EtlArtifactFormat format = EtlFileOutputContract.format(snapshot);
+        return metadata(snapshot, runId, generation, hash, descriptor, format);
+    }
+
+    private static ObjectNode metadata(JsonNode snapshot, String runId, long generation, String hash,
+                                       JsonNode descriptor, EtlArtifactFormat format) {
         EtlFileOutputContract.descriptor(descriptor, format);
         if (descriptor.size() != 6 || generation < 1 || !hash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) throw unavailable();
         JsonNode sink = snapshot.path("plan").path("sink");

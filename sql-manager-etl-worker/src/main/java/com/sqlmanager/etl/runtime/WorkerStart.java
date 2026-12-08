@@ -50,6 +50,11 @@ final class WorkerStart {
     final Map<Long, Credentials> connections;
     final int diagnosticsVersion;
     final NodeMetrics metrics;
+    final RejectFileOutputSnapshotPlan rejectExecutionPlan;
+    final RejectArtifactPlan rejectArtifactPlan;
+    final String rejectFileRoot;
+    final String rejectOutputRoot;
+    final int rejectArtifactVersion;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -58,7 +63,9 @@ final class WorkerStart {
                         FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
                         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
                         String jdbcFileOutputArtifactId,
-                        Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics) {
+                        Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics,
+                        RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
+                        String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
@@ -69,6 +76,11 @@ final class WorkerStart {
         this.connections = Map.copyOf(connections);
         this.diagnosticsVersion = diagnosticsVersion;
         this.metrics = metrics;
+        this.rejectExecutionPlan = rejectExecutionPlan;
+        this.rejectArtifactPlan = rejectArtifactPlan;
+        this.rejectFileRoot = rejectFileRoot;
+        this.rejectOutputRoot = rejectOutputRoot;
+        this.rejectArtifactVersion = rejectArtifactVersion;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -110,21 +122,24 @@ final class WorkerStart {
 
     static WorkerStart parseSealed(ObjectNode frame, PrivateKey workerKey, boolean diagnosticsOffered,
                                    boolean rejectOffered) throws IOException {
-        rejectSelection(frame, diagnosticsOffered, rejectOffered);
+        ObjectNode authenticatedStart = frame;
+        RejectProtocolContext selection = rejectSelection(frame, diagnosticsOffered, rejectOffered);
+        WorkerStart selected = selection == null ? null : parseReject(frame, selection, true);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
-        if (diagnosticsVersion != 0) {
+        if (diagnosticsVersion != 0 && selected == null) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
         }
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
-        RejectFileOutputSnapshotPlan.refuseStart(frame);
+        if (selected == null) RejectFileOutputSnapshotPlan.refuseStart(frame);
         boolean file = FileSnapshotPlan.supports(capability);
         boolean fileOutput = FileOutputSnapshotPlan.supports(capability);
         boolean jdbcFileOutput = JdbcFileOutputSnapshotPlan.supports(capability);
         boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
         boolean fileDag = FileDagProgram.supports(capability);
         boolean http = HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability);
-        if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
+        if (selected != null) { /* parseReject validated the complete selected shape before decrypt. */ }
+        else if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http", "output");
         else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "file", "output");
@@ -158,12 +173,16 @@ final class WorkerStart {
             if (contentKey.length != 16) throw WorkerJson.invalid();
             Cipher content = Cipher.getInstance("AES/GCM/NoPadding");
             content.init(Cipher.DECRYPT_MODE, new SecretKeySpec(contentKey, "AES"), new GCMParameterSpec(128, iv));
-            content.updateAAD(aad(runId, generation, hash, nonce));
+            content.updateAAD(aad(authenticatedStart, runId, generation, hash, nonce));
             clear = content.doFinal(encrypted);
             if (clear.length > WorkerJson.START_BYTES) throw WorkerJson.invalid();
             ObjectNode payload = WorkerJson.parse(clear);
             WorkerJson.fields(payload, "connections");
             if (!payload.path("connections").isArray()) throw WorkerJson.invalid();
+            if (selected != null) {
+                WorkerJson.array(payload, "connections", 0, 0);
+                return selected;
+            }
             ObjectNode internal = frame.deepCopy();
             internal.remove("sealedConnections");
             internal.set("connections", payload.get("connections").deepCopy());
@@ -190,11 +209,20 @@ final class WorkerStart {
         }
     }
 
-    private static byte[] aad(String runId, long generation, String hash, String nonce) throws IOException {
+    private static byte[] aad(ObjectNode frame, String runId, long generation, String hash, String nonce) throws IOException {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (DataOutputStream output = new DataOutputStream(bytes)) {
             for (String field : new String[]{runId, Long.toString(generation), hash, nonce}) {
                 byte[] value = field.getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
+            }
+            if (frame.has("rejectArtifactVersion")) {
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                byte[] value = ("etl-reject-start-v1\0" + WorkerJson.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
                 output.writeInt(value.length);
                 output.write(value);
             }
@@ -211,7 +239,8 @@ final class WorkerStart {
     }
 
     static WorkerStart parse(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered) throws IOException {
-        rejectSelection(frame, diagnosticsOffered, rejectOffered);
+        RejectProtocolContext selection = rejectSelection(frame, diagnosticsOffered, rejectOffered);
+        if (selection != null) return parseReject(frame, selection, false);
         int diagnosticsVersion = diagnosticsVersion(frame, diagnosticsOffered);
         if (diagnosticsVersion != 0) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
@@ -219,13 +248,41 @@ final class WorkerStart {
         return parseLegacy(frame, diagnosticsVersion);
     }
 
-    private static void rejectSelection(ObjectNode frame, boolean diagnosticsOffered, boolean rejectOffered) throws IOException {
+    private static RejectProtocolContext rejectSelection(ObjectNode frame, boolean diagnosticsOffered,
+                                                          boolean rejectOffered) throws IOException {
         if (frame == null) throw WorkerJson.invalid();
-        if (frame.has("rejectArtifactVersion")) {
-            RejectProtocolContext.select(frame, diagnosticsOffered, rejectOffered);
-            // A valid selection is metadata, not execution admission. Keep this before decrypt.
-            RejectFileOutputSnapshotPlan.refuseStart(frame);
-        }
+        return frame.has("rejectArtifactVersion")
+                ? RejectProtocolContext.select(frame, diagnosticsOffered, rejectOffered) : null;
+    }
+
+    /** Pure bootstrap validation: no credentials, source, temp file or permission is opened here. */
+    private static WorkerStart parseReject(ObjectNode frame, RejectProtocolContext selection, boolean sealed)
+            throws IOException {
+        WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot",
+                "diagnosticsVersion", "rejectArtifactVersion", "file", "output", "rejectOutput",
+                sealed ? "sealedConnections" : "connections");
+        RejectFileOutputSnapshotPlan execution = RejectFileOutputSnapshotPlan.parse(WorkerJson.object(frame, "snapshot"));
+        RejectArtifactPlan artifact = selection.plan;
+        JsonNode file = WorkerJson.object(frame, "file"), output = WorkerJson.object(frame, "output");
+        String sourceRoot = execution.fileRoot(file);
+        String outputRoot = execution.outputRoot(output,
+                selection.runId, selection.generation, selection.snapshotHash);
+        if (!WorkerJson.same(sourceRoot, WorkerJson.text(file, "root", 4096, false))
+                || !WorkerJson.same(outputRoot, WorkerJson.text(output, "root", 4096, false))) throw WorkerJson.invalid();
+        JsonNode rejectOutput = WorkerJson.object(frame, "rejectOutput");
+        WorkerJson.fields(rejectOutput, "root", "storageIdentity", "artifactId");
+        String rejectRoot;
+        try { rejectRoot = execution.outputRoot(WorkerJson.text(rejectOutput, "root", 4096, false)); }
+        catch (RuntimeException rejected) { throw WorkerJson.invalid(); }
+        if (!WorkerJson.same(outputRoot, rejectRoot)
+                || !WorkerJson.same(artifact.storageIdentity(), WorkerJson.hex(rejectOutput, "storageIdentity"))
+                || !WorkerJson.same(artifact.artifactId(), WorkerJson.hex(rejectOutput, "artifactId"))) throw WorkerJson.invalid();
+        if (!sealed) WorkerJson.array(frame, "connections", 0, 0);
+        // The private DROP view and legacy executor slots never escape into this selected START.
+        return new WorkerStart(selection.runId, selection.generation, selection.snapshotHash, selection.nonce,
+                null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, Map.of(), NodeMetrics.VERSION, selection.metrics(),
+                execution, artifact, sourceRoot, outputRoot, RejectArtifactObservation.VERSION);
     }
 
     private static int diagnosticsVersion(ObjectNode frame, boolean offered) throws IOException {
@@ -326,7 +383,7 @@ final class WorkerStart {
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
                 jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
-                diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot));
+                diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot), null, null, null, null, 0);
     }
 
     static final class Credentials {

@@ -9,8 +9,8 @@ import java.io.OutputStream;
 import java.util.Objects;
 
 /**
- * Session-owned, one-candidate role collaborator. It is deliberately not wired into Session/START.
- * A future protocol adapter must call permit only after MAY_WRITE and both stages are sealed,
+ * Session-owned, one-candidate role collaborator. The protocol adapter calls permit after
+ * MAY_WRITE and both stages are sealed,
  * mark permission as possibly delivered before ACK output, and publish only once.
  * The confirmation return boundary is after SQL commit. ACK output uses the existing envelope;
  * accepting/ordering selected role frames still belongs to the future protocol adapter.
@@ -50,8 +50,13 @@ final class EtlRejectConfirmation {
         Objects.requireNonNull(output, "output");
         permit(descriptor, requestSequence);
         // A partial write can already grant permission. Never retry or erase this fact on I/O loss.
-        permissionMayHaveReachedWorker = true;
+        permissionMayReachWorker();
         acknowledge(requestSequence, output);
+    }
+
+    synchronized void permissionMayReachWorker() throws IOException {
+        if (permit == null || permissionMayHaveReachedWorker) throw invalid();
+        permissionMayHaveReachedWorker = true;
     }
 
     synchronized boolean permissionMayHaveReachedWorker() { return permissionMayHaveReachedWorker; }

@@ -27,7 +27,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
         this.start = start; this.input = input; this.output = output;
         this.runId = start.runId; this.generation = start.generation;
         this.snapshotHash = start.snapshotHash; this.nonce = start.nonce;
-        this.diagnosticsVersion = start.diagnosticsVersion; this.rejectPlan = null;
+        this.diagnosticsVersion = start.diagnosticsVersion; this.rejectPlan = start.rejectArtifactPlan;
     }
 
     /** Protocol-only context cannot issue execution permits or open sources. */
@@ -65,13 +65,17 @@ final class PipeExecutionHooks implements ExecutionHooks {
     void fileOutputCommitted(ObjectNode artifact) throws Exception {
         if (!fileOutputEnabled() || artifact == null) throw WorkerJson.invalid();
         WorkerJson.fields(artifact, "artifactId", "nodeId", "format", "sizeBytes", "sha256", "rowCount");
-        String artifactId = start.fileOutputPlan != null ? start.fileOutputArtifactId : start.jdbcFileOutputArtifactId;
-        String nodeId = start.fileOutputPlan != null ? start.fileOutputPlan.nodeId : start.jdbcFileOutputPlan.nodeId;
-        String format = start.fileOutputPlan != null ? start.fileOutputPlan.outputFormat.name() : start.jdbcFileOutputPlan.outputFormat.name();
-        long minimumBytes = start.fileOutputPlan != null
+        FileArtifactExecutor.OutputSpec rejectPrimary = start.rejectExecutionPlan == null ? null : start.rejectExecutionPlan.output();
+        String artifactId = rejectPrimary != null ? rejectPlan.identity().path("mainArtifactId").textValue()
+                : start.fileOutputPlan != null ? start.fileOutputArtifactId : start.jdbcFileOutputArtifactId;
+        String nodeId = rejectPrimary != null ? rejectPrimary.nodeId()
+                : start.fileOutputPlan != null ? start.fileOutputPlan.nodeId : start.jdbcFileOutputPlan.nodeId;
+        String format = rejectPrimary != null ? rejectPrimary.outputFormat().name()
+                : start.fileOutputPlan != null ? start.fileOutputPlan.outputFormat.name() : start.jdbcFileOutputPlan.outputFormat.name();
+        long minimumBytes = rejectPrimary != null ? rejectPrimary.outputFormat().minimumBytes() : start.fileOutputPlan != null
                 ? start.fileOutputPlan.outputFormat.minimumBytes() : start.jdbcFileOutputPlan.outputFormat.minimumBytes();
-        long maxBytes = start.fileOutputPlan != null ? start.fileOutputPlan.maxBytes : start.jdbcFileOutputPlan.maxBytes;
-        long maxRows = start.fileOutputPlan != null ? start.fileOutputPlan.maxRows : start.jdbcFileOutputPlan.maxRows;
+        long maxBytes = rejectPrimary != null ? rejectPrimary.maxBytes() : start.fileOutputPlan != null ? start.fileOutputPlan.maxBytes : start.jdbcFileOutputPlan.maxBytes;
+        long maxRows = rejectPrimary != null ? rejectPrimary.maxRows() : start.fileOutputPlan != null ? start.fileOutputPlan.maxRows : start.jdbcFileOutputPlan.maxRows;
         if (!WorkerJson.same(WorkerJson.text(artifact, "artifactId", 64, false), artifactId)
                 || !WorkerJson.same(WorkerJson.text(artifact, "nodeId", 128, false), nodeId)
                 || !WorkerJson.same(WorkerJson.text(artifact, "format", 16, false), format)
@@ -85,6 +89,24 @@ final class PipeExecutionHooks implements ExecutionHooks {
             throw WorkerJson.invalid();
         }
         if (!"ACKNOWLEDGED".equals(request("AFTER_COMMIT", null, artifact))) throw WorkerJson.invalid();
+    }
+
+    void rejectPublish(ObjectNode descriptor) throws Exception {
+        ObjectNode artifact = selectedRejectDescriptor(descriptor);
+        if (!"ACKNOWLEDGED".equals(request("REJECT_PUBLISH", null, artifact))) throw WorkerJson.invalid();
+    }
+
+    RejectArtifactObservation rejectPublished(ObjectNode descriptor) throws Exception {
+        ObjectNode artifact = selectedRejectDescriptor(descriptor);
+        if (!"ACKNOWLEDGED".equals(request("REJECT_PUBLISHED", null, artifact))) throw WorkerJson.invalid();
+        ObjectNode observation = WorkerJson.JSON.createObjectNode().put("schemaVersion", 1).put("status", "CONFIRMED");
+        observation.set("artifact", artifact);
+        return RejectArtifactObservation.parse(rejectPlan, observation);
+    }
+
+    private ObjectNode selectedRejectDescriptor(ObjectNode descriptor) throws IOException {
+        if (start == null || start.rejectExecutionPlan == null || rejectPlan == null) throw WorkerJson.invalid();
+        return RejectArtifactWriter.Descriptor.parse(rejectPlan, descriptor).json();
     }
 
     void result(ExecutionResult result) throws Exception {
@@ -122,7 +144,9 @@ final class PipeExecutionHooks implements ExecutionHooks {
     private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics,
                                         ObjectNode reject) throws IOException {
         if (start == null && !"RESULT".equals(type)) throw WorkerJson.invalid();
-        if (artifact != null && (!"AFTER_COMMIT".equals(type) || !fileOutputEnabled())) throw WorkerJson.invalid();
+        boolean role = "REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type);
+        if (role && (rejectPlan == null || start == null || artifact == null)) throw WorkerJson.invalid();
+        if (artifact != null && !role && (!"AFTER_COMMIT".equals(type) || !fileOutputEnabled())) throw WorkerJson.invalid();
         if (diagnostics != null && (!"RESULT".equals(type) || diagnosticsVersion != NodeMetrics.VERSION)) throw WorkerJson.invalid();
         if ((rejectPlan == null) != (reject == null) && "RESULT".equals(type)) throw WorkerJson.invalid();
         if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
@@ -141,7 +165,8 @@ final class PipeExecutionHooks implements ExecutionHooks {
         if (reject != null) frame.set("rejectArtifact", reject.deepCopy());
         byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
-        if (rejectPlan != null) ResultFrameBudget.validate(bytes);
+        if (rejectPlan != null && "RESULT".equals(type)) ResultFrameBudget.validate(bytes);
+        if (role) RejectRoleFrameBudget.validate(bytes);
         // Local rejection is still invisible to the parent. Once any write can begin, even
         // a partial write/flush/lost ACK may have been observed: never roll this value back.
         sequence = seq;
@@ -163,7 +188,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     private boolean fileOutputEnabled() {
-        return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null);
+        return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null || start.rejectExecutionPlan != null);
     }
 
     private static void validateResult(ExecutionResult result) throws IOException {

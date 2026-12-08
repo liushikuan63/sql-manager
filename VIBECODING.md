@@ -347,3 +347,13 @@ REJECT Plan 深拷贝保存所属字段声明，identity、十六字段 descript
 Java 21 producer 与 Java 8 consumer 各实际执行 1 项，分别冻结 170/360 输入。正式 TransformChain/writer seal 生成三对 control/NDJSON 及 manifest，Java 8 从 owning snapshot 独立派生 Plan 后由正式 verifier 消费冻结副本；全部九类型、nullable、long 两端、decimal trailing zero/MIN_SCALE 零、Unicode/转义、binary/时间 nanos、fieldIndex=0/null 与空内容均有断言，七份原始文件及副本前后 SHA/size 保持。两份原 XML、Maven 和限定清扫均通过；consumer 原 runner exit1 来自 C 盘 junction 与 D 盘 resolved JDK 路径的词法误判，原 FAILED 保留，按两侧真实路径核验。MemoryOutput 不能据此称物理 publish。详细说明及证据入口沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的 D3 同句柄内容节。
 
 本切片不开放 Service/Session/plain/sealed START。联合容量生产接线、正式 role 帧/双发布/第三 RESULT、授权下载/REJECT UI、新实体包和原 EXP 队列仍待继续，不计作 EXP06B 或整体 ETL 完成。
+
+### 2026-12-08 EXP-06B D3 正式运行与封闭释放（阶段）
+
+在上述前置切片后，为严格 `FILE_SOURCE → ASSERT(REJECT) → NDJSON FILE_SINK` 专用 capability 接入 Service/Session/密封 START、同根联合容量、独立角色帧和第三 RESULT。真实子进程绑定 Session；拒绝集合完整暂存、单次许可、发布及服务器持久确认先于主提交。阈值失败仍保留完整 CONFIRMED 拒绝文件，主目标独立 FAILED/INVALID_VALUE/ROLLED_BACK。许可可能发出后本地清理不生成 NOT_PUBLISHED，角色 UNKNOWN 与主事务结果分别保留；已提交的拒绝确认不随主失败或 ACK 丢失降级。三观察仍同事务持久后 ACK，旧七字段 summary、诊断及既有协议路径保持。
+
+selected 主终态默认保留根锁；完成 RESULT ACK、确认所属真实 child 退出的 Session 才能铸造封闭凭证。Store 持 parent 锁重核 owning snapshot/fence、完整 steps/root、三观察和主 settled/角色 CONFIRMED（或从未可能许可的 NOT_PUBLISHED）后精确删除；不满足则回滚并保锁。仅 generation1/QUEUED 无写取消和 Service.execute.finally 从未尝试 launch 有窄释放路径，启动尝试后无 Process 不等于未启动。异常先限时停止自有 child 再协调，fatal Error 保持原样逸出。
+
+worker 最终62项全执行通过/174冻结；backend聚焦46个不同case全过，旧 selected-r2 整门 FAILED 保留，仅复用其绿子集。旧受影响门339总/338执行的一项永久存活mock失败已仅修测试状态，以Service9+显式NativePublication7实际16全过补验，其余未变通过项复用，覆盖345个不同执行通过项，旧Linux不适用skip单列，不与聚焦门重复相加。Linux/POSIX `runtime-service-vertical-r4` 两项真实Java8 Service→Java21新worker测试通过，完成四run；同根成功→成功及阈值失败→成功分别核真实退出历史 `[0]→[0,0]`、`[1]→[1,0]`、三表独立读回、完整主/拒绝字节和sidecar、子进程退出/锁0、原产物与source不变。540冻结输入（174worker/366backend）、三自有容器与卷精确cleanup、两限定sweeper0保持。r4原runner1是C盘长路径复制artifact的WinError3，原FAILED保留；独立补充审计20项全部通过，核对短D盘18原文件和14个缺失副本映射，完整只读重评四run收集规则。SQL和Process事实采用已执行冻结IT断言及原证，不称新活库/OS复查；更早非法预算/错读publish元数据/退出码量具首红不覆盖，不重跑既有绿测试。
+
+worker JAR 为10241054字节/SHA256 `338e3e8f2e56ad6b658fe8c876043e2614ddce7deb7781537bb55f3b73d3f309`；skipTests打包不计测试，当前证据不等于正式HTTP/UI或完整新实体包实装。下载、PRIMARY读取桥接、合法图配置、独立REJECT UI、新dist实图与新包独立实装及原EXP队列继续；具体不变量和原证边界沿 [quality-policy.md](docs/research/etl-expansion-matrix/quality-policy.md) 的正式runtime节，本切片不计整体完成。

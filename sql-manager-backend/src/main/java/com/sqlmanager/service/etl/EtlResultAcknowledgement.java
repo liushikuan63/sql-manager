@@ -12,6 +12,12 @@ final class EtlResultAcknowledgement {
     static void persistAndAcknowledge(EtlFlowStore store, EtlWorkerProtocol protocol, String runId,
                                       long generation, String snapshotHash, ObjectNode frame,
                                       String decision, OutputStream output) throws IOException {
+        persist(store, protocol, runId, generation, snapshotHash, frame, decision);
+        protocol.acknowledge(frame, decision, output);
+    }
+
+    static void persist(EtlFlowStore store, EtlWorkerProtocol protocol, String runId,
+                        long generation, String snapshotHash, ObjectNode frame, String decision) throws IOException {
         if (!"RESULT".equals(frame.path("type").asText()) || !"ACKNOWLEDGED".equals(decision)
                 || protocol.rejectArtifactSelected() != frame.has("rejectArtifact")) {
             throw new IOException("ETL_WORKER_PROTOCOL_FAILED");
@@ -26,6 +32,5 @@ final class EtlResultAcknowledgement {
         } else {
             store.recordResultSummary(runId, generation, snapshotHash, summary);
         }
-        protocol.acknowledge(frame, decision, output);
     }
 }

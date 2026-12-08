@@ -51,13 +51,12 @@ class RejectProtocolTest {
         assertThrows(IOException.class, () -> RejectProtocolContext.select(old, true, true));
     }
 
-    @Test void validSelectedPlainSealedAndActualMainStillRefuseBeforeOpeningAnything() throws Exception {
+    @Test void metadataSelectionWithoutRuntimeBindingsRefusesBeforeOpeningAnything() throws Exception {
+        // D2 metadata remains valid, but runtime admission additionally needs rejectOutput.
         ObjectNode frame = selected(); var keys = WorkerStart.newHandshakeKeyPair();
-        IOException plain = assertThrows(IOException.class, () -> WorkerStart.parse(frame, true, true));
-        assertEquals("QUALITY_REJECT_RUNTIME_UNAVAILABLE", plain.getMessage());
+        assertThrows(IOException.class, () -> WorkerStart.parse(frame, true, true));
         ObjectNode sealed = sealForWorker(frame, WorkerStart.hello(keys.getPublic(), true, true));
-        assertEquals("QUALITY_REJECT_RUNTIME_UNAVAILABLE", assertThrows(IOException.class,
-                () -> WorkerStart.parseSealed(sealed, null, true, true)).getMessage());
+        assertThrows(IOException.class, () -> WorkerStart.parseSealed(sealed, null, true, true));
         assertThrows(IOException.class, () -> WorkerStart.parse(frame, true));
         var output = new ByteArrayOutputStream(); var errors = new ByteArrayOutputStream(); var opened = new AtomicInteger();
         int exit = EtlWorkerMain.run(new ParentPipe(frame, output, request -> { fail("Execution event"); return null; }),

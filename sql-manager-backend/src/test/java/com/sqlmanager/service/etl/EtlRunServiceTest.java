@@ -169,7 +169,13 @@ class EtlRunServiceTest {
         ByteArrayOutputStream commands = new ByteArrayOutputStream();
         when(child.getOutputStream()).thenReturn(commands);
         when(child.getErrorStream()).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(child.isAlive()).thenReturn(true);
+        AtomicBoolean childAlive = new AtomicBoolean(true);
+        when(child.isAlive()).thenAnswer(invocation -> childAlive.get());
+        when(child.waitFor(anyLong(), any(TimeUnit.class))).thenAnswer(invocation -> !childAlive.get());
+        when(child.destroyForcibly()).thenAnswer(invocation -> {
+            childAlive.set(false);
+            return child;
+        });
         java.security.KeyPairGenerator generator = java.security.KeyPairGenerator.getInstance("RSA");
         generator.initialize(2048);
         java.security.KeyPair workerKey = generator.generateKeyPair();
@@ -221,6 +227,8 @@ class EtlRunServiceTest {
             verify(fixture.store, never()).transitionRun(eq(RUN), anyLong(), anyString(), anyString(),
                     eq(EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED));
             verify(child).destroyForcibly();
+            assertFalse(child.isAlive(), "Fatal cleanup must stop the child before execution returns");
+            verify(child, atLeastOnce()).waitFor(10L, TimeUnit.SECONDS);
         } finally {
             service.close();
             fixture.service.close();

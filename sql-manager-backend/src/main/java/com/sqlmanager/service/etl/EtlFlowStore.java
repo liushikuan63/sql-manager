@@ -772,7 +772,8 @@ public class EtlFlowStore {
                     || number(current, "protocolVersion") != number(published, "protocolVersion")) {
                 throw error("ETL_SNAPSHOT_CORRUPT", 503);
             }
-            Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+            JsonNode ownedSnapshot = (JsonNode) published.get("snapshot");
+            Snapshot snapshot = inspectSnapshot(ownedSnapshot, "ETL_SNAPSHOT_CORRUPT", 503);
             validateStepsAndLocks(id, current, snapshot, expectedStatus, expectedGeneration);
             long nextGeneration = expectedGeneration;
             if ("QUEUED".equals(expectedStatus) && "STARTING".equals(nextStatus)) {
@@ -788,7 +789,13 @@ public class EtlFlowStore {
             changed = jdbc.update("UPDATE t_etl_step_run SET status=?,execution_generation=?,update_time=? WHERE run_id=? AND status=? AND execution_generation=?",
                     nextStatus, nextGeneration, now, id, expectedStatus, expectedGeneration);
             if (changed != snapshot.nodes.size()) { throw error("ETL_STATE_CONFLICT", 409); }
-            if (terminal) {
+            // The parent lock arbitrates claim/cancel. A never-claimed QUEUED generation has no
+            // child or role permit; every later generation still needs Session closure evidence.
+            boolean unclaimedNoWrite = "QUEUED".equals(expectedStatus) && expectedGeneration == 1L
+                    && evidence == OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED;
+            // A settled primary transaction does not settle an independently permitted REJECT role.
+            if (terminal && (unclaimedNoWrite
+                    || !EtlRejectSnapshotContract.supports(ownedSnapshot.path("capabilityVersion").asText()))) {
                 changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, expectedGeneration);
                 if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
             } else if (nextGeneration != expectedGeneration) {
@@ -796,6 +803,102 @@ public class EtlFlowStore {
                 if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
             }
             return run(id, false);
+        }));
+    }
+
+    /**
+     * A claimed REJECT run that failed before any launch attempt has no child to close.
+     * Only Service can mint this proof after its execution path can no longer launch.
+     */
+    public void releaseUnstartedRejectExecution(EtlRunService.UnstartedExecution proof) {
+        if (proof == null || !proof.belongsTo(this) || proof.generation() < 2L
+                || proof.snapshotHash() == null || !proof.snapshotHash().matches("[0-9a-f]{64}")) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String id = identifier(proof.runId());
+        final long generation = proof.generation();
+        final String hash = proof.snapshotHash();
+        safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != generation || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            JsonNode ownedSnapshot = owningSnapshot(current, hash);
+            if (!EtlRejectSnapshotContract.supports(ownedSnapshot.path("capabilityVersion").asText())) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            deriveRejectPlan(ownedSnapshot, id, generation, hash);
+            Snapshot snapshot = inspectSnapshot(ownedSnapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+            String status = (String) current.get("status");
+            if (!("FAILED".equals(status) || "CANCELLED".equals(status))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            validateStepsAndLocks(id, current, snapshot, status, generation);
+            if (jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_result WHERE id=?", Long.class, id) != 0L
+                    || jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_diagnostics WHERE id=?", Long.class, id) != 0L
+                    || jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_reject WHERE id=?", Long.class, id) != 0L) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            int changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, generation);
+            if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            return null;
+        }));
+    }
+
+    /**
+     * Release selected REJECT reservations only after the owning Session has durably accepted
+     * RESULT, completed its ACK and observed its bound child exit. Missing/unknown observations
+     * retain every root; primary rollback alone cannot prove that a role permit was never sent.
+     */
+    public void releaseClosedRejectExecution(EtlRunSession.ClosedExecution closed) {
+        if (closed == null || !closed.belongsTo(this) || closed.generation() < 1L
+                || closed.snapshotHash() == null || !closed.snapshotHash().matches("[0-9a-f]{64}")
+                || closed.process() == null || closed.process().isAlive()) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String id = identifier(closed.runId());
+        final long generation = closed.generation();
+        final String hash = closed.snapshotHash();
+        safely(() -> transaction(() -> {
+            // Same lock order as all role/result mutations: parent run, owning version, observations.
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != generation || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            JsonNode ownedSnapshot = owningSnapshot(current, hash);
+            if (!EtlRejectSnapshotContract.supports(ownedSnapshot.path("capabilityVersion").asText())) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            EtlRejectArtifactContract.Plan plan = deriveRejectPlan(ownedSnapshot, id, generation, hash);
+            Snapshot snapshot = inspectSnapshot(ownedSnapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+            String status = (String) current.get("status");
+            if (!("SUCCEEDED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            validateStepsAndLocks(id, current, snapshot, status, generation);
+            List<ObjectNode> summaries = jdbc.query("SELECT id,execution_generation,snapshot_hash,summary_json FROM t_etl_run_result WHERE id=?",
+                    (row, index) -> readResultSummary(current, row.getString("id"), row.getLong("execution_generation"),
+                            row.getString("snapshot_hash"), row.getString("summary_json")), id);
+            List<ObjectNode> diagnostics = jdbc.query("SELECT id,execution_generation,snapshot_hash,diagnostics_json FROM t_etl_run_diagnostics WHERE id=?",
+                    (row, index) -> readNodeDiagnostics(current, row.getString("id"), row.getLong("execution_generation"),
+                            row.getString("snapshot_hash"), row.getString("diagnostics_json"), ownedSnapshot), id);
+            List<ObjectNode> roles = rejectObservations(current, plan);
+            if (summaries.size() != 1 || diagnostics.size() != 1 || roles.size() != 1) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            String target = summaries.get(0).path("targetState").asText();
+            if (!("SUCCEEDED".equals(status) ? "COMMITTED".equals(target)
+                    : "ROLLED_BACK".equals(target) || "NOT_STARTED".equals(target))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            String role = roles.get(0).path("status").asText();
+            if (!("CONFIRMED".equals(role) || ("NOT_PUBLISHED".equals(role) && closed.neverPermitted()))
+                    || closed.process().isAlive()) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            int changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, generation);
+            if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            return null;
         }));
     }
 

@@ -168,3 +168,21 @@ Plan 额外保留所属 snapshot 派生字段声明的深拷贝，不改变十�
 Java 21 `producer-r1` 从 170 个冻结输入执行 1 项正式 writer/TransformChain 编码测试，生成三对 control/NDJSON 及 manifest；Java 8 `consumer-r1` 从 360 个冻结输入执行 1 项，从 owning snapshot 独立派生 Plan，再用正式 verifier 消费原始字节的冻结副本。三场景覆盖全部九类型、nullable、INT64 两端、decimal trailing zero/MIN_SCALE 零、Unicode/转义、binary、temporal nanos、fieldIndex=0/compound null 和空 maxRows=0；七文件原始集合、SHA/size 与消费副本前后保持。两端原 XML 均为 1 项通过，Maven 和限定清扫退出 0。consumer 原 runner exit1 保留：其唯一 false check 把已 resolve 的 D 盘 JDK 配置路径与 XML 中未 resolve 的 C 盘 junction 路径直接比较；两侧真实路径指向同一 Java 8 JDK，按真实路径复核，不将原 FAILED 改写为原 runner 通过。MemoryOutput seal 只证明编码互操作，不证明物理发布或 RESULT/ACK。
 
 证据沿外部 `etl-quality-reject-delivery/confirmation-backend-content-{red-r1,focused-r1,native-r1,large-r1}/`、`content-wire-{worker-producer-r1,backend-consumer-r1}/` 与 `content-wire-r1/`，原始回执、XML 和失败证据均保留。联合 `checkReady` 的 Service 接线、正式 role 帧/双 publish/第三 RESULT、授权下载、正式 UI、新实体包和 EXP 余项继续开放；不能据本内容门关闭 EXP06B 或整体 ETL。
+
+## D3 正式 REJECT runtime 与封闭释放
+
+本节记录上述前置切片之后的运行接线；前文“执行入口仍关闭”是相应切片当时的状态。当前仅为严格的 `FILE_SOURCE → ASSERT(REJECT) → NDJSON FILE_SINK` 专用 capability 启用生产路径。Service 在新 run 准入事务内调用同根联合容量预检；缺少独立 REJECT store 的兼容 constructor 继续拒绝该 capability。HTTP/JDBC source、其他转换、分支及 DAG 没有因此获得 REJECT 执行能力。
+
+Service 为独立子进程请求 diagnostics 和 reject-artifact 协商，将真实 Process 绑定 Session，并把两角色的固定根和派生 artifact ID 随密封 START 交给 worker。selected 模式要求 diagnostics，严格连续 nonce/seq/run/generation/hash 和角色帧预算；旧 HELLO、14/15 字段 RESULT 与旧执行路径保持。worker 完整暂存两文件后依次请求 `REJECT_PUBLISH`、发布拒绝文件、发送 `REJECT_PUBLISHED` 并等待服务器持久确认，再处理主目标提交。完整阈值失败仍可确认完整拒绝集合，但主文件须清理并走真实回滚，主摘要保持 FAILED/INVALID_VALUE/ROLLED_BACK。
+
+许可可能发出后，清理本地文件不能证明 NOT_PUBLISHED。许可、发布或确认 ACK 丢失保留角色 UNKNOWN，主目标按自身提交/回滚事实记录；已在服务器持久的独立 CONFIRMED 不随主 FAILED、取消或 UNKNOWN 降级。Session 在确认 ACK 前保留已提交事实；第三 RESULT 的 summary、diagnostics、reject 在同一结果事务持久成功后才 ACK。原七字段 summary、独立诊断及十六字段拒绝 descriptor 不合并，也不把 sink output 或暂存数量当作提交/发布数量。
+
+主 terminal 默认保留 selected REJECT 的目标根预留。只有完成 RESULT ACK、绑定所属真实 Process 且确认其退出的 Session 能铸造封闭凭证；Store 在同一 parent run 锁内重核 owning snapshot、执行 fence、全部 steps/root、三项持久观察、主 settled 状态和独立角色状态后精确删除锁。角色必须 CONFIRMED，或从未可能发出许可且观测为 NOT_PUBLISHED；UNKNOWN、缺观察、旧 fence、活子进程或不完整锁全部保留预留。generation=1 的 QUEUED 无写取消由 parent 锁串行处理。另一窄路径仅允许 Service 已到 execute.finally 且从未尝试 launch 时铸造未启动凭证；进入 startWorker 前先标 launchAttempted，启动抛错或缺 Process 不能据此推断未启动。异常处理先限时停止自有子进程再协调状态，fatal Error 原样逸出。
+
+worker `stage-worker-selected-r2` 的 62 项全执行通过，174 份输入冻结。backend 最终聚焦分别复用 Confirmation13、角色预算3、Session5、Lifecycle20 和 RoleProtocol5，共 46 个不同 testcase，均 0 失败/错误/跳过；旧 selected-r2 整门曾有 2 failures/12 errors，保留为 FAILED，不能把其中绿子集说成整门通过。受影响旧链路首门 339 总/338 执行有一项永久存活 mock 导致的失败及一项 Linux 不适用 skip；只修测试进程状态后精确重验 Service9 和显式 NativePublication7，16 项全部通过。复用其余未改通过项后覆盖 345 个不同的执行通过项，旧平台 skip 仍单列；这些范围与前述聚焦门存在交集，不相加为完整项目测试量。
+
+`runtime-service-vertical-r4` 在 Linux/POSIX 自有容器中由实际 Java 8 Service 启动新 Java 21 worker JAR，两个测试均实际通过、0 失败/错误/跳过，完成四个真实子进程运行。两组同根序列分别为 SUCCEEDED→SUCCEEDED（实际退出码 `[0]`→`[0,0]`）和 FAILED→SUCCEEDED（`[1]`→`[1,0]`）；每次从独立 Store/SQL 读回三项观察，核对 run/generation/hash、2 条拒绝记录、完整 bytes/hash/size、独立 sidecar 和主文件提交或缺失，确认子进程停止、根锁为 0、第二次运行不改变首个产物及原 source。未请求任何 JDBC source/目标连接。这是该严格 FILE 拓扑的 Service/worker 纵向证据，尚不等于正式 HTTP/UI 或完整新实体包实装。
+
+纵向门绑定 worker174/backend366 共 540 份冻结输入，包为 `runtime-service-vertical-r4/packages/worker.jar`，SHA256 `338e3e8f2e56ad6b658fe8c876043e2614ddce7deb7781537bb55f3b73d3f309`，大小 10241054 字节；skipTests 打包不计测试。三个自有容器及 JDK 传递卷精确清理，两模块限定异步 sweeper 真实退出 0。原 r4 runner 退出 1：测试和容器都成功，但复制 64 位 artifact 文件名到 C 盘证据长路径触发 WinError 3；原 FAILED、错误和已复制 readback 不覆盖。独立补充审计 `runtime-vertical-r4-independent-recovery-r1.json` 的 20 项检查全部通过，从任务自有短 D 盘的 18 个原文件核对四份 readback 与 14 个缺失副本的精确映射，并只读重评原 collector 的完整四 run 规则；未重跑测试或补写原证目录。SQL、同根旧数据不变及所属 Process 退出由已执行的精确冻结 IT 断言、原日志和留存文件相互印证，不称作新的活库或 OS 检查。更早非法 maxBytes fixture 的 ETL_INVALID_SNAPSHOT、错误从 publish 元数据取 snapshot 的空指针，以及错误要求失败 worker exit0 的量具首证同样保留；修正仅使用既有合法预算/getVersion 读回及逐所属 run 的预期退出码，没有放宽生产合同。
+
+授权下载、PRIMARY 新 capability 的读取桥接、正式图配置与独立拒绝产物 UI、新 dist 实图、完整新实体包独立安装及其他 EXP 项目继续开放。Windows POSIX/ACL、同制品 admission/pinned、COUNT/records NOT_RUN 等既有未验边界保持；本运行切片不关闭 EXP06B 或整体 ETL。

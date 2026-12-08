@@ -33,7 +33,7 @@ final class EtlWorkerProtocol {
     static final int FRAME_BYTES = 16384;
     static final int START_BYTES = 2097152;
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "RESULT");
+    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "REJECT_PUBLISH", "REJECT_PUBLISHED", "RESULT");
     private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
             "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
             "READ_FAILED", "WRITE_FAILED", "INVALID_VALUE", "ROW_LIMIT_EXCEEDED", "VALUE_LIMIT_EXCEEDED", "BATCH_LIMIT_EXCEEDED", "TIMEOUT",
@@ -200,6 +200,18 @@ final class EtlWorkerProtocol {
                 output.writeInt(value.length);
                 output.write(value);
             }
+            if (frame.has("rejectArtifactVersion")) {
+                if (number(frame, "rejectArtifactVersion", 1) != EtlRejectArtifactContract.VERSION
+                        || number(frame, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION) throw invalid();
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                // The selected role binds every clear START field, including both destinations.
+                byte[] value = ("etl-reject-start-v1\0" + EtlGraphContract.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
+            }
         }
         return bytes.toByteArray();
     }
@@ -259,6 +271,11 @@ final class EtlWorkerProtocol {
                             "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis");
                 }
                 validateResult(frame);
+            } else if ("REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type)) {
+                if (rejectPlan == null) throw invalid();
+                requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
+                EtlRejectRoleFrameBudget.validate(raw);
+                frame.set("artifact", EtlRejectArtifactContract.descriptor(frame.get("artifact"), rejectPlan));
             } else if (fileOutputFormat != null && "AFTER_COMMIT".equals(type)) {
                 EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
                 frame.set("artifact", EtlFileOutputContract.descriptor(frame.get("artifact"), fileOutputFormat));
