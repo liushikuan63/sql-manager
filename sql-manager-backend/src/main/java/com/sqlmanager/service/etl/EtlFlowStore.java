@@ -371,6 +371,26 @@ public class EtlFlowStore {
     /** Both observations commit atomically before a negotiated RESULT may be acknowledged. */
     public void recordResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
                                         JsonNode summary, JsonNode diagnostics) {
+        recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics, null, null);
+    }
+
+    /**
+     * Non-activated, supervisor-only prerequisite for three atomic observations. The caller owns
+     * trusted Plan derivation: matching run/generation/hash alone does NOT prove snapshot plan,
+     * schema or budget provenance. No current worker session calls this overload. This seam can
+     * never create CONFIRMED; a later server file verifier/permit must establish that fact first.
+     */
+    void recordResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                 JsonNode summary, JsonNode diagnostics, EtlRejectArtifactContract.Plan rejectPlan,
+                                 JsonNode rejectObservation) {
+        if (rejectPlan == null || rejectObservation == null) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
+        recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics,
+                rejectPlan, rejectObservation);
+    }
+
+    private void recordResultObservations(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                          JsonNode summary, JsonNode diagnostics, EtlRejectArtifactContract.Plan rejectPlan,
+                                          JsonNode rejectObservation) {
         final String id = identifier(runId);
         if (expectedGeneration <= 0L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
             throw error("ETL_STATE_CONFLICT", 409);
@@ -378,6 +398,8 @@ public class EtlFlowStore {
         final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
         final ObjectNode normalized = EtlResultSummary.normalize(summary);
         final String encoded = normalized.toString();
+        final ObjectNode normalizedReject = rejectPlan == null ? null : normalizeReject(rejectObservation, rejectPlan);
+        if (rejectPlan != null) { validateRejectPlanFence(rejectPlan, id, expectedGeneration, hash); }
         safely(() -> transaction(() -> {
             // Parent row locking serializes first inserts and atomically fences execution identity.
             Map<String, Object> current = run(id, true);
@@ -413,8 +435,88 @@ public class EtlFlowStore {
                     throw error("ETL_STORE_UNAVAILABLE", 503);
                 }
             }
+            if (normalizedReject != null) {
+                List<ObjectNode> previous = rejectObservations(current, rejectPlan);
+                if (!previous.isEmpty()) {
+                    ObjectNode existingReject = previous.get(0);
+                    // A lost worker ACK may report UNKNOWN after an already durable server confirmation.
+                    // Never replace that fact; a different descriptor or NOT_PUBLISHED is a conflict.
+                    boolean preserveConfirmed = "CONFIRMED".equals(existingReject.path("status").textValue())
+                            && "UNKNOWN".equals(normalizedReject.path("status").textValue())
+                            && (normalizedReject.get("artifact").isNull()
+                            || sameRejectValue(normalizedReject.get("artifact"), existingReject.get("artifact")));
+                    if (!sameRejectValue(normalizedReject, existingReject) && !preserveConfirmed) {
+                        throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+                    }
+                } else {
+                    if ("CONFIRMED".equals(normalizedReject.path("status").textValue())) {
+                        throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409);
+                    }
+                    if (jdbc.update("INSERT INTO t_etl_run_reject (id,execution_generation,snapshot_hash,plan_hash,observation_json,create_time) VALUES(?,?,?,?,?,?)",
+                            id, expectedGeneration, hash, rejectPlan.storageBindingHash(), normalizedReject.toString(), now()) != 1) {
+                        throw error("ETL_STORE_UNAVAILABLE", 503);
+                    }
+                }
+            }
             return null;
         }));
+    }
+
+    /** Internal read only; no HTTP/detail field, file confirmation, recovery write or download permission. */
+    ObjectNode getRejectArtifactObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                            EtlRejectArtifactContract.Plan plan) {
+        final String id = identifier(runId);
+        if (expectedGeneration < 1 || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
+        validateRejectPlanFence(plan, id, expectedGeneration, hash);
+        return safely(() -> readOnlyTransaction(() -> {
+            Map<String, Object> current = run(id, false);
+            if (number(current, "executionGeneration") != expectedGeneration || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            List<ObjectNode> observations = rejectObservations(current, plan);
+            return observations.isEmpty() ? null : observations.get(0);
+        }));
+    }
+
+    private List<ObjectNode> rejectObservations(Map<String, Object> current, EtlRejectArtifactContract.Plan plan) {
+        return jdbc.query("SELECT id,execution_generation,snapshot_hash,plan_hash,observation_json FROM t_etl_run_reject WHERE id=?",
+                (row, index) -> {
+                    String planHash = row.getString("plan_hash");
+                    if (!Objects.equals(current.get("id"), row.getString("id"))
+                            || number(current, "executionGeneration") != row.getLong("execution_generation")
+                            || !Objects.equals(current.get("snapshotHash"), row.getString("snapshot_hash"))
+                            || planHash == null || !planHash.matches("[0-9a-f]{64}")) {
+                        throw error("ETL_REJECT_ARTIFACT_CORRUPT", 503);
+                    }
+                    if (!plan.storageBindingHash().equals(planHash)) { throw error("ETL_REJECT_ARTIFACT_CONFLICT", 409); }
+                    String encoded = row.getString("observation_json");
+                    if (encoded == null || encoded.length() > EtlRejectArtifactContract.MAX_BYTES) {
+                        throw error("ETL_REJECT_ARTIFACT_CORRUPT", 503);
+                    }
+                    try { return EtlRejectArtifactContract.read(encoded.getBytes(StandardCharsets.UTF_8), plan); }
+                    catch (EtlGraphContract.ContractException unsafe) { throw error("ETL_REJECT_ARTIFACT_CORRUPT", 503); }
+                }, current.get("id"));
+    }
+
+    private static ObjectNode normalizeReject(JsonNode observation, EtlRejectArtifactContract.Plan plan) {
+        try { return EtlRejectArtifactContract.normalize(observation, plan); }
+        catch (EtlGraphContract.ContractException unsafe) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
+    }
+
+    private static boolean sameRejectValue(JsonNode left, JsonNode right) {
+        // Both inputs have passed the strict integral contract. JSON persistence may change
+        // IntNode/LongNode/BigIntegerNode while retaining the same integer and field values.
+        return EtlGraphContract.canonical(left).toString().equals(EtlGraphContract.canonical(right).toString());
+    }
+
+    private static void validateRejectPlanFence(EtlRejectArtifactContract.Plan plan, String id, long generation, String hash) {
+        if (plan == null) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
+        ObjectNode identity = plan.identity();
+        if (!id.equals(identity.path("runId").textValue()) || generation != identity.path("generation").longValue()
+                || !hash.equals(identity.path("snapshotHash").textValue())) { throw error("ETL_STATE_CONFLICT", 409); }
     }
 
     private static ObjectNode readResultSummary(Map<String, Object> run, String resultId, long generation, String hash, String encoded) {

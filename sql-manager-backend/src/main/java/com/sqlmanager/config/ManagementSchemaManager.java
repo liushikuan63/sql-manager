@@ -14,7 +14,7 @@ import java.util.Map;
 
 /** Explicit compatibility ledger. Legacy adoption is an upgrade, never CREATE IF NOT EXISTS success. */
 public class ManagementSchemaManager {
-    static final int CURRENT_VERSION = 5;
+    static final int CURRENT_VERSION = 6;
     private static final String VERSION_TABLE = "t_management_schema_version";
     private static final Map<String, String[]> REQUIRED = new LinkedHashMap<>();
     private static final Map<String, String[]> ETL_REQUIRED = new LinkedHashMap<>();
@@ -36,6 +36,7 @@ public class ManagementSchemaManager {
         etlRequired("t_etl_target_lock", "id,target_key,run_id,execution_generation,create_time");
         etlRequired("t_etl_run_result", "id,execution_generation,snapshot_hash,summary_json,create_time");
         etlRequired("t_etl_run_diagnostics", "id,execution_generation,snapshot_hash,diagnostics_json,create_time");
+        etlRequired("t_etl_run_reject", "id,execution_generation,snapshot_hash,plan_hash,observation_json,create_time");
     }
 
     private final DataSource dataSource;
@@ -72,15 +73,19 @@ public class ManagementSchemaManager {
                     throw new SQLException("Legacy management schema requires explicit APP_SCHEMA_MIGRATION_ENABLED=true");
                 }
                 gate.assertOwnershipHeld();
-                if (version != null && (version == 4 || version == 3)) {
+                if (version != null && version == 5) {
                     validateLegacy(connection);
-                    // v4 may lack only the new diagnostics table; existing contracts remain mandatory.
-                    validateEtl(connection, false, false, true);
+                    // v5 requires its complete old contract; only the new reject table may be absent.
+                    validateEtl(connection, false, false, false, true);
+                } else if (version != null && (version == 4 || version == 3)) {
+                    validateLegacy(connection);
+                    // Pre-v5 diagnostics and pre-v6 reject tables may be absent, never malformed.
+                    validateEtl(connection, false, false, true, true);
                 } else if (version != null && version == 2) {
                     // A v2 ledger requires the complete v2 contract before any v3 DDL may run.
                     // Only the new result table may be absent; never repair missing old tables.
                     validateLegacy(connection);
-                    validateEtl(connection, false, true, true);
+                    validateEtl(connection, false, true, true, true);
                 } else {
                     if (version != null && version == 1) {
                         // v1 is already validated, not an unversioned legacy schema to repair.
@@ -89,7 +94,7 @@ public class ManagementSchemaManager {
                         DataInitializer.upgradeLegacySchema(connection);
                     }
                     // Explicit legacy/v1 adoption may resume CREATEs, not malformed existing tables.
-                    validateEtl(connection, true, true, true);
+                    validateEtl(connection, true, true, true, true);
                 }
                 boolean allowPreV4TablesAbsent = version == null || version < 4;
                 validatePhases(connection, allowPreV4TablesAbsent);
@@ -167,7 +172,7 @@ public class ManagementSchemaManager {
 
     private void validate(Connection connection) throws SQLException {
         validateLegacy(connection);
-        validateEtl(connection, false, false, false);
+        validateEtl(connection, false, false, false, false);
         validatePhases(connection, false);
         validateCreation(connection, false);
         validateRepair(connection, false);
@@ -274,13 +279,14 @@ public class ManagementSchemaManager {
     }
 
     private void validateEtl(Connection connection, boolean allowAbsent, boolean allowAbsentResult,
-                             boolean allowAbsentDiagnostics) throws SQLException {
+                             boolean allowAbsentDiagnostics, boolean allowAbsentReject) throws SQLException {
         for (Map.Entry<String, String[]> contract : ETL_REQUIRED.entrySet()) {
             gate.assertOwnershipHeld();
             String table = contract.getKey();
             if (!tableExists(connection, table)) {
                 if (allowAbsent || (allowAbsentResult && "t_etl_run_result".equals(table))
-                        || (allowAbsentDiagnostics && "t_etl_run_diagnostics".equals(table))) { continue; }
+                        || (allowAbsentDiagnostics && "t_etl_run_diagnostics".equals(table))
+                        || (allowAbsentReject && "t_etl_run_reject".equals(table))) { continue; }
                 throw new SQLException("required ETL table missing");
             }
             Map<String, Column> columns = columns(connection, table);

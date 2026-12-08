@@ -61,6 +61,19 @@ class EtlRejectArtifactContractTest {
         assertEquals(Long.MAX_VALUE, plan(Long.MAX_VALUE, null, fields(), budget().put("maxRows", 0)).identity().get("generation").longValue());
     }
 
+    @Test void storageBindingPinsTheCompleteOriginalBudgetAndPrimaryIdentityIndependentlyOfNullableObservation() {
+        ObjectNode budget = budget(); EtlRejectArtifactContract.Plan plan = plan(1, 0, fields(), budget);
+        ObjectNode binding = plan.identity(); binding.set("budget", budget.deepCopy());
+        String expected = EtlJdbcCompiler.hash("etl-reject-storage-plan-v1\0" + EtlGraphContract.canonical(binding).toString());
+        assertEquals(expected, plan.storageBindingHash());
+        budget.put("maxEnvelopeBytes", 4096); assertEquals(expected, plan.storageBindingHash());
+        assertNotEquals(expected, plan(1, 0, fields(), budget).storageBindingHash());
+        EtlRejectArtifactContract.Plan otherPrimary = EtlRejectArtifactContract.plan(RUN, 1, SNAPSHOT,
+                repeat('d'), STORAGE, "guard", 0, 0, fields(), budget());
+        assertEquals(plan.identity().get("artifactId"), otherPrimary.identity().get("artifactId"));
+        assertNotEquals(expected, otherPrimary.storageBindingHash());
+    }
+
     @Test void independentObservationRequiresCompleteConfirmedMetadataButAllowsUnknownWithoutIt() {
         EtlRejectArtifactContract.Plan plan = plan(1, 0, fields(), budget());
         for (String status : Arrays.asList("CONFIRMED", "UNKNOWN")) {

@@ -250,6 +250,17 @@ CREATE TABLE IF NOT EXISTS t_etl_run_diagnostics (
     create_time DATETIME NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+-- v6: independent rejection facts; plan_hash binds the complete trusted plan, including all budgets.
+-- No backfill and no download authority; absent historical rows remain unavailable.
+CREATE TABLE IF NOT EXISTS t_etl_run_reject (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    plan_hash VARCHAR(64) NOT NULL,
+    observation_json LONGTEXT NOT NULL,
+    create_time DATETIME NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS t_etl_step_run (
     id VARCHAR(36) NOT NULL PRIMARY KEY,
     run_id VARCHAR(36) NOT NULL,

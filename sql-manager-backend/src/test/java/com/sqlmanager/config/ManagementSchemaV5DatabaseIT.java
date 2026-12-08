@@ -52,13 +52,13 @@ class ManagementSchemaV5DatabaseIT {
             assertEquals(4,version(jdbc));
             assertThrows(IllegalStateException.class,() -> manager(ds,false).prepareSqlInitialization());
             ManagementSchemaManager resumed = manager(ds,true); resumed.prepareSqlInitialization(); script(ds,engine); resumed.validateAndRecord();
-            assertEquals(5,version(jdbc)); assertEquals(5,jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version",Integer.class));
+            assertEquals(ManagementSchemaManager.CURRENT_VERSION,version(jdbc)); assertEquals(ManagementSchemaManager.CURRENT_VERSION,jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version",Integer.class));
             assertEquals(before,jdbc.queryForList("SELECT * FROM t_etl_run_result"));
             assertEquals(0,jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_diagnostics",Integer.class));
             assertEquals(summary,jdbc.queryForObject("SELECT summary_json FROM t_etl_run_result WHERE id='historical'",String.class));
             ManagementSchemaManager reopen = manager(ds,false); reopen.prepareSqlInitialization(); reopen.validateAndRecord();
             InvocationTargetException rejected = assertThrows(InvocationTargetException.class,() -> previous.getMethod("prepareSqlInitialization").invoke(old));
-            assertTrue(rejected.getCause() instanceof IllegalStateException); assertEquals(5,version(jdbc));
+            assertTrue(rejected.getCause() instanceof IllegalStateException); assertEquals(ManagementSchemaManager.CURRENT_VERSION,version(jdbc));
             assertEquals(before,jdbc.queryForList("SELECT * FROM t_etl_run_result"));
         }
     }

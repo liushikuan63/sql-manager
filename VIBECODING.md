@@ -167,7 +167,7 @@ M1 的新增结果值和 envelope 复用现有列，该阶段没有结构迁移�
 | ID | 最小完整目标 | 前置依赖 | 状态 |
 | --- | --- | --- | --- |
 | EXP-05 | 逐连接器配置发现、连接检查与读写，格式、HTTP认证/分页/重试 | 现有source/sink capability | 部分完成：NDJSON 与受控 HTTP 重试已验；其他连接器/认证/分页待执行 |
-| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | A 本阶段已验；B 内核/双端合同/正式 UI 已验，新质量包与拒绝产物待验；C 跨记录待执行 |
+| EXP-06 | 节点指标、错误归属、有界日志、拒绝流和质量阈值 | 已有ASSERT，跨记录规则依赖EXP-10 | A 本阶段已验；B 内核/双端合同/正式 UI 已验，固定B4包限定已验，B5拒绝产物及完整UI/新包待验；C 跨记录待执行 |
 | EXP-07 | 节点样本预览与独立PREVIEW执行 | 源策略、typed runtime、EXP-06适用归属 | 待执行 |
 | EXP-08 | 类型化参数、环境引用重绑和Git/CI推广 | EXP-02定义包 | 待执行 |
 | EXP-09 | 输入完成语义、有界稳定SORT、精确FIRST DEDUP | 比较键、取消、缓冲预算 | 待执行 |
@@ -200,6 +200,10 @@ EXP-06B4 修复正式 FILE/HTTP/JDBC→FILE 包装遗漏质量 Execution/EOF 完
 EXP-06B5a 增加非激活的独立拒绝 NDJSON 内核，冻结完整字段声明、单 REJECT ASSERT 身份及行/字节预算，完整写成功才确认 rejected。源关闭和最终取消检查后才 seal；失败后不能再 seal 部分集合，preflight 关闭独占源，同线程重入不能绕预算。发布调用前置 UNKNOWN，不自动重放或删除可能已发布文件，本地 descriptor 不代表服务器 CONFIRMED。有效首红和独审 R1～R4 均保留；最终 Windows 1101总/1078执行/23平台跳过，Linux/POSIX 1101全部执行，均0失败错误，158冻结输入一致及限定清扫0；POSIX五例核实际字节/0600/空文件/清理/碰撞/丢回执。外部 REJECT 仍双端拒绝，协议/持久 ACK/独立授权下载/失败运行 UI/真实双目标 UNKNOWN 与新包验收留给 B5b，不计作 EXP-06B 或整体完成。
 
 EXP-06B5b1 增加尚未激活的双端严格拒绝产物观测模型，固定三字段版本对象与独立 CONFIRMED/UNKNOWN/NOT_PUBLISHED。UNKNOWN 可无 descriptor；完整 descriptor 重算独立角色身份，已 seal 或本地发布不晋升服务器确认，模型校验不授予下载。真实 Java21→Java8 三份模型字节覆盖 nullable/空集合/精确 long/Unicode 接受域；独审 Unicode 空白差异已有52总1失败首红，局部固定字符集合后 worker40/backend52全执行0失败错误跳过，160/336冻结输入不变及两清扫0。START/RESULT 协商、发布许可、DB 同事务 ACK、独立角色授权与正式 REJECT 实装仍在后续，不把本模型门称作运行协议或整体完成。
+
+EXP-06B5b2 已实现 schema6 与包内受信三观测事务前置。独立 `t_etl_run_reject` 保存执行身份、`plan_hash`（完整 Plan identity 与原四预算）及观测，不扩七字段 summary/独立诊断；null UNKNOWN/NOT_PUBLISHED 也拒绝 Plan 换绑。同 run 行锁和同事务写 summary→diagnostics→reject，第三 INSERT 成功后抛错仍全回滚；整数节点类型/字段顺序幂等，`1.0` 拒绝，首次时间保留。首次 CONFIRMED 拒绝，已有测试种子确认不被 UNKNOWN 降级；旧五参不碰拒绝表，损坏拒绝行隔离。H2受影响18 suites/228项、PG16.15/MySQL8.4.11各2 suites/16项均全执行0失败错误跳过，341冻结输入一致，各清扫0；两自有DB容器/卷/端口已清理并独立读回。显式v5→6/中断重入/坏表拒绝/旧JSON保留及固定旧v5选定类拒6已验，非完整旧Boot实装。可信Plan尚未从生产snapshot派生，Session仍只两观测；新cap/联合帧预算/permit/文件确认/第三项持久ACK/下载/UI及新包仍待，不计作EXP-06B或整体完成。
+
+固定93e0536质量包不含B5a/B5b1/B5b2，已独立执行27个真实run、7非法合同、3native准入；HTTP取消量具误判原exit1保留，重评27PASS且未重跑。原27历史恢复仅证明summary/diagnostics读回，未恢复源与成功产物；metadata404、toast遮标题/摘要上缘及英文页中文提示保留，原两browser与controller exit1不覆盖，本地重评缺独立进程日志。完整设计器、下载/发布及英文整体仍未验，沿后续新实体包闭环接续。
 
 写入范围为 worker 转换/协议、后端结果持久化和详情 UI。验收逐项核对 MAP/FILTER/UNION_ALL 与状态算子计数、旧帧兼容、零阈值、阈值边界/比例、空输入、样本脱敏及计数溢出。系统、批写、提交错误均保留真实失败，主目标与拒绝产物分别读回。回退保留原始新帧/结果身份，旧客户端对未知指标显示能力缺口。
 

@@ -12,7 +12,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
 
 class ManagementSchemaV2Test {
-    private static final String[] ETL_TABLES = {"t_etl_run_diagnostics", "t_etl_run_result", "t_etl_target_lock", "t_etl_request", "t_etl_step_run",
+    private static final String[] ETL_TABLES = {"t_etl_run_reject", "t_etl_run_diagnostics", "t_etl_run_result", "t_etl_target_lock", "t_etl_request", "t_etl_step_run",
             "t_etl_run", "t_etl_flow_version", "t_etl_flow"};
 
     @Test
@@ -250,7 +250,8 @@ class ManagementSchemaV2Test {
     @Test
     void futureVersionAndLedgerDriftRefuseWithoutOverwritingVersion() {
         JdbcDataSource ds = versionOne();
-        jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=6,minimum_runtime_version=6");
+        jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=?,minimum_runtime_version=?",
+                ManagementSchemaManager.CURRENT_VERSION + 1, ManagementSchemaManager.CURRENT_VERSION + 1);
         assertThrows(IllegalStateException.class, () -> manager(ds, true).prepareSqlInitialization());
         assertFalse(tableExists(ds, "t_etl_flow"));
         jdbc(ds).update("UPDATE t_management_schema_version SET schema_version=1,minimum_runtime_version=1");
@@ -267,6 +268,7 @@ class ManagementSchemaV2Test {
         script(ds);
         jdbc(ds).execute("DROP TABLE t_etl_run_result");
         jdbc(ds).execute("DROP TABLE t_etl_run_diagnostics");
+        jdbc(ds).execute("DROP TABLE t_etl_run_reject");
         jdbc(ds).execute("CREATE TABLE t_management_schema_version (scope VARCHAR(64) PRIMARY KEY, schema_version INT NOT NULL, minimum_runtime_version INT NOT NULL, validated_at TIMESTAMP NOT NULL)");
         jdbc(ds).update("INSERT INTO t_management_schema_version VALUES('management',2,2,CURRENT_TIMESTAMP)");
         return ds;

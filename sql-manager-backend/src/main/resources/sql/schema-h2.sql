@@ -318,6 +318,17 @@ CREATE TABLE IF NOT EXISTS t_etl_run_diagnostics (
     create_time TIMESTAMP NOT NULL
 );
 
+-- v6: independent rejection facts; plan_hash binds the complete trusted plan, including all budgets.
+-- No backfill and no download authority; absent historical rows remain unavailable.
+CREATE TABLE IF NOT EXISTS t_etl_run_reject (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    plan_hash VARCHAR(64) NOT NULL,
+    observation_json TEXT NOT NULL,
+    create_time TIMESTAMP NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS t_etl_step_run (
     id VARCHAR(36) NOT NULL PRIMARY KEY,
     run_id VARCHAR(36) NOT NULL,

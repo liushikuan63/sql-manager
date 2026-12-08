@@ -50,7 +50,7 @@ final class EtlRejectArtifactContract {
             String artifactId = EtlJdbcCompiler.hash("etl-reject-artifact-v1\0" + EtlGraphContract.canonical(key).toString());
             if (artifactId.equals(mainArtifactId)) throw invalid();
             identity.put("artifactId", artifactId).put("mainArtifactId", mainArtifactId);
-            return new Plan(identity, rows, bytes);
+            return new Plan(identity, normalizedBudget, rows, bytes);
         } catch (RuntimeException rejected) { throw invalid(); }
     }
 
@@ -97,11 +97,18 @@ final class EtlRejectArtifactContract {
 
     static final class Plan {
         private final ObjectNode identity;
+        private final ObjectNode budget;
         private final long maxRows, maxBytes;
-        private Plan(ObjectNode identity, long maxRows, long maxBytes) {
-            this.identity = identity.deepCopy(); this.maxRows = maxRows; this.maxBytes = maxBytes;
+        private Plan(ObjectNode identity, ObjectNode budget, long maxRows, long maxBytes) {
+            this.identity = identity.deepCopy(); this.budget = budget.deepCopy();
+            this.maxRows = maxRows; this.maxBytes = maxBytes;
         }
         ObjectNode identity() { return identity.deepCopy(); }
+        /** Internal storage binding, including raw normalized budgets even when observation.artifact is null. */
+        String storageBindingHash() {
+            ObjectNode binding = identity.deepCopy(); binding.set("budget", budget.deepCopy());
+            return EtlJdbcCompiler.hash("etl-reject-storage-plan-v1\0" + EtlGraphContract.canonical(binding).toString());
+        }
     }
 
     private static ObjectNode object() { return JsonNodeFactory.instance.objectNode(); }

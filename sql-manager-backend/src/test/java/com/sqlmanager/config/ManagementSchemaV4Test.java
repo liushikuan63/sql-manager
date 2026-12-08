@@ -97,6 +97,7 @@ class ManagementSchemaV4Test {
         script(ds);
         JdbcTemplate jdbc = new JdbcTemplate(ds);
         jdbc.execute("DROP TABLE IF EXISTS t_etl_run_diagnostics");
+        jdbc.execute("DROP TABLE IF EXISTS t_etl_run_reject");
         jdbc.execute("DROP TABLE IF EXISTS t_migration_task_phase");
         jdbc.execute("DROP TABLE IF EXISTS t_migration_creation");
         jdbc.execute("DROP TABLE IF EXISTS t_validation_repair");
