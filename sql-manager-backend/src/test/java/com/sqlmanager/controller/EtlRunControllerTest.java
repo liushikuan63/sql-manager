@@ -7,19 +7,24 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.service.etl.EtlArtifactAccessService;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlRunService;
+import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -33,15 +38,17 @@ class EtlRunControllerTest {
     private static final String CREATE = "{\"versionId\":\"" + VERSION + "\"}";
     private EtlRunService runs;
     private EtlArtifactAccessService artifacts;
+    private EtlRejectArtifactAccessService rejectArtifacts;
     private RuntimeExecutionGate gate;
     private MockMvc http;
 
     @BeforeEach void setup() {
         runs = mock(EtlRunService.class);
         artifacts = mock(EtlArtifactAccessService.class);
+        rejectArtifacts = mock(EtlRejectArtifactAccessService.class);
         gate = mock(RuntimeExecutionGate.class);
         when(gate.isReady()).thenReturn(true);
-        http = MockMvcBuilders.standaloneSetup(new EtlRunController(runs, artifacts, gate))
+        http = MockMvcBuilders.standaloneSetup(new EtlRunController(runs, artifacts, gate, rejectArtifacts))
                 .addInterceptors(new RoleAuthorizationInterceptor()).build();
     }
 
@@ -195,6 +202,164 @@ class EtlRunControllerTest {
                     .andExpect(content().bytes(bytes));
         }
         verify(artifacts, times(2)).open(RUN, artifactId, 7L, "DBA");
+    }
+
+    @Test void rejectObservationReturnsOnlyTheIndependentServiceValueOrNull() throws Exception {
+        ObjectNode observation = JsonNodeFactory.instance.objectNode().put("schemaVersion", 1).put("status", "NOT_PUBLISHED");
+        observation.putNull("artifact");
+        when(rejectArtifacts.read(RUN, 7L, "DBA")).thenReturn(observation).thenReturn(null);
+        http.perform(get("/etl/runs/" + RUN + "/reject-artifact").requestAttr("role", "DBA").requestAttr("userId", 7L))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.schemaVersion").value(1))
+                .andExpect(jsonPath("$.data.status").value("NOT_PUBLISHED"))
+                .andExpect(jsonPath("$.data.artifact").value(org.hamcrest.Matchers.nullValue()));
+        http.perform(get("/etl/runs/" + RUN + "/reject-artifact").requestAttr("role", "DBA").requestAttr("userId", 7L))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data").value(org.hamcrest.Matchers.nullValue()));
+        verify(rejectArtifacts, times(2)).read(RUN, 7L, "DBA");
+        verifyNoInteractions(artifacts, runs);
+    }
+
+    @Test void rejectDownloadKeepsZeroAndTypedNdjsonBytesWithFixedServerMimeAndExtension() throws Exception {
+        String artifactId = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+        for (String body : new String[]{"", "{\"schemaVersion\":1,\"nodeId\":\"guard\",\"ruleIndex\":0,\"fieldIndex\":0,"
+                + "\"record\":{\"id\":9223372036854775807,\"amount\":1.2300,\"name\":\"中文\\n换行\"}}\n"}) {
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ObjectNode metadata = JsonNodeFactory.instance.objectNode().put("artifactId", artifactId)
+                    .put("role", "REJECT").put("format", "NDJSON_ENVELOPE_V1").put("sizeBytes", bytes.length)
+                    .put("rowCount", body.isEmpty() ? 0 : 1);
+            when(rejectArtifacts.open(RUN, artifactId, 7L, "DBA"))
+                    .thenReturn(new EtlRejectArtifactAccessService.Download(metadata, new ByteArrayInputStream(bytes)));
+            http.perform(get("/etl/runs/" + RUN + "/reject-artifact/" + artifactId + "/download")
+                            .requestAttr("role", "DBA").requestAttr("userId", 7L)
+                            .header("role", "ADMIN").header("userId", "99")
+                            .param("role", "PRIMARY").param("path", "/private/other").param("format", "CSV"))
+                    .andExpect(status().isOk()).andExpect(content().contentType("application/x-ndjson;charset=UTF-8"))
+                    .andExpect(header().longValue("Content-Length", bytes.length))
+                    .andExpect(header().string("Content-Disposition", "attachment; filename=\"" + artifactId + ".ndjson\""))
+                    .andExpect(content().bytes(bytes));
+        }
+        verify(rejectArtifacts, times(2)).open(RUN, artifactId, 7L, "DBA");
+        verifyNoInteractions(artifacts, runs);
+    }
+
+    @Test void rejectRoutesRequireTrustedActorAndRoleBeforeAccessService() throws Exception {
+        String base = "/etl/runs/" + RUN + "/reject-artifact";
+        for (String path : new String[]{base, base + "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download"}) {
+            http.perform(get(path).requestAttr("role", "VIEWER").requestAttr("userId", 7L))
+                    .andExpect(status().isForbidden());
+            http.perform(get(path).requestAttr("role", "DBA").header("userId", "7"))
+                    .andExpect(status().isUnauthorized())
+                    .andExpect(jsonPath("$.messageKey").value("etl.error.ETL_AUTH_REQUIRED"));
+        }
+        verifyNoInteractions(rejectArtifacts, artifacts, runs);
+    }
+
+    @Test void rejectErrorsKeepRealStatusesStableKeysAndNeverBecomeBlobSuccess() throws Exception {
+        String artifactId = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        String[] codes = {"ETL_ARTIFACT_FORBIDDEN", "ETL_NOT_FOUND", "ETL_REJECT_ARTIFACT_UNAVAILABLE", "ETL_REJECT_ARTIFACT_CORRUPT"};
+        int[] statuses = {403, 404, 409, 503};
+        for (int index = 0; index < codes.length; index++) {
+            doThrow(new EtlFlowException(codes[index], statuses[index]))
+                    .when(rejectArtifacts).open(RUN, artifactId, 7L, "DBA");
+            http.perform(get("/etl/runs/" + RUN + "/reject-artifact/" + artifactId + "/download")
+                            .requestAttr("role", "DBA").requestAttr("userId", 7L))
+                    .andExpect(status().is(statuses[index]))
+                    .andExpect(jsonPath("$.code").value(statuses[index]))
+                    .andExpect(jsonPath("$.messageKey").value("etl.error." + codes[index]))
+                    .andExpect(header().doesNotExist("Content-Disposition"));
+        }
+        verifyNoInteractions(artifacts, runs);
+    }
+
+    @Test void rejectRoutesKeepTheExistingRuntimeReadinessGate() throws Exception {
+        doThrow(new IllegalStateException("private readiness detail")).when(gate).assertReady();
+        when(gate.isReady()).thenReturn(false);
+        for (String path : new String[]{"/etl/runs/" + RUN + "/reject-artifact",
+                "/etl/runs/" + RUN + "/reject-artifact/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download"}) {
+            http.perform(get(path).requestAttr("role", "DBA").requestAttr("userId", 7L))
+                    .andExpect(status().isServiceUnavailable())
+                    .andExpect(jsonPath("$.messageKey").value("etl.error.ETL_RUNTIME_UNAVAILABLE"));
+        }
+        verifyNoInteractions(rejectArtifacts, artifacts, runs);
+    }
+
+    @Test void rejectHttpSuccessClosesTheConsumedInputStream() throws Exception {
+        assertRejectHttpStreamClosed("{\"schemaVersion\":1,\"nodeId\":\"guard\",\"ruleIndex\":0,\"fieldIndex\":0,\"record\":{\"id\":1}}\n".getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test void rejectHttpZeroBytesStillClosesTheInputStream() throws Exception {
+        assertRejectHttpStreamClosed(new byte[0]);
+    }
+
+    @Test void rejectHttpReadFailureClosesTheInputStreamBeforeErrorHandlingCompletes() throws Exception {
+        String artifactId = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        CloseObservedRejectInput input = new CloseObservedRejectInput(new byte[]{1}, true);
+        ObjectNode metadata = JsonNodeFactory.instance.objectNode().put("artifactId", artifactId)
+                .put("role", "REJECT").put("format", "NDJSON_ENVELOPE_V1").put("sizeBytes", 1).put("rowCount", 1);
+        when(rejectArtifacts.open(RUN, artifactId, 7L, "DBA"))
+                .thenReturn(new EtlRejectArtifactAccessService.Download(metadata, input));
+        MvcResult result = null;
+        Exception propagated = null;
+        try {
+            result = http.perform(get("/etl/runs/" + RUN + "/reject-artifact/" + artifactId + "/download")
+                    .requestAttr("role", "DBA").requestAttr("userId", 7L)).andReturn();
+        } catch (Exception failure) {
+            propagated = failure;
+        }
+        // MVC may handle the IOException or expose it through the test transport. Either way,
+        // require the actual read failure and converter-owned close, not a synthetic handler call.
+        assertTrue(input.readCalls > 0);
+        assertEquals(1, input.closeCalls);
+        Throwable observed = propagated != null ? propagated : result.getResolvedException();
+        assertNotNull(observed);
+        while (observed.getCause() != null && observed.getCause() != observed) observed = observed.getCause();
+        assertSame(input.readFailure, observed);
+        if (result != null) assertEquals(500, result.getResponse().getStatus());
+        verify(rejectArtifacts).open(RUN, artifactId, 7L, "DBA");
+        verifyNoInteractions(artifacts, runs);
+    }
+
+    private void assertRejectHttpStreamClosed(byte[] bytes) throws Exception {
+        String artifactId = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        CloseObservedRejectInput input = new CloseObservedRejectInput(bytes, false);
+        ObjectNode metadata = JsonNodeFactory.instance.objectNode().put("artifactId", artifactId)
+                .put("role", "REJECT").put("format", "NDJSON_ENVELOPE_V1").put("sizeBytes", bytes.length)
+                .put("rowCount", bytes.length == 0 ? 0 : 1);
+        when(rejectArtifacts.open(RUN, artifactId, 7L, "DBA"))
+                .thenReturn(new EtlRejectArtifactAccessService.Download(metadata, input));
+        http.perform(get("/etl/runs/" + RUN + "/reject-artifact/" + artifactId + "/download")
+                        .requestAttr("role", "DBA").requestAttr("userId", 7L))
+                .andExpect(status().isOk()).andExpect(header().longValue("Content-Length", bytes.length))
+                .andExpect(content().bytes(bytes));
+        assertTrue(input.readCalls > 0);
+        assertEquals(1, input.closeCalls);
+        verify(rejectArtifacts).open(RUN, artifactId, 7L, "DBA");
+        verifyNoInteractions(artifacts, runs);
+    }
+
+    /** Owned by MVC after Download is returned; tests never call close on this stream. */
+    private static final class CloseObservedRejectInput extends InputStream {
+        private final ByteArrayInputStream delegate;
+        final IOException readFailure;
+        int readCalls;
+        int closeCalls;
+        CloseObservedRejectInput(byte[] bytes, boolean failOnRead) {
+            delegate = new ByteArrayInputStream(bytes);
+            readFailure = failOnRead ? new IOException("test-only reject body read failure") : null;
+        }
+        @Override public int read() throws IOException {
+            readCalls++;
+            if (readFailure != null) throw readFailure;
+            return delegate.read();
+        }
+        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+            readCalls++;
+            if (readFailure != null) throw readFailure;
+            return delegate.read(bytes, offset, length);
+        }
+        @Override public void close() throws IOException {
+            closeCalls++;
+            delegate.close();
+        }
     }
 
     private static MockHttpServletRequestBuilder operator(MockHttpServletRequestBuilder request) {

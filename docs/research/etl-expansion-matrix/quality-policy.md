@@ -179,10 +179,22 @@ Service 为独立子进程请求 diagnostics 和 reject-artifact 协商，将真
 
 主 terminal 默认保留 selected REJECT 的目标根预留。只有完成 RESULT ACK、绑定所属真实 Process 且确认其退出的 Session 能铸造封闭凭证；Store 在同一 parent run 锁内重核 owning snapshot、执行 fence、全部 steps/root、三项持久观察、主 settled 状态和独立角色状态后精确删除锁。角色必须 CONFIRMED，或从未可能发出许可且观测为 NOT_PUBLISHED；UNKNOWN、缺观察、旧 fence、活子进程或不完整锁全部保留预留。generation=1 的 QUEUED 无写取消由 parent 锁串行处理。另一窄路径仅允许 Service 已到 execute.finally 且从未尝试 launch 时铸造未启动凭证；进入 startWorker 前先标 launchAttempted，启动抛错或缺 Process 不能据此推断未启动。异常处理先限时停止自有子进程再协调状态，fatal Error 原样逸出。
 
-worker `stage-worker-selected-r2` 的 62 项全执行通过，174 份输入冻结。backend 最终聚焦分别复用 Confirmation13、角色预算3、Session5、Lifecycle20 和 RoleProtocol5，共 46 个不同 testcase，均 0 失败/错误/跳过；旧 selected-r2 整门曾有 2 failures/12 errors，保留为 FAILED，不能把其中绿子集说成整门通过。受影响旧链路首门 339 总/338 执行有一项永久存活 mock 导致的失败及一项 Linux 不适用 skip；只修测试进程状态后精确重验 Service9 和显式 NativePublication7，16 项全部通过。复用其余未改通过项后覆盖 345 个不同的执行通过项，旧平台 skip 仍单列；这些范围与前述聚焦门存在交集，不相加为完整项目测试量。
+worker `stage-worker-selected-r2` 的 62 项全执行通过，174 份输入冻结。backend 最终聚焦分别复用 Confirmation13、角色预算3、Session5、Lifecycle20 和 RoleProtocol5，共 46 个不同 testcase，均 0 失败/错误/跳过；旧 selected-r2 整门曾有 2 failures/12 errors，保留为 FAILED，不能把其中绿子集说成整门通过。受影响旧链路首门 339 总/338 执行有一项永久存活 mock 导致的失败及一项 Linux 不适用 skip；只修测试进程状态后精确重验 Service9 和显式 NativePublication7，16 项全部通过。复用其余未改通过项后覆盖 345 个不同的执行通过项，旧平台 skip 仍单列；最终独审按实际 testcase 身份核定聚焦46、受影响345、worker62与纵向2互不重复，共455个已执行通过项；历史失败整门及平台skip另行保留，这455项仍不代表完整项目测试量。
 
 `runtime-service-vertical-r4` 在 Linux/POSIX 自有容器中由实际 Java 8 Service 启动新 Java 21 worker JAR，两个测试均实际通过、0 失败/错误/跳过，完成四个真实子进程运行。两组同根序列分别为 SUCCEEDED→SUCCEEDED（实际退出码 `[0]`→`[0,0]`）和 FAILED→SUCCEEDED（`[1]`→`[1,0]`）；每次从独立 Store/SQL 读回三项观察，核对 run/generation/hash、2 条拒绝记录、完整 bytes/hash/size、独立 sidecar 和主文件提交或缺失，确认子进程停止、根锁为 0、第二次运行不改变首个产物及原 source。未请求任何 JDBC source/目标连接。这是该严格 FILE 拓扑的 Service/worker 纵向证据，尚不等于正式 HTTP/UI 或完整新实体包实装。
 
 纵向门绑定 worker174/backend366 共 540 份冻结输入，包为 `runtime-service-vertical-r4/packages/worker.jar`，SHA256 `338e3e8f2e56ad6b658fe8c876043e2614ddce7deb7781537bb55f3b73d3f309`，大小 10241054 字节；skipTests 打包不计测试。三个自有容器及 JDK 传递卷精确清理，两模块限定异步 sweeper 真实退出 0。原 r4 runner 退出 1：测试和容器都成功，但复制 64 位 artifact 文件名到 C 盘证据长路径触发 WinError 3；原 FAILED、错误和已复制 readback 不覆盖。独立补充审计 `runtime-vertical-r4-independent-recovery-r1.json` 的 20 项检查全部通过，从任务自有短 D 盘的 18 个原文件核对四份 readback 与 14 个缺失副本的精确映射，并只读重评原 collector 的完整四 run 规则；未重跑测试或补写原证目录。SQL、同根旧数据不变及所属 Process 退出由已执行的精确冻结 IT 断言、原日志和留存文件相互印证，不称作新的活库或 OS 检查。更早非法 maxBytes fixture 的 ETL_INVALID_SNAPSHOT、错误从 publish 元数据取 snapshot 的空指针，以及错误要求失败 worker exit0 的量具首证同样保留；修正仅使用既有合法预算/getVersion 读回及逐所属 run 的预期退出码，没有放宽生产合同。
 
 授权下载、PRIMARY 新 capability 的读取桥接、正式图配置与独立拒绝产物 UI、新 dist 实图、完整新实体包独立安装及其他 EXP 项目继续开放。Windows POSIX/ACL、同制品 admission/pinned、COUNT/records NOT_RUN 等既有未验边界保持；本运行切片不关闭 EXP06B 或整体 ETL。
+
+## D3 独立授权下载与正式配置（代码与自动门）
+
+本节接续前述 runtime，新增 `GET /etl/runs/{runId}/reject-artifact` 与 `GET /etl/runs/{runId}/reject-artifact/{artifactId}/download`。先在同一只读访问上下文内核 actor、ADMIN/DBA、真实 owning run/version 和冻结 Plan，再读取独立 REJECT 观察；ADMIN 可读，DBA 仅可读自己创建的 run。越权在文件访问前拒绝。历史没有观察返回 null；CONFIRMED、NOT_PUBLISHED、UNKNOWN 分别保留，不依据主状态推断，也不因主 FAILED、ROLLED_BACK 或 UNKNOWN 隐藏已确认的拒绝产物。PRIMARY 的公开六字段 metadata 保持原形，仅为严格 selected capability 从所属快照派生原计划后读取主文件。
+
+下载只接受已持久 CONFIRMED 的精确 artifactId，重新验证独立 sidecar、typed envelope、真实 hash/size/行数、四预算和原文件身份，返回同一已验证句柄。读操作不确认、修复、发布或写 SQL；文件丢失、篡改和 sidecar 缺失不会抹去历史确认，但下载以安全错误拒绝。REJECT 响应为 `application/x-ndjson;charset=UTF-8`，长度和安全 attachment 文件名来自已验证 descriptor。零行确认仍可下载真实零字节文件，不能与缺观察或 NOT_PUBLISHED 混同。
+
+正式设计器可配置该专用三节点 FILE 图的 REJECT 策略；改变端点或插入其他节点后保留原策略并阻止非法图保存/验证/发布，不悄悄改回 DROP。运行详情有独立拒绝产物面板，明确展示缺观察、不支持版本及三种状态，主失败时仍允许已确认的独立下载。面板按 flow/run/version/generation/hash、当前身份、token 与 session revision 隔离；切换、离开和身份失效会中止在途读取/下载并撤销 object URL。下载在创建链接前核 Blob MIME、精确长度和 SHA256；错误只显示固定双语提示，不展示原始服务错误或文件内容。
+
+后端最终证据分别为原 `download-backend-focused-r1` 中 Controller20、PRIMARY Access30 和 i18n7 的 57 条真正绿色子集、修复 fixture 后 `focused-r2` 的 REJECT Access16，以及 `affected-r2` 的 NativePublication7、RejectStore15、OwningResult15、Summary9、Diagnostics8 共54项；后两门均0失败/错误/跳过、Maven/容器/CLI退出0，368项冻结输入及限定清扫退出0。原 focused-r1 整门73项/5 errors/exit1与 affected-r1 整门54项/3 errors/exit1保持 FAILED，原因是测试循环复用固定 storage identity 触发既有根锁；仅隔离测试身份，锁、同hash另一flow反例和原四预算未放宽。不同冻结输入间只批准 Access/Owning 两个测试的精确变化，不重跑已通过的旧门。
+
+前端最终冻结门 focused865、full1282均实际通过且0失败/错误/跳过，lint/i18n/build退出0；两测试门有交集，不相加。96项源输入和52文件dist逐字节绑定，dist identity 为 `78e96d459bc96d320460602049f9fc11b2a059117a4228ea1d1d6df326152de8`。这些自动门尚不证明正式HTTP、同一dist真实键盘/窄矮屏交互或新两JAR实体包实装；以上验收仍待接续，所有原EXP与平台未验范围继续保留，不能据本节宣布EXP06B或整体ETL完成。

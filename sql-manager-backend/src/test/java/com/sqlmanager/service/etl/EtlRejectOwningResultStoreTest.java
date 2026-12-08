@@ -48,7 +48,7 @@ class EtlRejectOwningResultStoreTest extends EtlResultSummaryFixture {
 
     @Test void nullableObservationsBindTheOriginalFourBudgetsInsteadOfPublicationDefaults() {
         for (String status : Arrays.asList("UNKNOWN", "NOT_PUBLISHED")) {
-            ObjectNode snapshot = frozen(); String run = run(snapshot, "FAILED"); String hash = hash(run);
+            ObjectNode snapshot = isolatedFrozen(); String run = run(snapshot, "FAILED"); String hash = hash(run);
             ObjectNode reject = value(status, null); observe(store, run, hash, reject);
             assertEquals(expected(snapshot, run, 2L, hash).storageBindingHash(),
                     jdbc.queryForObject("SELECT plan_hash FROM t_etl_run_reject WHERE id=?", String.class, run));
@@ -148,7 +148,7 @@ class EtlRejectOwningResultStoreTest extends EtlResultSummaryFixture {
         assertCode("ETL_STATE_CONFLICT", 409, () -> store.getRejectArtifactObservation(run, 2L, repeat('e', 64)));
         assertCode("ETL_STATE_CONFLICT", 409, () -> store.getRejectArtifactObservation(run, 2L, "bad"));
         assertEquals(before, controls()); assertEmptyObservations();
-        String running = run(frozen(), "RUNNING"); String runningHash = hash(running); before = controls();
+        String running = run(isolatedFrozen(), "RUNNING"); String runningHash = hash(running); before = controls();
         assertCode("ETL_STATE_CONFLICT", 409, () -> observe(store, running, runningHash, value("UNKNOWN", null)));
         assertNull(store.getRejectArtifactObservation(running, 2L, runningHash));
         assertEquals(before, controls()); assertEmptyObservations();
@@ -193,7 +193,7 @@ class EtlRejectOwningResultStoreTest extends EtlResultSummaryFixture {
 
     @Test void corruptOrWrongBoundExistingRejectRollsBackBothNewEarlierRows() {
         for (String damage : Arrays.asList("plan_hash='" + repeat('f', 64) + "'", "observation_json='{}'")) {
-            ObjectNode snapshot = frozen(); String run = run(snapshot, "FAILED"); String hash = hash(run);
+            ObjectNode snapshot = isolatedFrozen(); String run = run(snapshot, "FAILED"); String hash = hash(run);
             seed(run, 2L, hash, expected(snapshot, run, 2L, hash), value("UNKNOWN", null));
             jdbc.update("UPDATE t_etl_run_reject SET " + damage + " WHERE id=?", run);
             Object rows = observations(); Object control = controls();
@@ -279,6 +279,16 @@ class EtlRejectOwningResultStoreTest extends EtlResultSummaryFixture {
                 .put("maxFieldBytes", 512).put("maxEnvelopeBytes", 4096);
         return snapshot;
     }
+    private ObjectNode isolatedFrozen() {
+        ObjectNode snapshot = frozen();
+        // Independent runs keep their selected reservations after terminal state. Isolate
+        // their target identities while preserving the exact nondefault budget under test.
+        ObjectNode isolated = EtlRejectSnapshotContract.compile((ObjectNode) snapshot.get("definition"),
+                (ObjectNode) snapshot.at("/plan/source"), EtlJdbcCompiler.hash(UUID.randomUUID().toString()));
+        ((ObjectNode) isolated.at("/plan/reject")).set("budget", snapshot.at("/plan/reject/budget").deepCopy());
+        return isolated;
+    }
+
     private Map<String, Object> publish(ObjectNode snapshot) {
         String flow = (String) store.create(7L, UUID.randomUUID().toString(), "Owning result", "", snapshot.get("definition")).get("id");
         return store.publish(7L, flow, 1L, "publish", graph -> snapshot.deepCopy());

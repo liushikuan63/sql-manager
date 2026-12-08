@@ -14,12 +14,12 @@ import en from '@/i18n/locales/en-US'
 const api = vi.hoisted(() => ({
   getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), publishFlow: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
-  getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
+  getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
   uploadEtlFile: vi.fn(), getEtlFileUpload: vi.fn(), getEtlFile: vi.fn(),
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -172,6 +172,7 @@ beforeEach(() => {
   api.startFlowRun.mockResolvedValue(serverRun('QUEUED'))
   api.getEtlRun.mockResolvedValue(serverRun('RUNNING'))
   api.getEtlRunArtifacts.mockResolvedValue([])
+  api.getEtlRunRejectArtifact.mockResolvedValue(null)
   api.downloadEtlArtifact.mockResolvedValue(new Blob(['id\r\n1\r\n'], { type: 'text/csv' }))
   api.cancelEtlRun.mockResolvedValue(serverRun('CANCEL_REQUESTED'))
   api.uploadEtlFile.mockResolvedValue(asset())
@@ -3828,7 +3829,7 @@ describe('advanced chain designer', () => {
     const input = select.get('input')
     expect(input.attributes('aria-label')).toBe(messages.jobs.chain.qualityAction)
     const options = [...document.getElementById(input.attributes('aria-controls')).querySelectorAll('[role="option"]')]
-    expect(options.map(option => option.textContent.trim())).toEqual(Object.values(messages.jobs.chain.qualityActions))
+    expect(options.map(option => option.textContent.trim())).toEqual(['STRICT', 'WARN', 'DROP'].map(action => messages.jobs.chain.qualityActions[action]))
     options.find(option => option.textContent.trim() === messages.jobs.chain.qualityActions.DROP).click()
     await flushPromises()
     const count = wrapper.get('[data-testid="chain-quality-count-2"]')
@@ -3981,5 +3982,72 @@ describe('advanced chain designer', () => {
     expect(vm.form.chain.steps[2].config.predicate.value).toBe(0)
     vm.updateChainPredicate(2, 'field', 'title')
     expect(vm.form.chain.steps[2].config.predicate).toEqual({ op: 'IS_NOT_NULL', field: 'title' })
+  })
+})
+
+
+describe('formal REJECT configuration and independent run panel wiring', () => {
+  function exactRejectFlow() {
+    const result = savedFileOutputFlow()
+    const [source, , , sink] = result.definition.nodes
+    sink.config.format = 'NDJSON'
+    result.definition = { protocolVersion: 2, nodes: [source, { id: 'quality_guard', kind: 'ASSERT', config: {
+      predicate: { op: 'IS_NOT_NULL', field: 'record_id' }
+    } }, sink], edges: [
+      { id: 'source_guard', source: source.id, sourcePort: 'out', target: 'quality_guard', targetPort: 'in' },
+      { id: 'guard_sink', source: 'quality_guard', sourcePort: 'out', target: sink.id, targetPort: 'in' }
+    ] }
+    return result
+  }
+  it.each(['zh-CN', 'en-US'])('offers REJECT only on the supported graph and preserves it when an endpoint becomes invalid (%s)', async locale => {
+    const messages = locale === 'en-US' ? en : zh
+    api.getFlow.mockResolvedValue(exactRejectFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true, locale })
+    expect(vm.assertionActions(0)).toEqual(['STRICT', 'WARN', 'DROP', 'REJECT'])
+    vm.updateAssertionAction(0, 'REJECT')
+    vm.updateQualityLimit(0, 'maxFailures', '0')
+    vm.updateQualityLimit(0, 'maxFailureRatioBps', '0')
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    const saved = api.saveFlowDraft.mock.calls[0][1]
+    expect(saved.definition.nodes[1].config.quality).toEqual({ action: 'REJECT', maxFailures: 0, maxFailureRatioBps: 0 })
+    expect(saved.definition.nodes.map(node => node.kind)).toEqual(['FILE_SOURCE', 'ASSERT', 'FILE_SINK'])
+    vm.form.fileSink.format = 'CSV'
+    await nextTick()
+    expect(vm.form.chain.steps[0].config.quality.action).toBe('REJECT')
+    expect(vm.assertionActions(0)).toContain('REJECT')
+    expect(vm.chainDraftError).toBe(messages.jobs.chain.rejectTopology)
+    expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    vm.form.fileSink.format = 'NDJSON'
+    expect(vm.chainDraftError).toBe('')
+  })
+  it('does not offer or silently select REJECT on a general transform chain', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    vm.addChainStep('ASSERT')
+    expect(vm.assertionActions(2)).toEqual(['STRICT', 'WARN', 'DROP'])
+    vm.updateAssertionAction(2, 'REJECT')
+    expect(vm.form.chain.steps[2].config).not.toHaveProperty('quality')
+  })
+  it.each(['FAILED', 'CANCELLED', 'UNKNOWN', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED'])('mounts the independent role outside the PRIMARY success gate for %s', async status => {
+    const run = artifactRun({ status })
+    const vm = await render()
+    vm.activeTab = 'runs'
+    vm.details.runs = run
+    await nextTick()
+    const panel = wrapper.findComponent({ name: 'RunRejectArtifact' })
+    expect(panel.exists()).toBe(true)
+    expect(panel.props('run')).toEqual(run)
+    expect(panel.props('flowId')).toBe(flowId)
+    expect(panel.props('active')).toBe(true)
+    expect(wrapper.find('[data-testid="load-run-artifacts"]').exists()).toBe(status === 'SUCCEEDED')
+    vm.activeTab = 'design'
+    await nextTick()
+    expect(panel.props('active')).toBe(false)
+    expect(vm.artifactRecords).toEqual([])
   })
 })

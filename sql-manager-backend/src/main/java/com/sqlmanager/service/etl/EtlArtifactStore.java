@@ -129,6 +129,40 @@ public class EtlArtifactStore {
         } catch (IOException | RuntimeException failure) { throw unavailable(); }
     }
 
+    /** Read bridge for the exact selected capability. The legacy format contract stays closed. */
+    ObjectNode inspectRejectPrimary(JsonNode snapshot, String runId, long generation, String hash, String artifactId) {
+        rejectPrimaryPlan(snapshot, runId, generation, hash, artifactId);
+        EtlFileRoot root = boundRoot(snapshot);
+        try {
+            ObjectNode found = readMetadata(root, root.path().resolve(artifactId + ".confirmed"));
+            ObjectNode expected = metadata(snapshot, runId, generation, hash, project(found), EtlArtifactFormat.NDJSON);
+            if (!sameMetadata(expected, found)) throw unavailable();
+            try (FileChannel ignored = verifiedData(root, found)) { return found; }
+        } catch (IOException | RuntimeException failure) { throw unavailable(); }
+    }
+
+    /** Recheck the durable PRIMARY sidecar, then return the same handle whose bytes were verified. */
+    InputStream openRejectPrimary(JsonNode snapshot, ObjectNode metadata) {
+        if (metadata == null || !metadata.path("generation").isIntegralNumber()
+                || !metadata.path("generation").canConvertToLong()) throw unavailable();
+        String runId = metadata.path("runId").asText();
+        long generation = metadata.path("generation").longValue();
+        String hash = metadata.path("snapshotHash").asText();
+        String artifactId = metadata.path("artifactId").asText();
+        ObjectNode found = inspectRejectPrimary(snapshot, runId, generation, hash, artifactId);
+        if (!sameMetadata(found, metadata)) throw unavailable();
+        EtlFileRoot root = boundRoot(snapshot);
+        try { return Channels.newInputStream(verifiedData(root, found)); }
+        catch (IOException | RuntimeException failure) { throw unavailable(); }
+    }
+
+    private static void rejectPrimaryPlan(JsonNode snapshot, String runId, long generation, String hash, String artifactId) {
+        try {
+            EtlRejectArtifactContract.Plan plan = EtlRejectSnapshotContract.derive(snapshot, runId, generation, hash);
+            if (!plan.identity().path("mainArtifactId").asText().equals(artifactId)) throw unavailable();
+        } catch (RuntimeException invalid) { throw unavailable(); }
+    }
+
     InputStream open(JsonNode snapshot, ObjectNode metadata) {
         EtlArtifactFormat format = EtlFileOutputContract.format(snapshot);
         EtlFileOutputContract.descriptor(project(metadata), format);

@@ -6,6 +6,21 @@ const flows = '/etl/flows'
 const flowPath = id => `${flows}/${segment(id)}`
 const files = '/etl/files'
 
+// Download routes accept canonical identities, never encoded path fragments or query strings.
+function artifactRunSegment(value) {
+  if (typeof value !== 'string' || value.length !== 36
+    || !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value)) {
+    throw new TypeError('ETL_ARTIFACT_INVALID_ARGUMENT')
+  }
+  return value.toLowerCase()
+}
+function artifactSegment(value) {
+  if (typeof value !== 'string' || value.length !== 64 || !/^[0-9a-f]{64}$/.test(value)) {
+    throw new TypeError('ETL_ARTIFACT_INVALID_ARGUMENT')
+  }
+  return value
+}
+
 /** File bytes are sent unchanged; the caller owns the frozen upload and retry key. */
 export function uploadEtlFile(file, idempotencyKey, sizeBytes, sha256, { signal } = {}) {
   return request({ url: files, method: 'post', data: file,
@@ -96,5 +111,14 @@ export function getEtlRunArtifacts(runId, { signal } = {}) {
 }
 
 export function downloadEtlArtifact(runId, artifactId, { signal } = {}) {
-  return request({ url: `/etl/runs/${segment(runId)}/artifacts/${segment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/artifacts/${artifactSegment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
+}
+
+/** Independent durable role observation; null is historical absence, not zero rows. */
+export function getEtlRunRejectArtifact(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/reject-artifact`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+export function downloadEtlRejectArtifact(runId, artifactId, { signal } = {}) {
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/reject-artifact/${artifactSegment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
 }

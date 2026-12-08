@@ -165,8 +165,9 @@ function apiError(payload, fallbackKey) {
 }
 
 function isEtlArtifactDownload(config) {
-  return config?.responseType === 'blob'
-    && /^\/etl\/runs\/[^/?#]+\/artifacts\/[^/?#]+\/download(?:\?.*)?$/.test(config.url || '')
+  return config?.responseType === 'blob' && config.method?.toLowerCase() === 'get'
+    && /^\/etl\/runs\/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\/(?:artifacts|reject-artifact)\/[0-9a-f]{64}\/download$/.test(config.url || '')
+    && !/[\r\n]/.test(config.url)
 }
 
 function blobText(data) {
@@ -202,8 +203,9 @@ service.interceptors.response.use(
         return Promise.reject(error)
       }
       if (typeof Blob !== 'undefined' && res instanceof Blob) {
-        if (/^text\/csv(?:\s*;|$)/i.test(res.type)) return res
-        if (/^application\/json(?:\s*;|$)/i.test(res.type) && res.size >= 2 && res.size <= 67108864) {
+        const rejectRole = response.config.url.includes('/reject-artifact/')
+        if (!rejectRole && /^text\/csv(?:\s*;|$)/i.test(res.type)) return res
+        if (!rejectRole && /^application\/json(?:\s*;|$)/i.test(res.type) && res.size >= 2 && res.size <= 67108864) {
           // Only check the writer's framing. The view verifies the frozen descriptor's size/SHA.
           // Never parse an array, so INT64/DECIMAL bytes survive and >64KiB artifacts work.
           const [first, last] = await Promise.all([blobText(res.slice(0, 1)), blobText(res.slice(-1))])

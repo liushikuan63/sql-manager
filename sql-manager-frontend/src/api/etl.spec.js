@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/utils/request'
-import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact } from './etl'
+import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact } from './etl'
 import { getSourceColumns } from './datasource'
 
 vi.mock('@/utils/request', () => ({ default: vi.fn() }))
@@ -106,8 +106,8 @@ describe('ETL P1 HTTP contract', () => {
     expect(await getEtlRunArtifacts('run/segment', { signal: controller.signal })).toBe(metadata)
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/runs/run%2Fsegment/artifacts', method: 'get', signal: controller.signal, silent: true })
     request.mockResolvedValueOnce(blob)
-    expect(await downloadEtlArtifact('run/segment', 'artifact/id', { signal: controller.signal })).toBe(blob)
-    expect(request).toHaveBeenLastCalledWith({ url: '/etl/runs/run%2Fsegment/artifacts/artifact%2Fid/download', method: 'get', responseType: 'blob', signal: controller.signal, silent: true })
+    expect(await downloadEtlArtifact('0D161ABC-6641-452F-9F7B-FC62ED84EE39', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', { signal: controller.signal })).toBe(blob)
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', method: 'get', responseType: 'blob', signal: controller.signal, silent: true })
   })
 
   it('preserves backend semantic errors and uses actual column metadata query names', async () => {
@@ -116,5 +116,32 @@ describe('ETL P1 HTTP contract', () => {
     await expect(validateFlow('flow-1', 0)).rejects.toBe(error)
     await getSourceColumns(4, 'mysql_catalog', 'orders')
     expect(request).toHaveBeenLastCalledWith({ url: '/sources/4/columns', method: 'get', params: { schema: 'mysql_catalog', table: 'orders' } })
+  })
+})
+
+
+describe('independent REJECT HTTP contract', () => {
+  const runId = '0d161abc-6641-452f-9f7b-fc62ed84ee39'
+  const artifactId = 'a'.repeat(64)
+  it('uses the frozen independent routes, preserves null and forwards abort without role or path options', async () => {
+    const signal = new AbortController().signal
+    request.mockResolvedValueOnce(null)
+    expect(await getEtlRunRejectArtifact(runId, { signal })).toBeNull()
+    expect(request).toHaveBeenLastCalledWith({ url: `/etl/runs/${runId}/reject-artifact`, method: 'get', signal, silent: true })
+    const bytes = new Blob([], { type: 'application/x-ndjson' })
+    request.mockResolvedValueOnce(bytes)
+    expect(await downloadEtlRejectArtifact(runId, artifactId, { signal, role: 'PRIMARY', format: 'CSV', path: '/tmp/private' })).toBe(bytes)
+    expect(request).toHaveBeenLastCalledWith({ url: `/etl/runs/${runId}/reject-artifact/${artifactId}/download`, method: 'get', responseType: 'blob', signal, silent: true })
+  })
+  it.each(['', 'run', '../run', `${runId}/extra`, `${runId}?role=ADMIN`, `${runId}\n`, `${runId}%2f`, null, 7])('refuses malformed run identity before either download request (%#)', value => {
+    expect(() => getEtlRunRejectArtifact(value)).toThrow(TypeError)
+    expect(() => downloadEtlRejectArtifact(value, artifactId)).toThrow(TypeError)
+    expect(() => downloadEtlArtifact(value, artifactId)).toThrow(TypeError)
+    expect(request).not.toHaveBeenCalled()
+  })
+  it.each(['', 'a', 'A'.repeat(64), 'a'.repeat(63), `${artifactId}/extra`, `${artifactId}?role=REJECT`, `${artifactId}\n`, null])('refuses malformed artifact identity before either download request (%#)', value => {
+    expect(() => downloadEtlRejectArtifact(runId, value)).toThrow(TypeError)
+    expect(() => downloadEtlArtifact(runId, value)).toThrow(TypeError)
+    expect(request).not.toHaveBeenCalled()
   })
 })

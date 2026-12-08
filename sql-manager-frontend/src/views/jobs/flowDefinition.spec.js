@@ -888,3 +888,64 @@ describe('file-chain-v1 definition', () => {
     expect(canEditDefinition(payload.definition)).toBe(true)
   })
 })
+
+
+describe('dedicated REJECT file topology', () => {
+  function rejectDraft() {
+    const draft = emptyDraft()
+    draft.sourceKind = 'FILE_SOURCE'
+    draft.fileSource = { assetId: '8c494b30-0c0f-8a72-aeca-8edfa007bd83', format: 'CSV', fields: [{ name: 'id', type: 'INT64', nullable: false }] }
+    draft.sinkKind = 'FILE_SINK'
+    draft.fileSink.format = 'NDJSON'
+    draft.chain = { enabled: true, steps: [{ id: 'quality_guard', kind: 'ASSERT', config: {
+      predicate: { op: 'IS_NOT_NULL', field: 'id' }, quality: parseEtlJson('{"action":"REJECT","maxFailures":9223372036854775807,"maxFailureRatioBps":0}')
+    } }] }
+    return draft
+  }
+  it('round-trips the exact three-node DSL with custom IDs and exact/zero thresholds without client budgets or capability', () => {
+    const draft = rejectDraft()
+    const payload = draftPayload(draft)
+    payload.definition.nodes[0].id = 'read_orders'
+    payload.definition.edges[0].source = 'read_orders'
+    payload.definition.nodes[2].id = 'main_file'
+    payload.definition.edges[1].target = 'main_file'
+    expect(canEditDefinition(payload.definition)).toBe(true)
+    const reloaded = draftPayload(readDraft(payload))
+    expect(stringifyEtlJson(reloaded)).toBe(stringifyEtlJson(payload))
+    expect(stringifyEtlJson(reloaded)).toContain('"maxFailures":9223372036854775807')
+    expect(reloaded.definition.nodes[1].config.quality.maxFailureRatioBps).toBe(0)
+    expect(reloaded).not.toHaveProperty('capabilityVersion')
+    expect(reloaded.definition.nodes[1].config).not.toHaveProperty('reject')
+  })
+  it.each([
+    ['HTTP source', draft => { draft.sourceKind = 'HTTP_SOURCE' }],
+    ['JDBC source', draft => { draft.sourceKind = 'JDBC_SOURCE' }],
+    ['JDBC sink', draft => { draft.sinkKind = 'JDBC_SINK' }],
+    ['CSV sink', draft => { draft.fileSink.format = 'CSV' }],
+    ['JSON_ARRAY sink', draft => { draft.fileSink.format = 'JSON_ARRAY' }],
+    ['extra MAP', draft => { draft.chain.steps.push(emptyChainStep('MAP', 2)) }],
+    ['extra ASSERT', draft => { draft.chain.steps.push(emptyChainStep('ASSERT', 2)) }],
+    ['FILTER policy', draft => { draft.chain.steps[0].kind = 'FILTER' }]
+  ])('blocks %s and preserves the existing REJECT policy', (_name, mutate) => {
+    const draft = rejectDraft()
+    const original = stringifyEtlJson(draft.chain.steps[0].config.quality)
+    mutate(draft)
+    expect(() => draftPayload(draft)).toThrow(TypeError)
+    expect(stringifyEtlJson(draft.chain.steps[0].config.quality)).toBe(original)
+  })
+  it('keeps malformed, null and future REJECT history read-only instead of repairing it', () => {
+    const valid = draftPayload(rejectDraft())
+    for (const policy of [null, { action: 'FUTURE_REJECT' }, { action: 'REJECT', extra: true }, { action: 'REJECT', maxFailures: '0' }]) {
+      const copy = cloneJson(valid)
+      copy.definition.nodes[1].config.quality = policy
+      expect(canEditDefinition(copy.definition)).toBe(false)
+      expect(() => readDraft(copy)).toThrow(TypeError)
+      expect(copy.definition.nodes[1].config.quality).toEqual(policy)
+    }
+  })
+  it('accepts a genuine zero limit rather than treating it as disabled', () => {
+    const draft = rejectDraft()
+    draft.chain.steps[0].config.quality = { action: 'REJECT', maxFailures: 0, maxFailureRatioBps: 0 }
+    expect(draftPayload(readDraft(draftPayload(draft))).definition.nodes[1].config.quality).toEqual(draft.chain.steps[0].config.quality)
+  })
+})

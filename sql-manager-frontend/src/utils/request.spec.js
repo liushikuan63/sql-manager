@@ -64,11 +64,11 @@ describe('request 拦截器', () => {
   it('原样返回成功的 CSV Blob，并把 JSON Blob 错误还原为业务错误', async () => {
     const csv = new Blob(['id\\r\\n1\\r\\n'], { type: 'text/csv;charset=UTF-8' })
     respondWith(csv)
-    await expect(service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true })).resolves.toBe(csv)
+    await expect(service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })).resolves.toBe(csv)
 
     const payload = { code: 409, message: 'ETL_ARTIFACT_UNAVAILABLE' }
     respondWith(new Blob([JSON.stringify(payload)], { type: 'application/json' }))
-    const error = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true }).catch(failure => failure)
+    const error = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }).catch(failure => failure)
     expect(error.code).toBe(409)
     expect(error.message).toBe(payload.message)
     expect(error.payload).toEqual(payload)
@@ -80,7 +80,7 @@ describe('request 拦截器', () => {
     failure.response = { status: 403, data: new Blob([JSON.stringify(payload)], { type: 'application/problem+json' }), headers: {}, config: {} }
     failWith(failure)
 
-    const error = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true }).catch(value => value)
+    const error = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }).catch(value => value)
     expect(error.message).toBe(payload.message)
     expect(error.response.data).toEqual(payload)
   })
@@ -89,7 +89,7 @@ describe('request 拦截器', () => {
     const blob = new Blob([body], { type: 'application/json;charset=UTF-8' })
     const parse = vi.spyOn(JSON, 'parse')
     respondWith(blob)
-    const result = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true })
+    const result = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })
     expect(result).toBe(blob)
     expect(parse).not.toHaveBeenCalled()
   })
@@ -103,14 +103,14 @@ describe('request 拦截器', () => {
     const blob = new Blob([body], { type: 'application/x-ndjson;charset=UTF-8' })
     const parse = vi.spyOn(JSON, 'parse')
     respondWith(blob)
-    const result = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true })
+    const result = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })
     expect(result).toBe(blob)
     expect(parse).not.toHaveBeenCalled()
   })
 
   it.each(['{}', '[]\n', '\n', ' {"id":1}\n', '{"id":1}\r'])('rejects malformed NDJSON artifact framing (%#)', async body => {
     respondWith(new Blob([body], { type: 'application/x-ndjson' }))
-    await expect(service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true }))
+    await expect(service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }))
       .rejects.toThrow('ETL_ARTIFACT_INVALID_RESPONSE')
   })
 
@@ -122,13 +122,13 @@ describe('request 拦截器', () => {
     ['application/problem+json', '[]'], ['application/octet-stream', '[]']
   ])('rejects non-artifact framing or MIME %s (%#)', async (mime, body) => {
     respondWith(new Blob([body], { type: mime }))
-    const error = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true }).catch(value => value)
+    const error = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }).catch(value => value)
     expect(error.message).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
   })
 
   it('rejects Result success objects and blob responses outside artifact downloads', async () => {
     respondWith(new Blob([JSON.stringify({ code: 0, data: 'not a CSV' })], { type: 'application/json' }))
-    const jsonSuccess = await service.get('/etl/runs/run/artifacts/a/download', { responseType: 'blob', silent: true }).catch(error => error)
+    const jsonSuccess = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }).catch(error => error)
     expect(jsonSuccess.message).toBe('ETL_ARTIFACT_INVALID_RESPONSE')
     respondWith(new Blob(['not a CSV'], { type: 'text/csv' }))
     const unrelated = await service.get('/etl/runs/run/artifacts', { responseType: 'blob', silent: true }).catch(error => error)
@@ -325,5 +325,54 @@ describe('request 拦截器', () => {
     expect(store.token).toBe('token-B')
     expect(store.isIdentityReady).toBe(false)
     expect(store.canOperate).toBe(false)
+  })
+})
+
+
+describe('precise independent REJECT blob route', () => {
+  const runId = '0d161abc-6641-452f-9f7b-fc62ed84ee39'
+  const artifactId = 'a'.repeat(64)
+  const route = `/etl/runs/${runId}/reject-artifact/${artifactId}/download`
+  beforeEach(() => { localStorage.clear(); setActivePinia(createPinia()); vi.spyOn(router, 'push').mockResolvedValue(undefined) })
+  afterEach(() => { service.defaults.adapter = originalAdapter })
+  it.each(['', '{"record":{"id":9223372036854775807,"amount":0.10000000000000000500}}\n', `{"record":{"name":"${'x'.repeat(65536)}"}}\n`])('preserves empty, typed and large NDJSON as the same raw Blob (%#)', async text => {
+    const blob = new Blob([text], { type: 'application/x-ndjson;charset=UTF-8' })
+    const parse = vi.spyOn(JSON, 'parse')
+    respondWith(blob)
+    expect(await service.get(route, { responseType: 'blob', silent: true })).toBe(blob)
+    expect(parse).not.toHaveBeenCalled()
+  })
+  it.each([
+    `/etl/runs/run/reject-artifact/${artifactId}/download`,
+    `/etl/runs/${runId}/reject-artifact/a/download`, `${route}?format=CSV`, `${route}#download`, `${route}/`, `${route}\n`,
+    `/etl/runs/${runId}/reject-artifacts/${artifactId}/download`, `/etl/runs/${runId}/reject-artifact`,
+    `/etl/runs/${runId}%2Fother/reject-artifact/${artifactId}/download`,
+    `/etl/runs/${runId}/artifacts/${artifactId}%2f/download`,
+    `/etl/runs/${runId}/artifacts/${artifactId}/download?format=NDJSON`
+  ])('refuses blob responses outside exactly the two frozen download paths (%#)', async url => {
+    respondWith(new Blob([], { type: 'application/x-ndjson' }))
+    await expect(service.get(url, { responseType: 'blob', silent: true })).rejects.toThrow('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+  it('does not allow a non-GET blob on either download path', async () => {
+    respondWith(new Blob([], { type: 'application/x-ndjson' }))
+    await expect(service.post(route, {}, { responseType: 'blob', silent: true })).rejects.toThrow('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+  it.each([['text/csv', 'id\r\n'], ['application/json', '[]'], ['application/octet-stream', '']])('rejects PRIMARY-only or unknown MIME on the REJECT path (%#)', async (type, text) => {
+    respondWith(new Blob([text], { type }))
+    await expect(service.get(route, { responseType: 'blob', silent: true })).rejects.toThrow('ETL_ARTIFACT_INVALID_RESPONSE')
+  })
+  it.each([403, 409, 503])('decodes HTTP %s JSON Blob errors without returning a file', async status => {
+    const payload = { code: status, messageKey: 'http.forbidden', message: 'Server error' }
+    const error = Object.assign(new Error('HTTP error'), { response: { status, data: new Blob([JSON.stringify(payload)], { type: 'application/problem+json' }) } })
+    failWith(error)
+    const result = await service.get(route, { responseType: 'blob', silent: true }).catch(value => value)
+    expect(result.response.data).toEqual(payload)
+    expect(result.message).toBe(translate('http.forbidden'))
+  })
+  it('retains the existing session expiry behavior for REJECT JSON Blob 401', async () => {
+    useUserStore().setToken('expired')
+    respondWith(new Blob([JSON.stringify({ code: 401, message: 'Unauthorized' })], { type: 'application/json' }))
+    await expect(service.get(route, { responseType: 'blob', silent: true })).rejects.toMatchObject({ code: 401 })
+    expect(localStorage.getItem('token')).toBeNull()
   })
 })

@@ -330,6 +330,59 @@ public class EtlFlowStore {
         return safely(() -> transaction(() -> run(id, false)));
     }
 
+    /**
+     * Independent artifact read only: authenticate before loading private observations and before
+     * any file I/O. A repeatable-read transaction keeps run/version/role facts on one snapshot.
+     * No summary or diagnostics parser participates, and no confirmation/repair is performed.
+     */
+    RejectArtifactReadContext rejectArtifactReadContext(String runId, long actorId, String role) {
+        if (actorId < 1 || !("ADMIN".equals(role) || "DBA".equals(role))) {
+            throw error("ETL_ARTIFACT_FORBIDDEN", 403);
+        }
+        final String id = identifier(runId);
+        TransactionTemplate reads = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        reads.setReadOnly(true);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        return safely(() -> reads.execute(transaction -> {
+            Map<String, Object> current = run(id, false);
+            if (!("ADMIN".equals(role) || number(current, "createBy") == actorId)) {
+                throw error("ETL_ARTIFACT_FORBIDDEN", 403);
+            }
+            long generation = number(current, "executionGeneration");
+            Object hashValue = current.get("snapshotHash");
+            if (generation < 1 || !(hashValue instanceof String)
+                    || !((String) hashValue).matches("[0-9a-f]{64}")) {
+                throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            String hash = (String) hashValue;
+            JsonNode snapshot = owningSnapshot(current, hash);
+            if (!EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+                // Old/non-selected runs have no role. An unexpected persisted role is corruption,
+                // not permission to derive a caller-defined Plan or synthesize NOT_PUBLISHED.
+                Long count = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_reject WHERE id=?", Long.class, id);
+                if (count == null || count != 0L) throw error("ETL_REJECT_ARTIFACT_CORRUPT", 503);
+                return new RejectArtifactReadContext(null, null);
+            }
+            EtlRejectArtifactContract.Plan plan = deriveRejectPlan(snapshot, id, generation, hash);
+            List<ObjectNode> observations = rejectObservations(current, plan);
+            return new RejectArtifactReadContext(plan, observations.isEmpty() ? null : observations.get(0));
+        }));
+    }
+
+    /** Only this store can mint an authenticated owning context; the Plan is immutable. */
+    static final class RejectArtifactReadContext {
+        private final EtlRejectArtifactContract.Plan plan;
+        private final ObjectNode observation;
+
+        private RejectArtifactReadContext(EtlRejectArtifactContract.Plan plan, ObjectNode observation) {
+            this.plan = plan;
+            this.observation = observation == null ? null : observation.deepCopy();
+        }
+
+        EtlRejectArtifactContract.Plan plan() { return plan; }
+        ObjectNode observation() { return observation == null ? null : observation.deepCopy(); }
+    }
+
     /** Owning persisted bytes and version identity establish trust; a caller-supplied Plan cannot. */
     EtlRejectArtifactContract.Plan rejectPlan(String runId, long expectedGeneration, String expectedSnapshotHash) {
         final String id = identifier(runId);

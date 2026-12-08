@@ -22,25 +22,31 @@ public class EtlArtifactAccessService {
 
     public List<ObjectNode> list(String runId, long actorId, String role) {
         RunArtifactContext context = context(runId, actorId, role);
-        if (!EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
+        boolean rejectPrimary = EtlRejectSnapshotContract.supports(context.snapshot.path("capabilityVersion").asText());
+        if (!rejectPrimary && !EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
             return Collections.emptyList();
         }
-        ObjectNode artifact = artifacts.inspect(context.snapshot, context.runId, context.generation,
-                context.snapshotHash, EtlFileOutputContract.artifactId(context.runId, context.generation,
-                        context.snapshotHash, context.snapshot.path("plan").path("sink").path("nodeId").asText()));
+        String artifactId = EtlFileOutputContract.artifactId(context.runId, context.generation,
+                context.snapshotHash, context.snapshot.path("plan").path("sink").path("nodeId").asText());
+        ObjectNode artifact = rejectPrimary
+                ? artifacts.inspectRejectPrimary(context.snapshot, context.runId, context.generation, context.snapshotHash, artifactId)
+                : artifacts.inspect(context.snapshot, context.runId, context.generation, context.snapshotHash, artifactId);
         verifyRowCount(context.summary, artifact);
         return Collections.singletonList(EtlArtifactStore.publicView(artifact));
     }
 
     public Download open(String runId, String artifactId, long actorId, String role) {
         RunArtifactContext context = context(runId, actorId, role);
-        if (!EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
+        boolean rejectPrimary = EtlRejectSnapshotContract.supports(context.snapshot.path("capabilityVersion").asText());
+        if (!rejectPrimary && !EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
             throw unavailable();
         }
-        ObjectNode artifact = artifacts.inspect(context.snapshot, context.runId, context.generation,
-                context.snapshotHash, artifactId);
+        ObjectNode artifact = rejectPrimary
+                ? artifacts.inspectRejectPrimary(context.snapshot, context.runId, context.generation, context.snapshotHash, artifactId)
+                : artifacts.inspect(context.snapshot, context.runId, context.generation, context.snapshotHash, artifactId);
         verifyRowCount(context.summary, artifact);
-        InputStream content = artifacts.open(context.snapshot, artifact);
+        InputStream content = rejectPrimary ? artifacts.openRejectPrimary(context.snapshot, artifact)
+                : artifacts.open(context.snapshot, artifact);
         return new Download(artifact, content);
     }
 

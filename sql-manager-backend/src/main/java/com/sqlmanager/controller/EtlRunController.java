@@ -8,6 +8,7 @@ import com.sqlmanager.service.etl.EtlArtifactFormat;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlRunService;
+import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import com.sqlmanager.config.RequireRoles;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.HttpHeaders;
@@ -31,11 +32,14 @@ public class EtlRunController {
     private final EtlRunService runs;
     private final EtlArtifactAccessService artifacts;
     private final RuntimeExecutionGate gate;
+    private final EtlRejectArtifactAccessService rejectArtifacts;
 
-    public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate) {
+    public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate,
+                            EtlRejectArtifactAccessService rejectArtifacts) {
         this.runs = runs;
         this.artifacts = artifacts;
         this.gate = gate;
+        this.rejectArtifacts = rejectArtifacts;
     }
 
     @PostMapping(value = "/flows/{flowId}/runs", consumes = "application/json")
@@ -75,6 +79,26 @@ public class EtlRunController {
                 .contentLength(metadata.path("sizeBytes").longValue())
                 .header(HttpHeaders.CONTENT_DISPOSITION,
                         "attachment; filename=\"" + metadata.path("artifactId").asText() + format.extension() + "\"")
+                .body(new InputStreamResource(download.getContent()));
+    }
+
+    @GetMapping("/runs/{runId}/reject-artifact")
+    public Result<?> rejectArtifact(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        return Result.success(rejectArtifacts.read(runId, actor(request), role(request)));
+    }
+
+    @GetMapping("/runs/{runId}/reject-artifact/{artifactId}/download")
+    public ResponseEntity<InputStreamResource> downloadRejectArtifact(@PathVariable String runId,
+            @PathVariable String artifactId, HttpServletRequest request) {
+        gate.assertReady();
+        EtlRejectArtifactAccessService.Download download = rejectArtifacts.open(runId, artifactId, actor(request), role(request));
+        ObjectNode metadata = download.getMetadata();
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType("application/x-ndjson;charset=UTF-8"))
+                .contentLength(metadata.path("sizeBytes").longValue())
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"" + metadata.path("artifactId").asText() + ".ndjson\"")
                 .body(new InputStreamResource(download.getContent()));
     }
 

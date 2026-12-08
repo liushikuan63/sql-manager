@@ -24,6 +24,29 @@ class I18nApiContractTest {
     }
 
     @Test
+    void artifactAccessErrorsHaveActualChineseAndEnglishMessagesAndStableKeys() {
+        I18nConfig config = new I18nConfig();
+        String[] codes = {"ETL_AUTH_REQUIRED", "ETL_ARTIFACT_FORBIDDEN", "ETL_ARTIFACT_UNAVAILABLE",
+                "ETL_REJECT_ARTIFACT_UNAVAILABLE", "ETL_REJECT_ARTIFACT_CORRUPT", "ETL_REJECT_ARTIFACT_CONFLICT",
+                "ETL_SNAPSHOT_CORRUPT", "ETL_NOT_FOUND", "ETL_INVALID_ARGUMENT", "ETL_STORE_UNAVAILABLE",
+                "ETL_FILE_OUTPUT_HOST_UNSUPPORTED", "ETL_RUNTIME_UNAVAILABLE", "ETL_INTERNAL_ERROR"};
+        for (String code : codes) {
+            for (Locale locale : new Locale[]{Locale.US, Locale.SIMPLIFIED_CHINESE}) {
+                LocaleContextHolder.setLocale(locale);
+                Result<?> result = Result.localizedFail(409, code, "etl.error." + code);
+                new ResultLocalizationAdvice(new I18nMessageService(config.messageSource()))
+                        .beforeBodyWrite(result, null, null, null, null, null);
+                assertEquals("etl.error." + code, result.getMessageKey());
+                org.junit.jupiter.api.Assertions.assertNotEquals(code, result.getMessage());
+                org.junit.jupiter.api.Assertions.assertNotEquals(result.getMessageKey(), result.getMessage());
+                org.junit.jupiter.api.Assertions.assertFalse(result.getMessage().trim().isEmpty());
+                if (Locale.US.equals(locale)) org.junit.jupiter.api.Assertions.assertTrue(result.getMessage().matches("[\\x00-\\x7f]+"));
+                else org.junit.jupiter.api.Assertions.assertTrue(result.getMessage().matches("(?s).*[\\u4e00-\\u9fff].*"));
+            }
+        }
+    }
+
+    @Test
     void normalizesRegionalAcceptLanguageAndKeepsAStableErrorKey() {
         I18nConfig config = new I18nConfig();
         LocaleResolver resolver = config.localeResolver();

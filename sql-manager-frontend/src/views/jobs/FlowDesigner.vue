@@ -247,7 +247,7 @@
                     <template v-if="chainStepForStage(stage).kind === 'ASSERT'">
                       <el-form-item :label="t('jobs.chain.qualityAction')" :for="`${stage}-quality-action`">
                         <el-select :id="`${stage}-quality-action`" :model-value="chainStepForStage(stage).config.quality?.action || 'STRICT'" :disabled="editorLocked" :data-testid="`chain-quality-action-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.qualityAction')" v-quality-aria="{ invalid: !!chainQualityErrors[chainStepIndex(stage)], describedBy: `${stage}-quality-help` }" @update:model-value="updateAssertionAction(chainStepIndex(stage), $event)">
-                          <el-option v-for="action in ['STRICT', 'WARN', 'DROP']" :key="action" :label="t(`jobs.chain.qualityActions.${action}`)" :value="action" />
+                          <el-option v-for="action in assertionActions(chainStepIndex(stage))" :key="action" :label="t(`jobs.chain.qualityActions.${action}`)" :value="action" />
                         </el-select>
                       </el-form-item>
                       <div v-if="chainStepForStage(stage).config.quality" v-quality-visibility class="budget-grid quality-limits">
@@ -258,7 +258,7 @@
                           <el-input :id="`${stage}-quality-ratio`" :model-value="qualityLimitText(chainStepIndex(stage), 'maxFailureRatioBps')" :disabled="editorLocked" inputmode="decimal" :placeholder="t('jobs.chain.qualityUnlimited')" :aria-invalid="!!chainQualityErrors[chainStepIndex(stage)]" :aria-describedby="`${stage}-quality-help`" :data-testid="`chain-quality-ratio-${chainStepIndex(stage)}`" @update:model-value="updateQualityLimit(chainStepIndex(stage), 'maxFailureRatioBps', $event)" />
                         </el-form-item>
                       </div>
-                      <p :id="`${stage}-quality-help`" :class="chainQualityErrors[chainStepIndex(stage)] ? 'inline-error' : 'field-hint'" :role="chainQualityErrors[chainStepIndex(stage)] ? 'alert' : undefined">{{ chainQualityErrors[chainStepIndex(stage)] || t('jobs.chain.qualityHint') }}</p>
+                      <p :id="`${stage}-quality-help`" :class="chainQualityErrors[chainStepIndex(stage)] ? 'inline-error' : 'field-hint'" :role="chainQualityErrors[chainStepIndex(stage)] ? 'alert' : undefined">{{ chainQualityErrors[chainStepIndex(stage)] || t(chainStepForStage(stage).config.quality?.action === 'REJECT' ? 'jobs.chain.rejectHint' : 'jobs.chain.qualityHint') }}</p>
                     </template>
                     <template v-if="predicateJsonVisible(chainStepIndex(stage))">
                       <el-form-item :label="t('jobs.chain.predicateExpression')" :for="`${stage}-expression`">
@@ -636,6 +636,7 @@
                 </li>
               </ul>
             </section>
+            <RunRejectArtifact v-if="kind === 'runs' && userStore.canOperate" :run="details.runs" :flow-id="flow.id" :active="activeTab === 'runs'" />
             <details class="technical-details"><summary>{{ t('jobs.workspace.technicalDetails') }}</summary><pre tabindex="0">{{ pretty(kind === 'runs' ? runDetailsForDisplay(details[kind]) : details[kind]) }}</pre></details>
           </details>
         </el-card>
@@ -654,10 +655,11 @@ import { getFlow, createFlow, saveFlowDraft, validateFlow, publishFlow, getFlowV
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
+import RunRejectArtifact from './RunRejectArtifact.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -933,8 +935,17 @@ const predicateJsonText = index => {
   return predicateJsonDrafts[step?.id]?.text ?? stringifyEtlJson(step?.config.predicate, undefined, 2)
 }
 const predicateJsonError = index => predicateJsonDrafts[form.chain.steps[index]?.id]?.error || ''
-const chainQualityErrors = computed(() => form.chain.steps.map(step => step.kind === 'ASSERT'
-  && 'quality' in step.config && !validQualityPolicy(step.config.quality) ? t('jobs.chain.qualityInvalid') : ''))
+function assertionActions(stepIndex) {
+  const actions = ['STRICT', 'WARN', 'DROP']
+  // An existing invalid selection remains visible so the user can deliberately repair it.
+  if (rejectTopologyAllowed(form) || form.chain.steps[stepIndex]?.config?.quality?.action === 'REJECT') actions.push('REJECT')
+  return actions
+}
+const chainQualityErrors = computed(() => form.chain.steps.map(step => {
+  if (step.kind !== 'ASSERT' || !('quality' in step.config)) return ''
+  if (!validQualityPolicy(step.config.quality)) return t('jobs.chain.qualityInvalid')
+  return step.config.quality.action === 'REJECT' && !rejectTopologyAllowed(form) ? t('jobs.chain.rejectTopology') : ''
+}))
 const chainDraftError = computed(() => chainStringErrors.value.find(Boolean) || chainNumberErrors.value.find(Boolean)
   || chainDateErrors.value.find(Boolean) || chainQualityErrors.value.find(Boolean)
   || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || '')
@@ -1461,7 +1472,7 @@ function removeChainMapping(stepIndex, index) {
   step.config.mappings.splice(index, 1)
 }
 function updateAssertionAction(stepIndex, action) {
-  if (!editableChainStep(stepIndex, 'ASSERT') || !['STRICT', 'WARN', 'DROP'].includes(action)) return
+  if (!editableChainStep(stepIndex, 'ASSERT') || !assertionActions(stepIndex).includes(action)) return
   const config = form.chain.steps[stepIndex].config
   if (action === 'STRICT') {
     delete config.quality

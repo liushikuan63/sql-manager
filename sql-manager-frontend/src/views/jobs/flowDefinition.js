@@ -128,7 +128,7 @@ export function validHttpRetry(retry) {
 }
 
 export function validQualityPolicy(quality) {
-  if (!object(quality) || !['WARN', 'DROP'].includes(quality.action)
+  if (!object(quality) || !['WARN', 'DROP', 'REJECT'].includes(quality.action)
     || Object.keys(quality).some(key => !['action', 'maxFailures', 'maxFailureRatioBps'].includes(key))) return false
   if ('maxFailures' in quality) {
     const value = quality.maxFailures
@@ -139,6 +139,14 @@ export function validQualityPolicy(quality) {
   }
   return !('maxFailureRatioBps' in quality) || Number.isInteger(quality.maxFailureRatioBps)
     && quality.maxFailureRatioBps >= 0 && quality.maxFailureRatioBps <= 10000
+}
+
+/** REJECT is one dedicated file-to-file graph; changing endpoints never rewrites its policy. */
+export function rejectTopologyAllowed(draft) {
+  return draft?.dag?.enabled !== true && draft?.chain?.enabled === true
+    && draft.sourceKind === 'FILE_SOURCE' && draft.sinkKind === 'FILE_SINK'
+    && draft.fileSink?.format === 'NDJSON' && Array.isArray(draft.chain.steps)
+    && draft.chain.steps.length === 1 && draft.chain.steps[0]?.kind === 'ASSERT'
 }
 
 // Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
@@ -353,6 +361,10 @@ function canEditChainDefinition(definition) {
     outgoing.set(edge.source, 1)
     incoming.set(edge.target, 1)
   }
+  const rejectNodes = definition.nodes.filter(node => node.config?.quality?.action === 'REJECT')
+  if (rejectNodes.length && (rejectNodes.length !== 1 || definition.nodes.length !== 3
+    || rejectNodes[0].kind !== 'ASSERT' || nodes.get(source)?.kind !== 'FILE_SOURCE'
+    || nodes.get(sink)?.kind !== 'FILE_SINK' || nodes.get(sink)?.config?.format !== 'NDJSON')) return false
   const hasRestrictedTransform = definition.nodes.some(node => [...valueTransformKinds, 'ASSERT'].includes(node.kind))
   if (hasRestrictedTransform && (!source || !sink)) return false
   if (!source || !sink) {
