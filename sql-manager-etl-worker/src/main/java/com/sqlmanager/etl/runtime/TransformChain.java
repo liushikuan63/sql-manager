@@ -151,6 +151,17 @@ final class TransformChain {
     Execution execution(NodeMetrics metrics) { return new Execution(metrics, null); }
     Execution execution(NodeMetrics metrics, Rejections rejections) { return new Execution(metrics, rejections); }
 
+    /** B5a only admits a single ASSERT with an exact, frozen rejection record declaration. */
+    boolean matchesRejectDestination(String nodeId, int ruleIndex, Integer fieldIndex,
+                                     List<RecordSnapshotSupport.FieldSpec> fields) {
+        if (stages.size() != 1 || ruleIndex != 0 || !sourceSpecs.equals(fields)) return false;
+        BoundStage bound = stages.getFirst();
+        AssertionRule rule = bound.stage().assertion();
+        return bound.nodeId().equals(nodeId) && rule != null
+                && rule.policy().action() == AssertionQualityPolicy.Action.REJECT
+                && java.util.Objects.equals(rule.fieldIndex(), fieldIndex);
+    }
+
     /** Single-use run state. The source lifecycle gate owns callback/thread admission. */
     final class Execution {
         private final NodeMetrics metrics;

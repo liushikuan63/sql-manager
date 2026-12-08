@@ -1,6 +1,6 @@
 # ASSERT 质量策略：EXP06B 分阶段合同
 
-B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线；**新质量实体包与拒绝文件交付尚未验收，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
+B1 已实现 worker 内部不可变质量计划、每次运行独立的计量和输入完成检查。B2 在后端与 worker 以显式新 capability 开放 WARN/DROP，B3 增加正式设计器配置，B4 修复正式文件输出包装的执行接线，B5a 增加非激活的拒绝文件内核；**新质量实体包与拒绝文件交付尚未完成验收，EXP06B 未完成。** 旧 capability 继续使用 `TransformChain.compile` 并拒绝质量字段，新 capability 才选择 `compileQuality`，旧 worker 不得忽略新配置。
 
 ## 配置与兼容
 
@@ -45,9 +45,19 @@ FILE/HTTP/JDBC 到文件的正式 `plan.source(...)` 包装也为每次创建保
 - DROP：违规行不交下游，节点只计 dropped，记录安全事件。
 - REJECT：违规行交给显式拒绝目的地，接受成功后才计 rejected。没有目的地或写入失败时运行失败，保留 input 大于已确认结果，不能当 DROP 或虚构拒绝成功。
 
-本阶段 REJECT 目的地仅为内部受测回调，**不等于拒绝产物已经可下载、发布或持久化**。回调接收原 typed row；计划和计数状态不保存行值。后续产物阶段必须冻结数据授权、格式、预算、关闭/发布、独立状态、下载身份及清理规则，避免把私密行值塞入安全诊断。
+B5a 为该内部回调增加独立 NDJSON 文件目的地，仍未接入外部 capability、START、RESULT、服务器存储、下载或正式 UI。回调接收原 typed row；计划和计数状态不保存行值。拒绝文件包含原行值，必须沿独立数据授权访问，不能塞入安全诊断；本地写入或发布成功不等于服务器已确认、已持久化或可下载。
 
 现阶段安全事件沿已有 TRANSFORM_VALUE_INVALID 枚举和 numeric rule/field 索引，最多 8 条并带截断事实。旧七字段摘要、独立诊断 schema5、RESULT/ACK/nonce/seq/generation/hash/fencing 不变。节点 output/rejected 只表示对应回调成功，不能证明主目标或拒绝产物已经提交。
+
+## B5a 内部拒绝文件与生命周期
+
+`RejectArtifactPlan` 冻结 run/generation/snapshot hash/storage、单个 REJECT ASSERT 的 node/rule/field、完整字段声明、独立 artifact ID/schema hash 及行数、累计字节、字段和单行 envelope 预算。完整字段声明包含字符串长度及时间小数精度；空输入也先核对目的地与转换链，不能等第一条违规行才发现不匹配。零行预算有效，字节预算沿既有文件预算保持正数。
+
+`RejectArtifactWriter` 复用生产 typed JSON codec。每行固定为 `schemaVersion,nodeId,ruleIndex,fieldIndex,record` 五字段 envelope，字节预算包含完整 UTF-8 和结尾 LF。只有整行写调用成功返回后才增加 accepted，转换链再增加 rejected；部分写失败不得确认该行。线程归属和操作中重入检查共同保护预算；即使 checkpoint 吞掉重入错误，外层操作也不能成功。
+
+`RejectArtifactStager` 独占并关闭传入源，只处理完整输入并 seal，不提交或发布任一目标。正常 EOF 后由内部 `finish` 判定最终阈值；只有这次调用产生的阈值异常可以标为完整阈值失败。源关闭和最终取消检查通过后才 seal。源尾错、下游失败、取消、关闭失败或 preflight 不匹配均使 writer 失效，调用方捕获错误后也不能继续 seal 部分集合。preflight 失败关闭独占源一次，附加关闭错误不得覆盖原错。
+
+本地状态为 WRITING、SEALED、PUBLISHED_LOCAL、FAILED_UNPUBLISHED、DISCARDED 或 UNKNOWN。seal 必须核对实际文件大小和 hash；publish 在调用文件副作用前先进入 UNKNOWN，异常不自动重放、不删除可能已发布的对象。只有可证明未发布的临时文件可以清理，清理结果不明继续保留 UNKNOWN。严格十六字段 descriptor 绑定身份和预算，但只是本地候选事实，没有服务器 CONFIRMED 语义。主目标与拒绝产物的独立结果、持久化后 ACK、恢复及分别授权下载仍须由 B5b 实现，外部 REJECT 继续拒绝。
 
 ## B1 实际验证与后续门
 
@@ -58,5 +68,7 @@ B2 合同门：backend 361 项、worker START 722 项、worker 实际图执行�
 B3 正式 UI 已完成本阶段验证：完整前端 1060 项实际通过、0 失败/跳过，lint/i18n/build 退出 0；最后的滚动取整修复另验质量聚焦 20 项、0 失败（570 项按筛选跳过）、lint/build 退出 0。正式新 dist 的 14 项浏览器检查通过，包含 Long.MAX_VALUE/0 的实际草稿保存读回、中间态和非法输入阻断、双语窄屏/矮屏、键盘和未知策略只读，最终 7 张截图逐张目检。原始英文裁切、响应式侧栏时序、非焦点误滚几何及半像素裁切失败证据均保留。此阶段浏览器使用已有 metrics 后端保存草稿，未执行新质量运行，不能替代后续新包实装。
 
 B4 的有效首红直接调用解析后的正式 JDBC→FILE 包装：18 个实际用例在首行错误进入旧转换入口，另 18 个 FILE 用例在 Windows 按 POSIX 条件跳过。修复后的 Linux/POSIX 受影响门 689 项全部实际执行，0 失败/错误/跳过，包含真实文件输入、H2 JDBC 游标到三种文件格式的 WARN/DROP、EOF 比例等界/越界、空输入与数值 0；源包装测试不自行替换转换链，也不冒充文件发布验收。Windows 生产/生命周期门 88 总、70 执行、18 平台跳过，其他受影响门 601 总、595 执行、6 平台跳过，均 0 失败/错误。三门输入保持冻结、限定清扫退出 0。最初两次 Linux 离线仓库配置失败没有执行测试，原证保留；使用专属离线配置后才执行上述 Linux 门，没有修改宿主配置或共享缓存。
+
+B5a 有效首红包含 EOF 后取消仍 seal、空源绕过完整目的地匹配，以及独审发现的失败后继续 seal、preflight 漏 close、同线程重入预算和 open checkpoint 错误清洗。修复后受影响门两端均为 1101 总：Windows 实际执行 1078、23 平台跳过（本批 POSIX 文件 5 项及 B4 文件 18 项）；Linux/POSIX 1101 项全部执行，均 0 失败/错误。两门 158 项冻结输入一致且与源码逐项相符，限定清扫退出 0。POSIX 五项真实文件用例核全文字节、0600、空文件、部分输入清理、碰撞不覆盖及实际发布后丢回执保留 UNKNOWN。新层专测 INT64/STRING/DECIMAL，其他 typed 编码复用既有 codec；这些不是生产双目标事务、RESULT/ACK 或恢复验收。
 
 下一步完成新包 WARN/DROP 实装，以及拒绝产物独立提交/恢复。实际新包 FILE/HTTP/JDBC 正反例、主目标与拒绝产物独立读回、未知结果仍待执行。EXP06C 跨记录规则继续依赖 EXP10。
