@@ -1,5 +1,6 @@
 package com.sqlmanager.controller;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.config.RuntimeExecutionGate;
@@ -85,7 +86,20 @@ public class EtlRunController {
     @GetMapping("/runs/{runId}/reject-artifact")
     public Result<?> rejectArtifact(@PathVariable String runId, HttpServletRequest request) {
         gate.assertReady();
-        return Result.success(rejectArtifacts.read(runId, actor(request), role(request)));
+        return new ExplicitDataResult<>(rejectArtifacts.read(runId, actor(request), role(request)));
+    }
+
+    /** Preserves explicit data:null under spring.jackson.default-property-inclusion=non_null. */
+    private static final class ExplicitDataResult<T> extends Result<T> {
+        ExplicitDataResult(T data) {
+            super(0, "操作成功", data, "result.success");
+        }
+
+        @Override
+        @JsonInclude(JsonInclude.Include.ALWAYS)
+        public T getData() {
+            return super.getData();
+        }
     }
 
     @GetMapping("/runs/{runId}/reject-artifact/{artifactId}/download")

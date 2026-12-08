@@ -218,6 +218,35 @@ class EtlRunControllerTest {
         verifyNoInteractions(artifacts, runs);
     }
 
+    @Test void rejectObservationPreservesExplicitNullDataFieldUnderProductionNonNullJackson() throws Exception {
+        com.fasterxml.jackson.databind.ObjectMapper nonNullMapper = new com.fasterxml.jackson.databind.ObjectMapper()
+                .setDefaultPropertyInclusion(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL);
+        MockMvc prodHttp = MockMvcBuilders.standaloneSetup(new EtlRunController(runs, artifacts, gate, rejectArtifacts))
+                .addInterceptors(new RoleAuthorizationInterceptor())
+                .setMessageConverters(new org.springframework.http.converter.json.MappingJackson2HttpMessageConverter(nonNullMapper))
+                .build();
+        ObjectNode observation = JsonNodeFactory.instance.objectNode().put("schemaVersion", 1).put("status", "NOT_PUBLISHED");
+        observation.putNull("artifact");
+        when(rejectArtifacts.read(RUN, 7L, "DBA")).thenReturn(null).thenReturn(observation);
+
+        String absentBody = prodHttp.perform(get("/etl/runs/" + RUN + "/reject-artifact")
+                        .requestAttr("role", "DBA").requestAttr("userId", 7L))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        com.fasterxml.jackson.databind.JsonNode absentJson = nonNullMapper.readTree(absentBody);
+        assertEquals(0, absentJson.path("code").asInt());
+        assertTrue(absentJson.has("data"), "Production NON_NULL Jackson must keep explicit data:null for historical/legacy absence");
+        assertTrue(absentJson.get("data").isNull());
+
+        String notPublishedBody = prodHttp.perform(get("/etl/runs/" + RUN + "/reject-artifact")
+                        .requestAttr("role", "DBA").requestAttr("userId", 7L))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        com.fasterxml.jackson.databind.JsonNode notPublishedJson = nonNullMapper.readTree(notPublishedBody);
+        assertTrue(notPublishedJson.path("data").has("artifact"));
+        assertTrue(notPublishedJson.path("data").get("artifact").isNull());
+    }
+
     @Test void rejectDownloadKeepsZeroAndTypedNdjsonBytesWithFixedServerMimeAndExtension() throws Exception {
         String artifactId = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
         for (String body : new String[]{"", "{\"schemaVersion\":1,\"nodeId\":\"guard\",\"ruleIndex\":0,\"fieldIndex\":0,"
