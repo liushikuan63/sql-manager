@@ -304,7 +304,7 @@ public class EtlJdbcCompiler {
         return quote + identifier.replace(quote, quote + quote) + quote;
     }
 
-    private ObjectNode inspectHttp(JsonNode node) {
+    ObjectNode inspectHttp(JsonNode node) {
         JsonNode config = node.get("config");
         ArrayNode fields = EtlFileSchema.validateHttpConfig(config);
         Map<String, Object> binding = httpPolicy.freeze(config.get("url").textValue());
@@ -318,7 +318,7 @@ public class EtlJdbcCompiler {
         return frozen;
     }
 
-    private ObjectNode inspectFile(JsonNode node) {
+    ObjectNode inspectFile(JsonNode node) {
         JsonNode config = node.get("config");
         ArrayNode fields = EtlFileSchema.validateConfig(config);
         String assetId = config.get("assetId").textValue();
@@ -399,7 +399,7 @@ public class EtlJdbcCompiler {
         }
     }
 
-    private ObjectNode inspect(JsonNode node, boolean target, Map<Long, String> references) {
+    ObjectNode inspect(JsonNode node, boolean target, Map<Long, String> references) {
         JsonNode config = node.path("config");
         long id = config.path("dataSourceId").longValue();
         DataSource dataSource = dataSources.selectById(id);
@@ -570,7 +570,7 @@ public class EtlJdbcCompiler {
                 + canonicalNamespace + "\u0000" + canonicalTable));
     }
 
-    private void validatePredicate(ObjectNode source, JsonNode config, ArrayNode mappings) {
+    void validatePredicate(ObjectNode source, JsonNode config, ArrayNode mappings) {
         String predicate = config.has("whereCondition") ? config.path("whereCondition").textValue().trim() : "";
         source.put("whereCondition", predicate);
         String dialect = source.path("dialect").asText();

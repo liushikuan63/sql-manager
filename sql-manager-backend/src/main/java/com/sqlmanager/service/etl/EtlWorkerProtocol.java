@@ -1,7 +1,12 @@
 package com.sqlmanager.service.etl;
 
+import com.fasterxml.jackson.core.JsonFactory;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import javax.crypto.Cipher;
@@ -31,9 +36,16 @@ import java.util.Set;
 
 final class EtlWorkerProtocol {
     static final int FRAME_BYTES = 16384;
+    static final int PREVIEW_FRAME_BYTES = 262144;
+    static final int PREVIEW_VERSION = 1;
     static final int START_BYTES = 2097152;
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "REJECT_PUBLISH", "REJECT_PUBLISHED", "RESULT");
+    private static final ObjectMapper PREVIEW_JSON = new ObjectMapper(new JsonFactory()
+            .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION))
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
+    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "REJECT_PUBLISH", "REJECT_PUBLISHED", "RESULT", "PREVIEW_RESULT");
+    private static final Set<String> TRUNCATION_REASONS = set("NONE", "READ_ROW_LIMIT", "SAMPLE_ROW_LIMIT", "HTTP_PAGE_LIMIT");
     private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
             "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
             "READ_FAILED", "WRITE_FAILED", "INVALID_VALUE", "ROW_LIMIT_EXCEEDED", "VALUE_LIMIT_EXCEEDED", "BATCH_LIMIT_EXCEEDED", "TIMEOUT",
@@ -46,6 +58,7 @@ final class EtlWorkerProtocol {
     private final EtlArtifactFormat fileOutputFormat;
     private JsonNode diagnosticsSnapshot;
     private EtlRejectArtifactContract.Plan rejectPlan;
+    private EtlPreviewCompiler.CompiledPreview previewContext;
     private long sequence;
 
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce) {
@@ -72,20 +85,31 @@ final class EtlWorkerProtocol {
         final PublicKey key;
         final int diagnosticsVersion;
         final int rejectArtifactVersion;
-        private Handshake(PublicKey key, int diagnosticsVersion, int rejectArtifactVersion) {
-            this.key = key; this.diagnosticsVersion = diagnosticsVersion; this.rejectArtifactVersion = rejectArtifactVersion;
+        final int previewVersion;
+        private Handshake(PublicKey key, int diagnosticsVersion, int rejectArtifactVersion, int previewVersion) {
+            this.key = key;
+            this.diagnosticsVersion = diagnosticsVersion;
+            this.rejectArtifactVersion = rejectArtifactVersion;
+            this.previewVersion = previewVersion;
         }
     }
 
     static Handshake readHandshake(InputStream input, boolean diagnosticsRequested) throws IOException {
-        return readHandshake(input, diagnosticsRequested, false);
+        return readHandshake(input, diagnosticsRequested, false, false);
     }
 
     static Handshake readHandshake(InputStream input, boolean diagnosticsRequested, boolean rejectRequested) throws IOException {
-        if (rejectRequested && !diagnosticsRequested) throw invalid();
+        return readHandshake(input, diagnosticsRequested, rejectRequested, false);
+    }
+
+    static Handshake readHandshake(InputStream input, boolean diagnosticsRequested, boolean rejectRequested,
+                                   boolean previewRequested) throws IOException {
+        if ((rejectRequested && !diagnosticsRequested)
+                || (previewRequested && (!diagnosticsRequested || rejectRequested))) throw invalid();
         ObjectNode frame = readFrame(input, FRAME_BYTES);
         try {
             if (rejectRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions", "rejectArtifactVersions");
+            else if (previewRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions", "previewVersions");
             else if (diagnosticsRequested) EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey", "diagnosticsVersions");
             else EtlGraphContract.fields(frame, "protocolVersion", "type", "keyAlgorithm", "keyBits", "publicKey");
             if (number(frame, "protocolVersion", 1) != 1 || !"HELLO".equals(string(frame, "type"))
@@ -100,7 +124,8 @@ final class EtlWorkerProtocol {
             if (rsa.getModulus().bitLength() != 2048 || !rsa.getPublicExponent().equals(java.math.BigInteger.valueOf(65537))) throw invalid();
             int diagnosticsVersion = offered(frame, "diagnosticsVersions", EtlNodeDiagnostics.VERSION);
             int rejectVersion = offered(frame, "rejectArtifactVersions", EtlRejectArtifactContract.VERSION);
-            return new Handshake(key, diagnosticsVersion, rejectVersion);
+            int previewVersion = offered(frame, "previewVersions", PREVIEW_VERSION);
+            return new Handshake(key, diagnosticsVersion, rejectVersion, previewVersion);
         } catch (Exception unsafe) {
             throw invalid();
         }
@@ -145,6 +170,27 @@ final class EtlWorkerProtocol {
     }
 
     boolean rejectArtifactSelected() { return rejectPlan != null; }
+
+    void enablePreview(Handshake hello, JsonNode start, EtlPreviewCompiler.CompiledPreview compiled) throws IOException {
+        try {
+            if (sequence != 0 || rejectPlan != null || previewContext != null || compiled == null || hello == null
+                    || hello.diagnosticsVersion != EtlNodeDiagnostics.VERSION
+                    || hello.previewVersion != PREVIEW_VERSION
+                    || hello.rejectArtifactVersion != 0
+                    || number(start, "protocolVersion", 1) != 1 || !"START".equals(string(start, "type"))
+                    || number(start, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION
+                    || number(start, "previewVersion", 1) != PREVIEW_VERSION
+                    || !runId.equals(string(start, "runId")) || generation != 1L || number(start, "generation", 1) != 1L
+                    || !snapshotHash.equals(string(start, "snapshotHash")) || !same(nonce, string(start, "nonce"))
+                    || !EtlGraphContract.canonical(compiled.snapshot).toString().equals(
+                            EtlGraphContract.canonical(start.get("snapshot")).toString())) {
+                throw invalid();
+            }
+            previewContext = compiled;
+        } catch (IOException | RuntimeException rejected) {
+            throw invalid();
+        }
+    }
 
     static ObjectNode sealStart(ObjectNode frame, PublicKey workerKey, SecureRandom random) throws IOException {
         JsonNode connections = frame.get("connections");
@@ -211,6 +257,16 @@ final class EtlWorkerProtocol {
                         .getBytes(StandardCharsets.UTF_8);
                 output.writeInt(value.length);
                 output.write(value);
+            } else if (frame.has("previewVersion")) {
+                if (number(frame, "previewVersion", 1) != PREVIEW_VERSION
+                        || number(frame, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION) throw invalid();
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                byte[] value = ("etl-preview-start-v1\0" + EtlGraphContract.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
             }
         }
         return bytes.toByteArray();
@@ -239,6 +295,7 @@ final class EtlWorkerProtocol {
     }
 
     ObjectNode read(InputStream input) throws IOException {
+        int maxFrameLimit = previewContext != null ? PREVIEW_FRAME_BYTES : FRAME_BYTES;
         ByteArrayOutputStream line = new ByteArrayOutputStream();
         for (;;) {
             int value = input.read();
@@ -247,15 +304,22 @@ final class EtlWorkerProtocol {
                 throw invalid();
             }
             if (value == '\n') break;
-            if (line.size() >= FRAME_BYTES) throw invalid();
+            if (line.size() >= maxFrameLimit) throw invalid();
             line.write(value);
         }
         try {
             byte[] raw = line.toByteArray();
-            ObjectNode frame = EtlGraphContract.readObject(new ByteArrayInputStream(raw));
+            ObjectNode frame = previewContext != null
+                    ? parsePreviewWireFrame(raw, previewContext.maxValueBytes)
+                    : EtlGraphContract.readObject(new ByteArrayInputStream(raw));
             String type = string(frame, "type");
             if (!TYPES.contains(type)) throw invalid();
-            if ("RESULT".equals(type)) {
+            if (!"PREVIEW_RESULT".equals(type) && raw.length > FRAME_BYTES) throw invalid();
+            if ("PREVIEW_RESULT".equals(type)) {
+                if (previewContext == null) throw invalid();
+                validatePreviewResult(frame, previewContext);
+            } else if ("RESULT".equals(type)) {
+                if (previewContext != null) throw invalid();
                 if (rejectPlan != null) {
                     requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
                             "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis", "diagnostics", "rejectArtifact");
@@ -279,6 +343,8 @@ final class EtlWorkerProtocol {
             } else if (fileOutputFormat != null && "AFTER_COMMIT".equals(type)) {
                 EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
                 frame.set("artifact", EtlFileOutputContract.descriptor(frame.get("artifact"), fileOutputFormat));
+            } else if (previewContext != null && !"MAY_WRITE".equals(type)) {
+                throw invalid();
             } else {
                 EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq");
             }
@@ -326,6 +392,95 @@ final class EtlWorkerProtocol {
         if (!valid || !CODES.contains(code) || number(frame, "batchedRows", 0) > number(frame, "readRows", 0)) throw invalid();
         number(frame, "valueBytes", 0);
         number(frame, "elapsedMillis", 0);
+    }
+
+    private static ObjectNode parsePreviewWireFrame(byte[] raw, int maxValueBytes) throws IOException {
+        String text = java.nio.charset.StandardCharsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(raw)).toString();
+        int depth = 0;
+        int roots = 0;
+        int tokens = 0;
+        try (JsonParser parser = PREVIEW_JSON.getFactory().createParser(text)) {
+            JsonToken token;
+            while ((token = parser.nextToken()) != null) {
+                if (++tokens > 100000) throw invalid();
+                if (token == JsonToken.START_OBJECT || token == JsonToken.START_ARRAY) {
+                    if (depth++ == 0) roots++;
+                    if (depth > 32) throw invalid();
+                } else if (token == JsonToken.END_OBJECT || token == JsonToken.END_ARRAY) {
+                    depth--;
+                } else if (token.isScalarValue() && depth == 0) {
+                    roots++;
+                }
+                if (roots > 1) throw invalid();
+                if (token == JsonToken.FIELD_NAME && parser.getTextLength() > 4096) throw invalid();
+                if (token == JsonToken.VALUE_STRING && parser.getTextLength() > Math.max(4096, maxValueBytes)) throw invalid();
+                if (token.isNumeric() && parser.getTextLength() > 1024) throw invalid();
+            }
+        }
+        JsonNode root = PREVIEW_JSON.readTree(text);
+        if (roots != 1 || depth != 0 || root == null || !root.isObject()) throw invalid();
+        return (ObjectNode) root;
+    }
+
+    private static void validatePreviewResult(ObjectNode frame, EtlPreviewCompiler.CompiledPreview context) throws IOException {
+        requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                "status", "code", "targetNodeId", "readRows", "sampleRows", "valueBytes", "elapsedMillis",
+                "truncated", "truncationReason", "fields", "rows", "diagnostics");
+        String status = string(frame, "status");
+        String code = string(frame, "code");
+        if (!CODES.contains(code)) throw invalid();
+        boolean succeeded = "SUCCEEDED".equals(status);
+        boolean failed = "FAILED".equals(status);
+        if ((!succeeded && !failed) || (succeeded != "NONE".equals(code))) throw invalid();
+        if (!context.targetNodeId.equals(string(frame, "targetNodeId"))) throw invalid();
+        long readRows = number(frame, "readRows", 0);
+        long sampleRows = number(frame, "sampleRows", 0);
+        long valueBytes = number(frame, "valueBytes", 0);
+        number(frame, "elapsedMillis", 0);
+        if (readRows > context.maxReadRows || sampleRows > context.maxSampleRows || valueBytes > context.maxSampleTotalBytes) {
+            throw invalid();
+        }
+        JsonNode truncatedNode = frame.get("truncated");
+        if (truncatedNode == null || !truncatedNode.isBoolean()) throw invalid();
+        boolean truncated = truncatedNode.booleanValue();
+        String reason = string(frame, "truncationReason");
+        if (!TRUNCATION_REASONS.contains(reason) || (truncated == "NONE".equals(reason))) throw invalid();
+        JsonNode fields = frame.get("fields");
+        if (fields == null || !fields.isArray()
+                || !EtlGraphContract.canonical(fields).toString().equals(
+                        EtlGraphContract.canonical(context.outputFields).toString())) {
+            throw invalid();
+        }
+        JsonNode rows = frame.get("rows");
+        if (rows == null || !rows.isArray() || rows.size() != sampleRows) throw invalid();
+        if (!succeeded && (sampleRows != 0 || truncated)) throw invalid();
+        for (JsonNode row : rows) {
+            if (row == null || !row.isObject() || row.size() != context.outputFields.size()) throw invalid();
+            for (JsonNode fieldSpec : context.outputFields) {
+                String colName = fieldSpec.get("name").textValue();
+                if (!row.has(colName)) throw invalid();
+                JsonNode cell = row.get(colName);
+                if (cell.isNull()) {
+                    if (!fieldSpec.get("nullable").booleanValue()) throw invalid();
+                    continue;
+                }
+                String colType = fieldSpec.get("type").textValue();
+                if ("INT64".equals(colType)) {
+                    if (!cell.isIntegralNumber() || !cell.canConvertToLong()) throw invalid();
+                } else if ("DECIMAL".equals(colType)) {
+                    if (!cell.isNumber()) throw invalid();
+                } else if ("BOOLEAN".equals(colType)) {
+                    if (!cell.isBoolean()) throw invalid();
+                } else {
+                    if (!cell.isTextual()) throw invalid();
+                }
+            }
+        }
+        frame.set("diagnostics", EtlNodeDiagnostics.normalizePreview(
+                frame.get("diagnostics"), context.prefixNodes, context.maxReadRows));
     }
 
     private static String string(JsonNode frame, String name) throws IOException {

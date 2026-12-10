@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -74,24 +76,26 @@ class EtlRejectResultAcknowledgementTest extends EtlResultSummaryFixture {
         assertObservationCounts(0, run);
     }
 
-    @Test
-    void ackWriteOrFlushFailureLeavesCommittedThreeRows() throws Exception {
-        for (boolean failFlush : new boolean[]{false, true}) {
-            ObjectNode snapshot = frozen();
-            String run = owningRun(snapshot, "FAILED");
-            String hash = runHash(run);
-            EtlWorkerProtocol protocol = selected(snapshot, run, hash);
-            ObjectNode frame = selectedResult(protocol, result(snapshot, run, hash,
-                    "FAILED", "INVALID_VALUE", "NOT_STARTED", unknownReject()));
-            FailingAckOutput output = new FailingAckOutput(failFlush);
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ackWriteOrFlushFailureLeavesCommittedThreeRows(boolean failFlush) throws Exception {
+        ObjectNode snapshot = frozen();
+        String run = owningRun(snapshot, "FAILED");
+        String hash = runHash(run);
+        EtlWorkerProtocol protocol = selected(snapshot, run, hash);
+        ObjectNode frame = selectedResult(protocol, result(snapshot, run, hash,
+                "FAILED", "INVALID_VALUE", "NOT_STARTED", unknownReject()));
+        FailingAckOutput output = new FailingAckOutput(failFlush);
 
-            assertThrows(IOException.class, () -> EtlResultAcknowledgement.persistAndAcknowledge(
-                    store, protocol, run, 2L, hash, frame, "ACKNOWLEDGED", output));
+        assertThrows(IOException.class, () -> EtlResultAcknowledgement.persistAndAcknowledge(
+                store, protocol, run, 2L, hash, frame, "ACKNOWLEDGED", output));
 
-            assertThreeObservations(jdbc, run);
-            assertEquals("FAILED", store.getRun(run).get("status"));
-            assertTrue(output.attempted);
-        }
+        assertThreeObservations(jdbc, run);
+        assertEquals("FAILED", store.getRun(run).get("status"));
+        assertEquals(1, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=?", Integer.class, run),
+                "the reservation remains until the owning Session closes the child");
+        assertTrue(output.attempted);
     }
 
     @Test

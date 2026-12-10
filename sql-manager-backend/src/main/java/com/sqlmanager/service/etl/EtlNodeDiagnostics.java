@@ -26,13 +26,32 @@ final class EtlNodeDiagnostics {
 
     static ObjectNode normalize(JsonNode diagnostics, JsonNode snapshot) {
         try {
-            fields(diagnostics, "version", "nodes", "events", "eventsTruncated");
-            if (number(diagnostics, "version", 1) != VERSION) throw invalid();
             Map<String, String> expected = identities(snapshot);
             // Each source can reach bounded DAG branches. Include the one row that exposes a row-limit failure.
             long maxRows = number(snapshot.path("plan").path("budgets"), "maxRows", 1);
             if (maxRows > 100_000) throw invalid();
-            long bound = MAX_NODES * (maxRows + 1);
+            return normalizeExpected(diagnostics, expected, maxRows);
+        } catch (RuntimeException unsafe) {
+            throw invalid(); // Never retain Jackson, identity, configuration or data text in an error.
+        }
+    }
+
+    static ObjectNode normalizePreview(JsonNode diagnostics, Map<String, String> expectedPrefixNodes, long maxReadRows) {
+        try {
+            if (expectedPrefixNodes == null || expectedPrefixNodes.isEmpty() || expectedPrefixNodes.size() > MAX_NODES
+                    || maxReadRows < 1 || maxReadRows > 1000) {
+                throw invalid();
+            }
+            return normalizeExpected(diagnostics, expectedPrefixNodes, maxReadRows);
+        } catch (RuntimeException unsafe) {
+            throw invalid();
+        }
+    }
+
+    private static ObjectNode normalizeExpected(JsonNode diagnostics, Map<String, String> expected, long maxRows) {
+        fields(diagnostics, "version", "nodes", "events", "eventsTruncated");
+        if (number(diagnostics, "version", 1) != VERSION) throw invalid();
+        long bound = MAX_NODES * (maxRows + 1);
             JsonNode nodes = diagnostics.get("nodes");
             if (!nodes.isArray() || nodes.size() != expected.size()) throw invalid();
             Map<String, ObjectNode> normalizedNodes = new TreeMap<>();
@@ -75,12 +94,9 @@ final class EtlNodeDiagnostics {
                 index(normalized, event, "ruleIndex"); index(normalized, event, "fieldIndex");
                 normalized.put("elapsedMillis", time); normalizedEvents.add(normalized);
             }
-            result.put("eventsTruncated", truncated.booleanValue());
-            if (result.toString().getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) throw invalid();
-            return result;
-        } catch (RuntimeException unsafe) {
-            throw invalid(); // Never retain Jackson, identity, configuration or data text in an error.
-        }
+        result.put("eventsTruncated", truncated.booleanValue());
+        if (result.toString().getBytes(StandardCharsets.UTF_8).length > MAX_BYTES) throw invalid();
+        return result;
     }
 
     static ObjectNode read(String encoded, JsonNode snapshot) {
