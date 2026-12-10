@@ -578,3 +578,21 @@ CREATE TABLE IF NOT EXISTS t_etl_notify_outbox (
     update_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_notify_outbox UNIQUE(dedupe_key)
 );
+
+-- EXP-13A: append-only JDBC watermark ledger. One row per (flow, version, source node); the cursor
+-- only moves forward after a committed run. The management ledger stays at 6.
+CREATE TABLE IF NOT EXISTS t_etl_watermark (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    flow_id VARCHAR(36) NOT NULL,
+    version_id VARCHAR(36) NOT NULL,
+    source_node_id VARCHAR(128) NOT NULL,
+    state_version INT NOT NULL,
+    cursor_json TEXT NOT NULL,
+    cursor_hash VARCHAR(64) NOT NULL,
+    committed_generation BIGINT NOT NULL,
+    committed_run_id VARCHAR(36) NOT NULL,
+    committed_at TIMESTAMP NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    update_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_watermark UNIQUE(flow_id, version_id, source_node_id)
+);

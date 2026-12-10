@@ -13,7 +13,7 @@ final class EtlQualityContract {
     static {
         Map<String, String> bases = new LinkedHashMap<>();
         for (String base : Arrays.asList("file-chain-v4", "http-chain-v3", "jdbc-chain-v3",
-                "file-chain-v5", "http-chain-v4", "jdbc-chain-v4",
+                "file-chain-v5", "http-chain-v4", "jdbc-chain-v4", "jdbc-chain-v5-watermark-v1",
                 "file-output-v5", "file-output-v6", "file-output-v9",
                 "http-file-output-v5", "http-file-output-v6", "http-file-output-v9",
                 "jdbc-file-output-v5", "jdbc-file-output-v6", "jdbc-file-output-v9")) {
