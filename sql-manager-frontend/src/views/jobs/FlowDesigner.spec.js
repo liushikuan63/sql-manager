@@ -15,7 +15,7 @@ import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({
   getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), validateFlowVersion: vi.fn(), publishFlow: vi.fn(),
-  diffFlowPromotion: vi.fn(), createFlowRelease: vi.fn(), getFlowReleases: vi.fn(), rollbackFlowRelease: vi.fn(),
+  diffFlowPromotion: vi.fn(), diffFlowSchema: vi.fn(), createFlowRelease: vi.fn(), getFlowReleases: vi.fn(), rollbackFlowRelease: vi.fn(),
   getEtlEnvironment: vi.fn(), resolveEtlDataSource: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
@@ -24,7 +24,7 @@ const api = vi.hoisted(() => ({
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, diffFlowPromotion: api.diffFlowPromotion, createFlowRelease: api.createFlowRelease, getFlowReleases: api.getFlowReleases, rollbackFlowRelease: api.rollbackFlowRelease, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, diffFlowPromotion: api.diffFlowPromotion, createFlowRelease: api.createFlowRelease, getFlowReleases: api.getFlowReleases, rollbackFlowRelease: api.rollbackFlowRelease, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion, diffFlowSchema: api.diffFlowSchema }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -165,6 +165,9 @@ beforeEach(() => {
   api.getFlow.mockResolvedValue(savedFlow())
   api.getFlows.mockResolvedValue(page([savedFlow()]))
   api.getFlowVersions.mockResolvedValue(page([]))
+  // EXP-14A: the read-only schema diff answers with no baseline by default.
+  api.diffFlowSchema.mockResolvedValue({ policyVersion: 'schema-policy-v1', verdict: 'COMPATIBLE', base: null,
+    candidate: { draftRevision: 3 }, nodes: [], changes: [], truncated: false })
   api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 0, records: [], currentReleaseId: null })
   // Version detail is read both by loadDetail and by the run-parameter schema probe. The default
   // answers per requested id with a parameterless published definition.
@@ -4558,5 +4561,117 @@ describe('flow release records', () => {
     pending.resolve({ page: 1, pageSize: 20, total: 0, records: [], currentReleaseId: null })
     await flushPromises()
     expect(wrapper.get('[data-testid="release-panel"]').attributes('aria-busy')).toBe('false')
+  })
+})
+
+describe('EXP-14A version panel schema diff', () => {
+  const schemaDiff = (overrides = {}) => ({ policyVersion: 'schema-policy-v1', verdict: 'COMPATIBLE',
+    base: { versionId, versionNo: 1 }, candidate: { draftRevision: 3 }, nodes: [], changes: [], truncated: false, ...overrides })
+  const change = (overrides = {}) => ({ nodeId: 'sink', nodeRole: 'SINK', code: 'FIELD_REMOVED', path: '/1',
+    before: '{"name":"amount"}', after: '∅', severity: 'INCOMPATIBLE', ...overrides })
+
+  it('renders the reported change rows with before and after for a published version', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockResolvedValue(schemaDiff({ verdict: 'INCOMPATIBLE', changes: [change()] }))
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+
+    expect(api.diffFlowSchema).toHaveBeenCalledWith(flowId, { expectedRevision: 3, limit: 200 })
+    expect(vm.schemaDiffChanges).toHaveLength(1)
+    expect(vm.schemaDiffChanges[0]).toMatchObject({ code: 'FIELD_REMOVED', before: '{"name":"amount"}', after: '∅' })
+    expect(vm.schemaDiffIncompatible).toBe(true)
+    // The incompatible verdict is surfaced with the publish-blocked warning.
+    expect(wrapper.text()).toContain('该版本存在不可兼容的 schema 变更')
+    expect(vm.schemaVerdictLabel('INCOMPATIBLE')).toBe('不可兼容')
+    expect(vm.schemaVerdictLabel('REVIEW_REQUIRED')).toBe('需人工复核')
+    expect(vm.schemaVerdictLabel('COMPATIBLE')).toBe('兼容')
+  })
+
+  it('shows no change table when the verdict is compatible and nothing changed', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockResolvedValue(schemaDiff())
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+
+    expect(vm.schemaDiffChanges).toHaveLength(0)
+    expect(vm.schemaDiffIncompatible).toBe(false)
+    expect(wrapper.find('[data-testid="schema-diff-table"]').exists()).toBe(false)
+  })
+
+  it('explains the first publication instead of rendering an empty table', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockResolvedValue(schemaDiff({ base: null }))
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+
+    expect(vm.schemaDiffChanges).toHaveLength(0)
+    expect(wrapper.text()).toContain('尚未发布过版本')
+    expect(wrapper.find('[data-testid="schema-diff-table"]').exists()).toBe(false)
+  })
+
+  it('surfaces a truncated list and keeps the reported rows', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockResolvedValue(schemaDiff({ verdict: 'REVIEW_REQUIRED',
+      changes: [change({ code: 'ORDER_CHANGED', severity: 'REVIEW_REQUIRED', after: '{"name":"name"}' })],
+      truncated: true }))
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+
+    expect(vm.schemaDiffChanges).toHaveLength(1)
+    expect(wrapper.text()).toContain('变更较多，仅展示前 200 项')
+  })
+
+  it('keeps the read-only endpoint failure visible without blocking the panel', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockRejectedValue(httpFailure(422, 'ETL_SCHEMA_DIFF_UNSUPPORTED'))
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+
+    expect(vm.schemaDiffPanel.error).toBeTruthy()
+    expect(vm.schemaDiffPanel.result).toBeNull()
+    expect(vm.schemaDiffChanges).toHaveLength(0)
+  })
+
+  it('publishes without the acknowledgement flag unless an incompatible verdict was confirmed', async () => {
+    // Publishing requires a successful preflight of the saved revision, exactly as before EXP-14A.
+    api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 3, protocolVersion: 1, plan: {} })
+    const vm = await render()
+    api.diffFlowSchema.mockResolvedValue(schemaDiff({ verdict: 'INCOMPATIBLE', changes: [change()] }))
+    await vm.preflight()
+    await vm.loadSchemaDiff()
+    await flushPromises()
+    expect(vm.canPublish).toBe(true)
+    expect(vm.schemaDiffIncompatible).toBe(true)
+
+    vm.schemaDiffAcknowledge = false
+    await vm.publish()
+    await flushPromises()
+    expect(api.publishFlow).toHaveBeenCalledTimes(1)
+    expect(api.publishFlow.mock.calls[0][1].acknowledgeIncompatible).toBeUndefined()
+
+    // The acknowledgement is only attached after the operator confirmed the incompatible verdict.
+    vm.schemaDiffAcknowledge = true
+    await vm.publish()
+    await flushPromises()
+    expect(api.publishFlow).toHaveBeenCalledTimes(2)
+    expect(api.publishFlow.mock.calls[1][1].acknowledgeIncompatible).toBe(true)
+  })
+
+  it('drops the previous verdict when the flow scope changes', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.diffFlowSchema.mockResolvedValue(schemaDiff({ verdict: 'INCOMPATIBLE', changes: [change()] }))
+    const vm = await render()
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+    expect(vm.schemaDiffChanges).toHaveLength(1)
+    vm.clearSchemaDiff()
+    expect(vm.schemaDiffChanges).toHaveLength(0)
+    expect(vm.schemaDiffPanel.result).toBeNull()
+    expect(vm.schemaDiffAcknowledge).toBe(false)
   })
 })
