@@ -197,6 +197,21 @@ class SnapshotPlanTest {
         assertNotNull(WorkerStart.parse(rehash(frame))); // Driver drift is then checked against a real connection.
     }
 
+    @Test void optionalDefinitionParametersArrayIsAcceptedAndOtherUnknownKeysStillRejected() throws Exception {
+        SnapshotPlan withoutParameters = WorkerStart.parse(start()).plan;
+        assertNotNull(WorkerStart.parse(parameters(start(), definitionParameters())).plan);
+        assertNotNull(WorkerStart.parse(parameters(start(), WorkerJson.JSON.createArrayNode())).plan);
+        assertEquals(withoutParameters.jdbc.mappings(), WorkerStart.parse(parameters(start(), definitionParameters())).plan.jdbc.mappings());
+        for (JsonNode invalid : nonArrayParameters()) {
+            ObjectNode frame = parameters(start(), invalid);
+            IOException failure = assertThrows(IOException.class, () -> WorkerStart.parse(frame), invalid.toString());
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = start();
+        ((ObjectNode) unknown.at("/snapshot/definition")).put("parameterz", definitionParameters());
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown)));
+    }
+
     @Test void sourceAndSinkSameIdentityAreRejected() {
         ObjectNode frame = start();
         JsonNode sourceIdentity = frame.at("/snapshot/plan/source/tableIdentity");

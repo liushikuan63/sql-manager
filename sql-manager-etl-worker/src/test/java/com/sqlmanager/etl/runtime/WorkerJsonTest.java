@@ -88,6 +88,27 @@ class WorkerJsonTest {
         assertNotEquals(WorkerJson.snapshotHash(parse("{\"a\":[1,2]}")), WorkerJson.snapshotHash(parse("{\"a\":[2,1]}")));
     }
 
+    @Test void fieldsWithParametersToleratesOnlyAnArrayValuedParametersKey() throws Exception {
+        ObjectNode bare = parse("{\"protocolVersion\":2,\"nodes\":[],\"edges\":[]}");
+        assertDoesNotThrow(() -> WorkerJson.fieldsWithParameters(bare, "protocolVersion", "nodes", "edges"));
+        ObjectNode withArray = parse("{\"protocolVersion\":2,\"nodes\":[],\"edges\":[],\"parameters\":[{\"name\":\"p\"},1]}");
+        assertDoesNotThrow(() -> WorkerJson.fieldsWithParameters(withArray, "protocolVersion", "nodes", "edges"));
+        assertDoesNotThrow(() -> WorkerJson.fieldsWithParameters(
+                parse("{\"protocolVersion\":2,\"nodes\":[],\"edges\":[],\"parameters\":[]}"), "protocolVersion", "nodes", "edges"));
+        for (String invalid : new String[]{"{}", "\"p\"", "null", "1", "true"}) {
+            ObjectNode object = parse("{\"protocolVersion\":2,\"nodes\":[],\"edges\":[],\"parameters\":" + invalid + "}");
+            IOException failure = assertThrows(IOException.class,
+                    () -> WorkerJson.fieldsWithParameters(object, "protocolVersion", "nodes", "edges"), invalid);
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = parse("{\"protocolVersion\":2,\"nodes\":[],\"edges\":[],\"parameterz\":[]}");
+        assertThrows(IOException.class, () -> WorkerJson.fieldsWithParameters(unknown, "protocolVersion", "nodes", "edges"));
+        ObjectNode missing = parse("{\"protocolVersion\":2,\"nodes\":[]}");
+        assertThrows(IOException.class, () -> WorkerJson.fieldsWithParameters(missing, "protocolVersion", "nodes", "edges"));
+        // fields() keeps its strict exact-field semantics for every other caller.
+        assertThrows(IOException.class, () -> WorkerJson.fields(withArray, "protocolVersion", "nodes", "edges"));
+    }
+
     @Test void integerBooleanAndTextHelpersNeverCoerceOrDefaultNull() throws Exception {
         for (String text : new String[]{"{\"a\":\"1\"}", "{\"a\":1.0}", "{\"a\":null}", "{}", "{\"a\":9223372036854775808}"}) {
             ObjectNode object = parse(text);

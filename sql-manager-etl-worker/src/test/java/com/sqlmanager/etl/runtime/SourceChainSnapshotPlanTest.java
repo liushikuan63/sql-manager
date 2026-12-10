@@ -95,6 +95,31 @@ class SourceChainSnapshotPlanTest {
         return tests.stream();
     }
 
+    @Test void optionalDefinitionParametersArrayIsAcceptedByBothChainParsers() throws Exception {
+        WorkerStart jdbc = WorkerStart.parse(parameters(jdbcFrame(), definitionParameters()));
+        assertNotNull(jdbc.jdbcChainPlan); assertNull(jdbc.plan);
+        assertEquals(List.of("row_id", "total"),
+                jdbc.jdbcChainPlan.records.sourceSchema().fields().stream().map(field -> field.name()).toList());
+        assertNotNull(WorkerStart.parse(parameters(jdbcFrame(), WorkerJson.JSON.createArrayNode())).jdbcChainPlan);
+        WorkerStart http = WorkerStart.parse(parameters(httpFrame(), definitionParameters()));
+        assertNotNull(http.httpPlan); assertNull(http.jdbcChainPlan);
+        assertEquals(List.of("id", "amount"),
+                http.httpPlan.schema.fields().stream().map(field -> field.name()).toList());
+    }
+
+    @Test void bothChainsRejectNonArrayDefinitionParametersAndUnrelatedUnknownKeys() {
+        for (ObjectNode frame : List.of(jdbcFrame(), httpFrame())) {
+            for (JsonNode invalid : nonArrayParameters()) {
+                ObjectNode bad = parameters(frame.deepCopy(), invalid);
+                IOException failure = assertThrows(IOException.class, () -> WorkerStart.parse(bad), invalid.toString());
+                assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+            }
+            ObjectNode unknown = frame.deepCopy();
+            ((ObjectNode) unknown.at("/snapshot/definition")).put("parameterz", definitionParameters());
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown)));
+        }
+    }
+
     @Test void jdbcChainRejectsUnsignedUnsupportedColumnsAndUnboundPredicates() {
         List<Consumer<ObjectNode>> edits = List.of(
                 f -> object(f, "/snapshot/plan/source/columns/0").put("unsigned", true),

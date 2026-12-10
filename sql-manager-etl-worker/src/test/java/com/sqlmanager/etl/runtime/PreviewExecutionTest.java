@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigDecimal;
 import java.net.InetSocketAddress;
@@ -195,6 +196,26 @@ class PreviewExecutionTest {
         ObjectNode badFrame = frames(outBad).getLast();
         assertEquals("FAILED", badFrame.path("status").asText());
         assertEquals(0, badFrame.path("sampleRows").asInt());
+    }
+
+    @Test
+    void acceptsOptionalDefinitionParametersArrayAndRejectsAnythingElse() throws Exception {
+        ObjectNode frame = p2JdbcChainPreviewStart("filter_step", 200, 10);
+        assertNotNull(WorkerStart.parse(frame, true, false, true).previewPlan);
+        ObjectNode withParameters = parameters(frame.deepCopy(), definitionParameters());
+        PreviewSnapshotPlan plan = WorkerStart.parse(withParameters, true, false, true).previewPlan;
+        assertEquals("filter_step", plan.targetNodeId);
+        assertEquals(3, plan.outputFields.size());
+        assertNotNull(WorkerStart.parse(parameters(frame.deepCopy(), WorkerJson.JSON.createArrayNode()), true, false, true).previewPlan);
+        for (com.fasterxml.jackson.databind.JsonNode invalid : nonArrayParameters()) {
+            ObjectNode bad = parameters(frame.deepCopy(), invalid);
+            IOException failure = assertThrows(IOException.class,
+                    () -> WorkerStart.parse(bad, true, false, true), invalid.toString());
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = frame.deepCopy();
+        ((ObjectNode) unknown.at("/snapshot/definition")).put("parameterz", definitionParameters());
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown), true, false, true));
     }
 
     @Test

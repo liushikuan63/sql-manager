@@ -110,6 +110,28 @@ final class RuntimeTestSupport {
         return frame.put("snapshotHash", WorkerJson.snapshotHash(frame.get("snapshot")));
     }
 
+    /** A well-formed optional {@code definition.parameters} array; the worker never inspects elements. */
+    static ArrayNode definitionParameters() {
+        ArrayNode parameters = WorkerJson.JSON.createArrayNode();
+        parameters.addObject().put("name", "threshold").put("type", "INT64").put("required", false);
+        return parameters;
+    }
+
+    /** Non-array {@code definition.parameters} values that must be rejected by every plan parser. */
+    static List<JsonNode> nonArrayParameters() {
+        return List.of(WorkerJson.JSON.createObjectNode().put("name", "threshold"),
+                WorkerJson.JSON.getNodeFactory().textNode("threshold"),
+                WorkerJson.JSON.getNodeFactory().nullNode(),
+                WorkerJson.JSON.getNodeFactory().numberNode(1),
+                WorkerJson.JSON.getNodeFactory().booleanNode(true));
+    }
+
+    /** Binds {@code definition.parameters} and rehashes so only the parser under test can reject it. */
+    static ObjectNode parameters(ObjectNode frame, JsonNode value) {
+        ((ObjectNode) frame.at("/snapshot/definition")).set(WorkerJson.PARAMETERS, value.deepCopy());
+        return rehash(frame);
+    }
+
     static ObjectNode ack(ObjectNode start, long seq, String decision) {
         ObjectNode result = WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", "ACK");
         for (String field : List.of("runId", "generation", "snapshotHash", "nonce")) result.set(field, start.get(field).deepCopy());

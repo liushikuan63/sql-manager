@@ -83,7 +83,7 @@ final class ChainSnapshotSupport {
                 || !capability.equals(WorkerJson.text(snapshot, "capabilityVersion", 64, false))) throw WorkerJson.invalid();
         JsonNode definition = WorkerJson.object(snapshot, "definition");
         QualityCapability.bind(capability, definition);
-        WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
+        WorkerJson.fieldsWithParameters(definition, "protocolVersion", "nodes", "edges");
         if (WorkerJson.integer(definition, "protocolVersion", 2, 2) != 2) throw WorkerJson.invalid();
         WorkerJson.fields(WorkerJson.object(snapshot, "plan"), "source", "sink", "steps", "outputFields", "mappings", "budgets");
         Map<String, JsonNode> nodes = new HashMap<>();

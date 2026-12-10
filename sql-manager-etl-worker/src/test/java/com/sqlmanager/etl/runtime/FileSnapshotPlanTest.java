@@ -73,6 +73,20 @@ class FileSnapshotPlanTest {
         }
     }
 
+    @Test void acceptsOptionalDefinitionParametersArrayAndRejectsAnythingElse() throws Exception {
+        assertNotNull(WorkerStart.parse(fileStart()).filePlan);
+        assertEquals(2, WorkerStart.parse(parameters(fileStart(), definitionParameters())).filePlan.schema.size());
+        assertEquals(2, WorkerStart.parse(parameters(fileStart(), WorkerJson.JSON.createArrayNode())).filePlan.schema.size());
+        for (JsonNode invalid : nonArrayParameters()) {
+            ObjectNode frame = parameters(fileStart(), invalid);
+            IOException failure = assertThrows(IOException.class, () -> WorkerStart.parse(frame), invalid.toString());
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = fileStart();
+        object(unknown, "/snapshot/definition").put("parameterz", definitionParameters());
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown)));
+    }
+
     @Test void rejectsUnknownFieldsAtEveryNewObjectBoundary() {
         for (String path : List.of("", "/file", "/snapshot", "/snapshot/definition", "/snapshot/definition/nodes/0",
                 "/snapshot/definition/nodes/0/config", "/snapshot/definition/nodes/1/config", "/snapshot/definition/nodes/2/config",

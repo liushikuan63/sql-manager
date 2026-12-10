@@ -47,6 +47,20 @@ class FileDagSnapshotPlanTest {
         assertThrows(IOException.class, () -> WorkerStart.parseSealed(sealed, keys.getPrivate()));
     }
 
+    @Test void acceptsOptionalDefinitionParametersArrayAndRejectsAnythingElse() throws Exception {
+        assertNotNull(WorkerStart.parse(fixture()).fileDagPlan);
+        assertEquals(Set.of("read_a", "read_b"), WorkerStart.parse(parameters(fixture(), definitionParameters())).fileDagRoots.keySet());
+        assertNotNull(WorkerStart.parse(parameters(fixture(), WorkerJson.JSON.createArrayNode())).fileDagPlan);
+        for (com.fasterxml.jackson.databind.JsonNode invalid : nonArrayParameters()) {
+            ObjectNode frame = parameters(fixture(), invalid);
+            IOException failure = assertThrows(IOException.class, () -> WorkerStart.parse(frame), invalid.toString());
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = fixture();
+        object(unknown, "/snapshot/definition").put("parameterz", definitionParameters());
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown)));
+    }
+
     @TestFactory Stream<DynamicTest> rejectsRehashedTopologySchemaAssetsBootstrapAndReservationTampering() {
         List<Consumer<ObjectNode>> changes = List.of(
                 f -> object(f, "/snapshot").put("protocolVersion", 1),

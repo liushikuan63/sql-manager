@@ -45,7 +45,7 @@ final class FileDagProgram {
                 || !supports(capability)
                 || snapshot.toString().getBytes(StandardCharsets.UTF_8).length > 1048576) throw WorkerJson.invalid();
         JsonNode definition = WorkerJson.object(snapshot, "definition");
-        WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
+        WorkerJson.fieldsWithParameters(definition, "protocolVersion", "nodes", "edges");
         WorkerJson.integer(definition, "protocolVersion", 2, 2);
         JsonNode plan = WorkerJson.object(snapshot, "plan");
         WorkerJson.fields(plan, "sources", "sink", "steps", "outputFields", "mappings", "budgets");
