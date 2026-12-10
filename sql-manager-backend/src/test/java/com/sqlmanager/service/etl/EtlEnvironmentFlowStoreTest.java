@@ -117,6 +117,10 @@ class EtlEnvironmentFlowStoreTest {
 
         assertEquals(firstSnapshot, deployment.store.getVersion(flow, (String) v1.get("id")).get("snapshot").toString());
         assertEquals(firstHash, deployment.store.getVersion(flow, (String) v1.get("id")).get("snapshotHash"));
+        Map<String, Object> run = deployment.store.createRun(7L, flow, (String) v1.get("id"), "run-v1", () -> { });
+        assertEquals(firstHash, run.get("snapshotHash"));
+        assertEquals(v1.get("id"), run.get("versionId"));
+        assertTrue(deployment.store.isTargetLocked(SINK_IDENTITY));
         assertEquals("dev", v2.get("environmentCode"));
         assertNotNull(v2.get("binding"));
     }

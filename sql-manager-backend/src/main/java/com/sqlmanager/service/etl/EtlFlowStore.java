@@ -1061,6 +1061,9 @@ public class EtlFlowStore {
         if (!(environment instanceof String) || !(hash instanceof String)) {
             throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
         }
+        if (!((String) hash).matches("[0-9a-f]{64}")) {
+            throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
+        }
         if (withJson) {
             if (!(encoded instanceof String)) { throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503); }
             String text = (String) encoded;
@@ -1070,7 +1073,9 @@ public class EtlFlowStore {
             JsonNode binding;
             try { binding = parse(text); }
             catch (RuntimeException invalid) { throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503); }
-            if (!binding.isObject() || !environment.equals(binding.path("environment").path("code").asText())) {
+            if (!binding.isObject() || binding.path("schemaVersion").asInt() != 1
+                    || !binding.path("entries").isArray()
+                    || !environment.equals(binding.path("environment").path("code").asText())) {
                 throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
             }
             row.put("binding", binding);
