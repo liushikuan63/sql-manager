@@ -420,6 +420,116 @@
                     </div>
                     <el-button :disabled="editorLocked" @click="addNullPolicyField(chainStepIndex(stage))">{{ t('jobs.chain.addRule') }}</el-button>
                   </template>
+                  <template v-else-if="chainStepForStage(stage).kind === 'SORT'">
+                    <p class="field-hint">{{ t('jobs.chain.sortHint') }}</p>
+                    <p v-if="!chainSortFields(chainStepIndex(stage)).length" class="field-hint">{{ t('jobs.chain.sortNoFields') }}</p>
+                    <div v-for="(key, index) in chainStepForStage(stage).config.keys" :key="index" class="stateful-row">
+                      <div class="stateful-fields stateful-sort-fields">
+                        <el-form-item :label="t('jobs.chain.sortKeyField')" :for="`${stage}-sort-field-${index}`">
+                          <el-select :id="`${stage}-sort-field-${index}`" :model-value="key.field" :disabled="editorLocked" :data-testid="`chain-sort-field-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.sortKeyField')" filterable @update:model-value="updateSortKey(chainStepIndex(stage), index, 'field', $event)">
+                            <el-option v-if="key.field && !chainSortFields(chainStepIndex(stage)).some(field => field.name === key.field)" :label="key.field" :value="key.field" />
+                            <el-option v-for="field in chainSortFields(chainStepIndex(stage))" :key="field.name" :label="field.name" :value="field.name" :disabled="chainStepForStage(stage).config.keys.some((item, itemIndex) => itemIndex !== index && item.field === field.name)" />
+                          </el-select>
+                        </el-form-item>
+                        <el-form-item :label="t('jobs.chain.sortDirection')" :for="`${stage}-sort-direction-${index}`">
+                          <el-select :id="`${stage}-sort-direction-${index}`" :model-value="key.direction" :disabled="editorLocked" :data-testid="`chain-sort-direction-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.sortDirection')" @update:model-value="updateSortKey(chainStepIndex(stage), index, 'direction', $event)">
+                            <el-option v-for="direction in sortDirections" :key="direction" :label="t(`jobs.chain.sortDirections.${direction}`)" :value="direction" />
+                          </el-select>
+                        </el-form-item>
+                        <el-form-item :label="t('jobs.chain.sortNulls')" :for="`${stage}-sort-nulls-${index}`">
+                          <el-select :id="`${stage}-sort-nulls-${index}`" :model-value="key.nulls" :disabled="editorLocked" :data-testid="`chain-sort-nulls-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.sortNulls')" @update:model-value="updateSortKey(chainStepIndex(stage), index, 'nulls', $event)">
+                            <el-option v-for="nulls in sortNullOrders" :key="nulls" :label="t(`jobs.chain.sortNullOrders.${nulls}`)" :value="nulls" />
+                          </el-select>
+                        </el-form-item>
+                      </div>
+                      <el-button :disabled="editorLocked || chainStepForStage(stage).config.keys.length <= 1" :aria-label="t('jobs.chain.removeSortKey')" @click="removeSortKey(chainStepIndex(stage), index)">{{ t('common.delete') }}</el-button>
+                    </div>
+                    <el-button :disabled="editorLocked || chainStepForStage(stage).config.keys.length >= 8" :data-testid="`chain-add-sort-key-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.addSortKey')" @click="addSortKey(chainStepIndex(stage))">{{ t('jobs.chain.addSortKey') }}</el-button>
+                    <div class="budget-grid stateful-budget">
+                      <el-form-item :label="t('jobs.chain.bufferedRows')" :for="`${stage}-buffered-rows`">
+                        <el-input-number :id="`${stage}-buffered-rows`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxRows')" :disabled="editorLocked" :min="1" :max="100000" :precision="0" controls-position="right" :data-testid="`chain-buffered-rows-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.bufferedRows')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxRows', $event)" />
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.chain.bufferedBytes')" :for="`${stage}-buffered-bytes`">
+                        <el-input-number :id="`${stage}-buffered-bytes`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxBufferBytes')" :disabled="editorLocked" :min="1024" :max="67108864" :precision="0" controls-position="right" :data-testid="`chain-buffered-bytes-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.bufferedBytes')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxBufferBytes', $event)" />
+                      </el-form-item>
+                    </div>
+                    <p :id="`chain-stateful-error-${chainStepIndex(stage)}`" class="inline-error" role="alert">{{ chainStatefulErrors[chainStepIndex(stage)] }}</p>
+                  </template>
+                  <template v-else-if="chainStepForStage(stage).kind === 'DEDUP'">
+                    <p class="field-hint">{{ t('jobs.chain.dedupHint') }}</p>
+                    <p v-if="!chainDedupFields(chainStepIndex(stage)).length" class="field-hint">{{ t('jobs.chain.dedupNoFields') }}</p>
+                    <div v-for="(key, index) in chainStepForStage(stage).config.keys" :key="index" class="stateful-row">
+                      <div class="stateful-fields stateful-dedup-fields">
+                        <el-form-item :label="t('jobs.chain.dedupKeyField')" :for="`${stage}-dedup-field-${index}`">
+                          <el-select :id="`${stage}-dedup-field-${index}`" :model-value="key" :disabled="editorLocked" :data-testid="`chain-dedup-field-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.dedupKeyField')" filterable @update:model-value="updateDedupKey(chainStepIndex(stage), index, $event)">
+                            <el-option v-if="key && !chainDedupFields(chainStepIndex(stage)).some(field => field.name === key)" :label="key" :value="key" />
+                            <el-option v-for="field in chainDedupFields(chainStepIndex(stage))" :key="field.name" :label="field.name" :value="field.name" :disabled="chainStepForStage(stage).config.keys.some((item, itemIndex) => itemIndex !== index && item === field.name)" />
+                          </el-select>
+                        </el-form-item>
+                      </div>
+                      <el-button :disabled="editorLocked || chainStepForStage(stage).config.keys.length <= 1" :aria-label="t('jobs.chain.removeDedupKey')" @click="removeDedupKey(chainStepIndex(stage), index)">{{ t('common.delete') }}</el-button>
+                    </div>
+                    <el-button :disabled="editorLocked || chainStepForStage(stage).config.keys.length >= 8" :data-testid="`chain-add-dedup-key-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.addDedupKey')" @click="addDedupKey(chainStepIndex(stage))">{{ t('jobs.chain.addDedupKey') }}</el-button>
+                    <p class="field-hint" :id="`${stage}-dedup-keep-hint`">{{ t('jobs.chain.dedupKeepFirst') }}</p>
+                    <div class="budget-grid stateful-budget">
+                      <el-form-item :label="t('jobs.chain.bufferedRows')" :for="`${stage}-buffered-rows`">
+                        <el-input-number :id="`${stage}-buffered-rows`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxRows')" :disabled="editorLocked" :min="1" :max="100000" :precision="0" controls-position="right" :data-testid="`chain-buffered-rows-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.bufferedRows')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxRows', $event)" />
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.chain.bufferedBytes')" :for="`${stage}-buffered-bytes`">
+                        <el-input-number :id="`${stage}-buffered-bytes`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxBufferBytes')" :disabled="editorLocked" :min="1024" :max="67108864" :precision="0" controls-position="right" :data-testid="`chain-buffered-bytes-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.bufferedBytes')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxBufferBytes', $event)" />
+                      </el-form-item>
+                    </div>
+                    <p :id="`chain-stateful-error-${chainStepIndex(stage)}`" class="inline-error" role="alert">{{ chainStatefulErrors[chainStepIndex(stage)] }}</p>
+                  </template>
+                  <template v-else-if="chainStepForStage(stage).kind === 'GROUP_BY'">
+                    <p class="field-hint">{{ t('jobs.chain.groupByHint') }}</p>
+                    <p v-if="!chainStepForStage(stage).config.groupBy.length" class="field-hint">{{ t('jobs.chain.groupByGlobal') }}</p>
+                    <div v-for="(key, index) in chainStepForStage(stage).config.groupBy" :key="index" class="stateful-row">
+                      <div class="stateful-fields stateful-dedup-fields">
+                        <el-form-item :label="t('jobs.chain.groupByField')" :for="`${stage}-group-field-${index}`">
+                          <el-select :id="`${stage}-group-field-${index}`" :model-value="key" :disabled="editorLocked" :data-testid="`chain-group-field-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.groupByField')" filterable @update:model-value="updateGroupByField(chainStepIndex(stage), index, $event)">
+                            <el-option v-if="key && !chainGroupByFields(chainStepIndex(stage)).some(field => field.name === key)" :label="key" :value="key" />
+                            <el-option v-for="field in chainGroupByFields(chainStepIndex(stage))" :key="field.name" :label="field.name" :value="field.name" :disabled="chainStepForStage(stage).config.groupBy.some((item, itemIndex) => itemIndex !== index && item === field.name)" />
+                          </el-select>
+                        </el-form-item>
+                      </div>
+                      <el-button :disabled="editorLocked" :aria-label="t('jobs.chain.removeGroupByField')" @click="removeGroupByField(chainStepIndex(stage), index)">{{ t('common.delete') }}</el-button>
+                    </div>
+                    <el-button :disabled="editorLocked || chainStepForStage(stage).config.groupBy.length >= 8" :data-testid="`chain-add-group-field-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.addGroupByField')" @click="addGroupByField(chainStepIndex(stage))">{{ t('jobs.chain.addGroupByField') }}</el-button>
+                    <h3 class="stateful-title">{{ t('jobs.chain.aggregates') }}</h3>
+                    <div v-for="(aggregate, index) in chainStepForStage(stage).config.aggregates" :key="index" class="stateful-row">
+                      <div class="stateful-fields aggregate-fields">
+                        <el-form-item :label="t('jobs.chain.aggregateName')" :for="`${stage}-aggregate-name-${index}`">
+                          <el-input :id="`${stage}-aggregate-name-${index}`" :model-value="aggregate.name" :disabled="editorLocked" maxlength="128" :data-testid="`chain-aggregate-name-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.aggregateName')" @update:model-value="updateAggregate(chainStepIndex(stage), index, 'name', $event)" />
+                        </el-form-item>
+                        <el-form-item :label="t('jobs.chain.aggregateFunction')" :for="`${stage}-aggregate-function-${index}`">
+                          <el-select :id="`${stage}-aggregate-function-${index}`" :model-value="aggregate.function" :disabled="editorLocked" :data-testid="`chain-aggregate-function-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.aggregateFunction')" @update:model-value="updateAggregate(chainStepIndex(stage), index, 'function', $event)">
+                            <el-option v-for="fn in aggregateFunctions" :key="fn" :label="t(`jobs.chain.aggregateFunctions.${fn}`)" :value="fn" />
+                          </el-select>
+                        </el-form-item>
+                        <el-form-item :label="t('jobs.chain.aggregateField')" :for="`${stage}-aggregate-field-${index}`">
+                          <el-select v-if="aggregateHasField(aggregate)" :id="`${stage}-aggregate-field-${index}`" :model-value="aggregate.field" :disabled="editorLocked" clearable :data-testid="`chain-aggregate-field-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.aggregateField')" filterable @update:model-value="updateAggregate(chainStepIndex(stage), index, 'field', $event)">
+                            <el-option v-for="field in chainAggregateFields(chainStepIndex(stage), aggregate.function)" :key="field.name" :label="field.name" :value="field.name" />
+                          </el-select>
+                          <el-select v-else :id="`${stage}-aggregate-field-${index}`" :model-value="''" disabled :data-testid="`chain-aggregate-field-${chainStepIndex(stage)}-${index}`" :aria-label="t('jobs.chain.aggregateField')">
+                            <el-option :label="t('jobs.chain.aggregateCountAll')" value="" />
+                          </el-select>
+                        </el-form-item>
+                      </div>
+                      <el-button :disabled="editorLocked || chainStepForStage(stage).config.aggregates.length <= 1" :aria-label="t('jobs.chain.removeAggregate')" @click="removeAggregate(chainStepIndex(stage), index)">{{ t('common.delete') }}</el-button>
+                      <el-button v-if="aggregate.function === 'COUNT' && !aggregateHasField(aggregate)" :disabled="editorLocked || !chainAggregateFields(chainStepIndex(stage), 'COUNT').length" :aria-label="t('jobs.chain.aggregateAddField')" @click="updateAggregate(chainStepIndex(stage), index, 'field', chainAggregateFields(chainStepIndex(stage), 'COUNT')[0]?.name || '')">{{ t('jobs.chain.aggregateAddField') }}</el-button>
+                    </div>
+                    <el-button :disabled="editorLocked || chainStepForStage(stage).config.aggregates.length >= 16" :data-testid="`chain-add-aggregate-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.addAggregate')" @click="addAggregate(chainStepIndex(stage))">{{ t('jobs.chain.addAggregate') }}</el-button>
+                    <div class="budget-grid stateful-budget">
+                      <el-form-item :label="t('jobs.chain.groupBudget')" :for="`${stage}-group-budget`">
+                        <el-input-number :id="`${stage}-group-budget`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxGroups')" :disabled="editorLocked" :min="1" :max="100000" :precision="0" controls-position="right" :data-testid="`chain-group-budget-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.groupBudget')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxGroups', $event)" />
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.chain.stateBudget')" :for="`${stage}-state-budget`">
+                        <el-input-number :id="`${stage}-state-budget`" :model-value="statefulBudgetValue(chainStepIndex(stage), 'maxStateBytes')" :disabled="editorLocked" :min="1024" :max="67108864" :precision="0" controls-position="right" :data-testid="`chain-state-budget-${chainStepIndex(stage)}`" :aria-label="t('jobs.chain.stateBudget')" @update:model-value="updateStatefulBudget(chainStepIndex(stage), 'maxStateBytes', $event)" />
+                      </el-form-item>
+                    </div>
+                    <p :id="`chain-stateful-error-${chainStepIndex(stage)}`" class="inline-error" role="alert">{{ chainStatefulErrors[chainStepIndex(stage)] }}</p>
+                  </template>
                 </template>
               </template>
               <template v-else-if="stage === 'sink' && isFileSink">
@@ -671,7 +781,7 @@ import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -764,7 +874,7 @@ function loadLinkedRun() {
   return loadDetail('runs', id)
 }
 const stages = ['source', 'mapping', 'sink']
-const chainKindKeys = { MAP: 'map', FILTER: 'filter', TYPE_CAST: 'typeCast', NULL_POLICY: 'nullPolicy', STRING: 'string', NUMBER: 'number', TEXT: 'text', DATE: 'date', ASSERT: 'assert' }
+const chainKindKeys = { MAP: 'map', FILTER: 'filter', TYPE_CAST: 'typeCast', NULL_POLICY: 'nullPolicy', STRING: 'string', NUMBER: 'number', TEXT: 'text', DATE: 'date', ASSERT: 'assert', SORT: 'sort', DEDUP: 'dedup', GROUP_BY: 'groupBy' }
 const allowedChainStepKinds = computed(() => availableChainStepKinds(form.sourceKind, form.sinkKind))
 const hasRestrictedTransform = computed(() => form.chain.steps.some(step => ['STRING', 'NUMBER', 'TEXT', 'DATE', 'ASSERT'].includes(step.kind)))
 const stageKinds = computed(() => {
@@ -954,6 +1064,41 @@ const chainNumberErrors = computed(() => form.chain.steps.map((step, index) => {
   if (!validNumberConfig(config) || !config.fields.every(rule => chainNumberFields(index).some(field => field.name === rule.name))) return t('jobs.chain.numberInvalid')
   return ''
 }))
+// Stateful operators only exist on the JDBC sink chain, so the sink kind is part of the check.
+const chainSortFields = stepIndex => chainInputFields(stepIndex).filter(field => field.type !== 'BINARY')
+const chainDedupFields = stepIndex => chainInputFields(stepIndex)
+const chainGroupByFields = stepIndex => chainInputFields(stepIndex)
+const chainAggregateFields = (stepIndex, fn) => chainInputFields(stepIndex).filter(field => {
+  if (fn === 'SUM') return ['INT64', 'DECIMAL'].includes(field.type)
+  // COUNT accepts any type; MIN/MAX exclude BINARY like SORT keys.
+  return fn === 'COUNT' || field.type !== 'BINARY'
+})
+// COUNT(*) is the only aggregate allowed to omit its field.
+const aggregateHasField = aggregate => aggregate?.function !== 'COUNT' || 'field' in aggregate
+const chainStatefulErrors = computed(() => form.chain.steps.map((step, index) => {
+  if (!statefulChainStepKinds.includes(step.kind)) return ''
+  if (!form.chain.enabled) return t('jobs.chain.statefulEndpoint')
+  if (form.sinkKind !== 'JDBC_SINK') return t('jobs.chain.statefulJdbcOnly')
+  const config = step.config
+  const valid = step.kind === 'SORT' ? validSortConfig(config) : step.kind === 'DEDUP' ? validDedupConfig(config) : validGroupByConfig(config)
+  if (!valid) return t(`jobs.chain.${step.kind === 'SORT' ? 'sort' : step.kind === 'DEDUP' ? 'dedup' : 'groupBy'}Invalid`)
+  const input = chainInputFields(index)
+  const unique = name => input.filter(field => field.name === name).length === 1
+  if (step.kind === 'SORT') {
+    return config.keys.every(key => unique(key.field) && input.find(field => field.name === key.field)?.type !== 'BINARY')
+      ? '' : t('jobs.chain.sortInvalid')
+  }
+  if (step.kind === 'DEDUP') return config.keys.every(unique) ? '' : t('jobs.chain.dedupInvalid')
+  if (!config.groupBy.every(unique)) return t('jobs.chain.groupByInvalid')
+  const bound = config.aggregates.every(aggregate => {
+    if (!('field' in aggregate)) return true
+    if (!unique(aggregate.field)) return false
+    const type = input.find(field => field.name === aggregate.field)?.type
+    return aggregate.function === 'SUM' ? ['INT64', 'DECIMAL'].includes(type)
+      : aggregate.function === 'COUNT' || type !== 'BINARY'
+  })
+  return bound ? '' : t('jobs.chain.groupByInvalid')
+}))
 const predicateJsonDrafts = reactive({})
 const qualityLimitDrafts = reactive({})
 const predicateJsonVisible = index => {
@@ -978,6 +1123,7 @@ const chainQualityErrors = computed(() => form.chain.steps.map(step => {
 }))
 const chainDraftError = computed(() => chainStringErrors.value.find(Boolean) || chainNumberErrors.value.find(Boolean)
   || chainDateErrors.value.find(Boolean) || chainQualityErrors.value.find(Boolean)
+  || chainStatefulErrors.value.find(Boolean)
   || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || '')
 // This Element Plus version forwards these ARIA attributes to its wrapper, not its combobox.
 function syncChainRuleAria(element, { value }) {
@@ -1447,12 +1593,25 @@ function editableChainStep(stepIndex, kind) {
 function defaultTypeCastFields(index) {
   return chainInputFields(index).map(field => ({ ...cloneJson(field), type: field.type || 'STRING' }))
 }
+// A new stateful step binds the first legal input field so the draft is one click from valid.
+function defaultStatefulStep(step, index) {
+  if (step.kind === 'SORT') {
+    const input = chainInputFields(index).find(field => field.type !== 'BINARY')
+    if (input) step.config.keys[0].field = input.name
+  }
+  if (step.kind === 'DEDUP') {
+    const input = chainInputFields(index)[0]
+    if (input) step.config.keys[0] = input.name
+  }
+  return step
+}
 function addChainStep(kind = 'MAP') {
   if (!chainEditable() || form.chain.steps.length >= 16 || !allowedChainStepKinds.value.includes(kind)) return
   const index = form.chain.steps.length
   const step = emptyChainStep(kind, index + 1)
   step.id = nextChainId()
   if (kind === 'TYPE_CAST') step.config.fields = defaultTypeCastFields(index)
+  defaultStatefulStep(step, index)
   form.chain.steps.push(step)
   selectedStage.value = `chain:${step.id}`
 }
@@ -1480,6 +1639,7 @@ function updateChainStepKind(index, kind) {
   delete predicateJsonDrafts[form.chain.steps[index].id]
   delete qualityLimitDrafts[form.chain.steps[index].id]
   if (kind === 'TYPE_CAST') replacement.config.fields = defaultTypeCastFields(index)
+  defaultStatefulStep(replacement, index)
   form.chain.steps[index].kind = replacement.kind
   form.chain.steps[index].config = replacement.config
 }
@@ -1758,6 +1918,126 @@ function removeNullPolicyField(stepIndex, index) {
   if (!editableChainStep(stepIndex, 'NULL_POLICY') || !Number.isInteger(index)) return
   const fields = form.chain.steps[stepIndex].config.fields
   if (index >= 0 && index < fields.length) fields.splice(index, 1)
+}
+// Stateful operator edits keep the draft saveable only while the bound fields stay unique and typed.
+function updateSortKey(stepIndex, index, key, value) {
+  const step = form.chain.steps[stepIndex]
+  const target = step?.config?.keys?.[index]
+  if (!editableChainStep(stepIndex, 'SORT') || !target || !['field', 'direction', 'nulls'].includes(key)) return
+  if (key === 'field') {
+    if (typeof value !== 'string' || (value && !chainSortFields(stepIndex).some(field => field.name === value))
+      || step.config.keys.some((item, itemIndex) => itemIndex !== index && item.field === value)) return
+  } else if (key === 'direction') {
+    if (!sortDirections.includes(value)) return
+  } else if (!sortNullOrders.includes(value)) return
+  target[key] = value
+}
+function addSortKey(stepIndex) {
+  if (!editableChainStep(stepIndex, 'SORT')) return
+  const keys = form.chain.steps[stepIndex].config.keys
+  if (!Array.isArray(keys) || keys.length >= 8) return
+  const input = chainSortFields(stepIndex).find(field => !keys.some(item => item.field === field.name))
+  keys.push({ field: input?.name || '', direction: 'ASC', nulls: 'LAST' })
+}
+function removeSortKey(stepIndex, index) {
+  if (!editableChainStep(stepIndex, 'SORT') || !Number.isInteger(index)) return
+  const keys = form.chain.steps[stepIndex].config.keys
+  if (keys.length > 1 && index >= 0 && index < keys.length) keys.splice(index, 1)
+}
+function updateDedupKey(stepIndex, index, value) {
+  const step = form.chain.steps[stepIndex]
+  if (!editableChainStep(stepIndex, 'DEDUP') || !Array.isArray(step?.config?.keys) || !(index in step.config.keys)) return
+  if (typeof value !== 'string' || (value && !chainDedupFields(stepIndex).some(field => field.name === value))
+    || step.config.keys.some((item, itemIndex) => itemIndex !== index && item === value)) return
+  step.config.keys[index] = value
+}
+function addDedupKey(stepIndex) {
+  if (!editableChainStep(stepIndex, 'DEDUP')) return
+  const keys = form.chain.steps[stepIndex].config.keys
+  if (!Array.isArray(keys) || keys.length >= 8) return
+  const input = chainDedupFields(stepIndex).find(field => !keys.includes(field.name))
+  keys.push(input?.name || '')
+}
+function removeDedupKey(stepIndex, index) {
+  if (!editableChainStep(stepIndex, 'DEDUP') || !Number.isInteger(index)) return
+  const keys = form.chain.steps[stepIndex].config.keys
+  if (keys.length > 1 && index >= 0 && index < keys.length) keys.splice(index, 1)
+}
+function updateGroupByField(stepIndex, index, value) {
+  const step = form.chain.steps[stepIndex]
+  if (!editableChainStep(stepIndex, 'GROUP_BY') || !Array.isArray(step?.config?.groupBy) || !(index in step.config.groupBy)) return
+  if (typeof value !== 'string' || (value && !chainGroupByFields(stepIndex).some(field => field.name === value))
+    || step.config.groupBy.some((item, itemIndex) => itemIndex !== index && item === value)) return
+  step.config.groupBy[index] = value
+}
+function addGroupByField(stepIndex) {
+  if (!editableChainStep(stepIndex, 'GROUP_BY')) return
+  const groupBy = form.chain.steps[stepIndex].config.groupBy
+  if (!Array.isArray(groupBy) || groupBy.length >= 8) return
+  const input = chainGroupByFields(stepIndex).find(field => !groupBy.includes(field.name))
+  groupBy.push(input?.name || '')
+}
+function removeGroupByField(stepIndex, index) {
+  if (!editableChainStep(stepIndex, 'GROUP_BY') || !Number.isInteger(index)) return
+  const groupBy = form.chain.steps[stepIndex].config.groupBy
+  if (index >= 0 && index < groupBy.length) groupBy.splice(index, 1)
+}
+function updateAggregate(stepIndex, index, key, value) {
+  const step = form.chain.steps[stepIndex]
+  const aggregate = step?.config?.aggregates?.[index]
+  if (!editableChainStep(stepIndex, 'GROUP_BY') || !aggregate || !['name', 'function', 'field'].includes(key)) return
+  if (key === 'name') {
+    if (typeof value !== 'string' || value.length > 128) return
+    const duplicate = step.config.aggregates.some((item, itemIndex) => itemIndex !== index && item.name === value)
+    if (duplicate || (value && step.config.groupBy.includes(value))) return
+    aggregate.name = value
+    return
+  }
+  if (key === 'function') {
+    if (!aggregateFunctions.includes(value)) return
+    aggregate.function = value
+    // COUNT may omit the field; SUM/MIN/MAX require one that is valid for the function.
+    if (value === 'COUNT' && aggregate.field === undefined) return
+    if (!('field' in aggregate)) aggregate.field = chainAggregateFields(stepIndex, value)[0]?.name || ''
+    else if (aggregate.field && !chainAggregateFields(stepIndex, value).some(field => field.name === aggregate.field)) aggregate.field = chainAggregateFields(stepIndex, value)[0]?.name || ''
+    return
+  }
+  if (value === '' || value == null) {
+    // Only COUNT(*) may omit the field, and clearing it must stay explicit.
+    if (aggregate.function === 'COUNT') delete aggregate.field
+    return
+  }
+  if (typeof value !== 'string' || !chainAggregateFields(stepIndex, aggregate.function).some(field => field.name === value)) return
+  aggregate.field = value
+}
+function addAggregate(stepIndex) {
+  if (!editableChainStep(stepIndex, 'GROUP_BY')) return
+  const aggregates = form.chain.steps[stepIndex].config.aggregates
+  if (!Array.isArray(aggregates) || aggregates.length >= 16) return
+  const used = new Set([...form.chain.steps[stepIndex].config.groupBy, ...aggregates.map(item => item.name)])
+  let name = `row_count_${aggregates.length + 1}`
+  while (used.has(name)) name += '_'
+  aggregates.push({ name, function: 'COUNT' })
+}
+function removeAggregate(stepIndex, index) {
+  if (!editableChainStep(stepIndex, 'GROUP_BY') || !Number.isInteger(index)) return
+  const aggregates = form.chain.steps[stepIndex].config.aggregates
+  if (aggregates.length > 1 && index >= 0 && index < aggregates.length) aggregates.splice(index, 1)
+}
+function statefulBudgetValue(stepIndex, key) {
+  const value = form.chain.steps[stepIndex]?.config?.[key]
+  if (Number.isSafeInteger(value)) return value
+  return key === 'maxRows' || key === 'maxGroups' ? 10000 : 8388608
+}
+function updateStatefulBudget(stepIndex, key, value) {
+  const step = form.chain.steps[stepIndex]
+  if (!editableChainStep(stepIndex, [...statefulChainStepKinds]) || !step || !statefulChainStepKinds.includes(step.kind)
+    || !['maxRows', 'maxBufferBytes', 'maxGroups', 'maxStateBytes'].includes(key)) return
+  // A cleared number input must not silently become 0; the budget stays at its last legal value.
+  if (value == null) return
+  const range = key === 'maxRows' || key === 'maxGroups' ? [1, 100000] : [1024, 67108864]
+  if (!Number.isSafeInteger(value) || value < range[0] || value > range[1]) return
+  step.config[key] = value
 }
 function updateHttpSource(key, value) {
   if (!isHttpSource.value || editorLocked.value) return
@@ -2408,6 +2688,13 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .text-rule-row { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
 .text-rule-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--workbench-space-2); min-width: 0; }
 .text-rule-fields :deep(.el-form-item) { margin-bottom: 0; }
+.stateful-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--workbench-space-2); margin-top: var(--workbench-space-2); min-width: 0; }
+.stateful-fields { display: grid; gap: var(--workbench-space-2); flex: 1 1 240px; min-width: 0; }
+.stateful-sort-fields, .aggregate-fields { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.stateful-dedup-fields { grid-template-columns: minmax(0, 1fr); }
+.stateful-fields :deep(.el-form-item) { margin-bottom: 0; }
+.stateful-budget { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stateful-title { margin: var(--workbench-space-2) 0 0; font-size: var(--workbench-font-section); }
 .chain-step-toolbar { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--workbench-space-2); flex-wrap: wrap; }
 .chain-step-toolbar .el-form-item { flex: 1 1 220px; margin-bottom: 0; }
 .chain-step-actions { display: flex; flex-wrap: wrap; gap: var(--workbench-space-1); }
@@ -2452,6 +2739,7 @@ summary { cursor: pointer; color: var(--workbench-accent); }
 }
 @media (max-width: 1024px) {
   .endpoint-grid, .budget-grid, .number-rule-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stateful-sort-fields, .aggregate-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 767px) {
   .designer-heading { align-items: flex-start; }
@@ -2468,6 +2756,7 @@ summary { cursor: pointer; color: var(--workbench-accent); }
   .draft-basics { grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-2); }
   .endpoint-grid, .budget-grid, .mapping-row { grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-1); }
   .number-rule-fields, .text-rule-fields { grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-1); }
+  .stateful-sort-fields, .aggregate-fields, .stateful-budget { grid-template-columns: minmax(0, 1fr); }
   .mapping-row { padding-top: var(--workbench-space-2); border-top: 1px solid var(--workbench-border); }
   .mapping-row > .el-button { justify-self: start; }
   .history-pagination { justify-content: flex-start; }

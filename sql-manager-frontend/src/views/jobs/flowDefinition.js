@@ -6,6 +6,12 @@ export const edges = [
   { id: 'mapping_to_sink', source: 'mapping', sourcePort: 'out', target: 'sink', targetPort: 'in' }
 ]
 
+// Stateful operators buffer the whole input, so they only exist for the JDBC sink capability.
+export const statefulChainStepKinds = Object.freeze(['SORT', 'DEDUP', 'GROUP_BY'])
+export const sortDirections = Object.freeze(['ASC', 'DESC'])
+export const sortNullOrders = Object.freeze(['FIRST', 'LAST'])
+export const aggregateFunctions = Object.freeze(['COUNT', 'SUM', 'MIN', 'MAX'])
+// The linear chain kind list stays the legacy set so the file DAG keeps its exact editable surface.
 export const chainStepKinds = ['MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY']
 export const stringActions = Object.freeze(['TRIM', 'LOWER', 'UPPER'])
 export const textActions = Object.freeze([...stringActions, 'LTRIM', 'RTRIM', 'REPLACE', 'PREFIX', 'SUFFIX', 'SUBSTRING'])
@@ -22,8 +28,10 @@ export const numberRoundingModes = Object.freeze(['UP', 'DOWN', 'CEILING', 'FLOO
 export const binaryNumberAction = action => ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE'].includes(action)
 
 export function availableChainStepKinds(sourceKind, sinkKind) {
-  return ['FILE_SOURCE', 'HTTP_SOURCE', 'JDBC_SOURCE'].includes(sourceKind) && ['JDBC_SINK', 'FILE_SINK'].includes(sinkKind)
-    ? [...chainStepKinds, ...valueTransformKinds, 'ASSERT'] : [...chainStepKinds]
+  const linear = ['FILE_SOURCE', 'HTTP_SOURCE', 'JDBC_SOURCE'].includes(sourceKind) && ['JDBC_SINK', 'FILE_SINK'].includes(sinkKind)
+  const kinds = linear ? [...chainStepKinds, ...valueTransformKinds, 'ASSERT'] : [...chainStepKinds]
+  // FILE_SINK graphs never expose SORT/DEDUP/GROUP_BY; the backend rejects them outright.
+  return sinkKind === 'JDBC_SINK' ? [...kinds, ...statefulChainStepKinds] : kinds
 }
 
 export const filterOperators = ['IS_NULL', 'IS_NOT_NULL', 'EQ', 'NE', 'LT', 'LE', 'GT', 'GE']
@@ -32,6 +40,9 @@ export function emptyChainStep(kind = 'MAP', index = 1) {
   const id = `step_${index}`
   if (kind === 'FILTER' || kind === 'ASSERT') return { id, kind, config: { predicate: { op: 'IS_NOT_NULL', field: '' } } }
   if (kind === 'TYPE_CAST') return { id, kind, config: { fields: [] } }
+  if (kind === 'SORT') return { id, kind, config: { keys: [{ field: '', direction: 'ASC', nulls: 'LAST' }], maxRows: 10000, maxBufferBytes: 8388608 } }
+  if (kind === 'DEDUP') return { id, kind, config: { keys: [''], keep: 'FIRST', maxRows: 10000, maxBufferBytes: 8388608 } }
+  if (kind === 'GROUP_BY') return { id, kind, config: { groupBy: [], aggregates: [{ name: 'row_count', function: 'COUNT' }], maxGroups: 10000, maxStateBytes: 8388608 } }
   if (kind === 'NULL_POLICY' || valueTransformKinds.includes(kind)) return { id, kind, config: { fields: [] } }
   return { id, kind: 'MAP', config: { mappings: [{ source: '', target: '' }] } }
 }
@@ -116,7 +127,7 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const chainSinkKinds = ['JDBC_SINK', 'FILE_SINK']
 const fileSinkKeys = ['format', 'maxRows', 'timeoutSeconds', 'maxValueBytes', 'maxBytes']
 // Recognize the complete supported linear graph before exposing it to editing.
-const chainNodeKinds = [...known.source, ...chainStepKinds, ...valueTransformKinds, 'ASSERT', ...chainSinkKinds]
+const chainNodeKinds = [...known.source, ...chainStepKinds, ...statefulChainStepKinds, ...valueTransformKinds, 'ASSERT', ...chainSinkKinds]
 const scalar = value => value === null || typeof value === 'string' || typeof value === 'boolean' || isEtlExactNumber(value) || (typeof value === 'number' && Number.isFinite(value))
 const validChainId = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(value)
 
@@ -286,8 +297,59 @@ export function validDateConfig(config) {
     && (rule.action !== 'ADD' || Number.isSafeInteger(rule.amount) && rule.amount >= -366000 && rule.amount <= 366000))
 }
 
+const statefulBudget = (value, min, max) => Number.isSafeInteger(value) && value >= min && value <= max
+// Field names must be non-empty, exactly like the backend contract: a blank key or aggregate input can
+// never be bound, so the draft is rejected and blocks save/preflight/publish (as an empty STRING rule
+// does). emptyChainStep still hands back a shape-legal minimal draft the user completes in the designer.
+const statefulName = value => typeof value === 'string' && value.length >= 1
+const uniqueStatefulNames = (value, min, max) => Array.isArray(value) && value.length >= min && value.length <= max
+  && value.every(statefulName) && new Set(value).size === value.length
+const bufferBudgetKeys = ['maxRows', 'maxBufferBytes']
+const validBufferBudgets = config => (!('maxRows' in config) || statefulBudget(config.maxRows, 1, 100000))
+  && (!('maxBufferBytes' in config) || statefulBudget(config.maxBufferBytes, 1024, 67108864))
+
+/** SORT keeps 1..8 unique, typed keys; direction and NULL placement are mandatory (no defaults). */
+export function validSortConfig(config) {
+  return !!object(config) && Object.keys(config).every(key => ['keys', ...bufferBudgetKeys].includes(key))
+    && Array.isArray(config.keys) && config.keys.length >= 1 && config.keys.length <= 8
+    && new Set(config.keys.map(key => key?.field)).size === config.keys.length
+    && config.keys.every(key => object(key) && Object.keys(key).length === 3
+      && Object.keys(key).every(property => ['field', 'direction', 'nulls'].includes(property))
+      && statefulName(key.field) && sortDirections.includes(key.direction) && sortNullOrders.includes(key.nulls))
+    && validBufferBudgets(config)
+}
+
+/** DEDUP keeps the first row per exact key; LAST is a separate capability and stays unavailable. */
+export function validDedupConfig(config) {
+  return !!object(config) && Object.keys(config).every(key => ['keys', 'keep', ...bufferBudgetKeys].includes(key))
+    && uniqueStatefulNames(config.keys, 1, 8) && config.keep === 'FIRST' && validBufferBudgets(config)
+}
+
+/** GROUP_BY allows 0 grouping fields (global aggregate) and 1..16 uniquely named aggregates. */
+export function validGroupByConfig(config) {
+  if (!object(config) || !Object.keys(config).every(key => ['groupBy', 'aggregates', 'maxGroups', 'maxStateBytes'].includes(key))) return false
+  if (!uniqueStatefulNames(config.groupBy, 0, 8)) return false
+  if (!Array.isArray(config.aggregates) || config.aggregates.length < 1 || config.aggregates.length > 16) return false
+  if ('maxGroups' in config && !statefulBudget(config.maxGroups, 1, 100000)) return false
+  if ('maxStateBytes' in config && !statefulBudget(config.maxStateBytes, 1024, 67108864)) return false
+  const names = new Set(config.groupBy)
+  return config.aggregates.every(aggregate => {
+    if (!object(aggregate) || !Object.keys(aggregate).every(key => ['name', 'function', 'field'].includes(key))) return false
+    if (!aggregateFunctions.includes(aggregate.function) || !statefulName(aggregate.name) || names.has(aggregate.name)) return false
+    names.add(aggregate.name)
+    const hasField = 'field' in aggregate
+    if (Object.keys(aggregate).length !== (hasField ? 3 : 2)) return false
+    if (hasField) return statefulName(aggregate.field)
+    // COUNT may omit its field (= COUNT(*)); SUM/MIN/MAX must name one.
+    return aggregate.function === 'COUNT'
+  })
+}
+
 function validChainConfig(kind, config) {
   if (!object(config)) return false
+  if (kind === 'SORT') return validSortConfig(config)
+  if (kind === 'DEDUP') return validDedupConfig(config)
+  if (kind === 'GROUP_BY') return validGroupByConfig(config)
   if (kind === 'STRING') return validFileDagConfig(kind, config)
   if (kind === 'NUMBER') return validNumberConfig(config)
   if (kind === 'TEXT') return validTextConfig(config)
@@ -365,8 +427,10 @@ function canEditChainDefinition(definition) {
   if (rejectNodes.length && (rejectNodes.length !== 1 || definition.nodes.length !== 3
     || rejectNodes[0].kind !== 'ASSERT' || nodes.get(source)?.kind !== 'FILE_SOURCE'
     || nodes.get(sink)?.kind !== 'FILE_SINK' || nodes.get(sink)?.config?.format !== 'NDJSON')) return false
-  const hasRestrictedTransform = definition.nodes.some(node => [...valueTransformKinds, 'ASSERT'].includes(node.kind))
+  const hasRestrictedTransform = definition.nodes.some(node => [...valueTransformKinds, 'ASSERT', ...statefulChainStepKinds].includes(node.kind))
   if (hasRestrictedTransform && (!source || !sink)) return false
+  // Stateful operators are a JDBC-sink capability; a FILE_SINK graph containing them is not editable.
+  if (sink && definition.nodes.some(node => statefulChainStepKinds.includes(node.kind)) && nodes.get(sink).kind !== 'JDBC_SINK') return false
   if (!source || !sink) {
     if (definition.edges.length || !definition.nodes.length) return false
     return definition.nodes.every(node => ![...known.source, ...chainSinkKinds].includes(node.kind))
@@ -574,7 +638,48 @@ export function chainFieldsAfter(step, input) {
     const selected = new Set((step.config?.fields || []).filter(field => field.name && ['FAIL', 'DEFAULT'].includes(field.action)).map(field => field.name))
     return input.map(field => selected.has(field.name) ? { ...cloneJson(field), nullable: false } : cloneJson(field))
   }
+  if (step.kind === 'SORT' || step.kind === 'DEDUP') return input.map(cloneJson)
+  if (step.kind === 'GROUP_BY') return groupByFields(step.config, input)
   return input.map(cloneJson)
+}
+
+/** Output schema order is the contract: grouped fields first, then aggregates in declared order. */
+function groupByFields(config, input) {
+  const grouped = (config?.groupBy || [])
+    .map(name => input.find(field => field.name === name))
+    .filter(Boolean)
+    .map(cloneJson)
+  // Drafts may still reference unknown fields; only resolvable aggregates produce a column.
+  const aggregates = (config?.aggregates || []).flatMap(aggregate => {
+    if (!statefulName(aggregate?.name)) return []
+    if (aggregate.function === 'COUNT') return [{ name: aggregate.name, type: 'INT64', nullable: false }]
+    const source = input.find(field => field.name === aggregate.field)
+    if (!source) return []
+    // SUM keeps INT64 or widens DECIMAL(p,s) to DECIMAL(38,s); scale is carried, precision is not.
+    if (aggregate.function === 'SUM') return [source.type === 'DECIMAL'
+      ? { name: aggregate.name, type: 'DECIMAL', precision: 38, scale: source.scale, nullable: true }
+      : { name: aggregate.name, type: 'INT64', nullable: true }]
+    // MIN/MAX keep the source type and constraints under the aggregate name.
+    return [{ ...cloneJson(source), name: aggregate.name, nullable: true }]
+  })
+  return [...grouped, ...aggregates]
+}
+
+/** Keys and aggregate inputs must resolve against the evolving schema before serialization. */
+function statefulInputsBound(step, fields) {
+  const unique = name => fields.filter(field => field.name === name).length === 1
+  const field = name => fields.find(item => item.name === name)
+  if (step.kind === 'SORT') return step.config.keys.every(key => unique(key.field) && field(key.field).type !== 'BINARY')
+  if (step.kind === 'DEDUP') return step.config.keys.every(unique)
+  if (!step.config.groupBy.every(unique)) return false
+  return step.config.aggregates.every(aggregate => {
+    if (!aggregate.field) return true
+    if (!unique(aggregate.field)) return false
+    const type = field(aggregate.field).type
+    if (aggregate.function === 'SUM') return ['INT64', 'DECIMAL'].includes(type)
+    // COUNT(field) accepts any type; MIN/MAX exclude BINARY.
+    return aggregate.function === 'COUNT' || type !== 'BINARY'
+  })
 }
 
 function chainNodeConfig(step, allowedKinds) {
@@ -595,6 +700,14 @@ function chainNodeConfig(step, allowedKinds) {
   if (step.kind === 'TYPE_CAST') {
     if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported chain cast')
     return { fields: cloneJson(config.fields || []) }
+  }
+  if (statefulChainStepKinds.includes(step.kind)) {
+    if (!validChainConfig(step.kind, config)) throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} config`)
+    // Optional budgets stay absent when absent; the server applies its own default.
+    const budgets = keys => Object.fromEntries(keys.filter(key => key in config).map(key => [key, config[key]]))
+    if (step.kind === 'SORT') return { keys: cloneJson(config.keys), ...budgets(bufferBudgetKeys) }
+    if (step.kind === 'DEDUP') return { keys: cloneJson(config.keys), keep: 'FIRST', ...budgets(bufferBudgetKeys) }
+    return { groupBy: cloneJson(config.groupBy), aggregates: cloneJson(config.aggregates), ...budgets(['maxGroups', 'maxStateBytes']) }
   }
   if (!validChainConfig(step.kind, config)) throw new TypeError('Unsupported null policy')
   return { fields: cloneJson(config.fields || []) }
@@ -624,7 +737,7 @@ function chainPayload(draft) {
   })
   // JDBC fields come from live metadata in the page and are recompiled by the server.
   // They must never be serialized as client-supplied source schema.
-  if (draft.sourceKind !== 'JDBC_SOURCE' && steps.some(step => valueTransformKinds.includes(step.kind))) {
+  if (draft.sourceKind !== 'JDBC_SOURCE' && steps.some(step => valueTransformKinds.includes(step.kind) || statefulChainStepKinds.includes(step.kind))) {
     let fields = cloneJson(sourceConfig.fields || [])
     for (const step of steps) {
       if (valueTransformKinds.includes(step.kind) && !step.config.fields.every(rule => {
@@ -633,6 +746,10 @@ function chainPayload(draft) {
         if (step.kind === 'DATE') return dateFieldUnits(matches[0].type).includes(rule.unit)
         return (step.kind === 'NUMBER' ? ['INT64', 'DECIMAL'] : ['STRING']).includes(matches[0].type)
       })) throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} input`)
+      // Stateful operators bind their keys/aggregate fields to the evolving input schema.
+      if (statefulChainStepKinds.includes(step.kind) && !statefulInputsBound(step, fields)) {
+        throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} input`)
+      }
       fields = chainFieldsAfter(step, fields)
     }
   }
