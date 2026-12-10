@@ -54,6 +54,22 @@ class HttpSnapshotPlanTest {
         }
     }
 
+    @Test void acceptsOptionalDefinitionParametersArrayAndRejectsAnythingElse() throws Exception {
+        assertNotNull(parse(httpFrame()));
+        HttpSnapshotPlan withParameters = parse(parameters(httpFrame(), definitionParameters()));
+        assertEquals(URL, withParameters.url);
+        assertEquals(2, withParameters.schema.size());
+        assertEquals(2, parse(parameters(httpFrame(), WorkerJson.JSON.createArrayNode())).schema.size());
+        for (com.fasterxml.jackson.databind.JsonNode invalid : nonArrayParameters()) {
+            ObjectNode frame = parameters(httpFrame(), invalid);
+            IOException failure = assertThrows(IOException.class, () -> parse(frame), invalid.toString());
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        ObjectNode unknown = httpFrame();
+        object(unknown, "/snapshot/definition").put("parameterz", definitionParameters());
+        assertThrows(IOException.class, () -> parse(rehash(unknown)));
+    }
+
     @Test void parsesAllFormatsFromInMemoryFramesWithOnlySinkConnectionsAndTargetKeys() throws Exception {
         for (FileRecordSource.Format format : FileRecordSource.Format.values()) {
             ObjectNode frame = httpFrame();

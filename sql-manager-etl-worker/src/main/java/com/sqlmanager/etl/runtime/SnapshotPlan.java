@@ -239,7 +239,7 @@ final class SnapshotPlan {
     }
 
     private static Map<String, JsonNode> definition(JsonNode definition) throws IOException {
-        WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
+        WorkerJson.fieldsWithParameters(definition, "protocolVersion", "nodes", "edges");
         if (WorkerJson.integer(definition, "protocolVersion", 1, Long.MAX_VALUE) != 1) throw WorkerJson.invalid();
         Map<String, JsonNode> nodes = new HashMap<>();
         Map<String, String> kinds = new HashMap<>();

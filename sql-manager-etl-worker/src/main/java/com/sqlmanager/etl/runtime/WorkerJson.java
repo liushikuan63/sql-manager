@@ -27,6 +27,8 @@ import java.util.TreeSet;
 final class WorkerJson {
     static final int START_BYTES = 2_097_152;
     static final int FRAME_BYTES = 16_384;
+    /** Optional flow-definition key; tolerated but never interpreted by the worker. */
+    static final String PARAMETERS = "parameters";
     static final ObjectMapper JSON = new ObjectMapper(new JsonFactory()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION))
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
@@ -124,6 +126,21 @@ final class WorkerJson {
     static void fields(JsonNode object, String... names) throws IOException {
         allowed(object, names);
         if (object.size() != names.length) throw invalid();
+        for (String name : names) if (!object.has(name)) throw invalid();
+    }
+
+    /**
+     * Same required-field contract as {@link #fields}, plus the optional flow-definition
+     * {@code parameters} array. Its presence is tolerated but it must be a JSON array; the
+     * worker never reads, resolves or stores element values, and every other unknown key is
+     * still rejected.
+     */
+    static void fieldsWithParameters(JsonNode object, String... names) throws IOException {
+        String[] permitted = java.util.Arrays.copyOf(names, names.length + 1);
+        permitted[names.length] = PARAMETERS;
+        allowed(object, permitted);
+        JsonNode parameters = object.get(PARAMETERS);
+        if (parameters != null && !parameters.isArray()) throw invalid();
         for (String name : names) if (!object.has(name)) throw invalid();
     }
 

@@ -321,7 +321,7 @@ final class PreviewSnapshotPlan {
 
     private static PrefixGraph parseDefinitionPrefix(JsonNode definition, String expectedSourceKind,
                                                      String capability, String targetNodeId) throws IOException {
-        WorkerJson.fields(definition, "protocolVersion", "nodes", "edges");
+        WorkerJson.fieldsWithParameters(definition, "protocolVersion", "nodes", "edges");
         long protocol = WorkerJson.integer(definition, "protocolVersion", 1, 2);
         ArrayNode nodesArray = WorkerJson.array(definition, "nodes", 3, protocol == 1 ? 3 : 18);
         ArrayNode edgesArray = WorkerJson.array(definition, "edges", 2, protocol == 1 ? 2 : 17);
