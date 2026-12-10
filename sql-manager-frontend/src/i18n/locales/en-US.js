@@ -551,6 +551,18 @@ export default {
     jdbcSink: 'Existing JDBC table',
     fileSink: 'File artifact (CSV / JSON_ARRAY / NDJSON)',
     httpSource: 'HTTP read',
+    checkpoint: {
+      title: 'Run checkpoint',
+      hint: "Read-only view of the committed incremental cursor; an uncommitted run never borrows another run's checkpoint.",
+      empty: 'No checkpoint yet: this run has not committed, or the flow declares no incremental cursor.',
+      unavailable: 'The checkpoint is temporarily unavailable.',
+      loadedOnly: 'A starting cursor was loaded, but this run has not committed a new checkpoint.',
+      cursor: 'Cursor',
+      committedRun: 'Committed run',
+      committedAt: 'Committed at',
+      generation: 'Committed generation',
+      stateVersion: 'State version'
+    },
     rejectArtifact: {
       "title": "Rejected rows file",
       "hint": "Violating rows have an independent status and count. Confirmation is a durable historical fact; downloading still checks whether the file is readable.",

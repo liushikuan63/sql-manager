@@ -551,6 +551,18 @@ export default {
     jdbcSink: '已有 JDBC 表',
     fileSink: '文件产物（CSV / JSON_ARRAY / NDJSON）',
     httpSource: 'HTTP 读取',
+    checkpoint: {
+      title: '运行检查点',
+      hint: '只读展示已提交的增量游标；未提交的运行不会借用其他运行的检查点。',
+      empty: '尚无检查点：该运行未提交，或流程未声明增量游标。',
+      unavailable: '检查点暂不可用。',
+      loadedOnly: '已加载起点游标，但本次运行尚未提交新检查点。',
+      cursor: '游标',
+      committedRun: '提交运行',
+      committedAt: '提交时间',
+      generation: '提交代数',
+      stateVersion: '状态版本'
+    },
     rejectArtifact: {
       "title": "拒绝行文件",
       "hint": "独立记录违规行，与主产物的状态和数量分别显示。已确认是持久历史事实，下载时仍需核验文件是否可读。",
