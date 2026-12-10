@@ -8,6 +8,7 @@ import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
 import com.sqlmanager.etl.connector.jdbc.JdbcPredicate;
+import com.sqlmanager.etl.connector.jdbc.JdbcWatermark;
 import com.sqlmanager.etl.connector.jdbc.JdbcRecordSource;
 import com.sqlmanager.etl.connector.jdbc.RecordJdbcPlan;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
@@ -24,6 +25,7 @@ final class JdbcChainSnapshotPlan {
     final RecordJdbcPlan records;
     final Map<Long, String> connectionHashes;
     private final JdbcPredicate predicate;
+    private JdbcWatermark watermark;
     private final TransformChain transform;
 
     private JdbcChainSnapshotPlan(SnapshotPlan.FrozenTable source, SnapshotPlan.FrozenTable sink,
@@ -93,6 +95,9 @@ final class JdbcChainSnapshotPlan {
         delegate = ObservedRecordSource.wrap(delegate, metrics, source.nodeId, "JDBC_SOURCE");
         return new ChainRecordSource(delegate, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }
+
+    void watermark(JdbcWatermark value) { this.watermark = value; }
+    JdbcWatermark watermark() { return watermark; }
 
     static ArrayNode fields(SnapshotPlan.FrozenTable table) throws IOException {
         if (table.columns.size() > 256) throw WorkerJson.invalid();
