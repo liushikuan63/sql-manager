@@ -115,6 +115,10 @@ sql-manager:
       name: ${SQL_MANAGER_ETL_ENVIRONMENT_NAME:Local}
     http:
       allowed-origins: ${SQL_MANAGER_ETL_HTTP_ALLOWED_ORIGINS:}
+    # EXP-12A: persistent schedule scanner cadence. The scanner itself is single-owner guarded.
+    schedule:
+      scan-interval-ms: ${SQL_MANAGER_ETL_SCHEDULE_SCAN_INTERVAL_MS:5000}
+      initial-delay-ms: ${SQL_MANAGER_ETL_SCHEDULE_INITIAL_DELAY_MS:10000}
 
 # 迁移引擎配置
 migration:
