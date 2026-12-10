@@ -1659,10 +1659,12 @@ public class EtlFlowStore {
             return result;
         }
         // EXP-12B: the plain read exposes the rerun origin. FOR UPDATE keeps the legacy single-table
-        // shape because PostgreSQL rejects an outer join on the nullable side of a locking read.
+        // shape because PostgreSQL rejects an outer join on the nullable side of a locking read. The
+        // derived table keeps the single-row primary read verbatim inside the join.
         List<Map<String, Object>> rows = jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.")
-                        + ",rr.rerun_of_run_id AS rerun_of_run_id FROM t_etl_run r"
-                        + " LEFT JOIN t_etl_run_rerun rr ON rr.run_id=r.id WHERE r.id=?",
+                        + ",rr.rerun_of_run_id AS rerun_of_run_id FROM (SELECT " + RUN_COLUMNS
+                        + " FROM t_etl_run WHERE id=?) r"
+                        + " LEFT JOIN t_etl_run_rerun rr ON rr.run_id=r.id",
                 (row, index) -> {
                     Map<String, Object> mapped = RUN_ROW.mapRow(row, index);
                     String rerunOf = row.getString("rerun_of_run_id");
