@@ -66,7 +66,7 @@ public class EtlFlowStore {
             "url", "jdbcurl", "connectionurl", "connectionstring")));
     private static final String FLOW_COLUMNS = "id,name,description,revision,definition_hash,create_by,update_by,create_time,update_time";
     private static final String VERSION_COLUMNS = "id,flow_id,version_no,draft_revision,protocol_version,snapshot_hash,create_by,create_time";
-    private static final String RUN_COLUMNS = "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time";
+    private static final String RUN_COLUMNS = "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time";
     private static final String STEP_COLUMNS = "id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time";
 
     private final JdbcTemplate jdbc;
@@ -242,11 +242,27 @@ public class EtlFlowStore {
 
     /** Admission is checked inside the first-new-request transaction, never on a persisted replay. */
     public Map<String, Object> createRun(long actorId, String flowId, String versionId, String idempotencyKey, Runnable beforeNewRun) {
+        return createRun(actorId, flowId, versionId, idempotencyKey, null, beforeNewRun);
+    }
+
+    /**
+     * Resolved run parameters are frozen on the run row, never written into the immutable snapshot.
+     * The idempotency request hash includes their identity so a reused key with different values is
+     * a conflict rather than a silent replay of the earlier run.
+     */
+    public Map<String, Object> createRun(long actorId, String flowId, String versionId, String idempotencyKey,
+                                         ResolvedParameters parameters, Runnable beforeNewRun) {
         actor(actorId);
         final String flow = identifier(flowId);
         final String version = identifier(versionId);
         if (beforeNewRun == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
-        String requestHash = contentHash(json.createObjectNode().put("versionId", version));
+        ObjectNode request = json.createObjectNode().put("versionId", version);
+        if (parameters != null) {
+            request.set("parameters", parameters.values.deepCopy());
+            request.put("parametersHash", parameters.hash);
+        }
+        String requestHash = contentHash(request);
+        final ResolvedParameters frozenParameters = parameters;
         return idempotent(actorId, "CREATE_RUN:" + flow, idempotencyKey, requestHash, "ETL_TARGET_BUSY", () -> {
             try { beforeNewRun.run(); }
             catch (EtlFlowException safeFailure) { throw safeFailure; }
@@ -255,9 +271,12 @@ public class EtlFlowStore {
             Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
             String runId = uuid();
             Timestamp now = now();
-            jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     runId, flow, version, published.get("versionNo"), published.get("protocolVersion"),
-                    published.get("snapshotHash"), "QUEUED", 1L, actorId, now, now);
+                    published.get("snapshotHash"),
+                    frozenParameters == null ? null : frozenParameters.values.toString(),
+                    frozenParameters == null ? null : frozenParameters.hash,
+                    "QUEUED", 1L, actorId, now, now);
             // Stable acquisition order avoids cross-target deadlocks. A conflict rolls back ALL records.
             for (String target : snapshot.targets) {
                 jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
@@ -277,7 +296,8 @@ public class EtlFlowStore {
         return safely(() -> transaction(() -> {
             requireFlow(id);
             return page(page, pageSize, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run WHERE flow_id=?", Long.class, id),
-                    jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE flow_id=? ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?", RUN_ROW, id, pageSize, offset));
+                    jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE flow_id=? ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?",
+                            (row, index) -> exposeParameters(RUN_ROW.mapRow(row, index)), id, pageSize, offset));
         }));
     }
 
@@ -319,7 +339,7 @@ public class EtlFlowStore {
                 jdbc.queryForObject("SELECT COUNT(*)" + from, Long.class, countParameters),
                 jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.") + ",f.name AS flow_name" + from
                                 + " ORDER BY r.create_time DESC,r.id DESC LIMIT ? OFFSET ?", (row, index) -> {
-                            Map<String, Object> result = RUN_ROW.mapRow(row, index);
+                            Map<String, Object> result = exposeParameters(RUN_ROW.mapRow(row, index));
                             result.put("flowName", row.getString("flow_name"));
                             return result;
                         }, pageParameters))));
@@ -511,7 +531,7 @@ public class EtlFlowStore {
                     + " FROM t_etl_run r LEFT JOIN t_etl_run_result s ON s.id=r.id"
                     + " LEFT JOIN t_etl_run_diagnostics d ON d.id=r.id"
                     + " LEFT JOIN t_etl_flow_version v ON v.id=r.version_id AND v.flow_id=r.flow_id WHERE r.id=?", (row, index) -> {
-                Map<String, Object> result = RUN_ROW.mapRow(row, index);
+                Map<String, Object> result = exposeParameters(RUN_ROW.mapRow(row, index));
                 String resultId = row.getString("result_id");
                 result.put("resultSummary", resultId == null ? JsonNodeFactory.instance.nullNode()
                         : readResultSummary(result, resultId, row.getLong("result_generation"),
@@ -750,7 +770,7 @@ public class EtlFlowStore {
         if (limit < 1 || limit > 100) { throw error("ETL_INVALID_ARGUMENT", 400); }
         return safely(() -> readOnlyTransaction(() -> {
             List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE status IN ('QUEUED','STARTING','RUNNING','COMMITTING','CANCEL_REQUESTED') ORDER BY id ASC LIMIT ?",
-                    RUN_ROW, limit);
+                    (row, index) -> exposeParameters(RUN_ROW.mapRow(row, index)), limit);
             for (Map<String, Object> row : rows) {
                 row.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, row.get("id")));
             }
@@ -1039,9 +1059,46 @@ public class EtlFlowStore {
     private Map<String, Object> run(String id, boolean forUpdate) {
         List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE id=?" + (forUpdate ? " FOR UPDATE" : ""), RUN_ROW, id);
         if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
-        Map<String, Object> result = rows.get(0);
+        Map<String, Object> result = exposeParameters(rows.get(0));
         result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
         return result;
+    }
+
+    /**
+     * Promotes the frozen parameter text to a real JSON value and drops the raw columns. A legacy
+     * run has neither, so its read shape stays byte-identical to the pre-parameter contract.
+     */
+    private Map<String, Object> exposeParameters(Map<String, Object> row) {
+        Object encoded = row.remove("parametersJson");
+        Object hash = row.remove("parametersHash");
+        if (!(encoded instanceof String)) return row;
+        JsonNode values = parse((String) encoded);
+        if (values == null || !values.isObject()) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+        row.put("parameters", values);
+        row.put("parametersHash", hash);
+        return row;
+    }
+
+    /**
+     * Parameter identity of one run. The frozen text is returned as a real JSON object so a
+     * resolved INT64 or DECIMAL stays exact instead of being re-encoded through a double.
+     */
+    Map<String, Object> runParameters(String runId) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> {
+            List<Map<String, Object>> rows = jdbc.query(
+                    "SELECT parameters_json,parameters_hash FROM t_etl_run WHERE id=?", (row, index) -> {
+                        String hash = row.getString("parameters_hash");
+                        if (hash != null && !hash.matches("[0-9a-f]{64}")) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+                        return map("encoded", row.getString("parameters_json"), "hash", hash);
+                    }, id);
+            if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+            Object encoded = rows.get(0).get("encoded");
+            JsonNode values = encoded instanceof String ? parse((String) encoded) : JsonNodeFactory.instance.nullNode();
+            if (values != null && !values.isNull() && !values.isObject()) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+            return map("parameters", values == null ? JsonNodeFactory.instance.nullNode() : values,
+                    "parametersHash", rows.get(0).get("hash"));
+        }));
     }
 
     @SuppressWarnings("unchecked")
@@ -1315,6 +1372,7 @@ public class EtlFlowStore {
     private static final RowMapper<Map<String, Object>> RUN_ROW = (row, index) -> map(
             "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionId", row.getString("version_id"),
             "versionNo", row.getLong("version_no"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
+            "parametersJson", row.getString("parameters_json"), "parametersHash", row.getString("parameters_hash"),
             "status", row.getString("status"), "executionGeneration", row.getLong("execution_generation"), "createBy", row.getLong("create_by"),
             "createTime", time(row, "create_time"), "updateTime", time(row, "update_time"), "startTime", time(row, "start_time"), "endTime", time(row, "end_time"));
     private static final RowMapper<Map<String, Object>> STEP_ROW = (row, index) -> map(
@@ -1324,5 +1382,18 @@ public class EtlFlowStore {
         final Set<String> targets;
         final Map<String, String> nodes;
         Snapshot(Set<String> targets, Map<String, String> nodes) { this.targets = targets; this.nodes = nodes; }
+    }
+
+    /** Resolved parameter identity supplied by the HTTP layer; already schema-checked and hashed. */
+    public static final class ResolvedParameters {
+        final ObjectNode values;
+        final String hash;
+        public ResolvedParameters(ObjectNode values, String hash) {
+            if (values == null || hash == null || !hash.matches("[0-9a-f]{64}")) {
+                throw error("ETL_INVALID_ARGUMENT", 400);
+            }
+            this.values = values;
+            this.hash = hash;
+        }
     }
 }

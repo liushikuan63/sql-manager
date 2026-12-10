@@ -8,6 +8,7 @@ import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlFlowStore;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import com.sqlmanager.service.etl.EtlParameterContract;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -224,7 +225,8 @@ public class EtlFlowController {
 
     private static JsonNode draft(ObjectNode body) {
         JsonNode definition = body.get("definition");
-        EtlGraphContract.fields(definition, "protocolVersion", "nodes", "edges");
+        EtlGraphContract.fields(definition, EtlParameterContract.definitionFields());
+        EtlParameterContract.validateSchema(definition);
         EtlGraphContract.integer(definition, "protocolVersion", 1, 2);
         if (!definition.path("nodes").isArray() || definition.path("nodes").size() > 128
                 || !definition.path("edges").isArray() || definition.path("edges").size() > 512) {

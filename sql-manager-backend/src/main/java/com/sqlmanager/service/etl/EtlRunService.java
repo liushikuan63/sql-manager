@@ -133,11 +133,26 @@ public class EtlRunService {
     }
 
     public Map<String, Object> createRun(long actorId, String flowId, String versionId, String idempotencyKey) {
+        return createRun(actorId, flowId, versionId, idempotencyKey, null);
+    }
+
+    /**
+     * Parameters are resolved against the frozen published definition before admission, so an
+     * unknown, missing, mistyped or out-of-range value is rejected without touching the store, the
+     * worker or a target lock. The same definition read feeds the admission callback, so the legacy
+     * no-parameter path performs exactly the one version read it always did.
+     */
+    public Map<String, Object> createRun(long actorId, String flowId, String versionId, String idempotencyKey,
+                                        JsonNode overrides) {
         if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
-        Map<String, Object> accepted = admission.admitRun(() -> store.createRun(actorId, flowId, versionId, idempotencyKey, () -> {
+        JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
+        if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+        ObjectNode resolved = EtlParameterContract.resolve(snapshot.get("definition"), overrides);
+        EtlFlowStore.ResolvedParameters parameters = resolved == null ? null
+                : new EtlFlowStore.ResolvedParameters(resolved, EtlParameterContract.hash(resolved));
+        Map<String, Object> accepted = admission.admitRun(() -> store.createRun(actorId, flowId, versionId, idempotencyKey,
+                parameters, () -> {
             admission.checkNewRun();
-            JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
-            if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
                 if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
                 rejected.checkReady(snapshot);
@@ -167,6 +182,13 @@ public class EtlRunService {
             }
         }
         return accepted;
+    }
+
+    /** Independent parameter identity read; values are the exact frozen texts, never re-derived. */
+    public Map<String, Object> runParameters(String runId) {
+        if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
+        gate.assertReady();
+        return store.runParameters(runId);
     }
 
     public Map<String, Object> cancel(String runId) {

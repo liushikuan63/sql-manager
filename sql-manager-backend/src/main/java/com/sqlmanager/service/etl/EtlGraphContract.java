@@ -93,7 +93,8 @@ public final class EtlGraphContract {
     }
 
     public static ObjectNode validate(JsonNode definition) {
-        fields(definition, "protocolVersion", "nodes", "edges");
+        fields(definition, EtlParameterContract.definitionFields());
+        EtlParameterContract.validateSchema(definition);
         if (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) == EtlChainContract.PROTOCOL_VERSION) {
             if (EtlRejectSnapshotContract.applies(definition)) return EtlRejectSnapshotContract.validateDefinition(definition);
             return EtlDagContract.applies(definition) ? EtlDagContract.validate(definition) : EtlChainContract.validate(definition);

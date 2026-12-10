@@ -277,9 +277,9 @@ class EtlRunServiceHttpTest {
             ReflectionTestUtils.setField(fixture.service, "recovered", true);
             when(fixture.admission.admitRun(any())).thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(0)).get());
             when(fixture.store.getVersion("flow", "version")).thenReturn(Collections.singletonMap("snapshot", fixture.snapshot));
-            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                     .thenAnswer(invocation -> {
-                        invocation.<Runnable>getArgument(4).run();
+                        invocation.<Runnable>getArgument(5).run();
                         fail("revoked policy must reject before persisting or scheduling the run");
                         return null;
                     });
@@ -307,9 +307,9 @@ class EtlRunServiceHttpTest {
             accepted.put("status", "RUNNING");
             when(fixture.admission.admitRun(any())).thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(0)).get());
             when(fixture.store.getVersion("flow", "version")).thenReturn(Collections.singletonMap("snapshot", fixture.snapshot));
-            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                     .thenAnswer(invocation -> {
-                        invocation.<Runnable>getArgument(4).run();
+                        invocation.<Runnable>getArgument(5).run();
                         return accepted;
                     });
             when(fixture.store.getRun(RUN)).thenReturn(accepted);

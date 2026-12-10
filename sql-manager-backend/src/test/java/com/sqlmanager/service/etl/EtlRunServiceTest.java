@@ -384,9 +384,9 @@ class EtlRunServiceTest {
             when(store.getVersion(FLOW, VERSION)).thenReturn(version);
             when(sources.selectById(1L)).thenReturn(connection);
             when(cipher.decrypt("synthetic-reference")).thenReturn("synthetic-password");
-            when(store.createRun(eq(7L), eq(FLOW), eq(VERSION), anyString(), any(Runnable.class)))
+            when(store.createRun(eq(7L), eq(FLOW), eq(VERSION), anyString(), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                     .thenAnswer(invocation -> {
-                        ((Runnable) invocation.getArgument(4)).run();
+                        ((Runnable) invocation.getArgument(5)).run();
                         return new HashMap<>(state.get());
                     });
         }

@@ -34,7 +34,8 @@ final class EtlDagContract {
     }
 
     static ObjectNode validate(JsonNode definition) {
-        fields(definition, "protocolVersion", "nodes", "edges");
+        fields(definition, EtlParameterContract.definitionFields());
+        EtlParameterContract.validateSchema(definition);
         integer(definition, "protocolVersion", 2, 2);
         ArrayNode nodes = array(definition, "nodes", 4, MAX_NODES);
         ArrayNode edges = array(definition, "edges", 3, MAX_EDGES);
