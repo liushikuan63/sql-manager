@@ -70,7 +70,8 @@
         <p v-else-if="selectedNode.kind === 'UNION_ALL'" class="dag-hint">{{ t('jobs.dag.unionHint') }}</p>
         <template v-else-if="rowEditors.length">
           <p v-if="selectedNode.kind === 'LOOKUP'" class="dag-hint" data-testid="dag-lookup-hint">{{ t('jobs.dag.lookupHint') }}</p>
-          <p v-else class="dag-hint" data-testid="dag-join-hint">{{ t('jobs.dag.joinHint') }}</p>
+          <p v-else-if="selectedNode.kind === 'JOIN'" class="dag-hint" data-testid="dag-join-hint">{{ t('jobs.dag.joinHint') }}</p>
+          <p v-else class="dag-hint" data-testid="dag-subflow-hint">{{ t('jobs.dag.subflowHint') }}</p>
           <div v-for="editor in rowEditors" :key="editor.key" class="dag-block" :data-testid="`${editor.prefix}-block`">
             <h4>{{ t(editor.title) }}</h4>
             <div class="dag-rows">
@@ -96,6 +97,10 @@
             <label>{{ t('jobs.dag.maxOutputRows') }}<input type="number" min="1" max="100000" step="1" :value="selectedNode.config.maxOutputRows" :aria-label="t('jobs.dag.maxOutputRows')" data-testid="dag-join-max-output-rows" @input="updateConfig('maxOutputRows', Number($event.target.value))"></label>
             <label>{{ t('jobs.dag.maxBufferBytes') }}<input type="number" min="1024" max="67108864" step="1" :value="selectedNode.config.maxBufferBytes" :aria-label="t('jobs.dag.maxBufferBytes')" data-testid="dag-join-max-buffer-bytes" @input="updateConfig('maxBufferBytes', Number($event.target.value))"></label>
             <label>{{ t('jobs.dag.maxFanoutPerKey') }}<input type="number" min="1" max="1000" step="1" :value="selectedNode.config.maxFanoutPerKey" :aria-label="t('jobs.dag.maxFanoutPerKey')" data-testid="dag-join-max-fanout" @input="updateConfig('maxFanoutPerKey', Number($event.target.value))"></label>
+          </div>
+          <div v-if="selectedNode.kind === 'SUBFLOW'" class="dag-input-grid">
+            <label>{{ t('jobs.dag.subflowFlowId') }}<input :value="selectedNode.config.flowId || ''" autocomplete="off" maxlength="36" :aria-label="t('jobs.dag.subflowFlowId')" data-testid="dag-subflow-flow-id" @input="updateConfig('flowId', $event.target.value)"></label>
+            <label>{{ t('jobs.dag.subflowVersionNo') }}<input type="number" min="1" step="1" :value="selectedNode.config.versionNo" :aria-label="t('jobs.dag.subflowVersionNo')" data-testid="dag-subflow-version-no" @input="updateConfig('versionNo', Number($event.target.value))"></label>
           </div>
         </template>
         <template v-else>
@@ -176,6 +181,15 @@ const rowEditors = computed(() => {
     { key: 'project', prefix: 'dag-join-project', title: 'jobs.dag.projectFields', add: 'jobs.dag.addProject', remove: 'jobs.dag.removeProject',
       fields: [{ name: 'right', label: 'jobs.dag.projectRight', testid: 'dag-join-project-right' }, { name: 'as', label: 'jobs.dag.projectAs', testid: 'dag-join-project-as' }],
       row: { right: '', as: '' }, minimum: 0, maximum: 16 }
+  ]
+  // SUBFLOW keeps both rename maps mandatory and non-empty, so neither list may drop below one row.
+  if (selectedNode.value?.kind === 'SUBFLOW') return [
+    { key: 'inputMap', prefix: 'dag-subflow-input', title: 'jobs.dag.subflowInputMap', add: 'jobs.dag.addSubflowInput', remove: 'jobs.dag.removeSubflowInput',
+      fields: [{ name: 'outer', label: 'jobs.dag.subflowOuter', testid: 'dag-subflow-input-outer' }, { name: 'inner', label: 'jobs.dag.subflowInner', testid: 'dag-subflow-input-inner' }],
+      row: { outer: '', inner: '' }, minimum: 1, maximum: 256 },
+    { key: 'outputMap', prefix: 'dag-subflow-output', title: 'jobs.dag.subflowOutputMap', add: 'jobs.dag.addSubflowOutput', remove: 'jobs.dag.removeSubflowOutput',
+      fields: [{ name: 'inner', label: 'jobs.dag.subflowInner', testid: 'dag-subflow-output-inner' }, { name: 'outer', label: 'jobs.dag.subflowOuter', testid: 'dag-subflow-output-outer' }],
+      row: { inner: '', outer: '' }, minimum: 1, maximum: 256 }
   ]
   return []
 })
@@ -302,7 +316,8 @@ function newNode(id) {
   }
   if (newKind.value === 'UNION_ALL') return { id, kind: 'UNION_ALL', config: {} }
   if (newKind.value === 'STRING') return { id, kind: 'STRING', config: { fields: [{ name: '', action: 'TRIM' }] } }
-  // LOOKUP/JOIN start from the contract's minimal structural draft, so only the wiring is missing.
+  // LOOKUP/JOIN/SUBFLOW start from the contract's minimal structural draft, so only the wiring (and,
+  // for SUBFLOW, the published flowId) is missing.
   const config = emptyFileDagConfig(newKind.value)
   return config ? { id, kind: newKind.value, config } : { ...emptyChainStep(newKind.value), id }
 }

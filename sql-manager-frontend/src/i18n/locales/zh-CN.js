@@ -284,7 +284,7 @@ export default {
       sourcesLoading: '正在加载目标数据源…',
       sourcesHint: '当前显示 {count} / {total} 条；首批最多 100 条，未找到目标时请按名称搜索。',
       currentSource: '当前数据源（ID {id}）',
-      hint: '协议 2：1–8 个文件源、显式 UNION_ALL、MAP / FILTER / TYPE_CAST / NULL_POLICY / STRING 分支、LOOKUP / JOIN 连接节点，以及一个 JDBC 目标；最多 32 个节点、64 条边。图修改不触发运行。',
+      hint: '协议 2：1–8 个文件源、显式 UNION_ALL、MAP / FILTER / TYPE_CAST / NULL_POLICY / STRING 分支、LOOKUP / JOIN / SUBFLOW 节点，以及一个 JDBC 目标；最多 32 个节点、64 条边。图修改不触发运行。',
       diagram: '文件 DAG 节点与连接图',
       nodes: '节点配置',
       nodeKind: '新节点类型',
@@ -332,7 +332,18 @@ export default {
       maxRows: '物化行数上限（1–100000）',
       maxBufferBytes: '物化字节上限（1024–67108864）',
       maxOutputRows: '累计输出行上限（1–100000）',
-      maxFanoutPerKey: '单键最大匹配数（1–1000）'
+      maxFanoutPerKey: '单键最大匹配数（1–1000）',
+      subflowHint: 'SUBFLOW 在编译期把某一个已发布版本的子流程内联为普通节点：恰好 1 条入边（端口 in）、至少 1 条出边（端口 out），不能作为源或目标，且只能引用已发布的 versionNo（拒绝 draft 与 latest）。inputMap 按顺序把入边 outer 字段重命名为内层源字段 inner；outputMap 按顺序把内层目标字段 inner 重命名为外层字段 outer。未出现在映射中的字段被丢弃；预检会拒绝未发布或已失效的引用。',
+      subflowFlowId: '引用的流程 ID（已发布）',
+      subflowVersionNo: '引用的已发布版本号',
+      subflowInputMap: '输入映射（outer → inner，1–256）',
+      subflowOutputMap: '输出映射（inner → outer，1–256）',
+      subflowOuter: '外层字段名',
+      subflowInner: '内层字段名',
+      addSubflowInput: '添加输入映射行',
+      removeSubflowInput: '删除输入映射行',
+      addSubflowOutput: '添加输出映射行',
+      removeSubflowOutput: '删除输出映射行'
     },
     chain: {
       enabled: '启用受限转换链',

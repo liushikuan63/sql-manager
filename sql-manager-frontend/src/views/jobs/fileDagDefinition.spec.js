@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canEditDefinition, chainStepKinds, cloneJson, createFileDagDefinition, draftPayload, emptyDraft, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, isFileDagDefinition, parseFileDagJson, readDraft, validFileDagConfig } from './flowDefinition'
+import { canEditDefinition, chainStepKinds, cloneJson, createFileDagDefinition, draftPayload, emptyDraft, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, isFileDagDefinition, parseFileDagJson, readDraft, validFileDagConfig, validSubflowConfig } from './flowDefinition'
 
 const edge = (id, source, target, targetPort = 'in') => ({ id, source, sourcePort: 'out', target, targetPort })
 function definition() {
@@ -386,5 +386,179 @@ describe('minimal LOOKUP/JOIN draft factory', () => {
       expect(draftPayload(draft).definition).toEqual(original)
       expect(draft.dag.definition).not.toBe(graph)
     }
+  })
+})
+
+/** §2.2 example: one published flow version plus both ordered rename maps. */
+const dagSubflow = () => ({
+  flowId: '0b6b6e2f-5b8c-4a45-9d5b-4f5c9d5f7c11',
+  versionNo: 3,
+  inputMap: [{ outer: 'id', inner: 'uid' }, { outer: 'name', inner: 'user_name' }],
+  outputMap: [{ inner: 'uid', outer: 'id' }, { inner: 'display_name', outer: 'name' }]
+})
+/** Minimal legal v5 graph: read_a -> SUBFLOW -> MAP -> sink, with no UNION_ALL anywhere. */
+function dagSubflowGraph(config = dagSubflow()) {
+  return {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'read_a', kind: 'FILE_SOURCE', config: dagSource('a') },
+      { id: 'sf', kind: 'SUBFLOW', config },
+      { id: 'm', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+      { id: 'sink', kind: 'JDBC_SINK', config: dagSink() }
+    ],
+    edges: [edge('a_out', 'read_a', 'sf'), edge('sf_out', 'sf', 'm'), edge('m_out', 'm', 'sink')]
+  }
+}
+
+describe('validFileDagConfig SUBFLOW contract', () => {
+  it.each(Object.entries({
+    'the contract example': dagSubflow(),
+    'a single-row input and output map': { ...dagSubflow(), inputMap: [{ outer: 'id', inner: 'uid' }], outputMap: [{ inner: 'uid', outer: 'id' }] },
+    'the lower version bound': { ...dagSubflow(), versionNo: 1 },
+    'the upper version bound': { ...dagSubflow(), versionNo: Number.MAX_SAFE_INTEGER },
+    'a 36-character flow id with digits, dash and underscore': { ...dagSubflow(), flowId: 'A1' + 'b-c_'.repeat(8) + 'xy' },
+    'a one-character flow id': { ...dagSubflow(), flowId: 'a' },
+    '256 rows in both maps': {
+      ...dagSubflow(),
+      inputMap: Array.from({ length: 256 }, (_, index) => ({ outer: `outer_${index}`, inner: `inner_${index}` })),
+      outputMap: Array.from({ length: 256 }, (_, index) => ({ inner: `source_${index}`, outer: `target_${index}` }))
+    },
+    'non-ASCII identifiers without controls': { ...dagSubflow(), inputMap: [{ outer: '名称', inner: '名字' }], outputMap: [{ inner: '名字', outer: '名称' }] }
+  }))('accepts %s', (_label, config) => {
+    expect(validSubflowConfig(config)).toBe(true)
+    expect(validFileDagConfig('SUBFLOW', config)).toBe(true)
+  })
+
+  it.each(Object.entries({
+    'a null config': null,
+    'a config missing flowId': { versionNo: 1, inputMap: [{ outer: 'id', inner: 'uid' }], outputMap: [{ inner: 'uid', outer: 'id' }] },
+    'a config missing versionNo': { flowId: 'flow', inputMap: [{ outer: 'id', inner: 'uid' }], outputMap: [{ inner: 'uid', outer: 'id' }] },
+    'a config missing inputMap': { flowId: 'flow', versionNo: 1, outputMap: [{ inner: 'uid', outer: 'id' }] },
+    'a config missing outputMap': { flowId: 'flow', versionNo: 1, inputMap: [{ outer: 'id', inner: 'uid' }] },
+    'an unknown key': { ...dagSubflow(), latest: true },
+    'a fifth key': { ...dagSubflow(), snapshotHash: 'a'.repeat(64) },
+    'an empty flowId': { ...dagSubflow(), flowId: '' },
+    'a non-string flowId': { ...dagSubflow(), flowId: 12 },
+    'a 37-character flowId': { ...dagSubflow(), flowId: 'a'.repeat(37) },
+    'a flowId starting with a dash': { ...dagSubflow(), flowId: '-flow' },
+    'a flowId with a dot': { ...dagSubflow(), flowId: 'flow.1' },
+    'a flowId with a space': { ...dagSubflow(), flowId: 'flow 1' },
+    'a zero versionNo': { ...dagSubflow(), versionNo: 0 },
+    'a negative versionNo': { ...dagSubflow(), versionNo: -1 },
+    'a fractional versionNo': { ...dagSubflow(), versionNo: 1.5 },
+    'a string versionNo': { ...dagSubflow(), versionNo: '3' },
+    'an unsafe versionNo': { ...dagSubflow(), versionNo: 9007199254740992 },
+    'a non-array inputMap': { ...dagSubflow(), inputMap: {} },
+    'an empty inputMap': { ...dagSubflow(), inputMap: [] },
+    '257 input rows': { ...dagSubflow(), inputMap: Array.from({ length: 257 }, (_, index) => ({ outer: `outer_${index}`, inner: `inner_${index}` })) },
+    'an input row with an extra key': { ...dagSubflow(), inputMap: [{ outer: 'id', inner: 'uid', type: 'INT64' }] },
+    'an input row with the output direction': { ...dagSubflow(), inputMap: [{ inner: 'uid', outer: 'id', swapped: true }] },
+    'a blank input outer name': { ...dagSubflow(), inputMap: [{ outer: '   ', inner: 'uid' }] },
+    'a control character in an input inner name': { ...dagSubflow(), inputMap: [{ outer: 'id', inner: `u${String.fromCharCode(0)}id` }] },
+    'a 129-character input outer name': { ...dagSubflow(), inputMap: [{ outer: 'i'.repeat(129), inner: 'uid' }] },
+    'a duplicate input outer name': { ...dagSubflow(), inputMap: [{ outer: 'id', inner: 'a' }, { outer: 'id', inner: 'b' }] },
+    'a duplicate input inner name': { ...dagSubflow(), inputMap: [{ outer: 'a', inner: 'uid' }, { outer: 'b', inner: 'uid' }] },
+    'a non-array outputMap': { ...dagSubflow(), outputMap: 'uid' },
+    'an empty outputMap': { ...dagSubflow(), outputMap: [] },
+    '257 output rows': { ...dagSubflow(), outputMap: Array.from({ length: 257 }, (_, index) => ({ inner: `inner_${index}`, outer: `outer_${index}` })) },
+    'an output row with an extra key': { ...dagSubflow(), outputMap: [{ inner: 'uid', outer: 'id', type: 'INT64' }] },
+    'an output row with the input direction': { ...dagSubflow(), outputMap: [{ outer: 'id', inner: 'uid', swapped: true }] },
+    'a surrogate in an output inner name': { ...dagSubflow(), outputMap: [{ inner: String.fromCharCode(0xd800), outer: 'id' }] },
+    'a duplicate output inner name': { ...dagSubflow(), outputMap: [{ inner: 'uid', outer: 'a' }, { inner: 'uid', outer: 'b' }] },
+    'a duplicate output outer name': { ...dagSubflow(), outputMap: [{ inner: 'a', outer: 'id' }, { inner: 'b', outer: 'id' }] }
+  }))('rejects %s', (_label, config) => {
+    expect(validSubflowConfig(config)).toBe(false)
+    expect(validFileDagConfig('SUBFLOW', config)).toBe(false)
+  })
+
+  it('is the dedicated SUBFLOW branch rather than the generic chain whitelist', () => {
+    // A linear-chain kind would fall through to validChainConfig; SUBFLOW must not be accepted there.
+    expect(validFileDagConfig('MAP', dagSubflow())).toBe(false)
+    expect(validFileDagConfig('LOOKUP', dagSubflow())).toBe(false)
+  })
+})
+
+describe('SUBFLOW capability detection, topology and draft factory', () => {
+  it('routes a SUBFLOW graph into the file DAG contract without UNION_ALL', () => {
+    const graph = dagSubflowGraph()
+    expect(isFileDagDefinition(graph)).toBe(true)
+    expect(canEditDefinition(graph)).toBe(true)
+    expect(fileDagOrder(graph)).toEqual(['read_a', 'sf', 'm', 'sink'])
+    expect(fileDagNodeKinds).toEqual(expect.arrayContaining(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW']))
+  })
+
+  it('keeps the single in/out port rule and the 4..32 node, 3..64 edge bounds', () => {
+    const graph = dagSubflowGraph()
+    expect(dagNodeOf(graph, 'sf').kind).toBe('SUBFLOW')
+    // A SUBFLOW has exactly one input on port `in`; a named side or a union port family is not a port.
+    for (const port of ['in0', 'in7', 'main', 'lookup', 'left', 'right']) {
+      const mutated = cloneJson(graph)
+      mutated.edges.find(item => item.id === 'a_out').targetPort = port
+      expect(fileDagOrder(mutated)).toBeNull()
+    }
+    // Exactly one input edge: a second parent is rejected.
+    const twoInputs = cloneJson(graph)
+    twoInputs.nodes.push({ id: 'read_b', kind: 'FILE_SOURCE', config: dagSource('b') })
+    twoInputs.edges.push(edge('b_out', 'read_b', 'sf'))
+    expect(fileDagOrder(twoInputs)).toBeNull()
+    // At least one output edge: a dangling SUBFLOW is rejected.
+    const dangling = cloneJson(graph)
+    dangling.edges = dangling.edges.filter(item => item.id !== 'sf_out')
+    expect(fileDagOrder(dangling)).toBeNull()
+    // A SUBFLOW can never be the single sink: without a JDBC_SINK the graph has no sink at all.
+    const asSink = cloneJson(graph)
+    asSink.nodes = asSink.nodes.filter(node => node.id !== 'sink')
+    asSink.edges = asSink.edges.filter(item => item.id !== 'm_out')
+    expect(fileDagOrder(asSink)).toBeNull()
+    // Node and edge budgets are unchanged by v5.
+    const tooManyNodes = cloneJson(graph)
+    while (tooManyNodes.nodes.length < 33) tooManyNodes.nodes.push({ id: `node_${tooManyNodes.nodes.length}`, kind: 'MAP', config: { mappings: [] } })
+    expect(fileDagOrder(tooManyNodes)).toBeNull()
+    const tooManyEdges = cloneJson(graph)
+    while (tooManyEdges.edges.length < 65) tooManyEdges.edges.push(edge(`extra_${tooManyEdges.edges.length}`, 'read_a', 'sf'))
+    expect(fileDagOrder(tooManyEdges)).toBeNull()
+  })
+
+  it('still requires UNION_ALL when the graph has no LOOKUP, JOIN or SUBFLOW', () => {
+    const graph = dagSubflowGraph()
+    graph.nodes = graph.nodes.filter(node => node.id !== 'sf')
+    graph.edges = [edge('a_out', 'read_a', 'm'), edge('m_out', 'm', 'sink')]
+    expect(isFileDagDefinition(graph)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+
+  it('returns the contract draft that only needs a published flowId', () => {
+    expect(emptyFileDagConfig('SUBFLOW')).toEqual({
+      flowId: '',
+      versionNo: 1,
+      inputMap: [{ outer: 'input_1', inner: 'inner_1' }],
+      outputMap: [{ inner: 'output_1', outer: 'output_1' }]
+    })
+    expect(emptyFileDagConfig('MAP')).toBeNull()
+    expect(emptyFileDagConfig('UNION_ALL')).toBeNull()
+  })
+
+  it('keeps the blank-flowId draft unsavable until a published flowId is entered', () => {
+    const draft = emptyFileDagConfig('SUBFLOW')
+    // §8: the draft is creatable but not publishable; the strict validator rejects the empty id.
+    expect(validSubflowConfig(draft)).toBe(false)
+    expect(validFileDagConfig('SUBFLOW', draft)).toBe(false)
+    const graph = dagSubflowGraph(draft)
+    expect(canEditDefinition(graph)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+    const completed = cloneJson(draft)
+    completed.flowId = '0b6b6e2f-5b8c-4a45-9d5b-4f5c9d5f7c11'
+    expect(validSubflowConfig(completed)).toBe(true)
+    expect(fileDagOrder(dagSubflowGraph(completed))).not.toBeNull()
+  })
+
+  it('round-trips a SUBFLOW graph losslessly through read and save', () => {
+    const graph = dagSubflowGraph()
+    const original = cloneJson(graph)
+    const draft = readDraft({ name: 'subflow', description: 'kept', definition: graph })
+    expect(draft.dag.enabled).toBe(true)
+    expect(draft.dag.definition).not.toBe(graph)
+    expect(draftPayload(draft).definition).toEqual(original)
+    expect(graph).toEqual(original)
   })
 })

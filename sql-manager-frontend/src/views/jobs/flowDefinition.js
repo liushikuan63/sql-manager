@@ -489,8 +489,9 @@ function canEditChainDefinition(definition) {
 }
 
 // §1.3: any of these kinds routes the definition to the file DAG contract instead of a linear chain.
-// LOOKUP and JOIN are the v3/v4 additions; a graph with either may omit UNION_ALL entirely.
-export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN'])
+// LOOKUP/JOIN are the v3/v4 additions and SUBFLOW is the v5 addition; a graph with any of them
+// may omit UNION_ALL entirely.
+export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW'])
 export const lookupMissingActions = Object.freeze(['FAIL', 'NULL'])
 export const joinTypes = Object.freeze(['INNER', 'LEFT'])
 export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK'])
@@ -590,11 +591,38 @@ export function validJoinConfig(config) {
 }
 
 /**
+ * SUBFLOW (§2.2): a fixed, already-published `flowId` + `versionNo` plus the two ordered rename maps.
+ * The key set is a strict whitelist, `versionNo` must be a positive safe integer and both maps keep
+ * 1..256 uniquely named identifier rows, so the draft rejects an empty list exactly like LOOKUP/JOIN.
+ */
+export function validSubflowConfig(config) {
+  if (!object(config) || Object.keys(config).length !== 4
+    || Object.keys(config).some(key => !['flowId', 'versionNo', 'inputMap', 'outputMap'].includes(key))) return false
+  if (typeof config.flowId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,35}$/.test(config.flowId)) return false
+  if (!Number.isSafeInteger(config.versionNo) || config.versionNo < 1) return false
+  if (!dagPairRows(config.inputMap, 1, 256, 'outer', 'inner')
+    || !uniqueDagNames(config.inputMap, 'outer') || !uniqueDagNames(config.inputMap, 'inner')) return false
+  if (!dagPairRows(config.outputMap, 1, 256, 'inner', 'outer')
+    || !uniqueDagNames(config.outputMap, 'inner') || !uniqueDagNames(config.outputMap, 'outer')) return false
+  return true
+}
+
+/**
  * Minimal structural draft for the v3/v4 operators (§9). The backend rejects `key`-less or blank names,
  * so the placeholders are already identifier-legal; the user replaces them with real upstream fields
  * before preflight, exactly as a draft `emptyChainStep` is completed in the designer.
  */
 export function emptyFileDagConfig(kind) {
+  if (kind === 'SUBFLOW') {
+    // §8: `flowId` stays empty so a draft can be created first; preflight/publish reject it until a
+    // published flow id is entered, exactly like a blank-name LOOKUP draft.
+    return {
+      flowId: '',
+      versionNo: 1,
+      inputMap: [{ outer: 'input_1', inner: 'inner_1' }],
+      outputMap: [{ inner: 'output_1', outer: 'output_1' }]
+    }
+  }
   if (kind === 'LOOKUP') {
     return {
       match: [{ main: 'main_key_1', lookup: 'lookup_key_1' }],
@@ -614,6 +642,7 @@ export function validFileDagConfig(kind, config) {
   if (kind === 'UNION_ALL') return object(config) && Object.keys(config).length === 0
   if (kind === 'LOOKUP') return validLookupConfig(config)
   if (kind === 'JOIN') return validJoinConfig(config)
+  if (kind === 'SUBFLOW') return validSubflowConfig(config)
   if (kind === 'STRING') return object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
     && config.fields.length >= 1 && config.fields.length <= 256
     && new Set(config.fields.map(field => field?.name)).size === config.fields.length
@@ -655,9 +684,9 @@ export function fileDagOrder(definition) {
   const sources = [...nodes.values()].filter(node => node.kind === 'FILE_SOURCE')
   const sinks = [...nodes.values()].filter(node => node.kind === 'JDBC_SINK')
   if (!sources.length || sources.length > 8 || sinks.length !== 1) return null
-  // §1.3: UNION_ALL is only mandatory while the graph has neither LOOKUP nor JOIN.
+  // §1.3: UNION_ALL is only mandatory while the graph has no LOOKUP, JOIN or SUBFLOW.
   const kinds = new Set([...nodes.values()].map(node => node.kind))
-  if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('UNION_ALL')) return null
+  if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('SUBFLOW') && !kinds.has('UNION_ALL')) return null
   const incoming = new Map([...nodes.keys()].map(id => [id, []]))
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]))
   const edgeIds = new Set()
