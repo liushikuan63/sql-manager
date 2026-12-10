@@ -346,7 +346,7 @@ public final class EtlChainContract {
     }
 
     private static void sink(JsonNode config) {
-        fields(config, "dataSourceId", "schema", "table", "batchSize", "maxRows",
+        fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "batchSize", "maxRows",
                 "timeoutSeconds", "maxValueBytes", "writeMode");
         optionalInteger(config, "batchSize", 1, 500);
         optionalInteger(config, "maxRows", 1, 100000);
@@ -355,7 +355,7 @@ public final class EtlChainContract {
         if (config.has("writeMode") && !"INSERT".equals(text(config, "writeMode", 16, false))) {
             throw invalid("ETL_WRITE_MODE_UNAVAILABLE");
         }
-        integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+        EtlGraphContract.dataSource(config);
         identifier(config, "schema", true);
         identifier(config, "table", false);
     }

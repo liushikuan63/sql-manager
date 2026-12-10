@@ -300,8 +300,14 @@ final class EtlChainPlanner {
     static void bindTable(JsonNode table, JsonNode node, Map<Long, String> references) {
         JsonNode config = node.get("config");
         long id = EtlGraphContract.integer(table, "connectionId", 1, Long.MAX_VALUE);
-        if (id != EtlGraphContract.integer(config, "dataSourceId", 1, Long.MAX_VALUE)
-                || !config.get("table").equals(table.get("table"))) throw invalid();
+        // A logical reference has no local id in the frozen definition; the plan's connectionId
+        // came from the deployment resolver and is covered by the snapshot hash.
+        if (config.has("dataSourceRef")) {
+            EtlGraphContract.identifier(config, "dataSourceRef", false);
+        } else if (id != EtlGraphContract.integer(config, "dataSourceId", 1, Long.MAX_VALUE)) {
+            throw invalid();
+        }
+        if (!config.get("table").equals(table.get("table"))) throw invalid();
         String schema = EtlGraphContract.identifier(config, "schema", true);
         if (!schema.isEmpty()) {
             String namespace = "MYSQL".equals(table.path("dialect").asText()) ? "catalog" : "schema";

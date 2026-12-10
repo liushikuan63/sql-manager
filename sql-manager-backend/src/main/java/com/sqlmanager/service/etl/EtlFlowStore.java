@@ -56,6 +56,7 @@ public class EtlFlowStore {
 
     private static final int MAX_DEFINITION_BYTES = 1048576;
     private static final int MAX_SNAPSHOT_BYTES = 2097152;
+    private static final int MAX_BINDING_BYTES = 65536;
     private static final int MAX_NODES = 500;
     private static final int MAX_TARGETS = 128;
     private static final Set<String> STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
@@ -65,7 +66,8 @@ public class EtlFlowStore {
             "token", "accesstoken", "refreshtoken", "apikey", "accesskey", "secretkey", "privatekey",
             "url", "jdbcurl", "connectionurl", "connectionstring")));
     private static final String FLOW_COLUMNS = "id,name,description,revision,definition_hash,create_by,update_by,create_time,update_time";
-    private static final String VERSION_COLUMNS = "id,flow_id,version_no,draft_revision,protocol_version,snapshot_hash,create_by,create_time";
+    private static final String VERSION_COLUMNS = "id,flow_id,version_no,draft_revision,protocol_version,snapshot_hash,create_by,create_time,environment_code,bindings_hash";
+    private static final String VERSION_DETAIL_COLUMNS = VERSION_COLUMNS + ",bindings_json";
     private static final String RUN_COLUMNS = "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time";
     private static final String STEP_COLUMNS = "id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time";
 
@@ -197,7 +199,7 @@ public class EtlFlowStore {
             requireFlow(id);
             return page(page, pageSize, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow_version WHERE flow_id=?", Long.class, id),
                     jdbc.query("SELECT " + VERSION_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? ORDER BY create_time DESC,id DESC LIMIT ? OFFSET ?",
-                            VERSION_ROW, id, pageSize, offset));
+                            (row, index) -> exposeBinding(VERSION_ROW.mapRow(row, index), false), id, pageSize, offset));
         }));
     }
 
@@ -209,6 +211,15 @@ public class EtlFlowStore {
 
     /** Receives an isolated locked draft only on first publication; replay never calls the compiler. */
     public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey, Function<JsonNode, JsonNode> snapshotFactory) {
+        return publish(actorId, flowId, expectedRevision, idempotencyKey, null, snapshotFactory);
+    }
+
+    /**
+     * EXP-08B: the deployment environment is frozen with the version. A null environment keeps the
+     * legacy shape for callers that predate environment bindings.
+     */
+    public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey,
+                                       EtlEnvironment environment, Function<JsonNode, JsonNode> snapshotFactory) {
         actor(actorId);
         final String id = identifier(flowId);
         positive(expectedRevision);
@@ -216,9 +227,9 @@ public class EtlFlowStore {
         String requestHash = contentHash(json.createObjectNode().put("revision", expectedRevision));
         return idempotent(actorId, "PUBLISH:" + id, idempotencyKey, requestHash, "ETL_REVISION_CONFLICT", () -> {
             Map<String, Object> draft = flow(id, true);
-            List<Map<String, Object>> existing = jdbc.query("SELECT " + VERSION_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? AND draft_revision=?",
-                    VERSION_ROW, id, expectedRevision);
-            if (!existing.isEmpty()) { return existing.get(0); }
+            List<Map<String, Object>> existing = jdbc.query("SELECT " + VERSION_DETAIL_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? AND draft_revision=?",
+                    VERSION_DETAIL_ROW, id, expectedRevision);
+            if (!existing.isEmpty()) { return exposeBinding(existing.get(0), true); }
             if (number(draft, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
             JsonNode supplied;
             try { supplied = snapshotFactory.apply(((JsonNode) draft.get("definition")).deepCopy()); }
@@ -232,10 +243,17 @@ public class EtlFlowStore {
             }
             long previous = jdbc.queryForObject("SELECT COALESCE(MAX(version_no),0) FROM t_etl_flow_version WHERE flow_id=?", Long.class, id);
             if (previous == Long.MAX_VALUE) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            String bindingsJson = null, bindingsHash = null, environmentCode = null;
+            if (environment != null) {
+                ObjectNode binding = EtlEnvironmentBinding.describe((JsonNode) draft.get("definition"), frozen, environment);
+                bindingsJson = encode(binding, MAX_BINDING_BYTES, JsonScope.VALUE);
+                bindingsHash = sha256(bindingsJson);
+                environmentCode = environment.getCode();
+            }
             String versionId = uuid();
-            jdbc.update("INSERT INTO t_etl_flow_version (id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time) VALUES(?,?,?,?,?,?,?,?,?)",
+            jdbc.update("INSERT INTO t_etl_flow_version (id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time,environment_code,bindings_json,bindings_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     versionId, id, previous + 1L, expectedRevision, frozen.get("protocolVersion").intValue(),
-                    encoded, sha256(encoded), actorId, now());
+                    encoded, sha256(encoded), actorId, now(), environmentCode, bindingsJson, bindingsHash);
             return version(id, versionId, false);
         });
     }
@@ -1031,14 +1049,50 @@ public class EtlFlowStore {
         return rows.get(0);
     }
 
+    /**
+     * Adds the immutable binding view only when the version carries one. Historical versions keep
+     * their old response shape; a partially written or tampered binding fails closed.
+     */
+    private Map<String, Object> exposeBinding(Map<String, Object> row, boolean withJson) {
+        Object environment = row.remove("_environmentCode");
+        Object hash = row.remove("_bindingsHash");
+        Object encoded = row.remove("_bindingsJson");
+        if (environment == null && hash == null && encoded == null) { return row; }
+        if (!(environment instanceof String) || !(hash instanceof String)) {
+            throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
+        }
+        if (!((String) hash).matches("[0-9a-f]{64}")) {
+            throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
+        }
+        if (withJson) {
+            if (!(encoded instanceof String)) { throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503); }
+            String text = (String) encoded;
+            if (text.getBytes(StandardCharsets.UTF_8).length > MAX_BINDING_BYTES || !sha256(text).equals(hash)) {
+                throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
+            }
+            JsonNode binding;
+            try { binding = parse(text); }
+            catch (RuntimeException invalid) { throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503); }
+            if (!binding.isObject() || binding.path("schemaVersion").asInt() != 1
+                    || !binding.path("entries").isArray()
+                    || !environment.equals(binding.path("environment").path("code").asText())) {
+                throw error("ETL_ENVIRONMENT_BINDING_CORRUPT", 503);
+            }
+            row.put("binding", binding);
+        }
+        row.put("environmentCode", environment);
+        row.put("bindingsHash", hash);
+        return row;
+    }
+
     private void requireFlow(String id) {
         if (jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow WHERE id=?", Long.class, id) != 1L) { throw error("ETL_NOT_FOUND", 404); }
     }
 
     private Map<String, Object> version(String flow, String id, boolean withSnapshot) {
-        List<Map<String, Object>> rows = jdbc.query("SELECT " + VERSION_COLUMNS + (withSnapshot ? ",snapshot_json" : "") + " FROM t_etl_flow_version WHERE flow_id=? AND id=?",
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + VERSION_DETAIL_COLUMNS + (withSnapshot ? ",snapshot_json" : "") + " FROM t_etl_flow_version WHERE flow_id=? AND id=?",
                 (row, index) -> {
-                    Map<String, Object> result = VERSION_ROW.mapRow(row, index);
+                    Map<String, Object> result = exposeBinding(VERSION_DETAIL_ROW.mapRow(row, index), true);
                     if (withSnapshot) {
                         String encoded = row.getString("snapshot_json");
                         if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES
@@ -1368,7 +1422,14 @@ public class EtlFlowStore {
     private static final RowMapper<Map<String, Object>> VERSION_ROW = (row, index) -> map(
             "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionNo", row.getLong("version_no"),
             "draftRevision", row.getLong("draft_revision"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
-            "createBy", row.getLong("create_by"), "createTime", time(row, "create_time"));
+            "createBy", row.getLong("create_by"), "createTime", time(row, "create_time"),
+            "_environmentCode", row.getString("environment_code"),
+            "_bindingsHash", row.getString("bindings_hash"));
+    private static final RowMapper<Map<String, Object>> VERSION_DETAIL_ROW = (row, index) -> {
+        Map<String, Object> result = VERSION_ROW.mapRow(row, index);
+        result.put("_bindingsJson", row.getString("bindings_json"));
+        return result;
+    };
     private static final RowMapper<Map<String, Object>> RUN_ROW = (row, index) -> map(
             "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionId", row.getString("version_id"),
             "versionNo", row.getLong("version_no"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
