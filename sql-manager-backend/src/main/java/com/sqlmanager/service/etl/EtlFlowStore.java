@@ -1650,11 +1650,77 @@ public class EtlFlowStore {
     }
 
     private Map<String, Object> run(String id, boolean forUpdate) {
-        List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE id=?" + (forUpdate ? " FOR UPDATE" : ""), RUN_ROW, id);
+        if (forUpdate) {
+            List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE id=? FOR UPDATE",
+                    RUN_ROW, id);
+            if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+            Map<String, Object> result = exposeParameters(rows.get(0));
+            result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
+            return result;
+        }
+        // EXP-12B: the plain read exposes the rerun origin. FOR UPDATE keeps the legacy single-table
+        // shape because PostgreSQL rejects an outer join on the nullable side of a locking read.
+        List<Map<String, Object>> rows = jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.")
+                        + ",rr.rerun_of_run_id AS rerun_of_run_id FROM t_etl_run r"
+                        + " LEFT JOIN t_etl_run_rerun rr ON rr.run_id=r.id WHERE r.id=?",
+                (row, index) -> {
+                    Map<String, Object> mapped = RUN_ROW.mapRow(row, index);
+                    String rerunOf = row.getString("rerun_of_run_id");
+                    if (rerunOf != null) { mapped.put("rerunOfRunId", rerunOf); }
+                    return mapped;
+                }, id);
         if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
         Map<String, Object> result = exposeParameters(rows.get(0));
         result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
         return result;
+    }
+
+    /**
+     * EXP-12B: the rerun identity row is written after the new run's own transaction committed. A
+     * duplicate key is a replay of the same Idempotency-Key, so the persisted link is returned; a
+     * link that points at a different original run is a real conflict.
+     */
+    public Map<String, Object> writeRerunLink(String runId, String rerunOfRunId, String originalVersionId,
+                                              String originalSnapshotHash, String originalParametersHash,
+                                              long actorId) {
+        final String id = identifier(runId);
+        final String original = identifier(rerunOfRunId);
+        final String version = identifier(originalVersionId);
+        if (originalSnapshotHash == null || !originalSnapshotHash.matches("[0-9a-f]{64}")
+                || (originalParametersHash != null && !originalParametersHash.matches("[0-9a-f]{64}"))) {
+            throw error("ETL_INVALID_ARGUMENT", 400);
+        }
+        actor(actorId);
+        try {
+            transaction(() -> {
+                jdbc.update("INSERT INTO t_etl_run_rerun (run_id,rerun_of_run_id,original_version_id,"
+                                + "original_snapshot_hash,original_parameters_hash,create_by,create_time)"
+                                + " VALUES(?,?,?,?,?,?,?)",
+                        id, original, version, originalSnapshotHash, originalParametersHash, actorId, now());
+                return null;
+            });
+        } catch (DuplicateKeyException replay) {
+            return safely(() -> transaction(() -> {
+                Map<String, Object> existing = rerunLink(id);
+                if (!original.equals(existing.get("rerunOfRunId"))) { throw error("ETL_RUN_RERUN_CONFLICT", 409); }
+                return existing;
+            }));
+        } catch (EtlFlowException safeFailure) {
+            throw safeFailure;
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw error("ETL_STORE_UNAVAILABLE", 503);
+        }
+        return safely(() -> transaction(() -> rerunLink(id)));
+    }
+
+    private Map<String, Object> rerunLink(String runId) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT run_id,rerun_of_run_id,original_version_id,"
+                        + "original_snapshot_hash,original_parameters_hash,create_by FROM t_etl_run_rerun WHERE run_id=?",
+                (row, index) -> map("runId", row.getString(1), "rerunOfRunId", row.getString(2),
+                        "originalVersionId", row.getString(3), "originalSnapshotHash", row.getString(4),
+                        "originalParametersHash", row.getString(5), "createBy", row.getLong(6)), runId);
+        if (rows.isEmpty()) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+        return rows.get(0);
     }
 
     /**
