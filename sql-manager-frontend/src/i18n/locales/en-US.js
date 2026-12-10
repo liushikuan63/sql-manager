@@ -164,6 +164,25 @@ export default {
       rule: 'Rule index {index}', field: 'Field index {index}', truncated: 'Only the first 8 safe events are retained; later events were truncated. Indices start at 0.',
       codes: { transform: 'Invalid transform value', source: 'Source read failed', sink: 'Sink write failed', cancelled: 'Run cancelled', timeout: 'Run timed out', lookupDuplicate: 'Duplicate lookup key', lookupLimit: 'Lookup materialization budget exceeded', joinCardinality: 'Join cardinality limit exceeded', joinLimit: 'Right-side materialization budget exceeded' }
     },
+    lineage: {
+      title: 'Field lineage',
+      hint: 'Statically derived from the frozen plan of the published version and read-only; it does not show that a run committed or that the target table was written.',
+      loading: 'Reading field lineage…',
+      refresh: 'Reload field lineage',
+      unavailable: 'Field lineage is unavailable for this version: no statically derived edges can be shown, and this must not be read as having no lineage.',
+      planUnresolvable: 'The frozen plan contains an output field whose single source cannot be resolved statically, so this version records no edges.',
+      empty: 'This version has recorded field lineage, but no edges match the current query.',
+      count: '{total} field lineage edges',
+      truncated: 'The result is truncated by pagination and only this page of edges is shown; use the count above for the total.',
+      fromNode: 'From node',
+      fromField: 'From field',
+      toNode: 'To node',
+      toField: 'To field',
+      edgeKind: 'Edge kind',
+      runStatus: 'Run status',
+      notCommitEvidence: 'Field lineage comes from the frozen plan and is not evidence of a target commit; even a successful run does not mean the data was committed.',
+      kinds: { PASSTHROUGH: 'Passthrough', MAP: 'Explicit map', CAST: 'Type cast', DERIVED: 'Value derived' }
+    },
     runParameters: {
       title: 'Run parameters',
       hint: 'This published version declares run parameters. INT64 and DECIMAL must be submitted as text so an exact value is never lost to a float.',
