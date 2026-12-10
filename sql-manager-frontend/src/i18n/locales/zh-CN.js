@@ -752,7 +752,7 @@ export default {
     cancelConflict: '当前状态不允许取消（409）。仅刷新核对，不会强制取消或重跑。',
     unknownRun: 'UNKNOWN：提交结果不确定，必须人工核对目标库；不可直接重跑。',
     unsafeRun: '运行正在提交或提交结果不确定：不提供重跑或强制取消，请先刷新状态并人工核对目标库。',
-    status: { QUEUED: '排队中', STARTING: '启动中', RUNNING: '运行中', SUCCEEDED: '已成功', FAILED: '已失败', CANCELLED: '已取消', CANCEL_REQUESTED: '已请求取消', CANCELLING: '取消中', COMMITTING: '正在提交 · 不可强制取消', COMMIT_OUTCOME_UNKNOWN: '提交结果不确定 · 必须人工核对', UNKNOWN: 'UNKNOWN · 必须人工核对', CREATED: '已创建', PENDING: '待执行' },
+    status: { QUEUED: '排队中', STARTING: '启动中', RUNNING: '运行中', SUCCEEDED: '已成功', FAILED: '已失败', CANCELLED: '已取消', CANCEL_REQUESTED: '已请求取消', CANCELLING: '取消中', COMMITTING: '正在提交 · 不可强制取消', COMMIT_OUTCOME_UNKNOWN: '提交结果不确定 · 必须人工核对', PARTIALLY_COMMITTED: '部分提交 · 已提交的汇不可回退', UNKNOWN: 'UNKNOWN · 必须人工核对', CREATED: '已创建', PENDING: '待执行' },
     leaveTitle: '离开作业设计器',
     leaveUnsaved: '有未保存的修改。离开将丢失这些本地修改，是否离开？',
     leaveUncertain: '请求可能已在服务端提交，离开将丢失本页保留的安全重试信息。请先核对服务端结果，不要创建新的重复操作。仍要离开吗？',

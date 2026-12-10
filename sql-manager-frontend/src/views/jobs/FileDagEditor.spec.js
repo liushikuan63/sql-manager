@@ -5,7 +5,7 @@ import { defineComponent, h, nextTick, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import FileDagEditor from './FileDagEditor.vue'
-import { cloneJson, createFileDagDefinition, emptyDraft, emptyFileDagConfig, validSubflowConfig } from './flowDefinition'
+import { canEditDefinition, cloneJson, createFileDagDefinition, emptyDraft, emptyFileDagConfig, isFileDagDefinition, validSubflowConfig } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
@@ -391,7 +391,7 @@ describe('file DAG editor LOOKUP and JOIN nodes', () => {
   it('adds and removes LOOKUP and JOIN from the contract draft', async () => {
     render()
     expect(wrapper.get('[data-testid="dag-new-kind"]').findAll('option').map(option => option.text()))
-      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW'])
+      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'JDBC_SINK'])
     await wrapper.get('[data-testid="dag-new-kind"]').setValue('LOOKUP')
     await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
     await flushPromises()
@@ -714,5 +714,40 @@ describe('file DAG editor SUBFLOW node', () => {
       warn.mockRestore()
     }
     expect(messages).toEqual([])
+  })
+})
+describe('multi-sink editing', () => {
+  it('adds a second JDBC sink, wires and completes it, then removes it back to one sink', async () => {
+    const definition = graph()
+    render(definition)
+    await wrapper.get('[data-testid="dag-new-kind"]').setValue('JDBC_SINK')
+    await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
+    const added = wrapper.props('definition')
+    const sinks = added.nodes.filter(node => node.kind === 'JDBC_SINK')
+    expect(sinks).toHaveLength(2)
+    const second = sinks[1]
+    expect(second.id).toBe('jdbc_sink_1')
+    expect(second.config.table).toBe('')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+
+    await wrapper.get('[data-testid="dag-add-edge"]').trigger('click')
+    const wired = wrapper.props('definition')
+    const newEdge = wired.edges[wired.edges.length - 1]
+    const row = wrapper.findAll('.dag-edge').find(node => node.attributes('data-edge-id') === newEdge.id)
+    const selects = row.findAll('select')
+    await selects[0].setValue('filter')
+    await selects[1].setValue(second.id)
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue(second.id)
+    await wrapper.get('[data-testid="dag-sink-table"]').setValue('rows_b')
+    const completed = wrapper.props('definition')
+    expect(completed.nodes.find(node => node.id === second.id).config.table).toBe('rows_b')
+    expect(completed.nodes.find(node => node.id === second.id).config.dataSourceId).toBe(3)
+    expect(canEditDefinition(completed)).toBe(true)
+    expect(isFileDagDefinition(completed)).toBe(true)
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+
+    await wrapper.get('[data-testid="dag-remove-node"]').trigger('click')
+    expect(wrapper.props('definition').nodes.filter(node => node.kind === 'JDBC_SINK')).toHaveLength(1)
+    expect(canEditDefinition(wrapper.props('definition'))).toBe(true)
   })
 })

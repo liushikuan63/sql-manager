@@ -752,7 +752,7 @@ export default {
     cancelConflict: 'Current state cannot be cancelled (409). Only refresh and reconcile; no forced cancellation or rerun will occur.',
     unknownRun: 'UNKNOWN: the commit outcome is uncertain. Manually reconcile the target database; do not rerun directly.',
     unsafeRun: 'The run is committing or its commit outcome is uncertain. No rerun or forced cancellation is offered. Refresh state and manually reconcile the target database.',
-    status: { QUEUED: 'Queued', STARTING: 'Starting', RUNNING: 'Running', SUCCEEDED: 'Succeeded', FAILED: 'Failed', CANCELLED: 'Cancelled', CANCEL_REQUESTED: 'Cancellation requested', CANCELLING: 'Cancelling', COMMITTING: 'Committing · no forced cancellation', COMMIT_OUTCOME_UNKNOWN: 'Commit outcome unknown · reconcile manually', UNKNOWN: 'UNKNOWN · manual reconciliation required', CREATED: 'Created', PENDING: 'Pending' },
+    status: { QUEUED: 'Queued', STARTING: 'Starting', RUNNING: 'Running', SUCCEEDED: 'Succeeded', FAILED: 'Failed', CANCELLED: 'Cancelled', CANCEL_REQUESTED: 'Cancellation requested', CANCELLING: 'Cancelling', COMMITTING: 'Committing · no forced cancellation', COMMIT_OUTCOME_UNKNOWN: 'Commit outcome unknown · reconcile manually', PARTIALLY_COMMITTED: 'Partially committed · committed sinks cannot roll back', UNKNOWN: 'UNKNOWN · manual reconciliation required', CREATED: 'Created', PENDING: 'Pending' },
     leaveTitle: 'Leave job designer',
     leaveUnsaved: 'You have unsaved changes. Leaving will discard these local edits. Leave anyway?',
     leaveUncertain: 'A request may already be committed. Leaving discards the safe retry information held on this page. Reconcile the server result before starting a duplicate operation. Leave anyway?',

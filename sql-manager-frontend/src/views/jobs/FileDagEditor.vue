@@ -36,11 +36,11 @@
       <legend>{{ t('jobs.dag.nodes') }}</legend>
       <div class="dag-toolbar">
         <label>{{ t('jobs.dag.nodeKind') }}<select v-model="newKind" data-testid="dag-new-kind"><option v-for="kind in addKinds" :key="kind" :value="kind">{{ kind }}</option></select></label>
-        <el-button :disabled="disabled || definition.nodes.length >= 32 || (newKind === 'FILE_SOURCE' && sourceCount >= 8)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
+        <el-button :disabled="disabled || definition.nodes.length >= 32 || (newKind === 'FILE_SOURCE' && sourceCount >= 8) || (newKind === 'JDBC_SINK' && sinkCount >= maxSinks)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
         <label>{{ t('jobs.dag.selectedNode') }}<select v-model="selectedId" data-testid="dag-selected-node"><option v-for="node in definition.nodes" :key="node.id" :value="node.id">{{ node.id }} · {{ node.kind }}</option></select></label>
       </div>
       <section v-if="selectedNode" class="dag-node-panel" :aria-label="selectedNode.id">
-        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || selectedNode.kind === 'JDBC_SINK'" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
+        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || (selectedNode.kind === 'JDBC_SINK' && sinkCount <= 1)" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
         <template v-if="selectedNode.kind === 'FILE_SOURCE'">
           <div class="dag-input-grid">
             <label>{{ t('jobs.file.assetId') }}<input :value="selectedNode.config.assetId || ''" data-testid="dag-file-asset" autocomplete="off" @input="updateConfig('assetId', $event.target.value)"></label>
@@ -149,8 +149,10 @@ const { t } = useI18n()
 const instanceId = getCurrentInstance().uid
 const jsonErrorId = `dag-json-error-${instanceId}`
 const sourceErrorId = `dag-source-error-${instanceId}`
-// The single JDBC sink is created with the DAG, so every other contract kind is addable.
-const addKinds = fileDagNodeKinds.filter(kind => kind !== 'JDBC_SINK')
+// EXP-11D: a second to fourth JDBC sink is addable; the DAG is created with the first one.
+const addKinds = fileDagNodeKinds
+const maxSinks = 4
+const sinkCount = computed(() => props.definition.nodes.filter(node => node.kind === 'JDBC_SINK').length)
 const budgetKeys = ['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 const historyLimit = 50
 const undoStack = ref([])
@@ -310,6 +312,12 @@ function nextId(prefix, items) {
   return `${prefix}_${index}`
 }
 function newNode(id) {
+  if (newKind.value === 'JDBC_SINK') {
+    // A second sink starts from the first sink's binding so v6 keeps one database; the user picks
+    // the distinct schema/table that makes the target unique.
+    const sink = props.definition.nodes.find(node => node.kind === 'JDBC_SINK')
+    return { id, kind: 'JDBC_SINK', config: { ...cloneJson(sink?.config || {}), table: '' } }
+  }
   if (newKind.value === 'FILE_SOURCE') {
     const source = props.definition.nodes.find(node => node.kind === 'FILE_SOURCE')
     return { id, kind: 'FILE_SOURCE', config: { assetId: '', format: 'CSV', fields: cloneJson(source?.config.fields || []) } }
@@ -322,7 +330,8 @@ function newNode(id) {
   return config ? { id, kind: newKind.value, config } : { ...emptyChainStep(newKind.value), id }
 }
 function addNode() {
-  if (props.disabled || props.definition.nodes.length >= 32 || (newKind.value === 'FILE_SOURCE' && sourceCount.value >= 8)) return
+  if (props.disabled || props.definition.nodes.length >= 32 || (newKind.value === 'FILE_SOURCE' && sourceCount.value >= 8)
+    || (newKind.value === 'JDBC_SINK' && sinkCount.value >= maxSinks)) return
   const id = nextId(newKind.value.toLowerCase(), props.definition.nodes)
   change(definition => { definition.nodes.push(newNode(id)) })
   selectedId.value = id
@@ -367,7 +376,8 @@ function removeRow(key, index, minimum) {
   })
 }
 function removeNode() {
-  if (props.disabled || !selectedNode.value || selectedNode.value.kind === 'JDBC_SINK') return
+  if (props.disabled || !selectedNode.value
+    || (selectedNode.value.kind === 'JDBC_SINK' && sinkCount.value <= 1)) return
   const id = selectedId.value
   change(definition => {
     definition.nodes = definition.nodes.filter(node => node.id !== id)

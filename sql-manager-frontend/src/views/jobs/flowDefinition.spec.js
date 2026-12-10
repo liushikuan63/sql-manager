@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canEditDefinition, cloneJson, createFileDagDefinition, draftPayload, emptyChainStep, emptyDraft, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
+import { canEditDefinition, cloneJson, createFileDagDefinition, draftPayload, emptyChainStep, emptyDraft, emptyFileDagConfig, fileDagOrder, isFileDagDefinition, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 import { parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
@@ -1035,5 +1035,59 @@ describe('environment data-source references', () => {
     const dagSinkConfig = draftPayload(dagDraft).definition.nodes.find(node => node.kind === 'JDBC_SINK').config
     expect(dagSinkConfig.dataSourceRef).toBe('prod-target')
     expect(dagSinkConfig).not.toHaveProperty('dataSourceId')
+  })
+})
+// EXP-11D: two to four JDBC sinks are a file DAG of their own (no operational kind needed).
+describe('multi-sink file DAG definitions', () => {
+  const fileSource = { assetId: '8c494b30-0c0f-8a72-aeca-8edfa007bd83', format: 'CSV', fields: [{ name: 'id', type: 'INT64', nullable: false }] }
+  const sinkConfig = { ...emptyDraft().sink, dataSourceId: 3, schema: 'public', table: 'rows' }
+  const withSinks = count => {
+    const definition = createFileDagDefinition(fileSource, sinkConfig)
+    definition.nodes.find(node => node.id === 'read_b').config.assetId = '9d595c41-1d1f-8b83-bfdb-9feb018ce94a'
+    for (let index = 2; index <= count; index++) {
+      definition.nodes.push({ id: `sink_${index}`, kind: 'JDBC_SINK', config: { ...cloneJson(definition.nodes.find(node => node.id === 'sink').config), table: `rows_${index}` } })
+      definition.edges.push({ id: `merge_to_sink_${index}`, source: 'merge', sourcePort: 'out', target: `sink_${index}`, targetPort: 'in' })
+    }
+    return definition
+  }
+  it('recognizes and orders a two-sink graph without requiring UNION_ALL or any other merge', () => {
+    const two = withSinks(2)
+    expect(isFileDagDefinition(two)).toBe(true)
+    expect(fileDagOrder(two)).not.toBeNull()
+    // A v6 graph needs no merge node: read_a -> project -> both sinks (4 nodes, 3 edges).
+    const direct = cloneJson(two)
+    direct.nodes = [
+      cloneJson(two.nodes[0]),
+      { id: 'project', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+      cloneJson(two.nodes[3]),
+      cloneJson(two.nodes[4])
+    ]
+    direct.edges = [
+      { id: 'a', source: 'read_a', sourcePort: 'out', target: 'project', targetPort: 'in' },
+      { id: 'b', source: 'project', sourcePort: 'out', target: 'sink', targetPort: 'in' },
+      { id: 'c', source: 'project', sourcePort: 'out', target: 'sink_2', targetPort: 'in' }
+    ]
+    expect(isFileDagDefinition(direct)).toBe(true)
+    expect(fileDagOrder(direct)).not.toBeNull()
+  })
+  it('rejects five sinks, a second database, a duplicated table and any SUBFLOW node', () => {
+    expect(fileDagOrder(withSinks(5))).toBeNull()
+    const crossDatabase = withSinks(2)
+    crossDatabase.nodes.find(node => node.id === 'sink_2').config.dataSourceId = 4
+    expect(fileDagOrder(crossDatabase)).toBeNull()
+    const sameTable = withSinks(2)
+    sameTable.nodes.find(node => node.id === 'sink_2').config.table = 'rows'
+    expect(fileDagOrder(sameTable)).toBeNull()
+    const subflow = withSinks(2)
+    subflow.nodes.push({ id: 'sub', kind: 'SUBFLOW', config: emptyFileDagConfig('SUBFLOW') })
+    subflow.edges[subflow.edges.length - 1].target = 'sub'
+    subflow.edges.push({ id: 'sub_to_sink_2', source: 'sub', sourcePort: 'out', target: 'sink_2', targetPort: 'in' })
+    expect(fileDagOrder(subflow)).toBeNull()
+  })
+  it('keeps the single-sink regression: one sink is still an ordinary file DAG', () => {
+    const single = createFileDagDefinition(fileSource, sinkConfig)
+    expect(isFileDagDefinition(single)).toBe(true)
+    expect(fileDagOrder(single)).not.toBeNull()
+    expect(canEditDefinition(single)).toBe(true)
   })
 })

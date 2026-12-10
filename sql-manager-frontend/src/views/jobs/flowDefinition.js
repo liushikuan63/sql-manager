@@ -497,8 +497,9 @@ export const joinTypes = Object.freeze(['INNER', 'LEFT'])
 export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK'])
 
 export function isFileDagDefinition(definition) {
-  return definition?.protocolVersion === 2 && Array.isArray(definition.nodes)
-    && definition.nodes.some(node => fileDagOperationalKinds.includes(node?.kind))
+  if (definition?.protocolVersion !== 2 || !Array.isArray(definition.nodes)) return false
+  return definition.nodes.some(node => fileDagOperationalKinds.includes(node?.kind))
+    || definition.nodes.filter(node => node?.kind === 'JDBC_SINK').length >= 2
 }
 
 function safeDagNumbers(value) {
@@ -671,6 +672,26 @@ function validDagTargetPort(kind, port) {
   return sides ? sides.includes(port) : port === 'in'
 }
 
+/**
+ * EXP-11D: every v6 sink writes to one database and to a distinct table. A definition carries the
+ * local binding selector (or the deployment reference), so the duplicate identity is the
+ * (binding, schema, table) triple the compiler will later resolve into a tableIdentity.
+ */
+function validMultiSinkTargets(sinks) {
+  const databases = new Set(sinks.map(node => jdbcBindingKey(node.config)))
+  if (databases.size !== 1 || [...databases][0] === null) return false
+  const targets = new Set(sinks.map(node => JSON.stringify([
+    jdbcBindingKey(node.config), node.config?.schema ?? '', node.config?.table ?? ''])))
+  return targets.size === sinks.length
+}
+
+function jdbcBindingKey(config) {
+  if (!object(config)) return null
+  if (typeof config.dataSourceId === 'number' && Number.isSafeInteger(config.dataSourceId) && config.dataSourceId >= 1) return `id:${config.dataSourceId}`
+  if (typeof config.dataSourceRef === 'string' && config.dataSourceRef.length) return `ref:${config.dataSourceRef}`
+  return null
+}
+
 export function fileDagOrder(definition) {
   if (!isFileDagDefinition(definition) || !object(definition) || !Array.isArray(definition.edges)
     || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))
@@ -683,10 +704,15 @@ export function fileDagOrder(definition) {
   }
   const sources = [...nodes.values()].filter(node => node.kind === 'FILE_SOURCE')
   const sinks = [...nodes.values()].filter(node => node.kind === 'JDBC_SINK')
-  if (!sources.length || sources.length > 8 || sinks.length !== 1) return null
+  if (!sources.length || sources.length > 8 || sinks.length < 1 || sinks.length > 4) return null
   // §1.3: UNION_ALL is only mandatory while the graph has no LOOKUP, JOIN or SUBFLOW.
+  const multiSink = sinks.length >= 2
   const kinds = new Set([...nodes.values()].map(node => node.kind))
-  if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('SUBFLOW') && !kinds.has('UNION_ALL')) return null
+  if (multiSink) {
+    // EXP-11D: a v6 graph has no merge requirement, forbids SUBFLOW, shares one database and
+    // writes to distinct tables.
+    if (kinds.has('SUBFLOW') || !validMultiSinkTargets(sinks)) return null
+  } else if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('SUBFLOW') && !kinds.has('UNION_ALL')) return null
   const incoming = new Map([...nodes.keys()].map(id => [id, []]))
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]))
   const edgeIds = new Set()
