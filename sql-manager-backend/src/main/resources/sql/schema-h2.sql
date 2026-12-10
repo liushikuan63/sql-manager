@@ -463,3 +463,36 @@ CREATE TABLE IF NOT EXISTS t_validation_repair (
     create_time TIMESTAMP NOT NULL,
     update_time TIMESTAMP NOT NULL
 );
+
+-- EXP-14A: one frozen schema row per schema-bearing node of a published version.
+CREATE TABLE IF NOT EXISTS t_etl_schema_snapshot (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    flow_id VARCHAR(36) NOT NULL,
+    version_id VARCHAR(36) NOT NULL,
+    node_id VARCHAR(128) NOT NULL,
+    node_role VARCHAR(16) NOT NULL,
+    schema_hash VARCHAR(64) NOT NULL,
+    fields_json TEXT NOT NULL,
+    field_count INT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_schema_snapshot UNIQUE(version_id, node_id, node_role)
+);
+
+-- EXP-14A: schema-policy-v1 verdict and change list per compared node of one candidate version.
+CREATE TABLE IF NOT EXISTS t_etl_schema_diff (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    flow_id VARCHAR(36) NOT NULL,
+    base_version_id VARCHAR(36) NULL,
+    candidate_version_id VARCHAR(36) NOT NULL,
+    candidate_revision BIGINT NOT NULL,
+    node_id VARCHAR(128) NOT NULL,
+    node_role VARCHAR(16) NOT NULL,
+    base_schema_hash VARCHAR(64) NULL,
+    candidate_schema_hash VARCHAR(64) NOT NULL,
+    policy_version VARCHAR(32) NOT NULL,
+    verdict VARCHAR(24) NOT NULL,
+    changes_json TEXT NOT NULL,
+    change_count INT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_schema_diff UNIQUE(candidate_version_id, node_id, node_role)
+);

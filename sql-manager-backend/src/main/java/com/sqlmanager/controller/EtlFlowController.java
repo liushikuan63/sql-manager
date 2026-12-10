@@ -11,6 +11,8 @@ import com.sqlmanager.service.etl.EtlFlowStore.ReleaseSource;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
 import com.sqlmanager.service.etl.EtlPromotionDiff;
+import com.sqlmanager.service.etl.EtlSchemaDiff;
+import com.sqlmanager.service.etl.EtlSchemaDiffStore;
 import com.sqlmanager.service.etl.EtlEnvironment;
 import com.sqlmanager.service.etl.EtlEnvironmentBinding;
 import com.sqlmanager.service.etl.EtlEnvironmentProvider;
@@ -175,11 +177,52 @@ public class EtlFlowController {
     public Result<?> publish(@PathVariable String flowId, HttpServletRequest request) throws IOException {
         gate.assertReady();
         ObjectNode body = body(request);
-        EtlGraphContract.fields(body, "expectedRevision", "environmentCode");
+        EtlGraphContract.fields(body, "expectedRevision", "environmentCode", "acknowledgeIncompatible");
         EtlEnvironment environment = environments.current();
         requireEnvironment(body, environment);
         long revision = revision(body);
-        return Result.success(store.publish(actor(request), flowId, revision, key(request), environment, definition -> {
+        boolean acknowledge = false;
+        if (body.has("acknowledgeIncompatible") && !body.get("acknowledgeIncompatible").isNull()) {
+            if (!body.get("acknowledgeIncompatible").isBoolean()) {
+                throw new EtlFlowException("ETL_INVALID_ARGUMENT", 400);
+            }
+            acknowledge = body.get("acknowledgeIncompatible").booleanValue();
+        }
+        final boolean acknowledged = acknowledge;
+        final java.util.function.Function<JsonNode, JsonNode> factory = definition -> {
+            try {
+                return compiler.compile(definition, store::resolveSubflow);
+            } catch (EtlJdbcCompiler.CompilationException rejected) {
+                throw new EtlFlowException(rejected.getCode(), rejected.getStatus());
+            } catch (EtlGraphContract.ContractException rejected) {
+                throw new EtlFlowException(rejected.getCode(),
+                        "ETL_ENVIRONMENT_BINDING_AMBIGUOUS".equals(rejected.getCode()) ? 409 : 422);
+            }
+        };
+        // An unacknowledged publish keeps the pre-EXP-14A store call, so a caller that never sends the
+        // new field reaches exactly the same code path as before.
+        return Result.success(acknowledged
+                ? store.publish(actor(request), flowId, revision, key(request), environment, true, factory)
+                : store.publish(actor(request), flowId, revision, key(request), environment, factory));
+    }
+
+    /**
+     * EXP-14A read-only schema diff: the draft revision is compiled in memory and compared with the
+     * baseline version. No version, snapshot or diff row is written and no worker is started.
+     */
+    @RequireRoles({"ADMIN", "DBA", "VIEWER"})
+    @PostMapping(value = "/flows/{flowId}/schema-diff", consumes = "application/json")
+    public Result<?> schemaDiff(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision", "baseVersionId", "limit");
+        long revision = revision(body);
+        String baseVersionId = body.has("baseVersionId") && !body.get("baseVersionId").isNull()
+                ? EtlGraphContract.text(body, "baseVersionId", 36, false) : null;
+        int limit = body.has("limit")
+                ? (int) EtlGraphContract.integer(body, "limit", 1, EtlSchemaDiff.MAX_LIMIT)
+                : EtlSchemaDiff.DEFAULT_LIMIT;
+        return Result.success(EtlSchemaDiffStore.diff(store, flowId, revision, baseVersionId, limit, definition -> {
             try {
                 return compiler.compile(definition, store::resolveSubflow);
             } catch (EtlJdbcCompiler.CompilationException rejected) {
