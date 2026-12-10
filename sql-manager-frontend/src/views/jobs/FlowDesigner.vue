@@ -983,6 +983,7 @@ const detailErrors = reactive({ versions: '', runs: '' })
 const runtimeRun = shallowRef(null)
 const runParameterDialog = reactive({ open: false, version: null, schema: [], inputs: {}, explicit: {} })
 const parameterSchemas = new Map()
+const runProbePending = ref(false)
 const runtimeReconciled = ref(false)
 const runtimeRefreshing = ref(false)
 const runtimeError = ref('')
@@ -2413,15 +2414,24 @@ async function publish() {
 async function runVersion(version) {
   if (!canStartRun.value || !sessionReady() || typeof version?.id !== 'string'
     || (version.flowId && version.flowId !== flow.value.id)) return
+  // The schema probe is an await, so guard re-entry: a second click during the read must not
+  // submit a second run for the same or a different version.
+  if (runProbePending.value) return
   operationError.value = ''
   noticeMessage.value = null
-  // The published definition decides whether this version needs typed run parameters. It is read
-  // only from the version detail the operator already opened: starting a run must never add a
-  // request that could change the captured body, race an in-flight submission, or hang on a slow
-  // read. Without a loaded schema the legacy body is submitted unchanged, and the server's
-  // parameter error (if any) is surfaced verbatim below.
+  // Capture the immutable identity BEFORE any await so a later selection change can never alter
+  // the version this submission targets.
   const target = { id: version.id, versionNo: version.versionNo }
-  const schema = versionParameterSchema(target.id)
+  const current = currentScope()
+  runProbePending.value = true
+  let schema
+  try {
+    schema = await versionParameterSchema(target.id)
+  } finally {
+    runProbePending.value = false
+  }
+  if (!current()) return
+  if (schema === null) return
   if (schema.length) {
     openRunParameterDialog(target, schema)
     return
@@ -2429,18 +2439,35 @@ async function runVersion(version) {
   await startRunWithParameters(target, undefined)
 }
 
-/** Schema of an already-loaded version detail; never issues its own request. */
-function versionParameterSchema(versionId) {
-  const declared = details.versions?.id === versionId
-    ? details.versions?.snapshot?.definition?.parameters
-    : parameterSchemas.get(versionId)
-  return Array.isArray(declared) ? cloneJson(declared) : []
+/**
+ * Declaration of one version. Uses an already-opened detail or the per-instance cache first; only
+ * when neither knows the version does it read the published snapshot. Empty results are cached too,
+ * so a version without parameters is read at most once. Returns null on failure: without the
+ * declaration we cannot prove no parameters are required, so the submission is refused rather than
+ * sent as a legacy body that the server would reject.
+ */
+async function versionParameterSchema(versionId) {
+  if (details.versions?.id === versionId) {
+    const loaded = details.versions?.snapshot?.definition?.parameters
+    return Array.isArray(loaded) ? cloneJson(loaded) : []
+  }
+  if (parameterSchemas.has(versionId)) return cloneJson(parameterSchemas.get(versionId))
+  try {
+    const detail = await getFlowVersion(flow.value.id, versionId)
+    const declared = detail?.snapshot?.definition?.parameters
+    const schema = Array.isArray(declared) ? cloneJson(declared) : []
+    parameterSchemas.set(versionId, schema)
+    return cloneJson(schema)
+  } catch (error) {
+    operationError.value = diagnosticText(error, t('common.loadingFailed'))
+    return null
+  }
 }
 
 /** Remember the declaration whenever a version detail is opened, so the run button can reuse it. */
 function rememberParameterSchema(version) {
   const declared = version?.snapshot?.definition?.parameters
-  if (version?.id && Array.isArray(declared) && declared.length) parameterSchemas.set(version.id, cloneJson(declared))
+  if (version?.id && Array.isArray(declared)) parameterSchemas.set(version.id, cloneJson(declared))
 }
 
 function openRunParameterDialog(version, schema) {
