@@ -283,9 +283,9 @@ class EtlExtendedLinearCapabilityTest {
                 Map<String, Object> accepted = row("id", RUN, "status", "RUNNING");
                 when(fixture.admission.admitRun(any())).thenAnswer(call -> ((Supplier<?>) call.getArgument(0)).get());
                 when(fixture.store.getVersion("flow", "version")).thenReturn(Collections.singletonMap("snapshot", candidate));
-                when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+                when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                         .thenAnswer(call -> {
-                            call.<Runnable>getArgument(4).run();
+                            call.<Runnable>getArgument(5).run();
                             assertTrue(valid, "Corrupt retry binding must fail before persistence");
                             return accepted;
                         });
@@ -499,9 +499,9 @@ class EtlExtendedLinearCapabilityTest {
             when(fixture.admission.admitRun(any())).thenAnswer(call -> ((Supplier<?>) call.getArgument(0)).get());
             when(fixture.store.getVersion("flow", "version"))
                     .thenReturn(Collections.singletonMap("snapshot", snapshot));
-            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+            when(fixture.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                     .thenAnswer(call -> {
-                        call.<Runnable>getArgument(4).run();
+                        call.<Runnable>getArgument(5).run();
                         assertTrue(allowed, "Revoked policy must reject before persistence");
                         return accepted;
                     });

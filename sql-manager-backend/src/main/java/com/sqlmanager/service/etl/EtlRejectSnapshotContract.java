@@ -22,8 +22,10 @@ final class EtlRejectSnapshotContract {
 
     static ObjectNode validateDefinition(JsonNode definition) {
         try {
-            EtlGraphContract.fields(definition, "protocolVersion", "nodes", "edges");
-            if (definition.size() != 3 || EtlGraphContract.integer(definition, "protocolVersion", 2, 2) != 2
+            EtlGraphContract.fields(definition, EtlParameterContract.definitionFields());
+            EtlParameterContract.validateSchema(definition);
+            if (definition.size() != (definition.has(EtlParameterContract.FIELD) ? 4 : 3)
+                    || EtlGraphContract.integer(definition, "protocolVersion", 2, 2) != 2
                     || !definition.path("nodes").isArray() || definition.get("nodes").size() != 3
                     || !definition.path("edges").isArray() || definition.get("edges").size() != 2) throw invalid();
             JsonNode source = unique(definition, "FILE_SOURCE"), guard = unique(definition, "ASSERT"), sink = unique(definition, "FILE_SINK");
@@ -43,6 +45,10 @@ final class EtlRejectSnapshotContract {
             EtlChainPlanner.step(unique(validated, "ASSERT"), fields,
                     (int) unique(validated, "FILE_SINK").at("/config/maxValueBytes").longValue());
             return (ObjectNode) EtlGraphContract.canonical(validated);
+        } catch (EtlGraphContract.ContractException parameter) {
+            // A parameter schema defect keeps its precise code; only topology defects collapse here.
+            if (parameter.getCode().startsWith("ETL_PARAMETER_")) throw parameter;
+            throw invalid();
         } catch (RuntimeException rejected) { throw invalid(); }
     }
 

@@ -53,12 +53,12 @@ class EtlRunControllerTest {
     }
 
     @Test void explicitPublishedVersionIsAcceptedWithTheTrustedActor() throws Exception {
-        when(runs.createRun(7L, FLOW, VERSION, "run-1")).thenReturn(run("QUEUED"));
+        when(runs.createRun(eq(7L), eq(FLOW), eq(VERSION), eq("run-1"), isNull())).thenReturn(run("QUEUED"));
         http.perform(operator(post("/etl/flows/" + FLOW + "/runs")).header("Idempotency-Key", "run-1")
                 .header("userId", "999").content(CREATE))
                 .andExpect(status().isAccepted()).andExpect(jsonPath("$.code").value(0))
                 .andExpect(jsonPath("$.data.id").value(RUN)).andExpect(jsonPath("$.data.status").value("QUEUED"));
-        verify(runs).createRun(7L, FLOW, VERSION, "run-1");
+        verify(runs).createRun(7L, FLOW, VERSION, "run-1", null);
         verifyNoMoreInteractions(runs);
     }
 
@@ -118,7 +118,7 @@ class EtlRunControllerTest {
 
     @Test void commitUncertaintyAndChangedIdempotencyBodyRemainRealConflicts() throws Exception {
         when(runs.cancel(RUN)).thenThrow(new EtlFlowException("ETL_COMMIT_OUTCOME_UNRESOLVED", 409));
-        when(runs.createRun(anyLong(), anyString(), anyString(), anyString()))
+        when(runs.createRun(anyLong(), anyString(), anyString(), anyString(), any()))
                 .thenThrow(new EtlFlowException("ETL_IDEMPOTENCY_CONFLICT", 409));
         http.perform(operator(post("/etl/runs/" + RUN + "/cancel")).content("{}"))
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("ETL_COMMIT_OUTCOME_UNRESOLVED"));

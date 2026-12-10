@@ -28,7 +28,8 @@ public final class EtlChainContract {
     private EtlChainContract() { }
 
     public static ObjectNode validate(JsonNode definition) {
-        fields(definition, "protocolVersion", "nodes", "edges");
+        fields(definition, EtlParameterContract.definitionFields());
+        EtlParameterContract.validateSchema(definition);
         if (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) != PROTOCOL_VERSION) {
             throw invalid("ETL_PROTOCOL_UNSUPPORTED");
         }

@@ -100,9 +100,9 @@ class EtlHttpFileOutputRunServiceTest {
             accepted.put("status", "RUNNING");
             when(f.admission.admitRun(any())).thenAnswer(i -> ((Supplier<?>) i.getArgument(0)).get());
             when(f.store.getVersion("flow", "version")).thenReturn(Collections.singletonMap("snapshot", f.snapshot));
-            when(f.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), any(Runnable.class)))
+            when(f.store.createRun(eq(7L), eq("flow"), eq("version"), eq("request"), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class)))
                     .thenAnswer(i -> {
-                        i.<Runnable>getArgument(4).run();
+                        i.<Runnable>getArgument(5).run();
                         assertTrue(allowed, "Revoked policy must reject before persisting the run");
                         return accepted;
                     });

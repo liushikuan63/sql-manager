@@ -584,8 +584,8 @@ class EtlRunServiceFileTest {
             when(store.listUnfinishedRuns(100)).thenReturn(Collections.emptyList());
             when(store.getRun(RUN)).thenAnswer(invocation -> new HashMap<>(state.get()));
             when(store.getVersion(FLOW, VERSION)).thenAnswer(invocation -> new HashMap<>(version));
-            when(store.createRun(eq(7L), eq(FLOW), eq(VERSION), anyString(), any(Runnable.class))).thenAnswer(invocation -> {
-                ((Runnable) invocation.getArgument(4)).run();
+            when(store.createRun(eq(7L), eq(FLOW), eq(VERSION), anyString(), nullable(EtlFlowStore.ResolvedParameters.class), any(Runnable.class))).thenAnswer(invocation -> {
+                ((Runnable) invocation.getArgument(5)).run();
                 return new HashMap<>(state.get());
             });
             when(store.transitionRun(eq(RUN), anyLong(), anyString(), anyString(), any())).thenAnswer(invocation -> {

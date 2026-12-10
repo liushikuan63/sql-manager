@@ -1,6 +1,7 @@
 package com.sqlmanager.controller;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.config.RuntimeExecutionGate;
@@ -8,6 +9,7 @@ import com.sqlmanager.service.etl.EtlArtifactAccessService;
 import com.sqlmanager.service.etl.EtlArtifactFormat;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlGraphContract;
+import com.sqlmanager.service.etl.EtlParameterContract;
 import com.sqlmanager.service.etl.EtlRunService;
 import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import com.sqlmanager.config.RequireRoles;
@@ -48,9 +50,18 @@ public class EtlRunController {
         gate.assertReady();
         long actor = actor(request);
         ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
-        EtlGraphContract.fields(body, "versionId");
+        EtlGraphContract.fields(body, "versionId", EtlParameterContract.FIELD);
         String versionId = EtlGraphContract.text(body, "versionId", 36, false);
-        return ResponseEntity.status(202).body(Result.success(runs.createRun(actor, flowId, versionId, key(request))));
+        JsonNode overrides = body.has(EtlParameterContract.FIELD) ? body.get(EtlParameterContract.FIELD) : null;
+        return ResponseEntity.status(202).body(Result.success(
+                runs.createRun(actor, flowId, versionId, key(request), overrides)));
+    }
+
+    @GetMapping("/runs/{runId}/parameters")
+    public Result<?> parameters(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        return new ExplicitDataResult<>(runs.runParameters(runId));
     }
 
     @PostMapping(value = "/runs/{runId}/cancel", consumes = "application/json")

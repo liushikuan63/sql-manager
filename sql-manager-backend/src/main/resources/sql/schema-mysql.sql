@@ -222,6 +222,8 @@ CREATE TABLE IF NOT EXISTS t_etl_run (
     version_no BIGINT NOT NULL,
     protocol_version INT NOT NULL,
     snapshot_hash VARCHAR(64) NOT NULL,
+    parameters_json LONGTEXT NULL,
+    parameters_hash VARCHAR(64) NULL,
     status VARCHAR(32) NOT NULL,
     execution_generation BIGINT NOT NULL,
     create_by BIGINT NOT NULL,
