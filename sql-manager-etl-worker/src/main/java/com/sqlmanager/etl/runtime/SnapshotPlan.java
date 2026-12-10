@@ -101,7 +101,7 @@ final class SnapshotPlan {
     }
 
     static FrozenTable table(JsonNode node, boolean source) throws IOException {
-        if (source) WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition");
+        if (source) WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition", "watermarkColumns", "watermarkMode");
         else WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
         String nodeId = nodeId(node, "nodeId");
         long connectionId = WorkerJson.integer(node, "connectionId", 1, Long.MAX_VALUE);
@@ -149,10 +149,26 @@ final class SnapshotPlan {
             keys.add(key.textValue());
         }
         JdbcTable table = new JdbcTable(jdbcDialect, jdbcDialect == JdbcDialect.MYSQL8 ? catalog : schema, name, columns, keys);
+        List<String> watermarkColumns = new ArrayList<>();
+        String watermarkMode = null;
+        if (source && node.has("watermarkMode")) {
+            watermarkMode = WorkerJson.text(node, "watermarkMode", 16, false);
+            if (!"APPEND_ONLY".equals(watermarkMode)) throw WorkerJson.invalid();
+            for (JsonNode column : WorkerJson.array(node, "watermarkColumns", 1, 8)) {
+                String value = column.isTextual() ? column.textValue() : null;
+                if (value == null || !metadata.containsKey(value) || !keys.contains(value)
+                        || watermarkColumns.contains(value)) throw WorkerJson.invalid();
+                watermarkColumns.add(value);
+            }
+            if (watermarkColumns.isEmpty()) throw WorkerJson.invalid();
+        } else if (node.has("watermarkColumns")) {
+            throw WorkerJson.invalid();
+        }
         return new FrozenTable(nodeId, connectionId, configHash, catalog, schema,
                 WorkerJson.hex(node, "tableIdentity"), WorkerJson.hex(node, "serverIdentity"),
                 WorkerJson.text(node, "driverName", 256, false), WorkerJson.text(node, "driverVersion", 256, false),
-                major, source ? WorkerJson.text(node, "whereCondition", 1024, true) : "", table, Map.copyOf(metadata));
+                major, source ? WorkerJson.text(node, "whereCondition", 1024, true) : "", table, Map.copyOf(metadata),
+                watermarkColumns, watermarkMode);
     }
 
     private static List<JdbcBatchPlan.Mapping> mappings(FrozenTable source, FrozenTable sink, ArrayNode mappings) throws IOException {
@@ -300,6 +316,19 @@ final class SnapshotPlan {
         if (source) {
             String predicate = config.has("whereCondition") ? WorkerJson.text(config, "whereCondition", 1024, true).trim() : "";
             if (!table.whereCondition.equals(predicate)) throw WorkerJson.invalid();
+            if (table.watermarkMode != null) {
+                if (!table.watermarkMode.equals(WorkerJson.text(config, "watermarkMode", 16, false))) throw WorkerJson.invalid();
+                JsonNode columns = WorkerJson.array(config, "watermarkColumns", 1, 8);
+                if (columns.size() != table.watermarkColumns.size()) throw WorkerJson.invalid();
+                for (int index = 0; index < columns.size(); index++) {
+                    if (!columns.get(index).isTextual()
+                            || !table.watermarkColumns.get(index).equals(columns.get(index).textValue())) {
+                        throw WorkerJson.invalid();
+                    }
+                }
+            } else if (config.has("watermarkMode") || config.has("watermarkColumns")) {
+                throw WorkerJson.invalid();
+            }
         }
     }
 
@@ -327,14 +356,18 @@ final class SnapshotPlan {
         final String whereCondition;
         final JdbcTable jdbc;
         final Map<String, JsonNode> columns;
+        final List<String> watermarkColumns;
+        final String watermarkMode;
 
         private FrozenTable(String nodeId, long connectionId, String configurationHash, String catalog, String schema,
                             String tableIdentity, String serverIdentity, String driverName, String driverVersion,
-                            int serverMajorVersion, String whereCondition, JdbcTable jdbc, Map<String, JsonNode> columns) {
+                            int serverMajorVersion, String whereCondition, JdbcTable jdbc, Map<String, JsonNode> columns,
+                            List<String> watermarkColumns, String watermarkMode) {
             this.nodeId = nodeId; this.connectionId = connectionId; this.configurationHash = configurationHash;
             this.catalog = catalog; this.schema = schema; this.tableIdentity = tableIdentity; this.serverIdentity = serverIdentity;
             this.driverName = driverName; this.driverVersion = driverVersion; this.serverMajorVersion = serverMajorVersion;
             this.whereCondition = whereCondition; this.jdbc = jdbc; this.columns = columns;
+            this.watermarkColumns = watermarkColumns; this.watermarkMode = watermarkMode;
         }
     }
 }
