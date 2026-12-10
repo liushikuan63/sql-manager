@@ -74,8 +74,8 @@ final class FileDagProgram {
                 case "JDBC_SINK" -> {
                     if (sink != null) throw WorkerJson.invalid();
                     sink = node;
-                    WorkerJson.allowed(config, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-                    WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);
                     if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();

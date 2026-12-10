@@ -569,6 +569,27 @@ class HttpSnapshotPlanTest {
         assertEquals(2, closes.get());
     }
 
+    @Test void toleratesDataSourceRefSinkBindingAndMirroredBudgets() throws Exception {
+        ObjectNode base = httpFrame();
+        String sink = bindingConfig(base, "write");
+
+        HttpSnapshotPlan plan = parse(refBindings(base, sink, PLAN_BUDGETS));
+        assertEquals(2L, plan.sink.connectionId);
+        assertEquals(10_000, plan.records.budgets().maxRows());
+        assertNotNull(parse(httpFrame())); // Legacy ID-only frame stays unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(httpFrame(), sink, PLAN_BUDGETS);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> parse(rehash(frame)));
+        }
+        for (String pointer : List.of(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(httpFrame(), sink, PLAN_BUDGETS);
+            unknownBindingKey(pointer).accept(frame);
+            assertThrows(IOException.class, () -> parse(rehash(frame)), pointer);
+        }
+    }
+
     private static ObjectNode httpFrame() {
         ObjectNode frame = start();
         ObjectNode snapshot = object(frame, "/snapshot").put("capabilityVersion", "http-jdbc-v1");

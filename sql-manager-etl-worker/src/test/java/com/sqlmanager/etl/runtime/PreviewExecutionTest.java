@@ -20,6 +20,7 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.sqlmanager.etl.runtime.RuntimeTestSupport.*;
@@ -239,6 +240,25 @@ class PreviewExecutionTest {
         @Override public void afterCommit() { throw new AssertionError("Preview must never commit"); }
         @Override public void afterRollback() { }
         @Override public void outcomeUnknown() { throw new AssertionError("Preview has no target outcome"); }
+    }
+
+    @Test void toleratesDataSourceRefOnThePreviewJdbcSourceBinding() throws Exception {
+        ObjectNode base = jdbcPreviewStart("read", 200, 20);
+        String source = bindingConfig(base, "read");
+
+        WorkerStart parsed = WorkerStart.parse(refBindings(base, source), true, false, true);
+        assertNotNull(parsed.previewPlan);
+        assertEquals(1L, parsed.previewPlan.jdbcSource.connectionId);
+        // Legacy ID-only frame stays unchanged.
+        assertNotNull(WorkerStart.parse(jdbcPreviewStart("read", 200, 20), true, false, true).previewPlan);
+
+        // The preview JDBC source config has no key whitelist in the baseline, so only the
+        // binding-selector shapes are asserted here; unknown keys are rejected by every other plan.
+        for (Consumer<ObjectNode> change : refBindingRejections(source)) {
+            ObjectNode frame = refBindings(jdbcPreviewStart("read", 200, 20), source);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame), true, false, true));
+        }
     }
 
     private static ObjectNode previewBudgets(int maxReadRows, int maxSampleRows, int maxHttpPages) {

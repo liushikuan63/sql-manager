@@ -14,6 +14,7 @@ import java.util.Set;
 import java.util.function.Consumer;
 
 import static com.sqlmanager.etl.runtime.JdbcFileOutputTestSupport.*;
+import static com.sqlmanager.etl.runtime.RuntimeTestSupport.*;
 import static com.sqlmanager.etl.runtime.RuntimeTestSupport.sealForWorker;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -47,6 +48,27 @@ class JdbcFileOutputSnapshotPlanTest {
         assertEquals(1, frame.at("/snapshot/targetKeys").size());
         assertEquals(WorkerJson.hash("file-output-root-v1\n" + start.jdbcFileOutputPlan.outputStorageIdentity),
                 frame.at("/snapshot/targetKeys/0").asText());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"CSV", "JSON_ARRAY", "NDJSON"})
+    void toleratesDataSourceRefSourceBindingOnTheSharedJdbcSourceContract(String format) throws Exception {
+        ObjectNode base = startFrame(format);
+        String source = bindingConfig(base, "read");
+
+        WorkerStart parsed = WorkerStart.parse(rebind(refBindings(base, source)));
+        assertNotNull(parsed.jdbcFileOutputPlan);
+        assertEquals(1L, parsed.jdbcFileOutputPlan.source.connectionId);
+        assertNotNull(WorkerStart.parse(startFrame(format)).jdbcFileOutputPlan); // Legacy ID-only frame stays unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(source)) {
+            ObjectNode frame = rebind(refBindings(startFrame(format), source));
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rebind(frame)));
+        }
+        ObjectNode unknown = rebind(refBindings(startFrame(format), source));
+        unknownBindingKey(source).accept(unknown);
+        assertThrows(IOException.class, () -> WorkerStart.parse(rebind(unknown)));
     }
 
     @Test void capabilityAndFormatMustRemainPaired() {

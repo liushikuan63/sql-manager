@@ -29,6 +29,10 @@ final class WorkerJson {
     static final int FRAME_BYTES = 16_384;
     /** Optional flow-definition key; tolerated but never interpreted by the worker. */
     static final String PARAMETERS = "parameters";
+    /** Definition-level JDBC binding selector: the local numeric data source id. */
+    static final String DATA_SOURCE_ID = "dataSourceId";
+    /** Definition-level JDBC binding selector: the target-environment data source name. */
+    static final String DATA_SOURCE_REF = "dataSourceRef";
     static final ObjectMapper JSON = new ObjectMapper(new JsonFactory()
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION))
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
@@ -142,6 +146,44 @@ final class WorkerJson {
         JsonNode parameters = object.get(PARAMETERS);
         if (parameters != null && !parameters.isArray()) throw invalid();
         for (String name : names) if (!object.has(name)) throw invalid();
+    }
+
+    /**
+     * Same required-field contract as {@link #fields}, except the JDBC binding selector is
+     * optional per key but exactly one of {@code dataSourceId} and {@code dataSourceRef} must
+     * be present. The plan budgets mirror the sink definition config, so both sites can carry
+     * either selector while every other key stays required and unknown keys are still rejected.
+     */
+    static void fieldsWithBinding(JsonNode object, String... names) throws IOException {
+        String[] permitted = java.util.Arrays.copyOf(names, names.length + 2);
+        permitted[names.length] = DATA_SOURCE_ID;
+        permitted[names.length + 1] = DATA_SOURCE_REF;
+        allowed(object, permitted);
+        bindingId(object);
+        for (String name : names) if (!object.has(name)) throw invalid();
+    }
+
+    /**
+     * Validates a definition-level JDBC binding selector: exactly one of {@code dataSourceId}
+     * and {@code dataSourceRef}. Returns the numeric id in ID mode and {@code -1} in REF mode;
+     * the worker never resolves a reference, so REF mode is tolerated but never interpreted.
+     */
+    static long bindingId(JsonNode config) throws IOException {
+        boolean id = config.has(DATA_SOURCE_ID);
+        boolean ref = config.has(DATA_SOURCE_REF);
+        if (id == ref) throw invalid();
+        if (id) return integer(config, DATA_SOURCE_ID, 1, Long.MAX_VALUE);
+        text(config, DATA_SOURCE_REF, 128, false);
+        return -1L;
+    }
+
+    /**
+     * Compares a binding selector with the frozen execution identity. REF mode has no local id,
+     * so only ID mode constrains {@code connectionId}; the plan remains the only execution identity.
+     */
+    static boolean bindsConnection(JsonNode config, long connectionId) throws IOException {
+        long binding = bindingId(config);
+        return binding < 0 || binding == connectionId;
     }
 
     static void allowed(JsonNode object, String... names) throws IOException {
