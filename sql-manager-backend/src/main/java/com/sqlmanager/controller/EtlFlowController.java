@@ -13,6 +13,7 @@ import com.sqlmanager.service.etl.EtlJdbcCompiler;
 import com.sqlmanager.service.etl.EtlPromotionDiff;
 import com.sqlmanager.service.etl.EtlSchemaDiff;
 import com.sqlmanager.service.etl.EtlSchemaDiffStore;
+import com.sqlmanager.service.etl.EtlLineageStore;
 import com.sqlmanager.service.etl.EtlEnvironment;
 import com.sqlmanager.service.etl.EtlEnvironmentBinding;
 import com.sqlmanager.service.etl.EtlEnvironmentProvider;
@@ -416,6 +417,40 @@ public class EtlFlowController {
     public Result<?> run(@PathVariable String runId) {
         gate.assertReady();
         return Result.success(store.getRunDetails(runId));
+    }
+
+    /**
+     * EXP-14B read-only field lineage of one published version. VIEWER may read it: the answer is
+     * derived from the frozen plan, so it exposes no run data, no credentials and no target rows.
+     */
+    @RequireRoles({"ADMIN", "DBA", "VIEWER"})
+    @GetMapping("/flows/{flowId}/lineage")
+    public Result<?> flowLineage(@PathVariable String flowId,
+                                 @RequestParam(required = false) String versionId,
+                                 @RequestParam(defaultValue = "") String field,
+                                 @RequestParam(defaultValue = "down") String direction,
+                                 @RequestParam(defaultValue = "1") int page,
+                                 @RequestParam(defaultValue = "50") int pageSize) {
+        gate.assertReady();
+        return Result.success(store.flowLineage(flowId, versionId,
+                EtlLineageStore.Query.parse(field, direction, page, pageSize)));
+    }
+
+    /**
+     * EXP-14B read-only lineage bound to one run's frozen version identity. The lineage is plan
+     * metadata, never commit evidence, so a read failure cannot affect the run and no response
+     * reports the run as committed.
+     */
+    @RequireRoles({"ADMIN", "DBA", "VIEWER"})
+    @GetMapping("/runs/{runId}/lineage")
+    public Result<?> runLineage(@PathVariable String runId,
+                                @RequestParam(defaultValue = "") String field,
+                                @RequestParam(defaultValue = "down") String direction,
+                                @RequestParam(defaultValue = "1") int page,
+                                @RequestParam(defaultValue = "50") int pageSize) {
+        gate.assertReady();
+        return Result.success(store.runLineage(runId,
+                EtlLineageStore.Query.parse(field, direction, page, pageSize)));
     }
 
     @ExceptionHandler(Exception.class)
