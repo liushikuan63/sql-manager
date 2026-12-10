@@ -7,6 +7,7 @@ import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlGraphContract;
+import com.sqlmanager.service.etl.EtlScheduleService;
 import com.sqlmanager.service.etl.EtlScheduleStore;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -21,15 +22,17 @@ import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.util.Map;
 
-/** Durable ETL schedule definition and enable/disable API. Runs are created only by the scanner. */
+/** Durable ETL schedule definition, dependency, backfill and enable/disable API. */
 @RestController
 @RequestMapping("/etl/schedules")
 public class EtlScheduleController {
     private final EtlScheduleStore store;
+    private final EtlScheduleService schedules;
     private final RuntimeExecutionGate gate;
 
-    public EtlScheduleController(EtlScheduleStore store, RuntimeExecutionGate gate) {
+    public EtlScheduleController(EtlScheduleStore store, EtlScheduleService schedules, RuntimeExecutionGate gate) {
         this.store = store;
+        this.schedules = schedules;
         this.gate = gate;
     }
 
@@ -92,6 +95,16 @@ public class EtlScheduleController {
         return Result.success(store.setEnabled(id, false));
     }
 
+    @PostMapping("/{id}/backfill")
+    @RequireRoles({"ADMIN", "DBA"})
+    public Result<?> backfill(@PathVariable String id, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actor = actor(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "from", "to");
+        return Result.success(schedules.backfill(actor, id, range(body, "from"), range(body, "to")));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Result<?>> rejected(Exception error) {
         int status;
@@ -116,6 +129,15 @@ public class EtlScheduleController {
         Object actor = request.getAttribute("userId");
         if (!(actor instanceof Long) || (Long) actor < 1L) { throw new EtlFlowException("ETL_AUTH_REQUIRED", 401); }
         return (Long) actor;
+    }
+
+    /** A missing or non-textual range endpoint is a backfill format error, not a generic contract error. */
+    private static String range(ObjectNode body, String field) {
+        JsonNode value = body.get(field);
+        if (value == null || !value.isTextual() || value.textValue().length() > 64) {
+            throw new EtlFlowException("ETL_SCHEDULE_BACKFILL_INVALID", 422);
+        }
+        return value.textValue();
     }
 
     private static boolean enabled(ObjectNode body) {

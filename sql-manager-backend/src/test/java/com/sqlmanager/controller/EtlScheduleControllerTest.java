@@ -2,6 +2,7 @@ package com.sqlmanager.controller;
 
 import com.sqlmanager.config.RoleAuthorizationInterceptor;
 import com.sqlmanager.config.RuntimeExecutionGate;
+import com.sqlmanager.service.etl.EtlScheduleService;
 import com.sqlmanager.service.etl.EtlScheduleStore;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -24,15 +25,17 @@ class EtlScheduleControllerTest {
     private static final String VERSION = "20000000-0000-0000-0000-000000000001";
     private static final String SCHEDULE = "30000000-0000-0000-0000-000000000001";
     private EtlScheduleStore store;
+    private EtlScheduleService schedules;
     private RuntimeExecutionGate gate;
     private MockMvc http;
 
     @BeforeEach
     void setUp() {
         store = mock(EtlScheduleStore.class);
+        schedules = mock(EtlScheduleService.class);
         gate = mock(RuntimeExecutionGate.class);
         when(gate.isReady()).thenReturn(true);
-        http = MockMvcBuilders.standaloneSetup(new EtlScheduleController(store, gate))
+        http = MockMvcBuilders.standaloneSetup(new EtlScheduleController(store, schedules, gate))
                 .addInterceptors(new RoleAuthorizationInterceptor()).build();
     }
 
