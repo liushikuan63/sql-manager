@@ -329,6 +329,63 @@ export default {
         "service": "The reject artifact service is temporarily unavailable. Try again later."
       }
     },
+    preview: {
+      title: 'Node sample preview',
+      hint: 'Executes the selected node and its upstream prefix in read-only mode without opening target sinks, publishing files, or reserving target locks.',
+      createFirst: 'Create and save the flow before running a node sample preview.',
+      saveBeforeRun: 'Save unsaved draft edits before running a preview so the sample matches the saved revision.',
+      rejectUnsupported: 'The selected prefix includes a REJECT quality policy, which is not supported in sample preview.',
+      maxReadRows: 'Maximum source rows read (1-1000)',
+      maxSampleRows: 'Maximum sampled output rows (1-100)',
+      maxHttpPages: 'Maximum HTTP pages fetched (1-5)',
+      timeoutSeconds: 'Preview timeout in seconds (1-30)',
+      budgetInvalid: 'Enter valid integer budgets: source rows 1-1000, sample rows 1-100, HTTP pages 1-5, timeout 1-30 seconds.',
+      run: 'Preview node sample',
+      cancel: 'Cancel preview',
+      staleDraft: 'Draft has unsaved edits; the sample below belongs to saved revision #{revision}.',
+      metricsSummary: 'Source rows read: {readRows} · Sampled rows: {sampleRows} · Sample bytes: {bytes}',
+      emptyRows: 'Read {readRows} source row(s); 0 rows matched at this node.',
+      emptyString: '(empty string)',
+      nodeCounters: 'Preview prefix node counters',
+      cols: {
+        node: 'Node ID',
+        kind: 'Kind',
+        input: 'Input',
+        output: 'Output',
+        dropped: 'Dropped',
+        rejected: 'Rejected'
+      },
+      statuses: {
+        RUNNING: 'Running',
+        CANCEL_REQUESTED: 'Cancelling',
+        SUCCEEDED: 'Completed',
+        FAILED: 'Failed',
+        CANCELLED: 'Cancelled'
+      },
+      cleanup: {
+        ACTIVE: 'Worker active',
+        CLEANING: 'Cleaning resources',
+        CLEANED: 'Resources cleaned'
+      },
+      truncation: {
+        NONE: 'All input rows were read.',
+        SAMPLE_ROW_LIMIT: 'Stopped after reaching the sample row limit ({sampleRows} sampled from {readRows} source rows read).',
+        READ_ROW_LIMIT: 'Stopped after reaching the source read limit ({readRows} rows read, {sampleRows} sampled).',
+        HTTP_PAGE_LIMIT: 'Stopped after reaching the HTTP page limit ({readRows} rows read, {sampleRows} sampled; later pages were not requested).'
+      },
+      errors: {
+        auth: 'Your session has expired. Sign in again.',
+        forbidden: 'You do not have permission to access this sample preview.',
+        notFound: 'The selected flow or preview was not found.',
+        revisionConflict: 'The draft revision changed. Refresh or save before retrying.',
+        busy: 'Preview capacity is full or an idempotency conflict occurred. Try again later.',
+        invalid: 'The selected node or preview parameters failed validation.',
+        service: 'The preview runtime is temporarily unavailable. Try again later.',
+        pollTimeout: 'Timed out waiting for the preview to finish. Try again.',
+        executionFailed: 'Preview failed (code: {code}). Source connections and worker resources were cleaned up.',
+        failed: 'Node sample preview request failed. Try again later.'
+      }
+    },
     fileOutput: {
       hint: 'Exports CSV, JSON_ARRAY or NDJSON from one JDBC, file or HTTP source after its transforms. NDJSON writes one JSON object per line with a trailing newline, and an empty result produces a zero-byte file. The server writes into an operator-configured trusted root. Paths, filenames and overwrite options are not accepted. Authorized users can download confirmed artifacts from successful runs.',
       format: 'Artifact format',

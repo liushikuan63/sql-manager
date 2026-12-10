@@ -329,6 +329,63 @@ export default {
         "service": "拒绝产物服务暂不可用，请稍后重试。"
       }
     },
+    preview: {
+      title: '节点样本预览',
+      hint: '只读执行所选节点及其上游前缀并采样真实记录，不连接或写入目标端，不发布文件产物，也不占用目标锁。',
+      createFirst: '请先创建并保存作业后，再运行节点样本预览。',
+      saveBeforeRun: '当前草稿有未保存修改；请先保存草稿再执行预览，以确保样本绑定已保存修订版。',
+      rejectUnsupported: '当前节点前缀包含 REJECT 质量策略，样本预览不支持 REJECT 产物分支。',
+      maxReadRows: '最多读取源行数（1–1000）',
+      maxSampleRows: '最多采样输出行数（1–100）',
+      maxHttpPages: '最多请求 HTTP 页数（1–5）',
+      timeoutSeconds: '预览超时（秒，1–30）',
+      budgetInvalid: '请填写合法整数预算：源行数 1–1000、采样行数 1–100、HTTP 页数 1–5、超时 1–30 秒。',
+      run: '预览节点样本',
+      cancel: '取消预览',
+      staleDraft: '当前草稿已修改，下方展示的是已保存修订版 #{revision} 的历史样本。',
+      metricsSummary: '已读源行 {readRows} · 采样输出 {sampleRows} 行 · 样本字节 {bytes}',
+      emptyRows: '已读源行 {readRows}，当前节点过滤或转换后匹配样本为 0 行。',
+      emptyString: '（空字符串）',
+      nodeCounters: '预览前缀节点归属计数',
+      cols: {
+        node: '节点 ID',
+        kind: '节点类型',
+        input: '输入',
+        output: '输出',
+        dropped: '丢弃',
+        rejected: '拒绝'
+      },
+      statuses: {
+        RUNNING: '预览运行中',
+        CANCEL_REQUESTED: '正在取消',
+        SUCCEEDED: '预览完成',
+        FAILED: '预览失败',
+        CANCELLED: '已取消'
+      },
+      cleanup: {
+        ACTIVE: '子进程运行中',
+        CLEANING: '正在清理资源',
+        CLEANED: '资源已清理'
+      },
+      truncation: {
+        NONE: '已读取完整输入。',
+        SAMPLE_ROW_LIMIT: '已达采样输出上限（已读 {readRows} 行，展示前 {sampleRows} 行），后续输入已安全停止。',
+        READ_ROW_LIMIT: '已达源读取上限（{readRows} 行），采样 {sampleRows} 行后已安全停止。',
+        HTTP_PAGE_LIMIT: '已达 HTTP 预览页数上限，已读 {readRows} 行、采样 {sampleRows} 行，未继续请求后续页。'
+      },
+      errors: {
+        auth: '会话已失效，请重新登录。',
+        forbidden: '没有权限访问此样本预览。',
+        notFound: '作业或预览记录不存在。',
+        revisionConflict: '草稿修订号已变化，请刷新或重新保存后再运行预览。',
+        busy: '当前预览并发或幂等请求冲突，请稍后重试。',
+        invalid: '当前节点配置或预览参数未通过校验，请先预检核对。',
+        service: '预览运行环境暂不可用，请稍后重试。',
+        pollTimeout: '等待预览结果超时，请重试。',
+        executionFailed: '预览执行失败（错误码：{code}），源连接与子进程已清理。',
+        failed: '节点样本预览请求失败，请稍后重试。'
+      }
+    },
     fileOutput: {
       hint: '导出单 JDBC、文件或 HTTP 源转换后的 CSV、JSON_ARRAY 或 NDJSON。NDJSON 每行一个 JSON 对象并以换行结束，空结果为零字节文件。文件由服务端写入操作员配置的可信根，不接受路径、文件名或覆盖选项。成功运行后，具有权限的账号可从运行记录下载已确认的产物。',
       format: '产物格式',
