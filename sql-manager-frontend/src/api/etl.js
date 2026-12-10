@@ -106,6 +106,26 @@ export function getFlowVersion(id, versionId) {
   return request({ url: `${flowPath(id)}/versions/${segment(versionId)}`, method: 'get', silent: true })
 }
 
+/** Read-only promotion diff against a target flow's published version. */
+export function diffFlowPromotion(data) {
+  return request({ url: `${flows}/promotion/diff`, method: 'post', data, silent: true })
+}
+
+/** Append an immutable RELEASE record for an already published version. */
+export function createFlowRelease(id, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/releases`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
+export function getFlowReleases(id, params = { page: 1, pageSize: 20 }) {
+  return request({ url: `${flowPath(id)}/releases`, method: 'get', params, silent: true })
+}
+
+/** Append an immutable ROLLBACK record pointing the current release at a RELEASE record. */
+export function rollbackFlowRelease(id, releaseId, data, idempotencyKey) {
+  return request({ url: `${flowPath(id)}/releases/${segment(releaseId)}/rollback`, method: 'post', data,
+    headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
+}
+
 export function getFlowRuns(id, params = { page: 1, pageSize: 20 }) {
   return request({ url: `${flowPath(id)}/runs`, method: 'get', params, silent: true })
 }

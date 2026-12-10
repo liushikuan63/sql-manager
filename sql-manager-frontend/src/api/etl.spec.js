@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/utils/request'
-import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact, startFlowPreview, getFlowPreview, cancelFlowPreview, getEtlEnvironment, resolveEtlDataSource } from './etl'
+import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, diffFlowPromotion, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact, startFlowPreview, getFlowPreview, cancelFlowPreview, getEtlEnvironment, resolveEtlDataSource } from './etl'
 import { getSourceColumns } from './datasource'
 
 vi.mock('@/utils/request', () => ({ default: vi.fn() }))
@@ -85,6 +85,30 @@ describe('ETL P1 HTTP contract', () => {
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/clone', method: 'post', data: body, headers: { 'Idempotency-Key': 'clone-key' }, silent: true })
     await restoreFlowVersion('flow/1', 'version/2', { expectedRevision: 5 }, 'restore-key')
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/versions/version%2F2/restore', method: 'post', data: { expectedRevision: 5 }, headers: { 'Idempotency-Key': 'restore-key' }, silent: true })
+  })
+  it('uses release and promotion routes with encoded segments and caller-owned keys', async () => {
+    const promotion = Object.freeze({ source: { format: 'SQL_MANAGER_ETL_FLOW', formatVersion: 1, name: 'Flow', definition: {} }, targetFlowId: 'flow/1', limit: 200 })
+    request.mockResolvedValueOnce({ identical: true, changes: [], truncated: false })
+    expect(await diffFlowPromotion(promotion)).toEqual({ identical: true, changes: [], truncated: false })
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/promotion/diff', method: 'post', data: promotion, silent: true })
+    expect(request.mock.calls.at(-1)[0].data).toBe(promotion)
+
+    const releasePage = { page: 2, pageSize: 20, total: 0, records: [], currentReleaseId: null }
+    request.mockResolvedValueOnce(releasePage)
+    expect(await getFlowReleases('flow/1')).toBe(releasePage)
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/releases', method: 'get', params: { page: 1, pageSize: 20 }, silent: true })
+    await getFlowReleases('flow/1', { page: 2, pageSize: 50 })
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/releases', method: 'get', params: { page: 2, pageSize: 50 }, silent: true })
+
+    const release = Object.freeze({ expectedRevision: 3, versionId: 'version/1', source: { kind: 'MANUAL' } })
+    await createFlowRelease('flow/1', release, 'release-key')
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/releases', method: 'post', data: release, headers: { 'Idempotency-Key': 'release-key' }, silent: true })
+    expect(request.mock.calls.at(-1)[0].data).toBe(release)
+
+    const rollback = Object.freeze({ expectedRevision: 5 })
+    await rollbackFlowRelease('flow/1', 'release/2', rollback, 'rollback-key')
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/releases/release%2F2/rollback', method: 'post', data: rollback, headers: { 'Idempotency-Key': 'rollback-key' }, silent: true })
+    expect(request.mock.calls.at(-1)[0].data).toBe(rollback)
   })
   it('sends the frozen version-only run body/key and strict empty cancellation body without a key', async () => {
     const body = Object.freeze({ versionId: '6ac2e052-98f4-4f6f-904f-d662f2c9197a' })

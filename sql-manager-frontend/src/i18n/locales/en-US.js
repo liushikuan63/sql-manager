@@ -174,6 +174,35 @@ export default {
       noChanges: 'The definitions match.',
       diffTruncated: 'Showing the first 200 differences. View the definition JSON for the full content.'
     },
+    release: {
+      title: 'Release records',
+      hint: 'Release records are immutable append-only entries. RELEASE records a published version; ROLLBACK records a record-level rollback to a release record. It only moves the current release pointer and never modifies historical versions, snapshots, drafts or in-flight runs.',
+      releaseNo: 'Release no.',
+      action: 'Action',
+      source: 'Source',
+      releaseVersion: 'Release this version',
+      releaseSuccess: 'Version {version} was released and recorded.',
+      rollback: 'Roll back to this release',
+      rollbackConfirm: 'Roll back to release #{release} (version {version})? This only appends a ROLLBACK record and moves the current release pointer; it does not modify historical versions or stop/rerun any run.',
+      rollbackSuccess: 'Rolled back to release #{release}.',
+      empty: 'No release records.',
+      loading: 'Loading release records…',
+      loadFailed: 'Failed to load release records.',
+      actionFailed: 'Release record operation failed.',
+      actions: { RELEASE: 'Release', ROLLBACK: 'Rollback' },
+      sourceKinds: { GIT: 'Git', UPLOAD: 'Upload', MANUAL: 'Manual' },
+      codes: {
+        ETL_RELEASE_NOT_FOUND: 'The release record or version was not found (ETL_RELEASE_NOT_FOUND).',
+        ETL_RELEASE_INVALID: 'The release or rollback request is invalid (ETL_RELEASE_INVALID).',
+        ETL_RELEASE_CONFLICT: 'The current release state conflicts: this version is already current or the rollback target is unchanged (ETL_RELEASE_CONFLICT).',
+        ETL_RELEASE_VERSION_MISMATCH: 'The version identity does not belong to this flow (ETL_RELEASE_VERSION_MISMATCH).',
+        ETL_ROLLBACK_CONFLICT: 'Rollback state conflict. Refresh release records and retry (ETL_ROLLBACK_CONFLICT).',
+        ETL_REVISION_CONFLICT: 'The flow revision changed. Refresh the page and retry (ETL_REVISION_CONFLICT).',
+        ETL_IDEMPOTENCY_CONFLICT: 'The idempotency key was already used for a different request (ETL_IDEMPOTENCY_CONFLICT).',
+        ETL_SNAPSHOT_CORRUPT: 'Version snapshot verification failed (ETL_SNAPSHOT_CORRUPT).',
+        ETL_STORE_UNAVAILABLE: 'ETL storage is currently unavailable (ETL_STORE_UNAVAILABLE).'
+      }
+    },
     environment: {
       label: 'Deployment environment',
       unknown: 'Unknown environment (deployment identity unavailable)',

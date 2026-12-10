@@ -745,9 +745,35 @@
             </el-table>
           </div>
           <div class="history-pagination"><el-pagination :current-page="history[kind].page" :page-size="20" :total="history[kind].total" layout="prev, pager, next" :pager-count="5" :disabled="history[kind].loading" @current-change="loadHistory(kind, $event)" /><span>{{ t('jobs.total', { total: history[kind].total }) }}</span></div>
+          <section v-if="kind === 'versions'" class="release-panel" data-testid="release-panel" :aria-busy="releaseHistory.loading">
+            <h3>{{ t('jobs.release.title') }}</h3>
+            <p class="field-hint">{{ t('jobs.release.hint') }}</p>
+            <p v-if="releaseHistory.loading" role="status" class="field-hint">{{ t('jobs.release.loading') }}</p>
+            <p v-if="releaseHistory.error" role="alert" class="inline-error" data-testid="release-error">{{ releaseHistory.error }}</p>
+            <p v-if="!releaseHistory.loading && !releaseHistory.error && !releaseHistory.records.length" class="field-hint" data-testid="release-empty">{{ t('jobs.release.empty') }}</p>
+            <div v-if="releaseHistory.records.length" class="history-table-scroll" role="region" :aria-label="t('jobs.release.title')" tabindex="0">
+              <el-table :data="releaseHistory.records" row-key="id">
+                <el-table-column prop="releaseNo" :label="t('jobs.release.releaseNo')" width="100" />
+                <el-table-column :label="t('jobs.release.action')" width="110"><template #default="{ row }">{{ releaseActionLabel(row.action) }}</template></el-table-column>
+                <el-table-column prop="versionNo" :label="t('jobs.versionNo')" width="100" />
+                <el-table-column :label="t('jobs.release.source')" min-width="220"><template #default="{ row }"><span :title="releaseSourceText(row)">{{ releaseSourceText(row) }}</span></template></el-table-column>
+                <el-table-column :label="t('jobs.createTime')" min-width="175"><template #default="{ row }">{{ formatTime(row.createTime) }}</template></el-table-column>
+                <el-table-column :label="t('jobs.recordId')" min-width="140"><template #default="{ row }"><code :title="row.id">{{ shortId(row.id) }}</code></template></el-table-column>
+                <el-table-column v-if="userStore.canOperate" :label="t('common.operation')" width="170">
+                  <template #default="{ row }">
+                    <el-button v-if="row.action === 'RELEASE'" link type="primary" :disabled="!!releaseBusy || releaseHistory.loading" :loading="rollbackReleaseId === row.id" data-testid="rollback-release" @click="rollbackRelease(row)">{{ t('jobs.release.rollback') }}</el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+            <div v-if="releaseHistory.total > 0" class="history-pagination"><el-pagination :current-page="releaseHistory.page" :page-size="20" :total="releaseHistory.total" layout="prev, pager, next" :pager-count="5" :disabled="releaseHistory.loading" @current-change="loadReleases" /><span>{{ t('jobs.total', { total: releaseHistory.total }) }}</span></div>
+          </section>
           <p v-if="detailErrors[kind]" role="alert" class="inline-error">{{ detailErrors[kind] }}</p>
           <details v-if="details[kind]" open class="record-details">
             <summary>{{ t(kind === 'versions' ? 'jobs.versionSnapshot' : 'jobs.runDetails') }}</summary>
+            <div v-if="kind === 'versions' && userStore.canOperate" class="release-version-actions">
+              <el-button :disabled="!!releaseBusy || releaseHistory.loading" :loading="releaseBusy === 'release'" data-testid="release-version" @click="releaseVersion(details.versions)">{{ t('jobs.release.releaseVersion') }}</el-button>
+            </div>
             <section v-if="kind === 'versions' && details.versions.snapshot?.definition" class="version-comparison">
               <h3>{{ t('jobs.lifecycle.diffTitle') }}</h3>
               <p>{{ t('jobs.lifecycle.diffHint', { version: details.versions.versionNo }) }}</p>
@@ -952,7 +978,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource } from '@/api/etl'
+import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
@@ -1118,6 +1144,10 @@ const newMetadata = () => ({ schemas: [], tables: [], columns: [], loading: fals
 const metadata = reactive({ source: newMetadata(), sink: newMetadata() })
 const newHistory = () => ({ page: 1, total: 0, records: [], loading: false, error: '' })
 const history = reactive({ versions: newHistory(), runs: newHistory() })
+const newReleaseHistory = () => ({ page: 1, total: 0, records: [], loading: false, error: '', currentReleaseId: null })
+const releaseHistory = reactive(newReleaseHistory())
+const releaseBusy = ref('')
+const rollbackReleaseId = ref('')
 const details = reactive({ versions: null, runs: null })
 const detailLoading = reactive({ versions: false, runs: false })
 const detailErrors = reactive({ versions: '', runs: '' })
@@ -1156,6 +1186,7 @@ let sourceRequest = 0
 const metadataRequest = { source: 0, sink: 0 }
 const historyRequest = { versions: 0, runs: 0 }
 const detailRequest = { versions: 0, runs: 0 }
+let releaseRequest = 0
 
 const draftBody = computed(() => {
   try { return draftPayload(form) }
@@ -1655,6 +1686,10 @@ async function initialize() {
     Object.assign(history[kind], newHistory())
     details[kind] = null; detailErrors[kind] = ''; detailLoading[kind] = false
   }
+  releaseRequest++
+  Object.assign(releaseHistory, newReleaseHistory())
+  releaseBusy.value = ''
+  rollbackReleaseId.value = ''
   hydrating = false
   loading.value = false
   if (!sessionReady()) return
@@ -2996,6 +3031,7 @@ async function loadHistory(kind, page = history[kind].page) {
   state.error = ''
   state.records = []
   state.total = 0
+  if (kind === 'versions') void loadReleases(1)
   try {
     const result = await (kind === 'versions' ? getFlowVersions : getFlowRuns)(id, { page, pageSize: 20 })
     if (!current() || seq !== historyRequest[kind] || flow.value?.id !== id) return
@@ -3005,6 +3041,93 @@ async function loadHistory(kind, page = history[kind].page) {
   } catch (error) {
     if (current() && seq === historyRequest[kind]) state.error = diagnosticText(error, t('common.loadingFailed'))
   } finally { if (current() && seq === historyRequest[kind]) state.loading = false }
+}
+
+async function loadReleases(page = releaseHistory.page) {
+  if (!flow.value || !sessionReady()) return
+  const current = currentScope()
+  const seq = ++releaseRequest
+  const id = flow.value.id
+  releaseHistory.page = page
+  releaseHistory.loading = true
+  releaseHistory.error = ''
+  try {
+    const result = await getFlowReleases(id, { page, pageSize: 20 })
+    if (!current() || seq !== releaseRequest || flow.value?.id !== id) return
+    if (!Array.isArray(result?.records) || !Number.isInteger(result.total) || result.total < 0) throw new Error(t('jobs.invalidResponse'))
+    releaseHistory.records = result.records
+    releaseHistory.total = result.total
+    releaseHistory.currentReleaseId = typeof result.currentReleaseId === 'string' ? result.currentReleaseId : null
+  } catch (error) {
+    if (current() && seq === releaseRequest) releaseHistory.error = releaseFailure(error, t('jobs.release.loadFailed'))
+  } finally { if (current() && seq === releaseRequest) releaseHistory.loading = false }
+}
+
+function releaseFailure(error, fallback) {
+  const messageKey = error?.messageKey || error?.payload?.messageKey || error?.response?.data?.messageKey
+  const code = typeof messageKey === 'string' ? messageKey.split('.').pop() : ''
+  const key = `jobs.release.codes.${code}`
+  return code && te(key) ? t(key) : diagnosticText(error, fallback)
+}
+
+function releaseActionLabel(action) {
+  const key = `jobs.release.actions.${action}`
+  return te(key) ? t(key) : (action || '—')
+}
+
+function releaseSourceText(row) {
+  const kindKey = `jobs.release.sourceKinds.${row?.sourceKind}`
+  const parts = [row?.sourceKind ? (te(kindKey) ? t(kindKey) : row.sourceKind) : '—']
+  if (row?.sourceRef) parts.push(row.sourceRef)
+  if (row?.sourceCommit) parts.push(shortHash(row.sourceCommit))
+  if (!row?.sourceRef && !row?.sourceCommit && row?.sourceExportHash) parts.push(shortHash(row.sourceExportHash))
+  return parts.join(' · ')
+}
+
+async function releaseVersion(version) {
+  if (!userStore.canOperate || !sessionReady() || !flow.value || releaseBusy.value) return
+  if (typeof version?.id !== 'string' || (version.flowId && version.flowId !== flow.value.id)) return
+  let key
+  try { key = idempotencyKey() } catch (error) { operationError.value = diagnosticText(error, t('common.operationFailed')); return }
+  const current = currentScope()
+  const flowId = flow.value.id
+  const revision = flow.value.revision
+  releaseBusy.value = 'release'
+  releaseHistory.error = ''
+  try {
+    await createFlowRelease(flowId, { expectedRevision: revision, versionId: version.id, source: { kind: 'MANUAL' } }, key)
+    if (!current()) return
+    noticeMessage.value = { key: 'jobs.release.releaseSuccess', params: { version: version.versionNo } }
+    await loadReleases(1)
+  } catch (error) {
+    if (current()) releaseHistory.error = releaseFailure(error, t('jobs.release.actionFailed'))
+  } finally { if (current()) releaseBusy.value = '' }
+}
+
+async function rollbackRelease(row) {
+  if (!userStore.canOperate || !sessionReady() || !flow.value || releaseBusy.value) return
+  if (!row || row.action !== 'RELEASE' || typeof row.id !== 'string') return
+  const current = currentScope()
+  try {
+    await ElMessageBox.confirm(t('jobs.release.rollbackConfirm', { release: row.releaseNo, version: row.versionNo }), t('jobs.release.rollback'),
+      { confirmButtonText: t('jobs.release.rollback'), cancelButtonText: t('common.cancel'), type: 'warning' })
+  } catch { return }
+  if (!current()) return
+  let key
+  try { key = idempotencyKey() } catch (error) { operationError.value = diagnosticText(error, t('common.operationFailed')); return }
+  const flowId = flow.value.id
+  const revision = flow.value.revision
+  releaseBusy.value = 'rollback'
+  rollbackReleaseId.value = row.id
+  releaseHistory.error = ''
+  try {
+    await rollbackFlowRelease(flowId, row.id, { expectedRevision: revision }, key)
+    if (!current()) return
+    noticeMessage.value = { key: 'jobs.release.rollbackSuccess', params: { release: row.releaseNo } }
+    await loadReleases(1)
+  } catch (error) {
+    if (current()) releaseHistory.error = releaseFailure(error, t('jobs.release.actionFailed'))
+  } finally { if (current()) { releaseBusy.value = ''; rollbackReleaseId.value = '' } }
 }
 function clearVersionRevalidation() {
   versionRevalidationRequest++
@@ -3224,6 +3347,9 @@ summary { cursor: pointer; color: var(--workbench-accent); }
 .history-table-scroll { overflow-x: auto; margin-top: var(--workbench-space-1); }
 .history-table-scroll :deep(.el-table) { min-width: 670px; }
 .history-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--workbench-space-1); margin-top: var(--workbench-space-2); color: var(--workbench-text-muted); }
+.release-panel { display: grid; gap: var(--workbench-space-1); min-width: 0; margin-top: var(--workbench-space-3); padding-top: var(--workbench-space-2); border-top: 1px solid var(--workbench-border); }
+.release-panel h3 { margin: 0; font-size: var(--workbench-font-section); }
+.release-version-actions { display: flex; flex-wrap: wrap; gap: var(--workbench-space-1); margin-block: var(--workbench-space-1); }
 .record-details { margin-top: var(--workbench-space-2); }
 .artifact-panel { display: grid; justify-items: start; gap: var(--workbench-space-1); min-width: 0; margin-top: var(--workbench-space-2); }
 .artifact-panel h3 { margin: 0; font-size: var(--workbench-font-section); }

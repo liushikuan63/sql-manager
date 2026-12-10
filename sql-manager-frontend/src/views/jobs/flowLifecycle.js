@@ -1,7 +1,9 @@
 import { isEtlExactNumber, stringifyEtlJson } from '@/utils/etlJson'
 
+export const FLOW_DIFF_LIMIT = 200
+
 /** Compare exact JSON values by property path. The UI caps output for large definitions. */
-export function compareFlowDefinitions(before, after, limit = 200) {
+export function compareFlowDefinitions(before, after, limit = FLOW_DIFF_LIMIT) {
   const changes = []
   let truncated = false
   const scalar = value => value === null || typeof value !== 'object' || isEtlExactNumber(value)
