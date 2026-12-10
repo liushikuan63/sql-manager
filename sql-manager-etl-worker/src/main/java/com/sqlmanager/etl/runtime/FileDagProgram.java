@@ -19,6 +19,17 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 
 final class FileDagProgram {
+    /**
+     * EXP-11C: a fixed-version subflow snapshot. Its {@code definition} keeps the user graph (with
+     * SUBFLOW nodes) and its {@code expandedDefinition} is the compiled, subflow-free graph this
+     * worker executes. No SUBFLOW execution semantics exist here.
+     */
+    static final String SUBFLOW_CAPABILITY = "file-dag-v5";
+
+    /** The capability function over the expanded graph can only ever derive one of these. */
+    private static final Set<String> INLINE_CAPABILITIES = Set.of(
+            "file-dag-v1", "file-dag-v2", "file-dag-v3", "file-dag-v4");
+
     /** The target-port class travels with every edge so a delivered row knows which side it is on. */
     enum Port {
         NONE, MAIN, LOOKUP, LEFT, RIGHT;
@@ -83,18 +94,40 @@ final class FileDagProgram {
 
     static boolean supports(String capability) {
         return "file-dag-v1".equals(capability) || "file-dag-v2".equals(capability)
-                || "file-dag-v3".equals(capability) || "file-dag-v4".equals(capability);
+                || "file-dag-v3".equals(capability) || "file-dag-v4".equals(capability)
+                || SUBFLOW_CAPABILITY.equals(capability);
     }
 
     static FileDagProgram parse(JsonNode snapshot) throws IOException {
-        WorkerJson.fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan", "connections", "targetKeys");
+        // The capability decides the snapshot shape, so it is read before any key-count rule.
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        boolean subflow = SUBFLOW_CAPABILITY.equals(capability);
+        if (subflow) {
+            WorkerJson.fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan",
+                    "connections", "targetKeys", "expandedDefinition", "subflowRefs");
+        } else {
+            WorkerJson.fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan", "connections", "targetKeys");
+        }
         if (WorkerJson.integer(snapshot, "protocolVersion", 2, 2) != 2
                 || !supports(capability)
                 || snapshot.toString().getBytes(StandardCharsets.UTF_8).length > 1048576) throw WorkerJson.invalid();
         JsonNode definition = WorkerJson.object(snapshot, "definition");
         WorkerJson.fieldsWithParameters(definition, "protocolVersion", "nodes", "edges");
         WorkerJson.integer(definition, "protocolVersion", 2, 2);
+        // Only the compiled graph is executed. For v5 the original definition stays the audit copy
+        // of the user graph (it still carries the SUBFLOW nodes) and the expanded graph is the
+        // ordinary graph every rule below validates.
+        JsonNode graph = definition;
+        if (subflow) {
+            if (!snapshot.get("subflowRefs").isArray()) throw WorkerJson.invalid();
+            // The capability function is a pure function of the original graph, so a v5 snapshot must
+            // really declare a SUBFLOW node there. Its config is the backend's contract and is not
+            // interpreted; the frozen reference triples are only shape-checked as an array.
+            if (!declaresSubflow(definition)) throw WorkerJson.invalid();
+            graph = WorkerJson.object(snapshot, "expandedDefinition");
+            WorkerJson.fieldsWithParameters(graph, "protocolVersion", "nodes", "edges");
+            WorkerJson.integer(graph, "protocolVersion", 2, 2);
+        }
         JsonNode plan = WorkerJson.object(snapshot, "plan");
         WorkerJson.fields(plan, "sources", "sink", "steps", "outputFields", "mappings", "budgets");
         Map<String, JsonNode> declarations = new LinkedHashMap<>();
@@ -106,7 +139,7 @@ final class FileDagProgram {
         boolean hasLookup = false;
         boolean hasJoin = false;
         boolean hasString = false;
-        for (JsonNode node : WorkerJson.array(definition, "nodes", 4, 32)) {
+        for (JsonNode node : WorkerJson.array(graph, "nodes", 4, 32)) {
             WorkerJson.fields(node, "id", "kind", "config");
             String id = SnapshotPlan.nodeId(node, "id");
             String kind = WorkerJson.text(node, "kind", 32, false);
@@ -169,14 +202,20 @@ final class FileDagProgram {
             }
         }
         // Capability is a pure function of node kinds; recompute and compare with the frozen snapshot.
+        // For v5 the function is applied to the expanded graph, so it may only derive a v1..v4
+        // capability: the inline result must never need subflow semantics to execute.
         String expected = hasJoin ? "file-dag-v4" : hasLookup ? "file-dag-v3"
                 : hasString ? "file-dag-v2" : "file-dag-v1";
-        if (!expected.equals(capability)) throw WorkerJson.invalid();
-        if (sources.isEmpty() || sources.size() > 8 || sink == null || (unions == 0 && !hasLookup && !hasJoin)) throw WorkerJson.invalid();
+        if (!INLINE_CAPABILITIES.contains(expected)) throw WorkerJson.invalid();
+        if (!subflow && !expected.equals(capability)) throw WorkerJson.invalid();
+        // v5 is the only capability whose inline graph may be a plain linear chain: a subflow already
+        // supplies the second branch, so UNION_ALL is not required there.
+        if (sources.isEmpty() || sources.size() > 8 || sink == null
+                || (!subflow && unions == 0 && !hasLookup && !hasJoin)) throw WorkerJson.invalid();
         Set<String> edgeIds = new HashSet<>();
         Set<String> paths = new HashSet<>();
         Map<String, Set<Integer>> ports = new HashMap<>();
-        for (JsonNode edge : WorkerJson.array(definition, "edges", 3, 64)) {
+        for (JsonNode edge : WorkerJson.array(graph, "edges", 3, 64)) {
             WorkerJson.fields(edge, "id", "source", "sourcePort", "target", "targetPort");
             String from = SnapshotPlan.nodeId(edge, "source");
             String to = SnapshotPlan.nodeId(edge, "target");
@@ -344,5 +383,16 @@ final class FileDagProgram {
         Set<String> streamSources = new TreeSet<>(sources.keySet());
         streamSources.removeAll(stateSources);
         return new FileDagProgram(compiled, sources, sink, finalFields, stateSources, streamSources);
+    }
+
+    /**
+     * Runs the capability function on the original graph: only the node kinds matter, and v5 is
+     * exactly the graph that declares a SUBFLOW node. Nothing else of the audit copy is read.
+     */
+    private static boolean declaresSubflow(JsonNode definition) throws IOException {
+        for (JsonNode node : WorkerJson.array(definition, "nodes", 1, 32)) {
+            if ("SUBFLOW".equals(node.path("kind").asText())) return true;
+        }
+        return false;
     }
 }
