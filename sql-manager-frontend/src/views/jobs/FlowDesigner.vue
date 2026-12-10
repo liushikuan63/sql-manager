@@ -4,6 +4,8 @@
       <div class="designer-identity">
         <h1 id="designer-title">{{ form.name || t('jobs.create') }}</h1>
         <div class="draft-state" aria-live="polite">
+          <span class="environment-badge" data-testid="current-environment" role="status" :title="environment ? environment.resolution : environmentError">{{ environmentLabel }}</span>
+          <span v-if="environmentError" class="environment-error" role="alert" data-testid="environment-error">{{ environmentError }}</span>
           <span v-if="flow">{{ t('jobs.revisionValue', { revision: flow.revision }) }}</span>
           <el-tag v-if="loaded && (dirty || !flow)" size="small" type="warning">{{ t('jobs.unsaved') }}</el-tag>
           <span v-else-if="loaded">{{ t('jobs.workspace.saved') }}</span>
@@ -569,21 +571,36 @@
                 </div>
               </template>
               <template v-else-if="stage !== 'mapping'">
+                <el-form-item :label="t('jobs.binding.mode')" :for="`${stage}-binding-mode`" class="binding-mode-field">
+                  <el-select :id="`${stage}-binding-mode`" :model-value="form[stage].bindingMode" :disabled="editorLocked" :data-testid="`${stage}-binding-mode`" :aria-label="t('jobs.binding.modeFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeBindingMode(stage, $event)">
+                    <el-option :label="t('jobs.binding.modeId')" value="ID" />
+                    <el-option :label="t('jobs.binding.modeRef')" value="REF" />
+                  </el-select>
+                  <p class="field-hint">{{ t('jobs.binding.modeHint') }}</p>
+                </el-form-item>
                 <div class="endpoint-grid">
-                  <el-form-item :label="t('jobs.dataSource')" :for="`${stage}-source`">
+                  <el-form-item v-if="form[stage].bindingMode === 'REF'" :label="t('jobs.binding.ref')" :for="`${stage}-data-source-ref`" class="binding-ref-field">
+                    <div class="binding-ref-row">
+                      <el-input :id="`${stage}-data-source-ref`" :model-value="form[stage].dataSourceRef" maxlength="128" :disabled="editorLocked || resolveLoading[stage]" :data-testid="`${stage}-data-source-ref`" :aria-label="t('jobs.binding.refFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="setBindingRef(stage, $event)" />
+                      <el-button :disabled="editorLocked || resolveLoading[stage] || !form[stage].dataSourceRef.trim()" :loading="resolveLoading[stage]" :data-testid="`${stage}-resolve`" @click="resolveDataSource(stage)">{{ t('jobs.binding.resolve') }}</el-button>
+                    </div>
+                    <p v-if="resolveErrors[stage]" class="inline-error" role="alert" :data-testid="`${stage}-resolve-error`">{{ resolveErrors[stage] }}</p>
+                    <p v-else-if="resolvedDataSources[stage]" class="field-hint" :data-testid="`${stage}-resolved`">{{ t('jobs.binding.resolved', { id: resolvedDataSources[stage].id, name: resolvedDataSources[stage].name, type: resolvedDataSources[stage].dbType || '—' }) }}</p>
+                  </el-form-item>
+                  <el-form-item v-else :label="t('jobs.dataSource')" :for="`${stage}-source`">
                     <el-select :id="`${stage}-source`" :model-value="form[stage].dataSourceId" filterable remote clearable :remote-method="loadSources" :loading="sourcesLoading" :aria-label="t('jobs.dataSourceFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeDataSource(stage, $event)">
                       <el-option v-if="form[stage].dataSourceId && !sources.some(item => item.id === form[stage].dataSourceId)" :label="`#${form[stage].dataSourceId}`" :value="form[stage].dataSourceId" />
                       <el-option v-for="source in sources" :key="source.id" :label="`${source.name} (${source.dbType})`" :value="source.id" />
                     </el-select>
                   </el-form-item>
                   <el-form-item :label="t('jobs.namespace')" :for="`${stage}-schema`">
-                    <el-select :id="`${stage}-schema`" :model-value="form[stage].schema" filterable clearable :disabled="editorLocked || !form[stage].dataSourceId || metadata[stage].loading" :loading="metadata[stage].loading" :aria-label="t('jobs.namespaceFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeSchema(stage, $event)">
+                    <el-select :id="`${stage}-schema`" :model-value="form[stage].schema" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || metadata[stage].loading" :loading="metadata[stage].loading" :aria-label="t('jobs.namespaceFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeSchema(stage, $event)">
                       <el-option v-if="form[stage].schema && !metadata[stage].schemas.includes(form[stage].schema)" :label="form[stage].schema" :value="form[stage].schema" />
                       <el-option v-for="schema in metadata[stage].schemas" :key="schema" :label="schema" :value="schema" />
                     </el-select>
                   </el-form-item>
                   <el-form-item :label="t('jobs.table')" :for="`${stage}-table`">
-                    <el-select :id="`${stage}-table`" :model-value="form[stage].table" filterable clearable :disabled="editorLocked || !form[stage].schema || metadata[stage].loading" :aria-label="t('jobs.tableFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeTable(stage, $event)">
+                    <el-select :id="`${stage}-table`" :model-value="form[stage].table" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || !form[stage].schema || metadata[stage].loading" :aria-label="t('jobs.tableFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeTable(stage, $event)">
                       <el-option v-if="form[stage].table && !metadata[stage].tables.some(item => item.tableName === form[stage].table)" :label="form[stage].table" :value="form[stage].table" />
                       <el-option v-for="table in metadata[stage].tables" :key="table.tableName" :label="table.tableName" :value="table.tableName" />
                     </el-select>
@@ -594,7 +611,7 @@
                   <p v-if="sourcesTotal > sources.length" class="field-hint">{{ t('jobs.sourceSearchHint') }}</p>
                   <p v-if="sourcesError" class="inline-error" role="alert">{{ sourcesError }}</p>
                   <p v-if="metadata[stage].error" class="inline-error" role="alert">{{ metadata[stage].error }}</p>
-                  <el-button :disabled="editorLocked || !form[stage].dataSourceId" :loading="metadata[stage].loading" @click="loadMetadata(stage)">{{ t('jobs.reloadMetadata') }}</el-button>
+                  <el-button :disabled="editorLocked || !bindingConnectionId(stage)" :loading="metadata[stage].loading" @click="loadMetadata(stage)">{{ t('jobs.reloadMetadata') }}</el-button>
                 </template>
                 <el-form-item v-if="stage === 'source'" :label="t('jobs.where')" for="source-where" class="where-field">
                   <el-input id="source-where" :model-value="form.source.whereCondition" type="textarea" :rows="2" maxlength="1024" :aria-label="t('jobs.where')" @update:model-value="setConfig('source', 'whereCondition', $event)" />
@@ -655,6 +672,34 @@
       <el-card v-if="validation" v-show="activeTab === 'design'" shadow="never" class="preflight-result">
         <template #header><h2>{{ t('jobs.preflightResult') }}</h2></template>
         <el-alert :type="validation.valid ? 'success' : 'error'" :title="t(validation.valid ? 'jobs.preflightValid' : 'jobs.preflightInvalid', { revision: validation.draftRevision })" :closable="false" show-icon />
+        <el-alert v-if="validationEnvironmentMismatch" :title="t('jobs.binding.environmentMismatch')" type="warning" :closable="false" show-icon data-testid="preflight-environment-mismatch" />
+        <dl v-if="validation.result.environment" class="binding-environment" data-testid="preflight-environment">
+          <div><dt>{{ t('jobs.binding.environment') }}</dt><dd>{{ validation.result.environment.name }} ({{ validation.result.environment.code }})</dd></div>
+          <div v-if="validation.result.environment.resolution"><dt>{{ t('jobs.binding.resolution') }}</dt><dd><code>{{ validation.result.environment.resolution }}</code></dd></div>
+        </dl>
+        <div v-if="validation.result.binding" class="jobs-table-scroll" role="region" :aria-label="t('jobs.binding.preflight')" tabindex="0" data-testid="preflight-binding">
+          <table class="binding-table">
+            <thead><tr>
+              <th scope="col">{{ t('jobs.binding.nodeId') }}</th>
+              <th scope="col">{{ t('jobs.binding.modeColumn') }}</th>
+              <th scope="col">{{ t('jobs.binding.refColumn') }}</th>
+              <th scope="col">{{ t('jobs.binding.connectionId') }}</th>
+              <th scope="col">{{ t('jobs.binding.configurationHash') }}</th>
+              <th scope="col">{{ t('jobs.binding.tableIdentity') }}</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="entry in bindingEntries(validation.result.binding)" :key="entry.nodeId">
+                <td><code>{{ entry.nodeId }}</code></td>
+                <td>{{ entry.mode }}</td>
+                <td><code v-if="entry.mode === 'REF'">{{ entry.ref }}</code><span v-else>—</span></td>
+                <td>{{ entry.connectionId }}</td>
+                <td><code :title="entry.configurationHash">{{ shortHash(entry.configurationHash) }}</code></td>
+                <td><code :title="entry.tableIdentity">{{ shortHash(entry.tableIdentity) }}</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p v-if="validation.result.bindingHash" class="field-hint">{{ t('jobs.binding.hash') }}: <code>{{ shortHash(validation.result.bindingHash) }}</code></p>
         <details><summary>{{ t('jobs.workspace.technicalDetails') }}</summary><pre tabindex="0">{{ pretty(validation.result) }}</pre></details>
       </el-card>
       <details v-show="activeTab === 'definition'" id="job-panel-definition" class="definition-details" role="tabpanel" aria-labelledby="job-tab-definition" open>
@@ -716,6 +761,92 @@
                 </el-table>
               </div>
               <p v-if="versionComparison.truncated" role="status">{{ t('jobs.lifecycle.diffTruncated') }}</p>
+            </section>
+            <section v-if="kind === 'versions'" class="version-binding">
+              <h3>{{ t('jobs.binding.version') }}</h3>
+              <dl class="binding-environment">
+                <div v-if="details.versions.environmentCode"><dt>{{ t('jobs.binding.environment') }}</dt><dd><code>{{ details.versions.environmentCode }}</code></dd></div>
+                <div v-if="details.versions.bindingsHash"><dt>{{ t('jobs.binding.hash') }}</dt><dd><code :title="details.versions.bindingsHash">{{ shortHash(details.versions.bindingsHash) }}</code></dd></div>
+              </dl>
+              <div v-if="details.versions.binding" class="jobs-table-scroll" role="region" :aria-label="t('jobs.binding.version')" tabindex="0" data-testid="version-binding">
+                <table class="binding-table">
+                  <thead><tr>
+                    <th scope="col">{{ t('jobs.binding.nodeId') }}</th>
+                    <th scope="col">{{ t('jobs.binding.modeColumn') }}</th>
+                    <th scope="col">{{ t('jobs.binding.refColumn') }}</th>
+                    <th scope="col">{{ t('jobs.binding.connectionId') }}</th>
+                    <th scope="col">{{ t('jobs.binding.configurationHash') }}</th>
+                    <th scope="col">{{ t('jobs.binding.tableIdentity') }}</th>
+                  </tr></thead>
+                  <tbody>
+                    <tr v-for="entry in bindingEntries(details.versions.binding)" :key="entry.nodeId">
+                      <td><code>{{ entry.nodeId }}</code></td>
+                      <td>{{ entry.mode }}</td>
+                      <td><code v-if="entry.mode === 'REF'">{{ entry.ref }}</code><span v-else>—</span></td>
+                      <td>{{ entry.connectionId }}</td>
+                      <td><code :title="entry.configurationHash">{{ shortHash(entry.configurationHash) }}</code></td>
+                      <td><code :title="entry.tableIdentity">{{ shortHash(entry.tableIdentity) }}</code></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-else class="field-hint" data-testid="version-binding-historical">{{ t('jobs.binding.historical') }}</p>
+              <el-button v-if="userStore.canOperate" :disabled="editorLocked || versionRevalidation.loading" :loading="versionRevalidation.loading" data-testid="revalidate-version" @click="revalidateVersion(details.versions)">{{ t('jobs.binding.revalidate') }}</el-button>
+              <p v-if="versionRevalidation.error" class="inline-error" role="alert" data-testid="revalidate-version-error">{{ versionRevalidation.error }}</p>
+              <template v-if="versionRevalidation.result && versionRevalidation.versionId === details.versions.id">
+                <el-alert v-if="versionRevalidation.result.matchesStoredBinding === false" :title="t('jobs.binding.drift')" type="warning" :closable="false" show-icon data-testid="binding-drift" />
+                <el-alert v-else :title="t('jobs.binding.matchesStored')" type="success" :closable="false" show-icon data-testid="binding-matches" />
+                <dl v-if="versionRevalidation.result.environment" class="binding-environment" data-testid="revalidated-environment">
+                  <div><dt>{{ t('jobs.binding.environment') }}</dt><dd>{{ versionRevalidation.result.environment.name }} ({{ versionRevalidation.result.environment.code }})</dd></div>
+                </dl>
+                <h4>{{ t('jobs.binding.current') }}</h4>
+                <div class="jobs-table-scroll" role="region" :aria-label="t('jobs.binding.current')" tabindex="0" data-testid="revalidated-binding">
+                  <table class="binding-table">
+                    <thead><tr>
+                      <th scope="col">{{ t('jobs.binding.nodeId') }}</th>
+                      <th scope="col">{{ t('jobs.binding.modeColumn') }}</th>
+                      <th scope="col">{{ t('jobs.binding.refColumn') }}</th>
+                      <th scope="col">{{ t('jobs.binding.connectionId') }}</th>
+                      <th scope="col">{{ t('jobs.binding.configurationHash') }}</th>
+                      <th scope="col">{{ t('jobs.binding.tableIdentity') }}</th>
+                    </tr></thead>
+                    <tbody>
+                      <tr v-for="entry in bindingEntries(versionRevalidation.result.binding)" :key="entry.nodeId">
+                        <td><code>{{ entry.nodeId }}</code></td>
+                        <td>{{ entry.mode }}</td>
+                        <td><code v-if="entry.mode === 'REF'">{{ entry.ref }}</code><span v-else>—</span></td>
+                        <td>{{ entry.connectionId }}</td>
+                        <td><code :title="entry.configurationHash">{{ shortHash(entry.configurationHash) }}</code></td>
+                        <td><code :title="entry.tableIdentity">{{ shortHash(entry.tableIdentity) }}</code></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+                <h4>{{ t('jobs.binding.stored') }}</h4>
+                <p v-if="!versionRevalidation.result.storedBinding" class="field-hint" data-testid="stored-binding-missing">{{ t('jobs.binding.historical') }}</p>
+                <div v-else class="jobs-table-scroll" role="region" :aria-label="t('jobs.binding.stored')" tabindex="0" data-testid="stored-binding">
+                  <table class="binding-table">
+                    <thead><tr>
+                      <th scope="col">{{ t('jobs.binding.nodeId') }}</th>
+                      <th scope="col">{{ t('jobs.binding.modeColumn') }}</th>
+                      <th scope="col">{{ t('jobs.binding.refColumn') }}</th>
+                      <th scope="col">{{ t('jobs.binding.connectionId') }}</th>
+                      <th scope="col">{{ t('jobs.binding.configurationHash') }}</th>
+                      <th scope="col">{{ t('jobs.binding.tableIdentity') }}</th>
+                    </tr></thead>
+                    <tbody>
+                      <tr v-for="entry in bindingEntries(versionRevalidation.result.storedBinding)" :key="entry.nodeId">
+                        <td><code>{{ entry.nodeId }}</code></td>
+                        <td>{{ entry.mode }}</td>
+                        <td><code v-if="entry.mode === 'REF'">{{ entry.ref }}</code><span v-else>—</span></td>
+                        <td>{{ entry.connectionId }}</td>
+                        <td><code :title="entry.configurationHash">{{ shortHash(entry.configurationHash) }}</code></td>
+                        <td><code :title="entry.tableIdentity">{{ shortHash(entry.tableIdentity) }}</code></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </template>
             </section>
             <el-alert v-if="kind === 'runs' && uncertainRunStatuses.has(details.runs.status)" :title="t(details.runs.status === 'UNKNOWN' ? 'jobs.unknownRun' : 'jobs.unsafeRun')" type="warning" :closable="false" />
             <dl v-if="kind === 'runs'" class="run-summary" data-testid="run-summary">
@@ -821,7 +952,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import { getFlow, createFlow, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion } from '@/api/etl'
+import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
@@ -830,7 +961,7 @@ import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, validDataSourceRefText } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -973,6 +1104,16 @@ const sources = ref([])
 const sourcesTotal = ref(0)
 const sourcesLoading = ref(false)
 const sourcesError = ref('')
+// Deployment identity and REF resolution are display/editor state, never part of the draft DSL.
+const environment = shallowRef(null)
+const environmentError = ref('')
+let environmentRequest = 0
+const resolvedDataSources = reactive({ source: null, sink: null })
+const resolveLoading = reactive({ source: false, sink: false })
+const resolveErrors = reactive({ source: '', sink: '' })
+const resolveRequest = { source: 0, sink: 0 }
+const versionRevalidation = reactive({ versionId: '', loading: false, error: '', result: null })
+let versionRevalidationRequest = 0
 const newMetadata = () => ({ schemas: [], tables: [], columns: [], loading: false, error: '' })
 const metadata = reactive({ source: newMetadata(), sink: newMetadata() })
 const newHistory = () => ({ page: 1, total: 0, records: [], loading: false, error: '' })
@@ -1037,6 +1178,19 @@ const isHttpSource = computed(() => form.sourceKind === 'HTTP_SOURCE')
 const httpRetryEnabled = computed(() => 'retry' in form.httpSource)
 const chainEnabled = computed(() => form.chain.enabled)
 const isFileSink = computed(() => chainEnabled.value && form.sinkKind === 'FILE_SINK')
+// REF mode uses the deployment-resolved id for metadata reads; the draft still carries only the name.
+function bindingConnectionId(side) {
+  if (form[side]?.bindingMode === 'REF') return resolvedDataSources[side]?.id ?? null
+  return form[side]?.dataSourceId ?? null
+}
+const bindingEntries = binding => Array.isArray(binding?.entries) ? binding.entries : []
+const shortHash = value => typeof value === 'string' ? value.slice(0, 12) : '—'
+const environmentLabel = computed(() => environment.value
+  ? `${environment.value.name} (${environment.value.code})` : t('jobs.environment.unknown'))
+const validationEnvironmentMismatch = computed(() => {
+  const code = validation.value?.result?.environment?.code
+  return typeof code === 'string' && !!code && !!environment.value?.code && code !== environment.value.code
+})
 const fileSinkError = computed(() => {
   if (!isFileSink.value) return ''
   const sink = form.fileSink
@@ -1077,7 +1231,7 @@ const chainOutputFields = computed(() => {
 const isExplicitSource = computed(() => isFileSource.value || isHttpSource.value)
 const chainSourceFields = computed(() => isExplicitSource.value
   ? explicitSource.value.fields.filter(field => field.name?.trim() && fileFieldTypes.includes(field.type)).map(cloneJson)
-  : jdbcChainFields(metadata.source.columns, sources.value.find(source => source.id === form.source.dataSourceId)?.dbType?.toUpperCase()))
+  : jdbcChainFields(metadata.source.columns, sources.value.find(source => source.id === bindingConnectionId('source'))?.dbType?.toUpperCase()))
 
 const chainStringFields = stepIndex => {
   const fields = chainInputFields(stepIndex)
@@ -1291,7 +1445,9 @@ const sourceColumns = computed(() => isExplicitSource.value
 const fileDraftBlocked = computed(() => !!fileBusy.value || !!pendingUpload.value || !!fileSinkError.value || (dagEnabled.value && (!dagInputValid.value || !!selectedFile.value)) || (isFileSource.value && (!!selectedFile.value || !!fileSchemaError.value)))
 const mappingLocked = computed(() => editorLocked.value || (isExplicitSource.value ? !!sourceSchemaError.value : metadata.source.loading) || metadata.sink.loading || !sourceColumns.value.length || !metadata.sink.columns.length)
 const canValidate = computed(() => !editorLocked.value && !fileDraftBlocked.value && !chainDraftError.value && !!draftBody.value && !!flow.value && !dirty.value)
-const canPublish = computed(() => canValidate.value && !httpPreflightError.value && validation.value?.valid === true && validation.value.draftRevision === flow.value.revision && validation.value.fingerprint === fingerprint.value)
+const canPublish = computed(() => canValidate.value && !httpPreflightError.value && validation.value?.valid === true
+  && validation.value.draftRevision === flow.value.revision && validation.value.fingerprint === fingerprint.value
+  && !!environment.value?.code && !validationEnvironmentMismatch.value)
 const observedRuns = computed(() => [...history.runs.records, details.runs, runtimeRun.value].filter(Boolean))
 const hasUnknownRun = computed(() => observedRuns.value.some(run => ['UNKNOWN', 'COMMIT_OUTCOME_UNKNOWN'].includes(run.status)))
 const hasUnsafeRun = computed(() => observedRuns.value.some(run => uncertainRunStatuses.has(run.status)))
@@ -1443,6 +1599,7 @@ function applyFlow(result) {
   hydrating = true
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
   Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
+  clearVersionRevalidation()
   flow.value = cloneJson(result)
   rawDefinition.value = cloneJson(result.definition)
   supported.value = canEditDefinition(result.definition)
@@ -1484,7 +1641,15 @@ async function initialize() {
   sourcesTotal.value = 0
   sourcesError.value = ''
   sourcesLoading.value = false
-  for (const side of ['source', 'sink']) { metadataRequest[side]++; Object.assign(metadata[side], newMetadata()) }
+  environmentRequest++
+  environment.value = null
+  environmentError.value = ''
+  for (const side of ['source', 'sink']) {
+    metadataRequest[side]++
+    Object.assign(metadata[side], newMetadata())
+    resetResolvedDataSource(side)
+  }
+  clearVersionRevalidation()
   for (const kind of historyKinds) {
     historyRequest[kind]++; detailRequest[kind]++
     Object.assign(history[kind], newHistory())
@@ -1494,6 +1659,7 @@ async function initialize() {
   loading.value = false
   if (!sessionReady()) return
   const current = currentScope()
+  void loadEnvironment(current)
   loading.value = true
   try {
     if (route.params.id) {
@@ -1541,23 +1707,44 @@ async function loadSources(query = '') {
   }
 }
 
+async function loadEnvironment(current) {
+  const seq = ++environmentRequest
+  environment.value = null
+  environmentError.value = ''
+  try {
+    const result = await getEtlEnvironment()
+    if (!current() || seq !== environmentRequest) return
+    if (typeof result?.code !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(result.code)
+      || typeof result.name !== 'string' || !result.name) throw new Error(t('jobs.invalidResponse'))
+    environment.value = { code: result.code, name: result.name,
+      resolution: typeof result.resolution === 'string' ? result.resolution : '' }
+  } catch (error) {
+    if (current() && seq === environmentRequest) {
+      // No environment code is invented: publishing stays disabled until the deployment answers.
+      environment.value = null
+      environmentError.value = diagnosticText(error, t('common.loadingFailed'))
+    }
+  }
+}
+
 async function loadMetadata(side) {
   if (!sessionReady() || !userStore.canOperate || !supported.value || (side === 'source' && isExplicitSource.value) || (side === 'sink' && isFileSink.value)) return
   const current = currentScope()
   const seq = ++metadataRequest[side]
+  const connectionId = bindingConnectionId(side)
   const selected = cloneJson(form[side])
-  const identity = JSON.stringify([selected.dataSourceId, selected.schema, selected.table])
+  const identity = JSON.stringify([connectionId, selected.schema, selected.table])
   const active = () => current() && seq === metadataRequest[side] && !(side === 'source' && isExplicitSource.value)
-    && !(side === 'sink' && isFileSink.value) && identity === JSON.stringify([form[side].dataSourceId, form[side].schema, form[side].table])
+    && !(side === 'sink' && isFileSink.value) && identity === JSON.stringify([bindingConnectionId(side), form[side].schema, form[side].table])
   metadata[side].loading = false
   metadata[side].error = ''
-  if (!selected.dataSourceId) return
+  if (!connectionId) return
   metadata[side].loading = true
   try {
     const [schemas, tables, columns] = await Promise.all([
-      getSourceSchemas(selected.dataSourceId),
-      selected.schema ? getSourceTables(selected.dataSourceId, selected.schema) : Promise.resolve([]),
-      selected.schema && selected.table ? getSourceColumns(selected.dataSourceId, selected.schema, selected.table) : Promise.resolve([])
+      getSourceSchemas(connectionId),
+      selected.schema ? getSourceTables(connectionId, selected.schema) : Promise.resolve([]),
+      selected.schema && selected.table ? getSourceColumns(connectionId, selected.schema, selected.table) : Promise.resolve([])
     ])
     if (!active()) return
     if (!Array.isArray(schemas) || !Array.isArray(tables) || !Array.isArray(columns)
@@ -2309,8 +2496,77 @@ function clearSelection(side) {
   if (side === 'source') form.source.whereCondition = ''
   validation.value = null
 }
+function resetResolvedDataSource(side) {
+  resolveRequest[side]++
+  resolvedDataSources[side] = null
+  resolveLoading[side] = false
+  resolveErrors[side] = ''
+}
+/** Switching modes drops the opposite key so an id and a name can never be submitted together. */
+function changeBindingMode(side, mode) {
+  if (editorLocked.value || !['source', 'sink'].includes(side) || !['ID', 'REF'].includes(mode)
+    || form[side].bindingMode === mode || (side === 'source' && isExplicitSource.value)) return
+  resetResolvedDataSource(side)
+  clearSelection(side)
+  form[side].bindingMode = mode
+  if (mode === 'REF') form[side].dataSourceId = null
+  else form[side].dataSourceRef = ''
+  form[side].schema = form[side].table = ''
+  metadata[side].schemas = metadata[side].tables = []
+  metadata[side].error = ''
+  validation.value = null
+}
+function setBindingRef(side, value) {
+  if (editorLocked.value || !['source', 'sink'].includes(side) || form[side].bindingMode !== 'REF'
+    || typeof value !== 'string' || value === form[side].dataSourceRef) return
+  form[side].dataSourceRef = value
+  resetResolvedDataSource(side)
+  metadataRequest[side]++
+  Object.assign(metadata[side], newMetadata())
+  form[side].schema = form[side].table = ''
+  form.mappings = []
+  if (side === 'source') form.source.whereCondition = ''
+  validation.value = null
+}
+/** Resolve a name inside this deployment and reuse the existing id-based metadata endpoints. */
+async function resolveDataSource(side) {
+  if (editorLocked.value || !userStore.canOperate || !sessionReady() || !['source', 'sink'].includes(side)
+    || form[side].bindingMode !== 'REF' || (side === 'source' && isExplicitSource.value)) return
+  const ref = form[side].dataSourceRef.trim()
+  if (!ref) { resolveErrors[side] = t('jobs.binding.refRequired'); return }
+  if (!validDataSourceRefText(ref)) { resolveErrors[side] = t('jobs.binding.refInvalid'); return }
+  const current = currentScope()
+  const seq = ++resolveRequest[side]
+  const active = () => current() && seq === resolveRequest[side] && form[side].bindingMode === 'REF'
+    && form[side].dataSourceRef.trim() === ref
+  resolveLoading[side] = true
+  resolveErrors[side] = ''
+  try {
+    const result = await resolveEtlDataSource(ref)
+    if (!active()) return
+    const dataSource = result?.dataSource
+    if (result?.ref !== ref || !dataSource || !Number.isSafeInteger(dataSource.id) || dataSource.id < 1
+      || typeof dataSource.name !== 'string' || !dataSource.name) throw new Error(t('jobs.invalidResponse'))
+    resolvedDataSources[side] = { id: dataSource.id, name: dataSource.name,
+      dbType: typeof dataSource.dbType === 'string' ? dataSource.dbType : '' }
+    metadataRequest[side]++
+    Object.assign(metadata[side], newMetadata())
+    validation.value = null
+    void loadMetadata(side)
+  } catch (error) {
+    if (!active()) return
+    resolvedDataSources[side] = null
+    metadataRequest[side]++
+    Object.assign(metadata[side], newMetadata())
+    // Never fabricate an id: the server diagnostic is the only evidence of a failed resolution.
+    resolveErrors[side] = diagnosticText(error, t('common.operationFailed'))
+  } finally {
+    if (current() && seq === resolveRequest[side]) resolveLoading[side] = false
+  }
+}
 function changeDataSource(side, value) {
-  if (editorLocked.value || (side === 'source' && isExplicitSource.value) || value === form[side].dataSourceId) return
+  if (editorLocked.value || (side === 'source' && isExplicitSource.value) || form[side].bindingMode === 'REF'
+    || value === form[side].dataSourceId) return
   clearSelection(side)
   form[side].dataSourceId = value || null
   form[side].schema = form[side].table = ''
@@ -2393,7 +2649,7 @@ async function preflight() {
   noticeMessage.value = null
   validation.value = null
   try {
-    const result = await validateFlow(id, revision)
+    const result = await validateFlow(id, revision, environment.value?.code || undefined)
     if (!current() || edits !== editRevision || signature !== fingerprint.value || revision !== flow.value?.revision) return
     if (result?.draftRevision !== revision || typeof result?.valid !== 'boolean') throw new Error(t('jobs.invalidResponse'))
     validation.value = { valid: result.valid, draftRevision: revision, fingerprint: signature, result }
@@ -2407,7 +2663,7 @@ async function publish() {
   if (!canPublish.value || !sessionReady()) return
   operationError.value = ''
   noticeMessage.value = null
-  try { pendingOperation.value = { kind: 'publish', flowId: flow.value.id, key: idempotencyKey(), body: immutableBody({ expectedRevision: flow.value.revision }) } }
+  try { pendingOperation.value = { kind: 'publish', flowId: flow.value.id, key: idempotencyKey(), body: immutableBody({ expectedRevision: flow.value.revision, ...(environment.value?.code ? { environmentCode: environment.value.code } : {}) }) } }
   catch (error) { operationError.value = diagnosticText(error, t('common.operationFailed')); return }
   await submitPending()
 }
@@ -2750,9 +3006,41 @@ async function loadHistory(kind, page = history[kind].page) {
     if (current() && seq === historyRequest[kind]) state.error = diagnosticText(error, t('common.loadingFailed'))
   } finally { if (current() && seq === historyRequest[kind]) state.loading = false }
 }
+function clearVersionRevalidation() {
+  versionRevalidationRequest++
+  versionRevalidation.versionId = ''
+  versionRevalidation.loading = false
+  versionRevalidation.error = ''
+  versionRevalidation.result = null
+}
+/** Read-only revalidation: the version row is never modified, drift is only surfaced. */
+async function revalidateVersion(version) {
+  if (!userStore.canOperate || !sessionReady() || !flow.value || editorLocked.value || versionRevalidation.loading
+    || typeof version?.id !== 'string' || (version.flowId && version.flowId !== flow.value.id)) return
+  const current = currentScope()
+  const flowId = flow.value.id
+  const versionId = version.id
+  const seq = ++versionRevalidationRequest
+  versionRevalidation.versionId = versionId
+  versionRevalidation.loading = true
+  versionRevalidation.error = ''
+  versionRevalidation.result = null
+  try {
+    const result = await validateFlowVersion(flowId, versionId, environment.value?.code)
+    if (!current() || seq !== versionRevalidationRequest || details.versions?.id !== versionId) return
+    if (result?.versionId !== versionId || typeof result?.valid !== 'boolean') throw new Error(t('jobs.invalidResponse'))
+    versionRevalidation.result = cloneJson(result)
+    if (result.valid !== true) versionRevalidation.error = typeof result.code === 'string' ? result.code : t('jobs.binding.revalidateInvalid')
+  } catch (error) {
+    if (current() && seq === versionRevalidationRequest) versionRevalidation.error = diagnosticText(error, t('common.operationFailed'))
+  } finally {
+    if (current() && seq === versionRevalidationRequest) versionRevalidation.loading = false
+  }
+}
 async function loadDetail(kind, id) {
   if (!flow.value || !sessionReady() || detailSelectionLocked.value) return
   clearArtifactState()
+  if (kind === 'versions') clearVersionRevalidation()
   const current = currentScope()
   const seq = ++detailRequest[kind]
   const flowId = flow.value.id
@@ -2841,6 +3129,8 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .designer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .designer-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .draft-state { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 4px; color: var(--workbench-text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.environment-badge { padding: 1px 8px; border: 1px solid var(--workbench-border); border-radius: 999px; background: var(--workbench-panel-muted); color: var(--workbench-text-regular); overflow-wrap: anywhere; }
+.environment-error { color: var(--el-color-danger); overflow-wrap: anywhere; }
 .workspace-tabs { display: flex; gap: 24px; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--workbench-border); }
 .workspace-tabs button { flex-shrink: 0; padding: 10px 2px; background: transparent; color: var(--workbench-text-muted); border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
 .workspace-tabs button[aria-selected="true"] { border-bottom-color: var(--workbench-accent); color: var(--workbench-accent); font-weight: 600; }
@@ -2912,6 +3202,21 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .message-block { display: grid; justify-items: start; gap: var(--workbench-space-1); }
 .version-comparison { display: grid; gap: var(--workbench-space-1); min-width: 0; margin-block: var(--workbench-space-2); }
 .version-comparison code { white-space: pre-wrap; overflow-wrap: anywhere; }
+.binding-mode-field { margin-bottom: var(--workbench-space-2); }
+.binding-ref-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--workbench-space-1); min-width: 0; }
+.binding-ref-row :deep(.el-input) { flex: 1 1 180px; min-width: 0; }
+.binding-ref-row :deep(.el-button) { min-width: 0; }
+.binding-environment { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--workbench-space-1) var(--workbench-space-2); margin: var(--workbench-space-2) 0; }
+.binding-environment dt { color: var(--workbench-text-muted); font-size: 12px; }
+.binding-environment dd { margin: 4px 0 0; overflow-wrap: anywhere; }
+.jobs-table-scroll { overflow-x: auto; min-width: 0; }
+.binding-table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: start; }
+.binding-table th, .binding-table td { padding: 8px; border-bottom: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
+.binding-table th { color: var(--workbench-text-muted); font-weight: 500; white-space: nowrap; }
+.version-binding { display: grid; justify-items: start; gap: var(--workbench-space-1); min-width: 0; margin-block: var(--workbench-space-2); }
+.version-binding .jobs-table-scroll { width: 100%; }
+.version-binding h4 { margin: var(--workbench-space-1) 0 0; font-size: var(--workbench-font-section); }
+.preflight-result :deep(.el-alert + .el-alert) { margin-top: var(--workbench-space-1); }
 .message-block :deep(.el-alert) { white-space: pre-wrap; overflow-wrap: anywhere; }
 .inline-error { color: var(--el-color-danger); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--workbench-space-1) 0; }
 pre { max-width: 100%; max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--workbench-text-regular); background: var(--workbench-panel-muted); border: 1px solid var(--workbench-border); border-radius: 4px; padding: var(--workbench-space-2); margin-top: var(--workbench-space-1); font-size: var(--workbench-font-meta); }

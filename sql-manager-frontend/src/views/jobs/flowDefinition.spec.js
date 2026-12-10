@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canEditDefinition, cloneJson, draftPayload, emptyChainStep, emptyDraft, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
+import { canEditDefinition, cloneJson, createFileDagDefinition, draftPayload, emptyChainStep, emptyDraft, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 import { parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
@@ -47,7 +47,7 @@ describe('P1 draft definition', () => {
   it('serializes only the exact three-stage DSL with integer IDs and real namespaces', () => {
     const draft = emptyDraft()
     draft.name = '订单同步'
-    draft.source = { dataSourceId: 12, schema: 'mysql_catalog', table: 'orders', whereCondition: 'id > 10' }
+    Object.assign(draft.source, { dataSourceId: 12, schema: 'mysql_catalog', table: 'orders', whereCondition: 'id > 10' })
     draft.sink.dataSourceId = 14
     draft.sink.schema = 'archive'
     draft.sink.table = 'orders_copy'
@@ -56,10 +56,15 @@ describe('P1 draft definition', () => {
     expect(Object.keys(payload)).toEqual(['name', 'description', 'definition'])
     expect(payload.definition.protocolVersion).toBe(1)
     expect(payload.definition.nodes).toEqual([
-      { id: 'source', kind: 'JDBC_SOURCE', config: draft.source },
+      { id: 'source', kind: 'JDBC_SOURCE', config: { dataSourceId: 12, schema: 'mysql_catalog', table: 'orders', whereCondition: 'id > 10' } },
       { id: 'mapping', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'order_id' }] } },
-      { id: 'sink', kind: 'JDBC_SINK', config: draft.sink }
+      { id: 'sink', kind: 'JDBC_SINK', config: { dataSourceId: 14, schema: 'archive', table: 'orders_copy',
+        writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 } }
     ])
+    expect(payload.definition.nodes[0].config).not.toHaveProperty('bindingMode')
+    expect(payload.definition.nodes[0].config).not.toHaveProperty('dataSourceRef')
+    expect(payload.definition.nodes[2].config).not.toHaveProperty('bindingMode')
+    expect(payload.definition.nodes[2].config).not.toHaveProperty('dataSourceRef')
     expect(payload.definition.edges).toEqual([
       { id: 'source_to_mapping', source: 'source', sourcePort: 'out', target: 'mapping', targetPort: 'in' },
       { id: 'mapping_to_sink', source: 'mapping', sourcePort: 'out', target: 'sink', targetPort: 'in' }
@@ -275,7 +280,8 @@ describe('P1 file source definition', () => {
     expect(payload.definition.nodes[0]).toEqual({ id: 'source', kind: 'FILE_SOURCE', config: draft.fileSource })
     expect(payload.definition.nodes.slice(1)).toEqual([
       { id: 'mapping', kind: 'MAP', config: { mappings: draft.mappings } },
-      { id: 'sink', kind: 'JDBC_SINK', config: draft.sink }
+      { id: 'sink', kind: 'JDBC_SINK', config: { dataSourceId: 17, schema: '', table: 'imported',
+        writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 } }
     ])
     expect(payload.definition.edges).toEqual(draftPayload(emptyDraft()).definition.edges)
     expect(readDraft(payload)).toEqual(draft)
@@ -678,7 +684,9 @@ describe('protocol-2 source definitions', () => {
     draft.source = { dataSourceId: 19, schema: 'public', table: 'orders', whereCondition: 'id >= 2' }
     draft.httpSource = { url: 'https://export.example/orders', format: 'NDJSON', maxBytes: 4096, fields: cloneJson(fileFields) }
     const payload = draftPayload(draft)
-    const expectedSource = sourceKind === 'JDBC_SOURCE' ? draft.source : draft.httpSource
+    const expectedSource = sourceKind === 'JDBC_SOURCE'
+      ? { dataSourceId: 19, schema: 'public', table: 'orders', whereCondition: 'id >= 2' }
+      : draft.httpSource
     expect(payload.definition.nodes[0]).toEqual({ id: 'source', kind: sourceKind, config: expectedSource })
     expect(payload.definition.protocolVersion).toBe(2)
     expect(canEditDefinition(payload.definition)).toBe(true)
@@ -686,7 +694,8 @@ describe('protocol-2 source definitions', () => {
     const restored = readDraft(payload)
     expect(restored.sourceKind).toBe(sourceKind)
     expect(restored.chain).toEqual(draft.chain)
-    expect(restored[sourceKind === 'JDBC_SOURCE' ? 'source' : 'httpSource']).toEqual(expectedSource)
+    expect(restored[sourceKind === 'JDBC_SOURCE' ? 'source' : 'httpSource']).toEqual(sourceKind === 'JDBC_SOURCE'
+      ? { ...expectedSource, bindingMode: 'ID', dataSourceRef: '' } : expectedSource)
     expect(draftPayload(restored).definition.nodes.slice(1)).toEqual(draftPayload(draft).definition.nodes.slice(1))
     payload.definition.nodes.find(node => node.kind === sourceKind).config.future = 'not editable'
     expect(canEditDefinition(payload.definition)).toBe(false)
@@ -947,5 +956,84 @@ describe('dedicated REJECT file topology', () => {
     const draft = rejectDraft()
     draft.chain.steps[0].config.quality = { action: 'REJECT', maxFailures: 0, maxFailureRatioBps: 0 }
     expect(draftPayload(readDraft(draftPayload(draft))).definition.nodes[1].config.quality).toEqual(draft.chain.steps[0].config.quality)
+  })
+})
+describe('environment data-source references', () => {
+  it('round-trips REF-only legacy definitions without serializing a local id', () => {
+    const draft = emptyDraft()
+    draft.name = 'env bound'
+    Object.assign(draft.source, { bindingMode: 'REF', dataSourceId: 12, dataSourceRef: ' prod-main ', schema: 'public', table: 'orders' })
+    Object.assign(draft.sink, { bindingMode: 'REF', dataSourceId: 13, dataSourceRef: 'prod-target', schema: 'archive', table: 'orders_copy' })
+    const payload = draftPayload(draft)
+    expect(payload.definition.nodes[0].config).toEqual({ dataSourceRef: 'prod-main', schema: 'public', table: 'orders', whereCondition: '' })
+    expect(payload.definition.nodes[0].config).not.toHaveProperty('dataSourceId')
+    expect(payload.definition.nodes[2].config).toEqual({ dataSourceRef: 'prod-target', schema: 'archive', table: 'orders_copy',
+      writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 })
+    expect(payload.definition.nodes[2].config).not.toHaveProperty('dataSourceId')
+    expect(canEditDefinition(payload.definition)).toBe(true)
+    const restored = readDraft(payload)
+    expect(restored.source.bindingMode).toBe('REF')
+    expect(restored.source.dataSourceId).toBeNull()
+    expect(restored.source.dataSourceRef).toBe('prod-main')
+    expect(restored.sink.bindingMode).toBe('REF')
+    expect(restored.sink.dataSourceRef).toBe('prod-target')
+    expect(draftPayload(restored)).toEqual(payload)
+    expect(JSON.stringify(payload)).not.toContain('dataSourceId')
+  })
+
+  it('keeps an old id-only definition byte-identical through a read/write round trip', () => {
+    const draft = emptyDraft()
+    draft.source.dataSourceId = 7
+    const original = draftPayload(draft)
+    expect(JSON.stringify(original.definition.nodes[0].config)).toBe('{"dataSourceId":7,"schema":"","table":"","whereCondition":""}')
+    expect(JSON.stringify(original.definition.nodes[2].config)).not.toContain('dataSourceRef')
+    const restored = readDraft(original)
+    expect(restored.source.bindingMode).toBe('ID')
+    expect(restored.source.dataSourceRef).toBe('')
+    expect(stringifyEtlJson(draftPayload(restored))).toBe(stringifyEtlJson(original))
+  })
+
+  it('never emits both binding keys even when the inactive value is still set', () => {
+    const draft = emptyDraft()
+    Object.assign(draft.source, { bindingMode: 'ID', dataSourceId: 7, dataSourceRef: 'stale-name' })
+    Object.assign(draft.sink, { bindingMode: 'REF', dataSourceId: 9, dataSourceRef: 'prod-target' })
+    const payload = draftPayload(draft)
+    expect(payload.definition.nodes[0].config.dataSourceId).toBe(7)
+    expect(payload.definition.nodes[0].config).not.toHaveProperty('dataSourceRef')
+    expect(payload.definition.nodes[2].config.dataSourceRef).toBe('prod-target')
+    expect(payload.definition.nodes[2].config).not.toHaveProperty('dataSourceId')
+  })
+
+  it('rejects id and ref together and unknown ref shapes while keeping incomplete drafts saveable', () => {
+    const definition = draftPayload(emptyDraft()).definition
+    definition.nodes[0].config = { dataSourceId: 7, dataSourceRef: 'prod-main', schema: 'public', table: 'orders' }
+    expect(canEditDefinition(definition)).toBe(false)
+    expect(() => readDraft({ definition })).toThrow(TypeError)
+    for (const ref of [null, 7, '   ', 'a'.repeat(129), `prod${String.fromCharCode(0)}main`]) {
+      definition.nodes[0].config = { dataSourceRef: ref, schema: 'public', table: 'orders' }
+      expect(canEditDefinition(definition)).toBe(false)
+    }
+    definition.nodes[0].config = { dataSourceRef: '', schema: '', table: '' }
+    expect(canEditDefinition(definition)).toBe(true)
+    definition.nodes[0].config = { dataSourceRef: 'a'.repeat(128), schema: '', table: '' }
+    expect(canEditDefinition(definition)).toBe(true)
+    expect(draftPayload(readDraft({ definition })).definition.nodes[0].config.dataSourceRef).toBe('a'.repeat(128))
+  })
+
+  it('applies the one-key rule to protocol-2 chains and file DAGs', () => {
+    const draft = chainDraft()
+    Object.assign(draft.sink, { bindingMode: 'REF', dataSourceRef: 'prod-target' })
+    const payload = draftPayload(draft)
+    const sinkConfig = payload.definition.nodes.find(node => node.kind === 'JDBC_SINK').config
+    expect(sinkConfig.dataSourceRef).toBe('prod-target')
+    expect(sinkConfig).not.toHaveProperty('dataSourceId')
+    expect(canEditDefinition(payload.definition)).toBe(true)
+
+    const dagDraft = fileDraft()
+    const dagSink = { ...dagDraft.sink, bindingMode: 'REF', dataSourceRef: 'prod-target' }
+    dagDraft.dag = { enabled: true, definition: createFileDagDefinition(dagDraft.fileSource, dagSink) }
+    const dagSinkConfig = draftPayload(dagDraft).definition.nodes.find(node => node.kind === 'JDBC_SINK').config
+    expect(dagSinkConfig.dataSourceRef).toBe('prod-target')
+    expect(dagSinkConfig).not.toHaveProperty('dataSourceId')
   })
 })

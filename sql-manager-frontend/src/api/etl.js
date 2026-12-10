@@ -73,8 +73,25 @@ export function saveFlowDraft(id, data) {
   return request({ url: `${flowPath(id)}/draft`, method: 'put', data, silent: true })
 }
 
-export function validateFlow(id, expectedRevision) {
-  return request({ url: `${flowPath(id)}/validate`, method: 'post', data: { expectedRevision }, silent: true })
+export function validateFlow(id, expectedRevision, environmentCode) {
+  return request({ url: `${flowPath(id)}/validate`, method: 'post',
+    data: { expectedRevision, ...(environmentCode == null ? {} : { environmentCode }) }, silent: true })
+}
+
+/** Deployment identity is read-only; an unresolved deployment never becomes a fabricated code. */
+export function getEtlEnvironment() {
+  return request({ url: '/etl/environment', method: 'get', silent: true })
+}
+
+/** Ref mode resolves a data-source name inside this deployment; passwords/usernames are never returned. */
+export function resolveEtlDataSource(ref) {
+  return request({ url: '/etl/environment/resolve', method: 'post', data: { ref }, silent: true })
+}
+
+/** Read-only revalidation of a frozen version; it never creates a draft revision or modifies the version. */
+export function validateFlowVersion(id, versionId, environmentCode) {
+  return request({ url: `${flowPath(id)}/versions/${segment(versionId)}/validate`, method: 'post',
+    data: environmentCode == null ? {} : { environmentCode }, silent: true })
 }
 
 export function publishFlow(id, data, idempotencyKey) {

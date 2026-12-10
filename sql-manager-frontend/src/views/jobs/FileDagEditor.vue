@@ -216,7 +216,12 @@ function change(update) {
 }
 function updateConfig(key, value) {
   if (!selectedNode.value) return
-  change(definition => { definition.nodes.find(node => node.id === selectedId.value).config[key] = value })
+  change(definition => {
+    const config = definition.nodes.find(node => node.id === selectedId.value).config
+    config[key] = value
+    // A JDBC sink carries exactly one binding: choosing a local id replaces a name reference.
+    if (key === 'dataSourceId' && value != null) delete config.dataSourceRef
+  })
 }
 function jsonText(node, part) {
   return jsonBuffers[`${node.id}:${part}`] ?? JSON.stringify(part === 'fields' ? node.config.fields || [] : node.config, null, 2)

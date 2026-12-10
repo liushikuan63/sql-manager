@@ -51,14 +51,14 @@ export function emptyDraft() {
   return {
     name: '', description: '', legacyDefinition: null, chainDefinition: null, parameters: null,
     sourceKind: 'JDBC_SOURCE',
-    source: { dataSourceId: null, schema: '', table: '', whereCondition: '' },
+    source: { dataSourceId: null, bindingMode: 'ID', dataSourceRef: '', schema: '', table: '', whereCondition: '' },
     fileSource: { assetId: '', format: 'CSV', fields: [] },
     httpSource: { url: '', format: 'JSON_ARRAY', maxBytes: 67108864, fields: [] },
     mappings: [],
     chain: { enabled: false, steps: [] },
     dag: { enabled: false, definition: null },
     sinkKind: 'JDBC_SINK',
-    sink: { dataSourceId: null, schema: '', table: '', writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 },
+    sink: { dataSourceId: null, bindingMode: 'ID', dataSourceRef: '', schema: '', table: '', writeMode: 'INSERT', batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536 },
     fileSink: { format: 'CSV', maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536, maxBytes: 67108864 }
   }
 }
@@ -69,9 +69,45 @@ export function cloneJson(value) {
 
 const known = { source: ['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'], mapping: ['MAP'], sink: ['JDBC_SINK'] }
 const configKeys = {
-  source: ['dataSourceId', 'schema', 'table', 'whereCondition'],
+  source: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'whereCondition'],
   mapping: ['mappings'],
-  sink: ['dataSourceId', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
+  sink: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
+}
+
+/** A name reference is a deployment name, not a credential: 1..128 readable characters. */
+export function validDataSourceRefText(value) {
+  if (typeof value !== 'string' || value.length > 128) return false
+  // An empty reference is an incomplete draft; publish/preflight still requires a resolvable name.
+  if (value === '') return true
+  if (!value.trim()) return false
+  return value.split('').every(character => {
+    const code = character.charCodeAt(0)
+    return code >= 32 && (code < 127 || code > 159) && (code < 55296 || code > 57343)
+  })
+}
+const hasDataSourceRef = config => typeof config?.dataSourceRef === 'string' && config.dataSourceRef.trim() !== ''
+// The editor's mode is explicit; an imported definition without one is inferred from its keys.
+function bindingModeOf(config) {
+  if (config?.bindingMode === 'REF') return 'REF'
+  if (config?.bindingMode === 'ID') return 'ID'
+  return hasDataSourceRef(config) ? 'REF' : 'ID'
+}
+/** A JDBC node carries exactly one of dataSourceId/dataSourceRef; a draft may carry neither. */
+function validJdbcBinding(config) {
+  if ('dataSourceRef' in config && !validDataSourceRefText(config.dataSourceRef)) return false
+  return !(config.dataSourceId != null && hasDataSourceRef(config))
+}
+/** Serialize exactly one binding key for the selected mode; never id and ref together. */
+function jdbcBindingConfig(config, keys) {
+  const result = {}
+  if (bindingModeOf(config) === 'REF') {
+    result.dataSourceRef = typeof config.dataSourceRef === 'string' ? config.dataSourceRef.trim() : config.dataSourceRef
+  } else if ('dataSourceId' in config) result.dataSourceId = config.dataSourceId
+  for (const key of keys) {
+    if (key === 'dataSourceId' || key === 'dataSourceRef') continue
+    if (key in config) result[key] = config[key]
+  }
+  return result
 }
 const explicitSourceKeys = { FILE_SOURCE: ['assetId', 'format', 'fields'], HTTP_SOURCE: ['url', 'format', 'maxBytes', 'maxPages', 'fields', 'retry'] }
 const explicitSourceKinds = Object.keys(explicitSourceKeys)
@@ -205,6 +241,7 @@ function canEditLegacyDefinition(definition) {
     }
     if (role !== 'mapping' && !explicitSourceKinds.includes(node.kind) && node.config) {
       const config = node.config
+      if (!validJdbcBinding(config)) return false
       if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
       if (['schema', 'table', 'whereCondition', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
       if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
@@ -357,11 +394,13 @@ function validChainConfig(kind, config) {
   if (explicitSourceKinds.includes(kind)) return canEditExplicitSource(kind, config)
   if (kind === 'JDBC_SOURCE') {
     if (Object.keys(config).some(key => !configKeys.source.includes(key))) return false
+    if (!validJdbcBinding(config)) return false
     if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
     return ['schema', 'table', 'whereCondition'].every(key => config[key] == null || typeof config[key] === 'string')
   }
   if (kind === 'JDBC_SINK') {
     if (Object.keys(config).some(key => !configKeys.sink.includes(key))) return false
+    if (!validJdbcBinding(config)) return false
     if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
     if (['schema', 'table', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
     if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
@@ -557,7 +596,7 @@ export function createFileDagDefinition(source, sink) {
       { id: 'read_a', kind: 'FILE_SOURCE', config: cloneJson(source) },
       { id: 'read_b', kind: 'FILE_SOURCE', config: { ...cloneJson(source), assetId: '' } },
       { id: 'merge', kind: 'UNION_ALL', config: {} },
-      { id: 'sink', kind: 'JDBC_SINK', config: cloneJson(sink) }
+      { id: 'sink', kind: 'JDBC_SINK', config: object(sink) ? jdbcBindingConfig(sink, configKeys.sink) : cloneJson(sink) }
     ],
     edges: [
       { id: 'read_a_to_merge', source: 'read_a', sourcePort: 'out', target: 'merge', targetPort: 'in0' },
@@ -600,9 +639,12 @@ function readChainDraft(flow, draft) {
       draft.sourceKind = node.kind
       const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
       Object.assign(config, cloneJson(node.config || {}))
+      if (node.kind === 'JDBC_SOURCE') config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
     } else if (chainSinkKinds.includes(node.kind)) {
       draft.sinkKind = node.kind
-      Object.assign(node.kind === 'FILE_SINK' ? draft.fileSink : draft.sink, cloneJson(node.config || {}))
+      const config = node.kind === 'FILE_SINK' ? draft.fileSink : draft.sink
+      Object.assign(config, cloneJson(node.config || {}))
+      if (node.kind === 'JDBC_SINK') config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
     } else {
       const config = cloneJson(node.config || {})
       if (['FILTER', 'ASSERT'].includes(node.kind) && !config.predicate) config.predicate = emptyChainStep(node.kind).config.predicate
@@ -719,13 +761,15 @@ function chainPayload(draft) {
   if (!chainSinkKinds.includes(sinkKind)) throw new TypeError('Unsupported chain sink')
   const config = draft.sourceKind === 'HTTP_SOURCE' ? draft.httpSource : draft.sourceKind === 'FILE_SOURCE' ? draft.fileSource : draft.source
   if (!object(config)) throw new TypeError('Unsupported chain source config')
-  const keys = explicitSourceKeys[draft.sourceKind] || configKeys.source
-  const sourceConfig = Object.fromEntries(keys.filter(key => key in config).map(key => [key, config[key]]))
+  const sourceConfig = draft.sourceKind === 'JDBC_SOURCE'
+    ? jdbcBindingConfig(config, configKeys.source)
+    : Object.fromEntries(explicitSourceKeys[draft.sourceKind].filter(key => key in config).map(key => [key, config[key]]))
   if (!validChainConfig(draft.sourceKind, sourceConfig)) throw new TypeError('Unsupported chain source config')
   const sinkDraft = sinkKind === 'FILE_SINK' ? draft.fileSink : draft.sink
-  const sinkKeys = sinkKind === 'FILE_SINK' ? fileSinkKeys : configKeys.sink
   if (!object(sinkDraft)) throw new TypeError('Unsupported chain sink config')
-  const sinkConfig = Object.fromEntries(sinkKeys.filter(key => key in sinkDraft).map(key => [key, sinkDraft[key]]))
+  const sinkConfig = sinkKind === 'FILE_SINK'
+    ? Object.fromEntries(fileSinkKeys.filter(key => key in sinkDraft).map(key => [key, sinkDraft[key]]))
+    : jdbcBindingConfig(sinkDraft, configKeys.sink)
   if (!validChainConfig(sinkKind, sinkConfig)) throw new TypeError('Unsupported chain sink config')
   const ids = new Set()
   const allowedKinds = availableChainStepKinds(draft.sourceKind, sinkKind)
@@ -807,8 +851,12 @@ export function readDraft(flow) {
       draft.sourceKind = node.kind
       const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
       Object.assign(config, cloneJson(node.config || {}))
+      if (node.kind === 'JDBC_SOURCE') config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
     }
-    if (node.kind === 'JDBC_SINK') Object.assign(draft.sink, cloneJson(node.config || {}))
+    if (node.kind === 'JDBC_SINK') {
+      Object.assign(draft.sink, cloneJson(node.config || {}))
+      draft.sink.bindingMode = hasDataSourceRef(draft.sink) ? 'REF' : 'ID'
+    }
     if (node.kind === 'MAP') draft.mappings = cloneJson(node.config?.mappings || [])
   }
   return draft
@@ -818,6 +866,12 @@ export function draftPayload(draft) {
   if (draft?.dag?.enabled) {
     if (!fileDagOrder(draft.dag.definition)) throw new TypeError('Unsupported file DAG definition')
     const definition = cloneJson(draft.dag.definition)
+    // A JDBC node still carries exactly one binding key after a DAG child edit.
+    for (const node of definition.nodes || []) {
+      if (!['JDBC_SOURCE', 'JDBC_SINK'].includes(node?.kind) || !object(node.config)) continue
+      if (bindingModeOf(node.config) === 'REF') delete node.config.dataSourceId
+      else delete node.config.dataSourceRef
+    }
     // One source of truth: the draft-level schema wins when the editor has one.
     if (Array.isArray(draft.parameters)) definition.parameters = cloneJson(draft.parameters)
     return cloneJson({ name: draft.name, description: draft.description, definition })
@@ -833,7 +887,7 @@ export function draftPayload(draft) {
     if (!object(config)) throw new TypeError(diagnostic)
     sourceConfig = Object.fromEntries(explicitSourceKeys[sourceKind].filter(key => key in config).map(key => [key, config[key]]))
     if (!canEditExplicitSource(sourceKind, sourceConfig)) throw new TypeError(diagnostic)
-  }
+  } else if (object(draft.source)) sourceConfig = jdbcBindingConfig(draft.source, configKeys.source)
   const definition = draft.legacyDefinition ? cloneJson(draft.legacyDefinition) : {
     protocolVersion: 1,
     nodes: [{ id: 'source', kind: sourceKind }, { id: 'mapping', kind: 'MAP' }, { id: 'sink', kind: 'JDBC_SINK' }],
@@ -842,7 +896,7 @@ export function draftPayload(draft) {
   for (const node of definition.nodes) {
     if (known.source.includes(node.kind)) { node.kind = sourceKind; node.config = sourceConfig }
     else if (node.kind === 'MAP') node.config = { mappings: draft.mappings }
-    else if (node.kind === 'JDBC_SINK') node.config = draft.sink
+    else if (node.kind === 'JDBC_SINK') node.config = object(draft.sink) ? jdbcBindingConfig(draft.sink, configKeys.sink) : draft.sink
   }
   if (!canEditLegacyDefinition(definition)) throw new TypeError('Unsupported legacy definition')
   if (Array.isArray(draft.parameters)) definition.parameters = cloneJson(draft.parameters)
