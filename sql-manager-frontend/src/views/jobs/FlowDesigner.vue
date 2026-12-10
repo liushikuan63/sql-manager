@@ -525,6 +525,17 @@
                 <p v-if="!form.mappings.length" class="field-hint">{{ t('jobs.noMappings') }}</p>
                 <el-button v-if="userStore.canOperate" :disabled="mappingLocked" @click="addMapping">{{ t('jobs.addMapping') }}</el-button>
               </template>
+              <NodeSamplePreview
+                v-if="userStore.canOperate && !dagEnabled && (stage === 'source' || stage === 'mapping' || stage.startsWith('chain:'))"
+                :flow-id="flow?.id || ''"
+                :revision="flow?.revision ?? 0"
+                :dirty="dirty"
+                :node-id="previewNodeIdForStage(stage)"
+                :source-kind="form.sourceKind"
+                :reject-blocked="previewRejectBlockedForStage(stage)"
+                :active="activeTab === 'design' && selectedStage === stage"
+                :disabled="editorLocked"
+              />
             </el-card>
           </li>
         </ol>
@@ -656,6 +667,7 @@ import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } fr
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import RunRejectArtifact from './RunRejectArtifact.vue'
+import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
@@ -701,6 +713,24 @@ async function navigateTab(event) {
   buttons[next].focus()
 }
 const stagePanelId = stage => `node-panel-${encodeURIComponent(stage)}`
+function previewNodeIdForStage(stage) {
+  if (stage.startsWith('chain:')) return chainStepForStage(stage)?.id || ''
+  if (stage === 'source') {
+    const saved = flow.value?.definition?.nodes?.find(node => ['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'].includes(node.kind))
+    return saved?.id || 'source'
+  }
+  if (stage === 'mapping') {
+    const saved = flow.value?.definition?.nodes?.find(node => node.kind === 'MAP')
+    return saved?.id || 'mapping'
+  }
+  return ''
+}
+function previewRejectBlockedForStage(stage) {
+  if (!stage.startsWith('chain:')) return false
+  const idx = chainStepIndex(stage)
+  if (idx < 0) return false
+  return form.chain.steps.slice(0, idx + 1).some(step => step.kind === 'ASSERT' && step.config?.quality?.action === 'REJECT')
+}
 function stageSummary(stage) {
   if (stage.startsWith('chain:')) return chainStepForStage(stage)?.id || ''
   if (stage === 'mapping') return t('jobs.workspace.mappingCount', { count: form.mappings.length })

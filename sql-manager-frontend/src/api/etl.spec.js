@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/utils/request'
-import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact } from './etl'
+import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact, startFlowPreview, getFlowPreview, cancelFlowPreview } from './etl'
 import { getSourceColumns } from './datasource'
 
 vi.mock('@/utils/request', () => ({ default: vi.fn() }))
@@ -143,5 +143,40 @@ describe('independent REJECT HTTP contract', () => {
     expect(() => downloadEtlRejectArtifact(runId, value)).toThrow(TypeError)
     expect(() => downloadEtlArtifact(runId, value)).toThrow(TypeError)
     expect(request).not.toHaveBeenCalled()
+  })
+
+  it('routes node sample preview create, poll, and cancel requests with silent error handling and path validation', () => {
+    const flowId = '11111111-1111-4111-8111-111111111111'
+    const previewId = '22222222-2222-4222-8222-222222222222'
+    const signal = new AbortController().signal
+    startFlowPreview(flowId, { expectedRevision: 2, nodeId: 'step_1' }, 'idem-1', { signal })
+    expect(request).toHaveBeenLastCalledWith({
+      url: `/etl/flows/${flowId}/previews`,
+      method: 'post',
+      data: { expectedRevision: 2, nodeId: 'step_1' },
+      headers: { 'Idempotency-Key': 'idem-1' },
+      signal,
+      silent: true
+    })
+    getFlowPreview(flowId, previewId, { signal })
+    expect(request).toHaveBeenLastCalledWith({
+      url: `/etl/flows/${flowId}/previews/${previewId}`,
+      method: 'get',
+      signal,
+      silent: true
+    })
+    cancelFlowPreview(flowId, previewId, { signal })
+    expect(request).toHaveBeenLastCalledWith({
+      url: `/etl/flows/${flowId}/previews/${previewId}/cancel`,
+      method: 'post',
+      data: {},
+      signal,
+      silent: true
+    })
+    expect(() => startFlowPreview('', { expectedRevision: 1, nodeId: 'source' }, 'k')).toThrow(TypeError)
+    expect(() => startFlowPreview('..', { expectedRevision: 1, nodeId: 'source' }, 'k')).toThrow(TypeError)
+    expect(() => getFlowPreview(flowId, '../bad')).toThrow(TypeError)
+    expect(() => getFlowPreview(flowId, 'not-a-uuid')).toThrow(TypeError)
+    expect(() => cancelFlowPreview(flowId, 'bad?query=1')).toThrow(TypeError)
   })
 })

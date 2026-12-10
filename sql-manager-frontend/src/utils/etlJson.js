@@ -28,6 +28,7 @@ export function etlNumericValue(text) {
   const exact = new EtlExactNumber(text)
   const number = Number(text)
   return Number.isFinite(number) && (!Number.isInteger(number) || Number.isSafeInteger(number))
+    && !Object.is(number, -0) && text === String(number)
     && decimalIdentity(text) === decimalIdentity(String(number)) ? number : exact
 }
 

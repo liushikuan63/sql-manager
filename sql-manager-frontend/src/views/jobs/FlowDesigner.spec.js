@@ -16,10 +16,11 @@ const api = vi.hoisted(() => ({
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
   uploadEtlFile: vi.fn(), getEtlFileUpload: vi.fn(), getEtlFile: vi.fn(),
+  isEtlUuid: vi.fn(() => true), startFlowPreview: vi.fn(), getFlowPreview: vi.fn(), cancelFlowPreview: vi.fn(),
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -185,6 +186,54 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
 })
 afterEach(() => { wrapper?.unmount(); wrapper = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = '' })
+
+describe('node sample preview integration', () => {
+  it('uses the existing DAG state and only mounts for source, mapping, and chain stages', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    api.getFlow.mockResolvedValue(savedChainFlow())
+
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+
+    expect(vm.dagEnabled).toBe(false)
+    expect(wrapper.get('[id="node-panel-source"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
+
+    await wrapper.get('[data-stage="chain:map_first"]').trigger('click')
+    expect(wrapper.get('[id="node-panel-chain%3Amap_first"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
+
+    await wrapper.get('[data-stage="sink"]').trigger('click')
+    expect(wrapper.get('[id="node-panel-sink"]').find('[data-testid="node-sample-preview"]').exists()).toBe(false)
+
+    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    expect(wrapper.get('[id="node-panel-chain%3Afilter_second"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
+    expect(warning.mock.calls.flat().join(' ')).not.toContain('isFileDag')
+  })
+
+  it('mounts node preview for the legacy MAP node and uses its saved node id', async () => {
+    api.getFlow.mockResolvedValue(savedFlow())
+
+    await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    await wrapper.get('[data-stage="mapping"]').trigger('click')
+
+    const panel = wrapper.get('[id="node-panel-mapping"]')
+    const preview = panel.findComponent({ name: 'NodeSamplePreview' })
+    expect(preview.exists()).toBe(true)
+    expect(preview.props('nodeId')).toBe('mapping')
+  })
+
+  it('does not mount node preview for a file DAG', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    api.getFlow.mockResolvedValue(savedDagFlow())
+
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+
+    expect(vm.dagEnabled).toBe(true)
+    expect(wrapper.find('[data-testid="node-sample-preview"]').exists()).toBe(false)
+    expect(warning.mock.calls.flat().join(' ')).not.toContain('isFileDag')
+  })
+})
 
 describe('job workspace navigation and linked run selection', () => {
   it.each(['runs', 'versions'])('opens new jobs with a %s query on the available settings panel', async tab => {

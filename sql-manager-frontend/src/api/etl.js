@@ -5,11 +5,15 @@ const segment = value => encodeURIComponent(value)
 const flows = '/etl/flows'
 const flowPath = id => `${flows}/${segment(id)}`
 const files = '/etl/files'
+const uuidPattern = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
+export function isEtlUuid(value) {
+  return typeof value === 'string' && value.length === 36 && uuidPattern.test(value)
+}
 
 // Download routes accept canonical identities, never encoded path fragments or query strings.
 function artifactRunSegment(value) {
-  if (typeof value !== 'string' || value.length !== 36
-    || !/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(value)) {
+  if (!isEtlUuid(value)) {
     throw new TypeError('ETL_ARTIFACT_INVALID_ARGUMENT')
   }
   return value.toLowerCase()
@@ -121,4 +125,26 @@ export function getEtlRunRejectArtifact(runId, { signal } = {}) {
 
 export function downloadEtlRejectArtifact(runId, artifactId, { signal } = {}) {
   return request({ url: `/etl/runs/${artifactRunSegment(runId)}/reject-artifact/${artifactSegment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
+}
+
+function previewIdSegment(value) {
+  if (!isEtlUuid(value)) {
+    throw new TypeError('ETL_PREVIEW_INVALID_ARGUMENT')
+  }
+  return value.toLowerCase()
+}
+
+export function startFlowPreview(flowId, data, idempotencyKey, { signal } = {}) {
+  return request({ url: `${flowPath(previewIdSegment(flowId))}/previews`, method: 'post', data,
+    headers: { 'Idempotency-Key': idempotencyKey }, ...(signal ? { signal } : {}), silent: true })
+}
+
+export function getFlowPreview(flowId, previewId, { signal } = {}) {
+  return request({ url: `${flowPath(previewIdSegment(flowId))}/previews/${previewIdSegment(previewId)}`, method: 'get',
+    ...(signal ? { signal } : {}), silent: true })
+}
+
+export function cancelFlowPreview(flowId, previewId, { signal } = {}) {
+  return request({ url: `${flowPath(previewIdSegment(flowId))}/previews/${previewIdSegment(previewId)}/cancel`, method: 'post',
+    data: {}, ...(signal ? { signal } : {}), silent: true })
 }

@@ -3,7 +3,7 @@ import { EtlExactNumber, etlNumericValue, isEtlExactNumber, parseEtlJson, string
 import { canEditDefinition, draftPayload, readDraft } from '@/views/jobs/flowDefinition'
 
 describe('ETL exact numeric JSON', () => {
-  it.each(['9007199254740993', '9223372036854775807', '-9223372036854775808', '0.1234567890123456789', '1.230000000000000001e-4'])('retains %s through parsing, cloning and name-only edits', text => {
+  it.each(['9007199254740993', '9223372036854775807', '-9223372036854775808', '12.3400', '0.0000', '0.1234567890123456789', '1.230000000000000001e-4'])('retains %s through parsing, cloning and name-only edits', text => {
     const raw = `{"name":"before","definition":{"protocolVersion":2,"nodes":[{"id":"source","kind":"JDBC_SOURCE","config":{"dataSourceId":1,"schema":"public","table":"rows"}},{"id":"filter","kind":"FILTER","config":{"predicate":{"op":"GE","field":"v","value":${text}}}},{"id":"sink","kind":"JDBC_SINK","config":{"dataSourceId":2,"schema":"public","table":"target"}}],"edges":[{"id":"e1","source":"source","sourcePort":"out","target":"filter","targetPort":"in"},{"id":"e2","source":"filter","sourcePort":"out","target":"sink","targetPort":"in"}]}}`
     const flow = parseEtlJson(raw)
     expect(canEditDefinition(flow.definition)).toBe(true)
