@@ -190,3 +190,13 @@ export function cancelFlowPreview(flowId, previewId, { signal } = {}) {
   return request({ url: `${flowPath(previewIdSegment(flowId))}/previews/${previewIdSegment(previewId)}/cancel`, method: 'post',
     data: {}, ...(signal ? { signal } : {}), silent: true })
 }
+
+/** EXP-14B read-only field lineage of one published version; never writes or starts work. */
+export function getFlowLineage(id, params = {}) {
+  return request({ url: `${flowPath(id)}/lineage`, method: 'get', params, silent: true })
+}
+
+/** EXP-14B read-only field lineage bound to one run's frozen version identity. */
+export function getEtlRunLineage(runId, params = {}) {
+  return request({ url: `/etl/runs/${segment(runId)}/lineage`, method: 'get', params, silent: true })
+}

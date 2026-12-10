@@ -164,6 +164,25 @@ export default {
       rule: '规则索引 {index}', field: '字段索引 {index}', truncated: '仅保留前 8 条安全事件；后续事件已截断。索引从 0 开始。',
       codes: { transform: '转换值无效', source: '来源读取失败', sink: '目标写入失败', cancelled: '运行取消', timeout: '运行超时', lookupDuplicate: '查找侧重复键', lookupLimit: '查找侧超出物化预算', joinCardinality: '连接超出基数上限', joinLimit: '右侧超出物化预算' }
     },
+    lineage: {
+      title: '字段血缘',
+      hint: '由已发布版本的冻结计划静态派生，只读展示字段来源；不表示运行已提交，也不代表目标表已写入。',
+      loading: '正在读取字段血缘…',
+      refresh: '重新读取字段血缘',
+      unavailable: '该版本的字段血缘不可用：此版本没有可展示的静态派生边，不能据此推断为没有血缘。',
+      planUnresolvable: '冻结计划存在无法静态解析唯一来源的输出字段，因此该版本不记录任何边。',
+      empty: '该版本已记录字段血缘，但当前查询范围没有匹配的边。',
+      count: '共 {total} 条字段血缘边',
+      truncated: '结果已按分页截断，仅显示当前页的边；总数以上方计数为准。',
+      fromNode: '来源节点',
+      fromField: '来源字段',
+      toNode: '目标节点',
+      toField: '目标字段',
+      edgeKind: '边类型',
+      runStatus: '运行状态',
+      notCommitEvidence: '字段血缘来自冻结计划，不构成目标提交证据；即使运行成功也不代表数据已提交。',
+      kinds: { PASSTHROUGH: '同名直通', MAP: '显式映射', CAST: '类型转换', DERIVED: '值派生' }
+    },
     runParameters: {
       title: '运行参数',
       hint: '已发布版本声明了运行参数。INT64 与 DECIMAL 必须以文本提交，以免精确值被浮点丢失。',
