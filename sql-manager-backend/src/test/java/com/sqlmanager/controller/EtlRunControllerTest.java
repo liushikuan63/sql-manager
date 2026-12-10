@@ -5,6 +5,7 @@ import com.sqlmanager.config.RuntimeExecutionGate;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.service.etl.EtlArtifactAccessService;
+import com.sqlmanager.service.etl.EtlCheckpointService;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlRunService;
 import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
@@ -437,6 +438,33 @@ class EtlRunControllerTest {
             closeCalls++;
             delegate.close();
         }
+    }
+
+    @Test void checkpointEndpointsAreReadOnlyOperatorViews() throws Exception {
+        EtlCheckpointService checkpoints = mock(EtlCheckpointService.class);
+        ObjectNode view = JsonNodeFactory.instance.objectNode().put("stateVersion", 1).put("committedRunId", RUN);
+        when(checkpoints.flowCheckpoint(FLOW, VERSION, "read")).thenReturn(view);
+        when(checkpoints.runCheckpoint(RUN)).thenReturn(view);
+        EtlRunController controller = new EtlRunController(runs, artifacts, gate, rejectArtifacts);
+        controller.setCheckpointService(checkpoints);
+        http = MockMvcBuilders.standaloneSetup(controller).addInterceptors(new RoleAuthorizationInterceptor()).build();
+
+        http.perform(operator(get("/etl/flows/" + FLOW + "/versions/" + VERSION + "/sources/read/checkpoint")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.stateVersion").value(1));
+        http.perform(operator(get("/etl/runs/" + RUN + "/checkpoint")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.committedRunId").value(RUN));
+        http.perform(get("/etl/runs/" + RUN + "/checkpoint")
+                        .requestAttr("role", "VIEWER").requestAttr("userId", 7L))
+                .andExpect(status().isForbidden());
+        verify(checkpoints).flowCheckpoint(FLOW, VERSION, "read");
+        verify(checkpoints).runCheckpoint(RUN);
+
+        http = MockMvcBuilders.standaloneSetup(new EtlRunController(runs, artifacts, gate, rejectArtifacts))
+                .addInterceptors(new RoleAuthorizationInterceptor()).build();
+        http.perform(operator(get("/etl/runs/" + RUN + "/checkpoint")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.message").value("ETL_CHECKPOINT_UNAVAILABLE"));
+        verifyNoMoreInteractions(runs);
     }
 
     private static MockHttpServletRequestBuilder operator(MockHttpServletRequestBuilder request) {

@@ -7,6 +7,7 @@ import com.sqlmanager.common.result.Result;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.etl.EtlArtifactAccessService;
 import com.sqlmanager.service.etl.EtlArtifactFormat;
+import com.sqlmanager.service.etl.EtlCheckpointService;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlParameterContract;
@@ -36,6 +37,7 @@ public class EtlRunController {
     private final EtlArtifactAccessService artifacts;
     private final RuntimeExecutionGate gate;
     private final EtlRejectArtifactAccessService rejectArtifacts;
+    private EtlCheckpointService checkpoints;
 
     public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate,
                             EtlRejectArtifactAccessService rejectArtifacts) {
@@ -84,6 +86,32 @@ public class EtlRunController {
             EtlGraphContract.fields(EtlGraphContract.readObject(request.getInputStream()));
         }
         return ResponseEntity.status(202).body(Result.success(runs.rerun(actor, runId, idempotencyKey)));
+    }
+
+    /** EXP-13C: read-only checkpoint of one source node; 404 when the node never committed. */
+    @GetMapping("/flows/{flowId}/versions/{versionId}/sources/{nodeId}/checkpoint")
+    public Result<?> flowCheckpoint(@PathVariable String flowId, @PathVariable String versionId,
+                                    @PathVariable String nodeId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        return new ExplicitDataResult<>(checkpoint().flowCheckpoint(flowId, versionId, nodeId));
+    }
+
+    /** EXP-13C: read-only checkpoint view of one run (loaded cursor + this run's committed cursor). */
+    @GetMapping("/runs/{runId}/checkpoint")
+    public Result<?> runCheckpoint(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        return new ExplicitDataResult<>(checkpoint().runCheckpoint(runId));
+    }
+
+    /** Optional so tests and deployments that never read checkpoints keep the existing wiring. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setCheckpointService(EtlCheckpointService value) { this.checkpoints = value; }
+
+    private EtlCheckpointService checkpoint() {
+        if (checkpoints == null) throw new EtlFlowException("ETL_CHECKPOINT_UNAVAILABLE", 503);
+        return checkpoints;
     }
 
     @GetMapping("/runs/{runId}/artifacts")

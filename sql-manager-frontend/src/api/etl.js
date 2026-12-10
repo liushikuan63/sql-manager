@@ -156,6 +156,11 @@ export function getEtlRunArtifacts(runId, { signal } = {}) {
   return request({ url: `/etl/runs/${segment(runId)}/artifacts`, method: 'get', ...(signal ? { signal } : {}), silent: true })
 }
 
+/** EXP-13C: read-only checkpoint of one run (loaded cursor + this run's committed cursor). */
+export function getEtlRunCheckpoint(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/checkpoint`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
 export function downloadEtlArtifact(runId, artifactId, { signal } = {}) {
   return request({ url: `/etl/runs/${artifactRunSegment(runId)}/artifacts/${artifactSegment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
 }

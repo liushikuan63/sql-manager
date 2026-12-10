@@ -79,6 +79,14 @@ public class EtlRunService {
     private EtlWatermarkStore watermarks;
     /** EXP-13A: the cursor each run loaded at START, used as the advance CAS expectation. */
     private final java.util.Map<String, java.util.Map<String, Object>> expectedWatermarks = new java.util.concurrent.ConcurrentHashMap<>();
+    /** EXP-13C: bounded read-only memory of the cursor each run loaded at START, kept for audit. */
+    private final java.util.Map<String, java.util.Map<String, Object>> loadedWatermarks =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<String, java.util.Map<String, Object>>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, java.util.Map<String, Object>> eldest) {
+                    return size() > 256;
+                }
+            });
 
     public EtlRunService(EtlFlowStore store, EtlFileStore fileStore, EtlHttpPolicy httpPolicy,
                          EtlAdmissionGuard admission, DataSourceMapper dataSources,
@@ -427,6 +435,11 @@ public class EtlRunService {
         if (session != null) { advanceWatermark(runId, session.resultWatermark(), snapshot); }
     }
 
+    /** EXP-13C: the cursor this run loaded at START; retained (bounded) after the CAS expectation is consumed. */
+    java.util.Map<String, Object> loadedWatermark(String runId) {
+        return runId == null ? null : loadedWatermarks.get(runId);
+    }
+
     /** Package-private: the SUCCEEDED status gate is the A5/A6 contract and is tested directly. */
     void advanceWatermark(String runId, JsonNode cursor, JsonNode snapshot) {
         Map<String, Object> expected = expectedWatermarks.remove(runId);
@@ -590,6 +603,7 @@ public class EtlRunService {
             if (cursor != null && cursor.get("cursor") != null) {
                 start.set("watermark", ((JsonNode) cursor.get("cursor")).deepCopy());
                 expectedWatermarks.put((String) run.get("id"), cursor);
+                loadedWatermarks.put((String) run.get("id"), cursor);
             }
         }
         return start;
