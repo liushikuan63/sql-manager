@@ -78,11 +78,18 @@ final class JdbcChainSnapshotPlan {
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos) {
-        return source(connection, hooks, startedNanos, null);
+        return source(connection, hooks, startedNanos, null, null);
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
-        RecordSource delegate = new JdbcRecordSource(connection, source.jdbc, predicate, records.budgets(), hooks);
+        return source(connection, hooks, startedNanos, metrics, null);
+    }
+
+    RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics,
+                        com.sqlmanager.etl.connector.jdbc.JdbcWatermark watermark) {
+        JdbcPredicate effective = watermark == null ? predicate
+                : predicate.withTupleGreater(watermark.columns(), watermark.typeTags(), watermark.values());
+        RecordSource delegate = new JdbcRecordSource(connection, source.jdbc, effective, records.budgets(), hooks);
         delegate = ObservedRecordSource.wrap(delegate, metrics, source.nodeId, "JDBC_SOURCE");
         return new ChainRecordSource(delegate, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }

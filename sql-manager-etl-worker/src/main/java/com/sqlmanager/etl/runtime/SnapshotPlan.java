@@ -101,8 +101,17 @@ final class SnapshotPlan {
     }
 
     static FrozenTable table(JsonNode node, boolean source) throws IOException {
-        if (source) WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition", "watermarkColumns", "watermarkMode");
-        else WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
+        if (source) {
+            if (node.has("watermarkMode") || node.has("watermarkColumns")) {
+                WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                        "columns", "primaryKeys", "whereCondition", "watermarkColumns", "watermarkMode");
+            } else {
+                WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                        "columns", "primaryKeys", "whereCondition");
+            }
+        } else WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
         String nodeId = nodeId(node, "nodeId");
         long connectionId = WorkerJson.integer(node, "connectionId", 1, Long.MAX_VALUE);
         String configHash = WorkerJson.hex(node, "configurationHash");

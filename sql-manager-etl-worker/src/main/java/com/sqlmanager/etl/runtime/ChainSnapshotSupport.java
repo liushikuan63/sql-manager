@@ -36,7 +36,8 @@ final class ChainSnapshotSupport {
     static boolean jdbcChain(String capability) {
         capability = QualityCapability.baseCapability(capability);
         return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability)
-                || "jdbc-chain-v3".equals(capability) || "jdbc-chain-v4".equals(capability);
+                || "jdbc-chain-v3".equals(capability) || "jdbc-chain-v4".equals(capability)
+                || "jdbc-chain-v5-watermark-v1".equals(capability);
     }
 
     /**
