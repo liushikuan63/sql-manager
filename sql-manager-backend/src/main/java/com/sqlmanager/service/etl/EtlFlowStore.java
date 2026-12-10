@@ -238,16 +238,38 @@ public class EtlFlowStore {
      */
     public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey,
                                        EtlEnvironment environment, Function<JsonNode, JsonNode> snapshotFactory) {
+        return publish(actorId, flowId, expectedRevision, idempotencyKey, environment, false, snapshotFactory);
+    }
+
+    /**
+     * EXP-14A: publication also freezes the candidate schema and its diff against the flow's latest
+     * published version. Both row sets are written inside this same transaction, so an
+     * {@code INCOMPATIBLE} verdict that the caller did not acknowledge leaves no version, no schema
+     * snapshot and no diff behind.
+     */
+    public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey,
+                                       EtlEnvironment environment, boolean acknowledgeIncompatible,
+                                       Function<JsonNode, JsonNode> snapshotFactory) {
         actor(actorId);
         final String id = identifier(flowId);
         positive(expectedRevision);
         if (snapshotFactory == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
-        String requestHash = contentHash(json.createObjectNode().put("revision", expectedRevision));
+        // The acknowledgement only enters the request identity when it is set, so an existing
+        // Idempotency-Key recorded before EXP-14A still replays instead of becoming a conflict.
+        ObjectNode request = json.createObjectNode().put("revision", expectedRevision);
+        if (acknowledgeIncompatible) { request.put("acknowledgeIncompatible", true); }
+        String requestHash = contentHash(request);
         return idempotent(actorId, "PUBLISH:" + id, idempotencyKey, requestHash, "ETL_REVISION_CONFLICT", () -> {
             Map<String, Object> draft = flow(id, true);
             List<Map<String, Object>> existing = jdbc.query("SELECT " + VERSION_DETAIL_COLUMNS + " FROM t_etl_flow_version WHERE flow_id=? AND draft_revision=?",
                     VERSION_DETAIL_ROW, id, expectedRevision);
-            if (!existing.isEmpty()) { return exposeBinding(existing.get(0), true); }
+            if (!existing.isEmpty()) {
+                Map<String, Object> replayed = exposeBinding(existing.get(0), true);
+                // Replay returns exactly the persisted response shape: the summary is rebuilt from the
+                // stored diff rows, so a replay never re-derives a verdict from a re-compiled draft.
+                replayed.put("schemaDiff", schemaSummary((String) replayed.get("id")));
+                return replayed;
+            }
             if (number(draft, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
             JsonNode supplied;
             try { supplied = snapshotFactory.apply(((JsonNode) draft.get("definition")).deepCopy()); }
@@ -261,6 +283,18 @@ public class EtlFlowStore {
             }
             long previous = jdbc.queryForObject("SELECT COALESCE(MAX(version_no),0) FROM t_etl_flow_version WHERE flow_id=?", Long.class, id);
             if (previous == Long.MAX_VALUE) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            // Baseline is the flow's latest published version by version_no, never by wall clock.
+            Map<String, Object> baseline = previous == 0L ? null : baselineVersion(id, previous);
+            Map<String, EtlSchemaDiff.NodeSchema> baseSchemas = baseline == null
+                    ? Collections.<String, EtlSchemaDiff.NodeSchema>emptyMap()
+                    : EtlSchemaDiff.schemas((JsonNode) baseline.get("snapshot"), false);
+            Map<String, EtlSchemaDiff.NodeSchema> candidateSchemas = EtlSchemaDiff.schemas(frozen, false);
+            EtlSchemaDiff.Result diff = baseline == null
+                    ? EtlSchemaDiff.firstPublication(candidateSchemas)
+                    : EtlSchemaDiff.compare(baseSchemas, candidateSchemas, EtlSchemaDiff.MAX_LIMIT);
+            if (EtlSchemaDiff.INCOMPATIBLE.equals(diff.verdict) && !acknowledgeIncompatible) {
+                throw error("ETL_SCHEMA_INCOMPATIBLE", 409);
+            }
             String bindingsJson = null, bindingsHash = null, environmentCode = null;
             if (environment != null) {
                 ObjectNode binding = EtlEnvironmentBinding.describe((JsonNode) draft.get("definition"), frozen, environment);
@@ -269,11 +303,95 @@ public class EtlFlowStore {
                 environmentCode = environment.getCode();
             }
             String versionId = uuid();
+            Timestamp created = now();
             jdbc.update("INSERT INTO t_etl_flow_version (id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time,environment_code,bindings_json,bindings_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     versionId, id, previous + 1L, expectedRevision, frozen.get("protocolVersion").intValue(),
-                    encoded, sha256(encoded), actorId, now(), environmentCode, bindingsJson, bindingsHash);
-            return version(id, versionId, false);
+                    encoded, sha256(encoded), actorId, created, environmentCode, bindingsJson, bindingsHash);
+            persistSchema(id, versionId, expectedRevision, baseline, candidateSchemas, diff, created);
+            Map<String, Object> published = version(id, versionId, false);
+            published.put("schemaDiff", summaryNode(diff.verdict, diff.changeCount()));
+            return published;
         });
+    }
+
+    /** The published version a candidate is compared against: identity plus its frozen snapshot. */
+    private Map<String, Object> baselineVersion(String flow, long versionNo) {
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT id,snapshot_json FROM t_etl_flow_version WHERE flow_id=? AND version_no=?",
+                (row, index) -> map("id", row.getString(1), "snapshot", parse(row.getString(2))), flow, versionNo);
+        if (rows.isEmpty()) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+        return rows.get(0);
+    }
+
+    /**
+     * EXP-14A: one snapshot row per schema-bearing node plus one diff row per compared node. Both
+     * tables are append-only and keyed by the new version, so the same revision cannot duplicate them.
+     */
+    private void persistSchema(String flow, String versionId, long revision, Map<String, Object> baseline,
+                               Map<String, EtlSchemaDiff.NodeSchema> candidateSchemas, EtlSchemaDiff.Result diff,
+                               Timestamp created) {
+        for (EtlSchemaDiff.NodeSchema schema : candidateSchemas.values()) {
+            jdbc.update("INSERT INTO t_etl_schema_snapshot (id,flow_id,version_id,node_id,node_role,schema_hash,fields_json,field_count,create_time) VALUES(?,?,?,?,?,?,?,?,?)",
+                    uuid(), flow, versionId, schema.nodeId, schema.nodeRole, schema.schemaHash,
+                    schema.fieldsJson(), schema.fieldCount(), created);
+        }
+        if (candidateSchemas.isEmpty() && diff.byNode.isEmpty()) { return; }
+        String baseVersionId = baseline == null ? null : (String) baseline.get("id");
+        Map<String, EtlSchemaDiff.NodeSchema> baseSchemas = baseline == null
+                ? Collections.<String, EtlSchemaDiff.NodeSchema>emptyMap()
+                : EtlSchemaDiff.schemas((JsonNode) baseline.get("snapshot"), false);
+        TreeSet<String> nodeIds = new TreeSet<>();
+        nodeIds.addAll(baseSchemas.keySet());
+        nodeIds.addAll(candidateSchemas.keySet());
+        for (String nodeId : nodeIds) {
+            EtlSchemaDiff.NodeSchema before = baseSchemas.get(nodeId);
+            EtlSchemaDiff.NodeSchema after = candidateSchemas.get(nodeId);
+            String role = after == null ? before.nodeRole : after.nodeRole;
+            List<Map<String, Object>> changes = diff.byNode.get(nodeId);
+            if (changes == null) { changes = Collections.emptyList(); }
+            ArrayNode encoded = json.createArrayNode();
+            for (Map<String, Object> change : changes) { encoded.add(json.valueToTree(change)); }
+            jdbc.update("INSERT INTO t_etl_schema_diff (id,flow_id,base_version_id,candidate_version_id,candidate_revision,node_id,node_role,base_schema_hash,candidate_schema_hash,policy_version,verdict,changes_json,change_count,create_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    uuid(), flow, baseVersionId, versionId, revision, nodeId, role,
+                    before == null ? null : before.schemaHash,
+                    after == null ? null : after.schemaHash,
+                    EtlSchemaDiff.POLICY_VERSION, diff.nodeVerdicts.get(nodeId),
+                    encoded.toString(), changes.size(), created);
+        }
+    }
+
+    /**
+     * Persisted diff identity of one version. A version published before EXP-14A has no rows and is
+     * reported as COMPATIBLE with zero changes rather than as an error.
+     */
+    public Map<String, Object> schemaSummary(String versionId) {
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT verdict,change_count FROM t_etl_schema_diff WHERE candidate_version_id=?",
+                (row, index) -> map("verdict", row.getString(1), "count", row.getInt(2)), versionId);
+        String verdict = EtlSchemaDiff.COMPATIBLE;
+        int changes = 0;
+        for (Map<String, Object> row : rows) {
+            changes += (int) number(row, "count");
+            String value = (String) row.get("verdict");
+            if (EtlSchemaDiff.INCOMPATIBLE.equals(value)) { verdict = EtlSchemaDiff.INCOMPATIBLE; }
+            else if (EtlSchemaDiff.REVIEW_REQUIRED.equals(value) && !EtlSchemaDiff.INCOMPATIBLE.equals(verdict)) {
+                verdict = EtlSchemaDiff.REVIEW_REQUIRED;
+            }
+        }
+        return summaryNode(verdict, changes);
+    }
+
+    /**
+     * Publication summary. It is a plain map with a {@code Long} count because an idempotent replay
+     * rebuilds the response from persisted JSON: a map keeps both responses structurally equal, while
+     * a JSON node would come back with exact-big-integer numerics and compare unequal.
+     */
+    static Map<String, Object> summaryNode(String verdict, long changes) {
+        Map<String, Object> summary = new LinkedHashMap<>();
+        summary.put("policyVersion", EtlSchemaDiff.POLICY_VERSION);
+        summary.put("verdict", verdict);
+        summary.put("changeCount", changes);
+        return summary;
     }
 
     /**
@@ -1163,7 +1281,16 @@ public class EtlFlowStore {
         if (!requestHash.equals(rows.get(0).get("hash"))) { throw error("ETL_IDEMPOTENCY_CONFLICT", 409); }
         JsonNode result = parse((String) rows.get(0).get("response"));
         if (!result.isObject() || !result.hasNonNull("id")) { throw error("ETL_STORE_UNAVAILABLE", 503); }
-        return objectMap(result);
+        Map<String, Object> replayed = objectMap(result);
+        // EXP-14A: the persisted schema summary comes back as a JSON node with exact-big-integer
+        // numerics. Normalizing it keeps a replay structurally identical to the first response.
+        Object summary = replayed.get("schemaDiff");
+        if (summary instanceof JsonNode && ((JsonNode) summary).isObject()) {
+            JsonNode node = (JsonNode) summary;
+            replayed.put("schemaDiff", summaryNode(node.path("verdict").asText(),
+                    node.path("changeCount").asLong()));
+        }
+        return replayed;
     }
 
     private Map<String, Object> flow(String id, boolean forUpdate) {
