@@ -128,6 +128,32 @@ export default {
       rule: '规则索引 {index}', field: '字段索引 {index}', truncated: '仅保留前 8 条安全事件；后续事件已截断。索引从 0 开始。',
       codes: { transform: '转换值无效', source: '来源读取失败', sink: '目标写入失败', cancelled: '运行取消', timeout: '运行超时' }
     },
+    runParameters: {
+      title: '运行参数',
+      hint: '已发布版本声明了运行参数。INT64 与 DECIMAL 必须以文本提交，以免精确值被浮点丢失。',
+      empty: '该版本未声明运行参数。',
+      name: '参数名',
+      type: '类型',
+      value: '取值',
+      required: '必填',
+      defaultValue: '默认值',
+      nullable: '允许为空',
+      resolved: '本次运行的参数',
+      hash: '参数指纹',
+      submit: '开始运行',
+      clear: '清空',
+      optional: '可选',
+      types: { STRING: '文本', INT64: '整数', DECIMAL: '小数', BOOLEAN: '布尔' },
+      error: {
+        ETL_PARAMETER_UNKNOWN: '提交了未声明的运行参数。',
+        ETL_PARAMETER_REQUIRED: '该参数为必填。',
+        ETL_PARAMETER_TYPE: '类型不匹配：INT64 与 DECIMAL 必须是文本，布尔必须是 true/false。',
+        ETL_PARAMETER_RANGE: '取值超出允许范围。',
+        ETL_PARAMETER_DUPLICATE: '参数名重复。',
+        ETL_PARAMETER_SENSITIVE: '参数不能承载凭据。',
+        ETL_PARAMETER_SCHEMA: '运行参数定义无效。'
+      }
+    },
     lifecycle: {
       search: '搜索作业名称或描述',
       clone: '复制流程',

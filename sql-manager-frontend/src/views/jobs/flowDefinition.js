@@ -49,7 +49,7 @@ export function emptyChainStep(kind = 'MAP', index = 1) {
 
 export function emptyDraft() {
   return {
-    name: '', description: '', legacyDefinition: null, chainDefinition: null,
+    name: '', description: '', legacyDefinition: null, chainDefinition: null, parameters: null,
     sourceKind: 'JDBC_SOURCE',
     source: { dataSourceId: null, schema: '', table: '', whereCondition: '' },
     fileSource: { assetId: '', format: 'CSV', fields: [] },
@@ -185,7 +185,7 @@ function canEditExplicitSource(kind, config) {
 /** Unknown/future graphs are readable, never silently flattened into P1. Incomplete drafts are allowed. */
 function canEditLegacyDefinition(definition) {
   if (!object(definition) || definition.protocolVersion !== 1 || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) return false
-  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))) return false
+  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))) return false
   const ids = new Set()
   const roles = new Map()
   for (const node of definition.nodes) {
@@ -399,7 +399,7 @@ function validChainConfig(kind, config) {
 
 function canEditChainDefinition(definition) {
   if (!object(definition) || definition.protocolVersion !== 2 || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges)) return false
-  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))) return false
+  if (Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))) return false
   const nodes = new Map()
   let source = null
   let sink = null
@@ -501,7 +501,7 @@ export function validFileDagConfig(kind, config) {
 
 export function fileDagOrder(definition) {
   if (!isFileDagDefinition(definition) || !object(definition) || !Array.isArray(definition.edges)
-    || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges'].includes(key))
+    || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))
     || definition.nodes.length < 4 || definition.nodes.length > 32 || definition.edges.length < 3 || definition.edges.length > 64) return null
   const nodes = new Map()
   for (const node of definition.nodes) {
@@ -775,6 +775,8 @@ function chainPayload(draft) {
   }
   if (new Set(chainEdges.map(edge => edge.id)).size !== chainEdges.length) throw new TypeError('Duplicate chain edge')
   const payload = { name: draft.name, description: draft.description, definition: { protocolVersion: 2, nodes, edges: chainEdges } }
+  // The parameter schema is carried verbatim; it is never re-derived from node configs.
+  if (Array.isArray(draft.parameters)) payload.definition.parameters = cloneJson(draft.parameters)
   if (!canEditChainDefinition(payload.definition)) throw new TypeError('Unsupported chain definition')
   return cloneJson(payload)
 }
@@ -782,6 +784,7 @@ function chainPayload(draft) {
 export function readDraft(flow) {
   if (flow?.definition !== undefined && !canEditDefinition(flow.definition)) throw new TypeError('Unsupported flow definition')
   const draft = emptyDraft()
+  if (Array.isArray(flow?.definition?.parameters)) draft.parameters = cloneJson(flow.definition.parameters)
   if (isFileDagDefinition(flow?.definition)) {
     draft.name = flow.name || ''
     draft.description = flow.description || ''
@@ -814,7 +817,10 @@ export function readDraft(flow) {
 export function draftPayload(draft) {
   if (draft?.dag?.enabled) {
     if (!fileDagOrder(draft.dag.definition)) throw new TypeError('Unsupported file DAG definition')
-    return cloneJson({ name: draft.name, description: draft.description, definition: draft.dag.definition })
+    const definition = cloneJson(draft.dag.definition)
+    // One source of truth: the draft-level schema wins when the editor has one.
+    if (Array.isArray(draft.parameters)) definition.parameters = cloneJson(draft.parameters)
+    return cloneJson({ name: draft.name, description: draft.description, definition })
   }
   if (draft?.chain?.enabled) return chainPayload(draft)
   if (draft?.sinkKind === 'FILE_SINK') throw new TypeError('File output requires the protocol-2 file chain')
@@ -839,6 +845,7 @@ export function draftPayload(draft) {
     else if (node.kind === 'JDBC_SINK') node.config = draft.sink
   }
   if (!canEditLegacyDefinition(definition)) throw new TypeError('Unsupported legacy definition')
+  if (Array.isArray(draft.parameters)) definition.parameters = cloneJson(draft.parameters)
   return cloneJson({
     name: draft.name, description: draft.description,
     definition
@@ -879,3 +886,177 @@ export function errorText(error, fallback) {
   const fields = payload?.errors || error?.fieldErrors
   return fields ? `${message}\n${JSON.stringify(fields)}` : message
 }
+
+// ---------------------------------------------------------------- run parameters
+
+/** Mirrors the server's declaration rules; anything not listed here is rejected. */
+export const runParameterTypes = Object.freeze(['STRING', 'INT64', 'DECIMAL', 'BOOLEAN'])
+export const runParameterSensitiveNames = Object.freeze([
+  'password', 'passwd', 'pwd', 'secret', 'clientsecret', 'credentials', 'credential', 'username',
+  'token', 'accesstoken', 'refreshtoken', 'apikey', 'accesskey', 'secretkey', 'privatekey',
+  'url', 'jdbcurl', 'connectionurl', 'connectionstring'
+])
+const runParameterNamePattern = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/
+const int64Pattern = /^-?(?:0|[1-9][0-9]*)$/
+const decimalPattern = /^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?$/
+const int64Minimum = -9223372036854775808n
+const int64Maximum = 9223372036854775807n
+const maxDecimalPrecision = 38
+const maxStringLength = 4096
+
+export function runParameterSensitive(name) {
+  return typeof name === 'string' && runParameterSensitiveNames.includes(name.replace(/[_-]/g, '').toLowerCase())
+}
+
+/** A version needs the run dialog when its frozen definition declares any parameter. */
+export function requiresRunParameters(definition) {
+  return Array.isArray(definition?.parameters) && definition.parameters.length > 0
+}
+
+function declarationField(type) {
+  const allowed = new Set(['name', 'type', 'required', 'default', 'nullable'])
+  if (type === 'STRING') allowed.add('maxLength')
+  if (type === 'INT64' || type === 'DECIMAL') { allowed.add('min'); allowed.add('max') }
+  if (type === 'DECIMAL') { allowed.add('precision'); allowed.add('scale') }
+  return allowed
+}
+
+function exactInt64(text) {
+  if (typeof text !== 'string' || text.length > 20 || !int64Pattern.test(text)) return null
+  try { return BigInt(text) } catch { return null }
+}
+
+function exactDecimal(text) {
+  if (typeof text !== 'string' || !text.length || text.length > 40 || !decimalPattern.test(text)) return null
+  const [whole, fraction = ''] = text.replace(/^-/, '').split('.')
+  const digits = (whole + fraction).replace(/^0+/, '')
+  return { negative: text.startsWith('-'), digits: digits || '0', scale: fraction.length,
+    precision: (digits || '0').length }
+}
+
+/** Compare two exact decimal descriptors without ever materialising a double. */
+function compareDecimal(left, right) {
+  const scale = Math.max(left.scale, right.scale)
+  const pad = (value, target) => value.digits + '0'.repeat(target - value.scale)
+  const a = BigInt((left.negative ? '-' : '') + pad(left, scale))
+  const b = BigInt((right.negative ? '-' : '') + pad(right, scale))
+  return a === b ? 0 : a < b ? -1 : 1
+}
+
+function declarationNumber(parameter, field, minimum, maximum) {
+  const value = parameter?.[field]
+  if (!Number.isInteger(value) || value < minimum || value > maximum) return null
+  return value
+}
+
+/**
+ * Validates one frozen parameter schema. Returns the first declaration defect, or null.
+ * Kept separate from value resolution so an unschedulable definition is visible on its own.
+ */
+export function runParameterSchemaError(definition) {
+  const declared = definition?.parameters
+  if (declared === undefined) return null
+  if (!Array.isArray(declared) || declared.length > 64) return 'ETL_PARAMETER_SCHEMA'
+  const names = new Set()
+  for (const parameter of declared) {
+    if (!object(parameter) || typeof parameter.type !== 'string' || !runParameterTypes.includes(parameter.type)) {
+      return 'ETL_PARAMETER_SCHEMA'
+    }
+    const allowed = declarationField(parameter.type)
+    if (Object.keys(parameter).some(key => !allowed.has(key))) return 'ETL_PARAMETER_SCHEMA'
+    if (typeof parameter.name !== 'string' || !runParameterNamePattern.test(parameter.name)) return 'ETL_PARAMETER_SCHEMA'
+    if (names.has(parameter.name)) return 'ETL_PARAMETER_DUPLICATE'
+    names.add(parameter.name)
+    if (runParameterSensitive(parameter.name)) return 'ETL_PARAMETER_SENSITIVE'
+    if (parameter.required !== undefined && typeof parameter.required !== 'boolean') return 'ETL_PARAMETER_SCHEMA'
+    if (parameter.nullable !== undefined && typeof parameter.nullable !== 'boolean') return 'ETL_PARAMETER_SCHEMA'
+    if (parameter.type === 'DECIMAL') {
+      const precision = declarationNumber(parameter, 'precision', 1, maxDecimalPrecision)
+      const scale = declarationNumber(parameter, 'scale', 0, precision === null ? 0 : precision)
+      if (precision === null || scale === null) return 'ETL_PARAMETER_SCHEMA'
+    }
+    if (parameter.type === 'STRING' && parameter.maxLength !== undefined
+      && declarationNumber(parameter, 'maxLength', 1, maxStringLength) === null) return 'ETL_PARAMETER_SCHEMA'
+  }
+  return null
+}
+
+/**
+ * Resolves override values against the frozen schema with the server's precedence:
+ * explicit override, then declared default, then absent for a non-required parameter.
+ * INT64 and DECIMAL are validated and returned as strings so an exact value never passes
+ * through a JavaScript number.
+ */
+export function validateRunParameters(schema, overrides) {
+  const definition = Array.isArray(schema) ? { parameters: schema } : schema
+  const declarationError = runParameterSchemaError(definition)
+  if (declarationError) return { ok: false, errors: [{ name: '', code: declarationError }], values: {} }
+  const declared = Array.isArray(definition?.parameters) ? definition.parameters : []
+  if (overrides !== undefined && overrides !== null && !object(overrides)) {
+    return { ok: false, errors: [{ name: '', code: 'ETL_PARAMETER_SCHEMA' }], values: {} }
+  }
+  const supplied = overrides || {}
+  const errors = []
+  const values = {}
+  const known = new Set(declared.map(parameter => parameter.name))
+  for (const name of Object.keys(supplied)) {
+    if (!known.has(name)) errors.push({ name, code: 'ETL_PARAMETER_UNKNOWN' })
+  }
+  for (const parameter of declared) {
+    const name = parameter.name
+    const nullable = parameter.nullable === true
+    let value
+    if (Object.prototype.hasOwnProperty.call(supplied, name)) value = supplied[name]
+    else if (Object.prototype.hasOwnProperty.call(parameter, 'default')) value = parameter.default
+    else if (parameter.required === true) { errors.push({ name, code: 'ETL_PARAMETER_REQUIRED' }); continue }
+    else continue
+    if (value === null || value === undefined) {
+      if (!nullable) { errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue }
+      values[name] = null
+      continue
+    }
+    if (parameter.type === 'BOOLEAN') {
+      if (typeof value !== 'boolean') { errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue }
+      values[name] = value
+      continue
+    }
+    if (typeof value !== 'string') { errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue }
+    if (parameter.type === 'STRING') {
+      const maximum = parameter.maxLength === undefined ? maxStringLength : parameter.maxLength
+      if (value.length > maximum) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+      // Control characters would corrupt downstream SQL/JSON; that is a type defect, not a range one.
+      if ([...value].some(character => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)) {
+        errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue
+      }
+      values[name] = value
+      continue
+    }
+    if (parameter.type === 'INT64') {
+      const exact = exactInt64(value)
+      if (exact === null) { errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue }
+      if (exact < int64Minimum || exact > int64Maximum) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+      if (parameter.min !== undefined && exact < BigInt(parameter.min)) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+      if (parameter.max !== undefined && exact > BigInt(parameter.max)) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+      values[name] = value
+      continue
+    }
+    const exact = exactDecimal(value)
+    if (exact === null) { errors.push({ name, code: 'ETL_PARAMETER_TYPE' }); continue }
+    const precision = parameter.precision === undefined ? maxDecimalPrecision : parameter.precision
+    const scale = parameter.scale === undefined ? Math.max(exact.scale, 0) : parameter.scale
+    if (exact.scale > scale || exact.precision - exact.scale > precision - scale) {
+      errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue
+    }
+    if (parameter.min !== undefined) {
+      const floor = exactDecimal(parameter.min)
+      if (floor === null || compareDecimal(exact, floor) < 0) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+    }
+    if (parameter.max !== undefined) {
+      const ceiling = exactDecimal(parameter.max)
+      if (ceiling === null || compareDecimal(exact, ceiling) > 0) { errors.push({ name, code: 'ETL_PARAMETER_RANGE' }); continue }
+    }
+    values[name] = value
+  }
+  return errors.length ? { ok: false, errors, values: {} } : { ok: true, errors: [], values }
+}
+

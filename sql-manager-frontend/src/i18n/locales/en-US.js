@@ -128,6 +128,32 @@ export default {
       rule: 'Rule index {index}', field: 'Field index {index}', truncated: 'Only the first 8 safe events are retained; later events were truncated. Indices start at 0.',
       codes: { transform: 'Invalid transform value', source: 'Source read failed', sink: 'Sink write failed', cancelled: 'Run cancelled', timeout: 'Run timed out' }
     },
+    runParameters: {
+      title: 'Run parameters',
+      hint: 'This published version declares run parameters. INT64 and DECIMAL must be submitted as text so an exact value is never lost to a float.',
+      empty: 'This version declares no run parameters.',
+      name: 'Name',
+      type: 'Type',
+      value: 'Value',
+      required: 'Required',
+      defaultValue: 'Default',
+      nullable: 'Nullable',
+      resolved: 'Parameters for this run',
+      hash: 'Parameter fingerprint',
+      submit: 'Start run',
+      clear: 'Clear',
+      optional: 'Optional',
+      types: { STRING: 'Text', INT64: 'Integer', DECIMAL: 'Decimal', BOOLEAN: 'Boolean' },
+      error: {
+        ETL_PARAMETER_UNKNOWN: 'A run parameter was submitted that this version does not declare.',
+        ETL_PARAMETER_REQUIRED: 'This parameter is required.',
+        ETL_PARAMETER_TYPE: 'Wrong type: INT64 and DECIMAL must be text, and BOOLEAN must be true/false.',
+        ETL_PARAMETER_RANGE: 'The value is outside its allowed range.',
+        ETL_PARAMETER_DUPLICATE: 'A parameter name is declared twice.',
+        ETL_PARAMETER_SENSITIVE: 'Parameters cannot carry credentials.',
+        ETL_PARAMETER_SCHEMA: 'The run parameter schema is invalid.'
+      }
+    },
     lifecycle: {
       search: 'Search flow name or description',
       clone: 'Duplicate flow',
