@@ -49,6 +49,7 @@ public class EtlJdbcCompiler {
     public static final String HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION = "http-chain-v4";
     public static final String JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v4";
     public static final String WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v5-watermark-v1";
+    public static final String UPSERT_JDBC_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v6-upsert-v1";
 
     static boolean httpJdbcCapability(String capability) {
         return HTTP_CAPABILITY_VERSION.equals(EtlHttpRetryContract.baseCapability(capability));
@@ -66,7 +67,8 @@ public class EtlJdbcCompiler {
         return JDBC_CHAIN_CAPABILITY_VERSION.equals(capability) || JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(capability)
                 || JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability)
                 || JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability)
-                || WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION.equals(capability);
+                || WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || UPSERT_JDBC_CHAIN_CAPABILITY_VERSION.equals(capability);
     }
     static boolean fileChainCapability(String capability) {
         capability = EtlQualityContract.baseCapability(capability);
@@ -136,6 +138,9 @@ public class EtlJdbcCompiler {
         ObjectNode source = fileSource ? inspectFile(nodes.get("FILE_SOURCE"))
                 : httpSource ? inspectHttp(nodes.get("HTTP_SOURCE"))
                 : inspect(nodes.get("JDBC_SOURCE"), false, references);
+        if (nodes.get("JDBC_SOURCE") != null && nodes.get("JDBC_SOURCE").path("config").has("deleteFlagColumn")) {
+            throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
+        }
         ObjectNode sink = inspect(nodes.get("JDBC_SINK"), true, references);
         ArrayNode mappings = (ArrayNode) nodes.get("MAP").path("config").path("mappings");
         if (fileSource || httpSource) {
@@ -194,6 +199,8 @@ public class EtlJdbcCompiler {
         ArrayNode mappings = EtlChainPlanner.identityMappings(derived.get("outputFields"));
         ObjectNode output = JSON.createObjectNode();
         output.set("fields", derived.get("outputFields").deepCopy());
+        String deleteFlagColumn = applyWriteMode(source, sink, mappings, sinkNode.get("config"), sourceNode.get("config"));
+        if (deleteFlagColumn != null) source.put("deleteFlagColumn", deleteFlagColumn);
         validateRecordMappings(output, sink, mappings);
         ObjectNode plan = JSON.createObjectNode();
         plan.set("source", source);
@@ -739,6 +746,56 @@ public class EtlJdbcCompiler {
         }
         source.set("watermarkColumns", copy);
         source.put("watermarkMode", "APPEND_ONLY");
+    }
+
+    /**
+     * EXP-13B: the target write mode is selectable only under the upsert capability. INSERT keeps
+     * the existing PK-required mapping rule; DELETE_MARKED additionally requires a boolean source
+     * flag and a same-order, same-name primary-key mapping so a target delete never guesses a key.
+     */
+    static String applyWriteMode(ObjectNode source, ObjectNode sink, ArrayNode mappings,
+                                JsonNode sinkConfig, JsonNode sourceConfig) {
+        String mode = sinkConfig.has("writeMode") ? sinkConfig.path("writeMode").asText() : "INSERT";
+        boolean flagged = sourceConfig.has("deleteFlagColumn");
+        if ("INSERT".equals(mode)) {
+            if (flagged) throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
+            return null;
+        }
+        if (!"UPSERT".equals(mode) && !"DELETE_MARKED".equals(mode)) {
+            throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
+        }
+        if (!source.has("primaryKeys")) throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
+        if (!"DELETE_MARKED".equals(mode)) {
+            if (flagged) throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
+            return null;
+        }
+        if (!flagged) throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
+        String column = sourceConfig.path("deleteFlagColumn").asText();
+        JsonNode flag = null;
+        for (JsonNode candidate : source.withArray("columns")) {
+            if (candidate.path("name").asText().equals(column)) flag = candidate;
+        }
+        if (column.isEmpty() || flag == null || !"BOOLEAN".equals(flag.path("type").asText())) {
+            throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
+        }
+        ArrayNode sourceKeys = source.withArray("primaryKeys");
+        ArrayNode sinkKeys = sink.withArray("primaryKeys");
+        if (sourceKeys.size() != sinkKeys.size() || sourceKeys.size() == 0) {
+            throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
+        }
+        for (int index = 0; index < sourceKeys.size(); index++) {
+            String key = sourceKeys.get(index).asText();
+            if (!key.equals(sinkKeys.get(index).asText())) throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
+            boolean identity = false;
+            for (JsonNode mapping : mappings) {
+                if (key.equals(mapping.path("source").asText())) {
+                    identity = key.equals(mapping.path("target").asText());
+                    break;
+                }
+            }
+            if (!identity) throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
+        }
+        return column;
     }
 
     private static void validateMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings) {

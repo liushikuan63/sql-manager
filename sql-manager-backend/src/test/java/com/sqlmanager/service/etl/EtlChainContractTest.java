@@ -400,7 +400,7 @@ class EtlChainContractTest {
     }
 
     @Test
-    void jdbcSinkRequiresExistingKeysAndAllowsOnlyInsert() {
+    void jdbcSinkRequiresExistingKeysAndAdmitsOnlyDeclaredWriteModes() {
         for (String key : new String[]{"dataSourceId", "schema", "table"}) {
             ObjectNode draft = chain("MAP");
             config(draft, "sink").remove(key);
@@ -411,7 +411,17 @@ class EtlChainContractTest {
             config(draft, "sink").put(key, "private");
             rejectSinkLikeProtocolOne("ETL_UNKNOWN_FIELD", draft);
         }
-        for (String mode : new String[]{"UPSERT", "insert", "DELETE"}) {
+        // EXP-13B: the protocol-two chain admits the two new modes; protocol one still rejects them.
+        for (String mode : new String[]{"UPSERT", "DELETE_MARKED"}) {
+            ObjectNode draft = chain("MAP");
+            config(draft, "sink").put("writeMode", mode);
+            EtlChainContract.validate(draft);
+            ObjectNode protocolOne = draft.deepCopy();
+            protocolOne.put("protocolVersion", 1);
+            assertEquals("ETL_WRITE_MODE_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
+                    () -> EtlGraphContract.validate(protocolOne)).getCode());
+        }
+        for (String mode : new String[]{"insert", "DELETE", "MERGE"}) {
             ObjectNode draft = chain("MAP");
             config(draft, "sink").put("writeMode", mode);
             rejectSinkLikeProtocolOne("ETL_WRITE_MODE_UNAVAILABLE", draft);

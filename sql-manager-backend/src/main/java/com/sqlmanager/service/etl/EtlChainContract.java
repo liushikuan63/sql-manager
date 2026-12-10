@@ -352,7 +352,8 @@ public final class EtlChainContract {
         optionalInteger(config, "maxRows", 1, 100000);
         optionalInteger(config, "timeoutSeconds", 1, 600);
         optionalInteger(config, "maxValueBytes", 1024, 1048576);
-        if (config.has("writeMode") && !"INSERT".equals(text(config, "writeMode", 16, false))) {
+        if (config.has("writeMode") && !new java.util.HashSet<>(java.util.Arrays.asList(
+                "INSERT", "UPSERT", "DELETE_MARKED")).contains(text(config, "writeMode", 16, false))) {
             throw invalid("ETL_WRITE_MODE_UNAVAILABLE");
         }
         EtlGraphContract.dataSource(config);

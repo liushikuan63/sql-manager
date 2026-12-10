@@ -7,8 +7,12 @@ import java.sql.ResultSet;
 import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
@@ -72,26 +76,31 @@ public final class RecordJdbcExecutor {
                 }
                 String identity = plan.target().dialect() == JdbcDialect.POSTGRESQL16 && outputs.stream().anyMatch(JdbcColumn::identity)
                         ? " OVERRIDING SYSTEM VALUE" : "";
-                String sql = "INSERT INTO " + plan.target().qualifiedName() + " (" + names(outputs, plan.target().dialect()) + ")"
-                        + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
+                String sql = writeSql(plan, outputs, identity);
                 phase = FailureCode.WRITE_FAILED;
+                BooleanSupplier marked = source instanceof DeleteMarkedSource deleteMarked
+                        ? deleteMarked::markedForDelete : () -> false;
                 try (PreparedStatement write = target.prepareStatement(sql)) {
-                    batch = new Batch(target, write, plan, outputs, run, observations);
-                    phase = FailureCode.READ_FAILED;
-                    try {
-                        source.read(batch::accept);
-                    } catch (Exception failure) {
-                        if (batch.failure != null) throw batch.failure;
-                        throw failure;
-                    } finally {
-                        batch.accepting = false;
+                    try (PreparedStatement delete = plan.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED
+                            ? target.prepareStatement(deleteSql(plan)) : null) {
+                        batch = new Batch(target, write, delete, plan, outputs, run, observations, marked);
+                        phase = FailureCode.READ_FAILED;
+                        try {
+                            source.read(batch::accept);
+                        } catch (Exception failure) {
+                            if (batch.failure != null) throw batch.failure;
+                            throw failure;
+                        } finally {
+                            batch.accepting = false;
+                        }
+                        // Do not let a source swallow a consumer rejection and commit a partial stream.
+                        batch.checkFailure();
+                        run.checkpoint();
+                        phase = FailureCode.WRITE_FAILED;
+                        batch.finish();
+                        warnings(write, target);
+                        if (delete != null) warnings(delete, target);
                     }
-                    // Do not let a source swallow a consumer rejection and commit a partial stream.
-                    batch.checkFailure();
-                    run.checkpoint();
-                    phase = FailureCode.WRITE_FAILED;
-                    batch.finish();
-                    warnings(write, target);
                 }
                 phase = FailureCode.READ_FAILED;
             }
@@ -148,26 +157,35 @@ public final class RecordJdbcExecutor {
     private static final class Batch {
         private final Connection target;
         private final PreparedStatement write;
+        private final PreparedStatement delete;
         private final RecordJdbcPlan plan;
         private final List<JdbcColumn> outputs;
         private final JdbcBatchExecutor.Run run;
         private final JdbcObservations observations;
+        private final BooleanSupplier markedForDelete;
         private final Thread reader = Thread.currentThread();
         private final int[] inputs;
+        private final int[] keys;
+        private final Set<String> batchKeys = new HashSet<>();
         private int queued;
+        private int deleteQueued;
         private long batchBytes;
         private volatile boolean accepting = true;
         private volatile JdbcProblem failure;
 
-        Batch(Connection target, PreparedStatement write, RecordJdbcPlan plan, List<JdbcColumn> outputs, JdbcBatchExecutor.Run run,
-              JdbcObservations observations) {
+        Batch(Connection target, PreparedStatement write, PreparedStatement delete, RecordJdbcPlan plan,
+              List<JdbcColumn> outputs, JdbcBatchExecutor.Run run, JdbcObservations observations,
+              BooleanSupplier markedForDelete) {
             this.target = target;
             this.write = write;
+            this.delete = delete;
             this.plan = plan;
             this.outputs = outputs;
             this.run = run;
             this.observations = observations;
+            this.markedForDelete = markedForDelete;
             inputs = plan.mappings().stream().mapToInt(mapping -> plan.sourceSchema().indexOf(mapping.source())).toArray();
+            keys = plan.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED ? plan.primaryKeyIndexes() : new int[0];
         }
 
         void accept(TypedRecord row) throws Exception {
@@ -196,15 +214,30 @@ public final class RecordJdbcExecutor {
                 }
                 if (batchBytes + rowBytes > plan.budgets().maxBatchBytes()) throw new JdbcProblem(FailureCode.BATCH_LIMIT_EXCEEDED);
                 run.checkpoint();
-                for (int i = 0; i < outputs.size(); i++) {
-                    JdbcColumn output = outputs.get(i);
-                    JdbcValues.bind(write, i + 1, output.field(), values.get(i), plan.target().dialect(), output.jdbcType());
+                boolean marked = plan.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED && markedForDelete.getAsBoolean();
+                if (plan.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED
+                        && !batchKeys.add(rowKey(values))) {
+                    // The same key twice in one batch has no defensible delete/insert order.
+                    throw new JdbcProblem(FailureCode.UPSERT_DUPLICATE_KEY);
                 }
-                write.addBatch();
-                queued++;
+                if (marked) {
+                    for (int i = 0; i < keys.length; i++) {
+                        JdbcColumn output = outputs.get(keys[i]);
+                        JdbcValues.bind(delete, i + 1, output.field(), values.get(keys[i]), plan.target().dialect(), output.jdbcType());
+                    }
+                    delete.addBatch();
+                    deleteQueued++;
+                } else {
+                    for (int i = 0; i < outputs.size(); i++) {
+                        JdbcColumn output = outputs.get(i);
+                        JdbcValues.bind(write, i + 1, output.field(), values.get(i), plan.target().dialect(), output.jdbcType());
+                    }
+                    write.addBatch();
+                    queued++;
+                }
                 batchBytes += rowBytes;
                 run.valueBytes += rowBytes;
-                if (queued == plan.budgets().batchSize()) flush();
+                if (queued + deleteQueued == plan.budgets().batchSize()) flush();
             } catch (Exception rejected) {
                 failure = new JdbcProblem(code(rejected, FailureCode.WRITE_FAILED));
                 throw failure;
@@ -215,26 +248,89 @@ public final class RecordJdbcExecutor {
 
         void finish() throws Exception {
             checkFailure();
-            if (queued > 0) flush();
+            if (queued > 0 || deleteQueued > 0) flush();
         }
 
         private void flush() throws Exception {
             run.admit();
             if (target.getAutoCommit() || target.isReadOnly()) throw new JdbcProblem(FailureCode.TRANSACTION_SETUP_FAILED);
-            write.setQueryTimeout(run.remainingSeconds());
-            int[] counts = write.executeBatch();
-            if (counts == null || counts.length != queued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
-            for (int count : counts) {
-                if (count != 1 && count != Statement.SUCCESS_NO_INFO) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+            // Fixed order: deletes precede inserts, so a key removed and re-inserted across batches
+            // converges to the last observed row.
+            if (deleteQueued > 0) {
+                delete.setQueryTimeout(run.remainingSeconds());
+                int[] counts = delete.executeBatch();
+                if (counts == null || counts.length != deleteQueued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+                for (int count : counts) {
+                    if (count != 0 && count != 1 && count != Statement.SUCCESS_NO_INFO) {
+                        throw new JdbcProblem(FailureCode.WRITE_FAILED);
+                    }
+                }
+                warnings(delete, target);
+                observations.sinkOutput(deleteQueued);
+                run.batchedRows += deleteQueued;
+                delete.clearBatch();
+                deleteQueued = 0;
             }
-            warnings(write, target);
-            observations.sinkOutput(queued);
-            run.batchedRows += queued;
-            write.clearBatch();
-            queued = 0;
+            if (queued > 0) {
+                write.setQueryTimeout(run.remainingSeconds());
+                int[] counts = write.executeBatch();
+                if (counts == null || counts.length != queued) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+                boolean upsert = plan.writeMode() == RecordJdbcPlan.WriteMode.UPSERT;
+                for (int count : counts) {
+                    if (count == Statement.SUCCESS_NO_INFO) continue;
+                    // MySQL reports 1 for an insert and 2 for an update; PostgreSQL reports 1.
+                    if (upsert ? count < 0 || count > 2 : count != 1) throw new JdbcProblem(FailureCode.WRITE_FAILED);
+                }
+                warnings(write, target);
+                observations.sinkOutput(queued);
+                run.batchedRows += queued;
+                write.clearBatch();
+                queued = 0;
+            }
+            batchKeys.clear();
             batchBytes = 0;
             run.admit();
         }
+
+        private String rowKey(List<Object> values) {
+            StringBuilder key = new StringBuilder();
+            for (int index : keys) {
+                Object value = values.get(index);
+                String text = value == null ? "N" : value instanceof byte[] bytes
+                        ? "B" + Base64.getEncoder().encodeToString(bytes)
+                        : value.getClass().getSimpleName() + ":" + value;
+                key.append(text.length()).append(':').append(text).append(';');
+            }
+            return key.toString();
+        }
+    }
+
+    static String writeSql(RecordJdbcPlan plan, List<JdbcColumn> outputs, String identity) {
+        JdbcDialect dialect = plan.target().dialect();
+        String insert = "INSERT INTO " + plan.target().qualifiedName() + " (" + names(outputs, dialect) + ")"
+                + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
+        if (plan.writeMode() != RecordJdbcPlan.WriteMode.UPSERT) return insert;
+        List<String> keys = plan.target().primaryKey();
+        List<JdbcColumn> updated = outputs.stream().filter(column -> !keys.contains(column.name())).toList();
+        if (dialect == JdbcDialect.POSTGRESQL16) {
+            String conflict = keys.stream().map(dialect::quoteIdentifier).collect(Collectors.joining(","));
+            if (updated.isEmpty()) return insert + " ON CONFLICT (" + conflict + ") DO NOTHING";
+            return insert + " ON CONFLICT (" + conflict + ") DO UPDATE SET " + updated.stream()
+                    .map(column -> dialect.quoteIdentifier(column.name()) + "=EXCLUDED." + dialect.quoteIdentifier(column.name()))
+                    .collect(Collectors.joining(","));
+        }
+        if (updated.isEmpty()) {
+            String key = dialect.quoteIdentifier(keys.get(0));
+            return insert + " ON DUPLICATE KEY UPDATE " + key + "=" + key;
+        }
+        return insert + " ON DUPLICATE KEY UPDATE " + updated.stream()
+                .map(column -> dialect.quoteIdentifier(column.name()) + "=VALUES(" + dialect.quoteIdentifier(column.name()) + ")")
+                .collect(Collectors.joining(","));
+    }
+
+    static String deleteSql(RecordJdbcPlan plan) {
+        return "DELETE FROM " + plan.target().qualifiedName() + " WHERE " + plan.target().primaryKey().stream()
+                .map(plan.target().dialect()::quoteIdentifier).collect(Collectors.joining("=? AND ")) + "=?";
     }
 
     private static long sourceBytes(Object value, JdbcBatchExecutor.Run run) throws JdbcProblem {

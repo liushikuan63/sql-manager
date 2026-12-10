@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.DeleteMarkedSource;
 import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
@@ -58,7 +59,18 @@ final class JdbcChainSnapshotPlan {
             TransformChain transform = ChainSnapshotSupport.transform(graph, plan, sourceFields);
             List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(transform.outputSpecs(), sink,
                     WorkerJson.array(plan, "mappings", 1, 256));
-            JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(plan, "budgets"), sink, graph.sink().get("config"));
+            RecordSnapshotSupport.Budgets snapshotBudgets = RecordSnapshotSupport.budgetsAndMode(
+                    WorkerJson.object(plan, "budgets"), sink, graph.sink().get("config"));
+            JdbcBudgets budgets = snapshotBudgets.budgets();
+            RecordJdbcPlan.WriteMode writeMode = snapshotBudgets.writeMode();
+            boolean upsertCapability = "jdbc-chain-v6-upsert-v1".equals(
+                    QualityCapability.baseCapability(WorkerJson.text(snapshot, "capabilityVersion", 64, false)));
+            if (writeMode != RecordJdbcPlan.WriteMode.INSERT && !upsertCapability) throw WorkerJson.invalid();
+            if (writeMode == RecordJdbcPlan.WriteMode.DELETE_MARKED) {
+                if (source.deleteFlagColumn == null) throw WorkerJson.invalid();
+            } else if (source.deleteFlagColumn != null) {
+                throw WorkerJson.invalid();
+            }
             Map<Long, String> expected = new HashMap<>();
             expected.put(source.connectionId, source.configurationHash);
             expected.put(sink.connectionId, sink.configurationHash);
@@ -74,7 +86,7 @@ final class JdbcChainSnapshotPlan {
             if (!target.isTextual() || !sink.tableIdentity.equals(target.textValue())) throw WorkerJson.invalid();
             JdbcPredicate predicate = JdbcPredicate.parse(source.whereCondition, source.jdbc.recordSchema());
             return new JdbcChainSnapshotPlan(source, sink, new RecordJdbcPlan(RecordSnapshotSupport.schema(transform.outputSpecs()),
-                    sink.jdbc, mappings, budgets), actual, predicate, transform);
+                    sink.jdbc, mappings, budgets, writeMode), actual, predicate, transform);
         } catch (IOException | RuntimeException failure) {
             throw WorkerJson.invalid();
         }
@@ -96,7 +108,53 @@ final class JdbcChainSnapshotPlan {
                 watermark == null ? null : watermark.columns());
         this.lastSource = raw;
         RecordSource delegate = ObservedRecordSource.wrap(raw, metrics, source.nodeId, "JDBC_SOURCE");
+        if (records.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED) {
+            int index = source.jdbc.recordSchema().indexOf(source.deleteFlagColumn);
+            if (index < 0) throw new IllegalStateException("INVALID_PLAN");
+            boolean[] flag = new boolean[1];
+            RecordSource flagged = new FlagSource(delegate, index, flag);
+            return new MarkedSource(new ChainRecordSource(flagged, transform, hooks, startedNanos,
+                    records.budgets().timeoutSeconds(), metrics), flag);
+        }
         return new ChainRecordSource(delegate, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
+    }
+
+    /** Reads the frozen delete flag from the input row before the transform chain can drop it. */
+    private static final class FlagSource implements RecordSource {
+        private final RecordSource delegate;
+        private final int index;
+        private final boolean[] flag;
+
+        FlagSource(RecordSource delegate, int index, boolean[] flag) {
+            this.delegate = delegate;
+            this.index = index;
+            this.flag = flag;
+        }
+
+        @Override public void read(RowConsumer consumer) throws Exception {
+            delegate.read(row -> {
+                Object value = row.get(index);
+                if (!(value instanceof Boolean)) throw new IllegalArgumentException("INVALID_VALUE");
+                flag[0] = ((Boolean) value).booleanValue();
+                consumer.accept(row);
+            });
+        }
+
+        @Override public void close() throws Exception { delegate.close(); }
+    }
+
+    private static final class MarkedSource implements DeleteMarkedSource {
+        private final RecordSource delegate;
+        private final boolean[] flag;
+
+        MarkedSource(RecordSource delegate, boolean[] flag) {
+            this.delegate = delegate;
+            this.flag = flag;
+        }
+
+        @Override public void read(RowConsumer consumer) throws Exception { delegate.read(consumer); }
+        @Override public void close() throws Exception { delegate.close(); }
+        @Override public boolean markedForDelete() { return flag[0]; }
     }
 
     void watermark(JdbcWatermark value) { this.watermark = value; }

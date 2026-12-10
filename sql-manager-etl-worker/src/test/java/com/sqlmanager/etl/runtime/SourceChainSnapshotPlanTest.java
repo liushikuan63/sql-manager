@@ -144,6 +144,47 @@ class SourceChainSnapshotPlanTest {
         }
     }
 
+    @Test void jdbcChainAcceptsTheV6UpsertModeAndRejectsItUnderOlderCapabilities() throws Exception {
+        ObjectNode frame = jdbcFrame();
+        object(frame, "/snapshot").put("capabilityVersion", "jdbc-chain-v6-upsert-v1");
+        object(frame, "/snapshot/plan/budgets").put("writeMode", "UPSERT");
+        object(frame, bindingConfig(frame, "write")).put("writeMode", "UPSERT");
+        WorkerStart parsed = WorkerStart.parse(rehash(frame));
+        assertNotNull(parsed.jdbcChainPlan);
+        assertEquals(RecordJdbcPlan.WriteMode.UPSERT, parsed.jdbcChainPlan.records.writeMode());
+
+        for (String capability : List.of("jdbc-chain-v5-watermark-v1", "jdbc-chain-v4", "jdbc-chain-v1")) {
+            ObjectNode old = frame.deepCopy();
+            object(old, "/snapshot").put("capabilityVersion", capability);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(old)), capability);
+        }
+    }
+
+    @Test void deleteMarkedNeedsAFrozenBooleanFlagAndTheV6Capability() throws Exception {
+        ObjectNode frame = jdbcFrame();
+        object(frame, "/snapshot").put("capabilityVersion", "jdbc-chain-v6-upsert-v1");
+        object(frame, "/snapshot/plan/budgets").put("writeMode", "DELETE_MARKED");
+        object(frame, bindingConfig(frame, "write")).put("writeMode", "DELETE_MARKED");
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), "missing flag");
+
+        ObjectNode flagged = frame.deepCopy();
+        ObjectNode frozenSource = object(flagged, "/snapshot/plan/source");
+        column((ArrayNode) frozenSource.get("columns"), "deleted", java.sql.Types.BOOLEAN, "BOOLEAN", 1, 0, true, "BOOLEAN");
+        frozenSource.put("deleteFlagColumn", "deleted");
+        object(flagged, bindingConfig(flagged, "read")).put("deleteFlagColumn", "deleted");
+        ArrayNode fields = defaultFields().deepCopy();
+        fields.addObject().put("name", "deleted").put("type", "BOOLEAN").put("nullable", true);
+        object(flagged, "/snapshot/plan/steps/0").set("inputFields", fields.deepCopy());
+        WorkerStart accepted = WorkerStart.parse(rehash(flagged));
+        assertNotNull(accepted.jdbcChainPlan);
+        assertEquals(RecordJdbcPlan.WriteMode.DELETE_MARKED, accepted.jdbcChainPlan.records.writeMode());
+        assertEquals("deleted", accepted.jdbcChainPlan.source.deleteFlagColumn);
+
+        ObjectNode wrongCapability = flagged.deepCopy();
+        object(wrongCapability, "/snapshot").put("capabilityVersion", "jdbc-chain-v5-watermark-v1");
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(wrongCapability)));
+    }
+
     @Test void jdbcChainRejectsUnsignedUnsupportedColumnsAndUnboundPredicates() {
         List<Consumer<ObjectNode>> edits = List.of(
                 f -> object(f, "/snapshot/plan/source/columns/0").put("unsigned", true),
