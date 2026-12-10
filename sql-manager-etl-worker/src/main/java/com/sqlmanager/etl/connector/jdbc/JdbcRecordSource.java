@@ -14,16 +14,23 @@ public final class JdbcRecordSource implements RecordSource {
     private final JdbcTable table;
     private final JdbcPredicate predicate;
     private final JdbcBatchExecutor.Run run;
+    private final boolean previewReadLimit;
     private boolean transactionStarted;
     private boolean read;
     private boolean closed;
 
     public JdbcRecordSource(Connection connection, JdbcTable table, JdbcPredicate predicate,
                             JdbcBudgets budgets, ExecutionHooks hooks) {
+        this(connection, table, predicate, budgets, hooks, false);
+    }
+
+    public JdbcRecordSource(Connection connection, JdbcTable table, JdbcPredicate predicate,
+                            JdbcBudgets budgets, ExecutionHooks hooks, boolean previewReadLimit) {
         this.connection = java.util.Objects.requireNonNull(connection);
         this.table = java.util.Objects.requireNonNull(table);
         this.predicate = java.util.Objects.requireNonNull(predicate);
         this.run = new JdbcBatchExecutor.Run(budgets, hooks, System::nanoTime);
+        this.previewReadLimit = previewReadLimit;
     }
 
     @Override public void read(RowConsumer consumer) throws Exception {
@@ -81,7 +88,10 @@ public final class JdbcRecordSource implements RecordSource {
                     while (true) {
                         run.checkpoint();
                         if (!rows.next()) break;
-                        if (++run.readRows > run.budgets.maxRows()) throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
+                        if (++run.readRows > run.budgets.maxRows()) {
+                            if (previewReadLimit) throw new PreviewLimitReached(PreviewLimitReached.Reason.READ_ROW_LIMIT);
+                            throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
+                        }
                         com.sqlmanager.etl.core.TypedRecord row = JdbcValues.read(rows, columns, table.dialect(), run);
                         if (rows.getWarnings() != null || (table.dialect() != JdbcDialect.MYSQL8
                                 && (statement.getWarnings() != null || connection.getWarnings() != null))) {

@@ -1,5 +1,6 @@
 package com.sqlmanager.etl.connector.file;
 
+import com.sqlmanager.etl.connector.jdbc.PreviewLimitReached;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
 import com.sqlmanager.etl.core.RecordSchema;
 
@@ -62,16 +63,26 @@ public final class FileRecordSource implements RecordSource {
         asset = TrustedFileAsset.open(root, assetId, sizeBytes);
         CheckedInput counted = new CheckedInput(asset.input(), sizeBytes);
         InputStream input = new BufferedInputStream(counted, 8192);
-        switch (format) {
-            case CSV -> new CsvRecordCodec().read(input, schema, limits, consumer::accept);
-            case JSON_ARRAY -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.ARRAY, consumer::accept);
-            case NDJSON -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.NDJSON, consumer::accept);
+        PreviewLimitReached previewStopped = null;
+        try {
+            switch (format) {
+                case CSV -> new CsvRecordCodec().read(input, schema, limits, consumer::accept);
+                case JSON_ARRAY -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.ARRAY, consumer::accept);
+                case NDJSON -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.NDJSON, consumer::accept);
+            }
+        } catch (PreviewLimitReached stopped) {
+            previewStopped = stopped;
+            byte[] drainBuffer = new byte[8192];
+            while (input.read(drainBuffer) != -1) {
+                interrupted();
+            }
         }
         if (closed) throw new IllegalStateException("FILE_SOURCE_STATE");
         interrupted();
         if (input.read() != -1 || !counted.eof || counted.count != sizeBytes) throw new IOException("FILE_ASSET_SIZE");
         if (!MessageDigest.isEqual(expectedHash, counted.digest.digest())) throw new IOException("FILE_ASSET_DIGEST");
         asset.verify();
+        if (previewStopped != null) throw previewStopped;
     }
 
     @Override

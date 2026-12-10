@@ -193,6 +193,14 @@ final class RuntimeTestSupport {
                         .getBytes(StandardCharsets.UTF_8);
                 output.writeInt(value.length);
                 output.write(value);
+            } else if (frame.has("previewVersion")) {
+                ObjectNode binding = frame.deepCopy();
+                binding.remove("connections");
+                binding.remove("sealedConnections");
+                byte[] value = ("etl-preview-start-v1\0" + WorkerJson.canonical(binding).toString())
+                        .getBytes(StandardCharsets.UTF_8);
+                output.writeInt(value.length);
+                output.write(value);
             }
         }
         return bytes.toByteArray();

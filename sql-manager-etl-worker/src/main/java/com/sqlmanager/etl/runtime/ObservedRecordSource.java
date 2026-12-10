@@ -2,6 +2,7 @@ package com.sqlmanager.etl.runtime;
 
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
 import com.sqlmanager.etl.connector.jdbc.FailureCode;
+import com.sqlmanager.etl.connector.jdbc.PreviewLimitReached;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
 
 /** Counts typed source deliveries before transforms; downstream rejection is never a source error. */
@@ -114,7 +115,7 @@ final class ObservedRecordSource implements RecordSource {
     }
 
     private void log(Throwable failure) {
-        if (errorLogged) return;
+        if (errorLogged || failure instanceof PreviewLimitReached) return;
         errorLogged = true;
         NodeMetrics.ErrorCode code = failure instanceof ExecutionHooks.Halt halt && halt.code() == FailureCode.CANCELLED
                 ? NodeMetrics.ErrorCode.CANCELLED : failure instanceof java.sql.SQLTimeoutException
