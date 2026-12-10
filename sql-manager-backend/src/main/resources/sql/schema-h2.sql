@@ -558,3 +558,23 @@ CREATE TABLE IF NOT EXISTS t_etl_run_sink_result (
     sink_json TEXT NULL, create_time TIMESTAMP NOT NULL, update_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_run_sink UNIQUE(run_id, node_id)
 );
+
+-- EXP-12C: terminal-notification outbox. Written in the same transaction as the terminal run fact;
+-- delivery is at-least-once and deduplicated by dedupe_key. The management ledger stays at 6, so an
+-- existing v6 database must create this table offline before deploying a notifying build.
+CREATE TABLE IF NOT EXISTS t_etl_notify_outbox (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    event_type VARCHAR(32) NOT NULL,
+    dedupe_key VARCHAR(160) NOT NULL,
+    payload_json TEXT NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMP NULL,
+    last_error VARCHAR(80) NULL,
+    create_time TIMESTAMP NOT NULL,
+    update_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_notify_outbox UNIQUE(dedupe_key)
+);
