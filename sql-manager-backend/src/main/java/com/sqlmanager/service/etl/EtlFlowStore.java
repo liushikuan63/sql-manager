@@ -63,6 +63,9 @@ public class EtlFlowStore {
     private static final Set<String> STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED",
             "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED")));
+    /** EXP-12C: only these transitions emit a terminal notification. */
+    private static final Set<String> NOTIFY_TERMINAL = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "SUCCEEDED", "FAILED", "CANCELLED", "PARTIALLY_COMMITTED", "COMMIT_OUTCOME_UNKNOWN")));
     private static final Set<String> SENSITIVE_KEYS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "password", "passwd", "pwd", "secret", "clientsecret", "credentials", "credential", "username",
             "token", "accesstoken", "refreshtoken", "apikey", "accesskey", "secretkey", "privatekey",
@@ -1078,8 +1081,15 @@ public class EtlFlowStore {
                     // rewrite of the settlement or summary is unresolved rather than silent.
                     throw error(partial ? "ETL_PARTIAL_COMMIT_UNRESOLVED" : "ETL_RESULT_SUMMARY_CONFLICT", 409);
                 }
-            } else if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
-                    id, expectedGeneration, hash, encoded, now()) != 1) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+            } else {
+                if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
+                        id, expectedGeneration, hash, encoded, now()) != 1) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("runId", id);
+                payload.put("status", normalized.get("status").textValue());
+                EtlNotifyOutbox.enqueue(jdbc, json, id, expectedGeneration, hash,
+                        EtlNotifyOutbox.RUN_RESULT_RECORDED, payload, now());
+            }
             if (normalizedDiagnostics != null) {
                 List<ObjectNode> previous = jdbc.query("SELECT id,execution_generation,snapshot_hash,diagnostics_json FROM t_etl_run_diagnostics WHERE id=?",
                         (row, index) -> readNodeDiagnostics(current, row.getString("id"), row.getLong("execution_generation"),
@@ -1402,6 +1412,16 @@ public class EtlFlowStore {
             } else if (nextGeneration != expectedGeneration) {
                 changed = jdbc.update("UPDATE t_etl_target_lock SET execution_generation=? WHERE run_id=? AND execution_generation=?", nextGeneration, id, expectedGeneration);
                 if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            }
+            if (NOTIFY_TERMINAL.contains(nextStatus)) {
+                // Same transaction as the status CAS: the terminal fact and the intent cannot diverge.
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("runId", id);
+                payload.put("status", nextStatus);
+                // COMMIT_OUTCOME_UNKNOWN deliberately leaves end_time null, so the payload mirrors the row.
+                payload.put("endTime", "COMMIT_OUTCOME_UNKNOWN".equals(nextStatus) ? null : now.toInstant().toString());
+                EtlNotifyOutbox.enqueue(jdbc, json, id, nextGeneration, (String) current.get("snapshotHash"),
+                        EtlNotifyOutbox.RUN_TERMINAL, payload, now);
             }
             return run(id, false);
         }));
