@@ -161,6 +161,12 @@ beforeEach(() => {
   api.getFlow.mockResolvedValue(savedFlow())
   api.getFlows.mockResolvedValue(page([savedFlow()]))
   api.getFlowVersions.mockResolvedValue(page([]))
+  // Version detail is read both by loadDetail and by the run-parameter schema probe. The default
+  // answers per requested id with a parameterless published definition.
+  api.getFlowVersion.mockImplementation((_flowId, versionId) => Promise.resolve({
+    ...publishedVersion({ id: versionId }),
+    snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [] } }
+  }))
   api.getFlowRuns.mockResolvedValue(page([]))
   api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle unsupported', dbType: 'ORACLE' }], total: 4 })
   api.getSourceSchemas.mockImplementation(id => Promise.resolve(id === 3 ? ['archive', 'public'] : id === 2 ? ['catalog_b'] : ['mysql_catalog']))
@@ -1108,12 +1114,16 @@ describe('frozen run acceptance and status-idempotent cancellation', () => {
     const vm = await render()
     const selected = publishedVersion()
     const pending = vm.runVersion(selected)
+    // The schema probe is an await, so wait for it before the submission is observable.
+    await flushPromises()
     const [, body] = api.startFlowRun.mock.calls[0]
     selected.id = otherVersionId
     await vm.runVersion(publishedVersion({ id: otherVersionId }))
     await vm.loadDetail('versions', otherVersionId)
     expect(api.startFlowRun).toHaveBeenCalledTimes(1)
-    expect(api.getFlowVersion).not.toHaveBeenCalled()
+    // Exactly one schema read for the captured version, and none for the second selection.
+    expect(api.getFlowVersion.mock.calls.filter(([, id]) => id === versionId)).toHaveLength(1)
+    expect(api.getFlowVersion.mock.calls.filter(([, id]) => id === otherVersionId)).toHaveLength(0)
     expect(body).toEqual({ versionId })
     expect(vm.editorLocked).toBe(true)
     delayed.resolve(serverRun('QUEUED'))
@@ -1288,7 +1298,10 @@ describe('frozen run acceptance and status-idempotent cancellation', () => {
 
   it('does not let a late snapshot selection replace the version captured by an in-flight run', async () => {
     const old = deferred()
-    api.getFlowVersion.mockReturnValue(old.promise)
+    // Only the previewed version is slow; the run's own schema probe answers immediately.
+    api.getFlowVersion.mockImplementation((_flowId, id) => id === otherVersionId
+      ? old.promise
+      : Promise.resolve({ ...publishedVersion({ id }), snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [] } } }))
     const vm = await render()
     const preview = vm.loadDetail('versions', otherVersionId)
     await vm.runVersion(publishedVersion())
@@ -1297,6 +1310,54 @@ describe('frozen run acceptance and status-idempotent cancellation', () => {
     expect(vm.details.versions).toBeNull()
     expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId })
     expect(vm.runtimeRun.versionId).toBe(versionId)
+  })
+
+  it('opens the run parameter dialog from the version list when the published version declares parameters', async () => {
+    // No version detail is opened first: the run button itself must discover the declaration.
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.getFlowVersion.mockResolvedValue({
+      ...publishedVersion(),
+      snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [],
+        parameters: [{ name: 'cutoff', type: 'STRING', required: true }] } }
+    })
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    expect(api.getFlowVersion).toHaveBeenCalledWith(flowId, versionId)
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+    expect(vm.runParameterDialog.open).toBe(true)
+    expect(vm.runParameterDialog.schema).toEqual([{ name: 'cutoff', type: 'STRING', required: true }])
+    expect(vm.runParameterValidation.ok).toBe(false)
+    // Supplying the required value enables submission and sends the exact resolved map.
+    vm.setRunParameterValue({ name: 'cutoff', type: 'STRING' }, '2026-01-01')
+    expect(vm.runParameterValidation.ok).toBe(true)
+    await vm.submitRunParameters()
+    expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId, parameters: { cutoff: '2026-01-01' } })
+    expect(vm.runParameterDialog.open).toBe(false)
+  })
+
+  it('submits directly without a dialog when the published version declares no parameters', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.getFlowVersion.mockResolvedValue({
+      ...publishedVersion(),
+      snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [], parameters: [] } }
+    })
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    expect(api.getFlowVersion).toHaveBeenCalledWith(flowId, versionId)
+    expect(vm.runParameterDialog.open).toBe(false)
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId })
+  })
+
+  it('refuses to submit when the parameter declaration cannot be read', async () => {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.getFlowVersion.mockRejectedValue(httpFailure(503, 'ETL_STORE_UNAVAILABLE'))
+    const vm = await render()
+    await vm.runVersion(publishedVersion())
+    // Fail closed: without the declaration we cannot prove no parameters are required.
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+    expect(vm.runParameterDialog.open).toBe(false)
+    expect(vm.operationError).toContain('ETL_STORE_UNAVAILABLE')
   })
 
   it('preserves cancellation 409, refreshes COMMIT_OUTCOME_UNKNOWN, and never force-cancels or reruns', async () => {
