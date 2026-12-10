@@ -362,8 +362,12 @@ public class EtlRunService {
         }
         boolean fileDag = EtlDagPlanner.supports(capability.textValue());
         if (fileDag) {
-            try { EtlDagPlanner.validateSnapshot(snapshot); }
-            catch (EtlGraphContract.ContractException unsafe) { throw failure("ETL_SNAPSHOT_CORRUPT", 503); }
+            try { EtlDagPlanner.validateSnapshot(snapshot, store::resolveSubflow); }
+            catch (EtlGraphContract.ContractException unsafe) {
+                if ("ETL_SUBFLOW_STALE".equals(unsafe.getCode())) throw failure("ETL_SUBFLOW_STALE", 409);
+                if ("ETL_SUBFLOW_INVALID".equals(unsafe.getCode())) throw failure("ETL_SUBFLOW_INVALID", 422);
+                throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            }
         }
         boolean httpOutput = EtlFileOutputContract.httpSource(capability.textValue());
         boolean jdbcFileOutput = EtlFileOutputContract.jdbcSource(capability.textValue());

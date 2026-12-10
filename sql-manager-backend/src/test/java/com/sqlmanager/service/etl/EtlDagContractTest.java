@@ -12,12 +12,33 @@ import static org.junit.jupiter.api.Assertions.*;
 class EtlDagContractTest {
     private static final ObjectMapper JSON = new ObjectMapper();
 
-    @Test void appliesRecognizesUnionLookupAndJoinOnly() {
+    @Test void appliesRecognizesUnionLookupJoinAndSubflow() {
         assertTrue(EtlDagContract.applies(definition("UNION_ALL")));
         assertTrue(EtlDagContract.applies(definition("LOOKUP")));
         assertTrue(EtlDagContract.applies(definition("JOIN")));
+        assertTrue(EtlDagContract.applies(definition("SUBFLOW")));
         assertFalse(EtlDagContract.applies(definition("MAP")));
         assertFalse(EtlDagContract.applies(null));
+    }
+
+    @Test void subflowGraphWithoutUnionAllPassesAndRoutesToTheSubflowValidator() {
+        ObjectNode graph = subflowGraph();
+        assertDoesNotThrow(() -> EtlDagContract.validate(graph));
+        assertEquals("file-dag-v5", EtlDagPlanner.capability(graph));
+        assertEquals(EtlDagContract.validate(graph.deepCopy()), EtlGraphContract.validate(graph.deepCopy()));
+    }
+
+    @Test void subflowConfigIsRejectedByTheLinearChainContract() {
+        ObjectNode graph = subflowGraph();
+        assertEquals("ETL_OPERATOR_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlChainContract.validate(graph)).getCode());
+    }
+
+    @Test void subflowConfigUsesItsOwnContractCodeAndNotAChainCode() {
+        ObjectNode graph = subflowGraph();
+        ((ObjectNode) graph.at("/nodes/2/config")).put("extra", true);
+        assertEquals("ETL_SUBFLOW_INVALID", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(graph)).getCode());
     }
 
     @Test void lookupGraphWithoutUnionAllPassesAndPlainV1GraphStillRequiresIt() {
@@ -59,6 +80,29 @@ class EtlDagContractTest {
             assertEquals("ETL_OPERATOR_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
                     () -> EtlChainContract.validate(graph)).getCode());
         }
+    }
+
+    /** FILE_SOURCE -> MAP -> SUBFLOW -> JDBC_SINK, the smallest legal v5 outer graph. */
+    private static ObjectNode subflowGraph() {
+        ObjectNode graph = JSON.createObjectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "src").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "CSV")
+                .set("fields", fields("id", "INT64"));
+        ArrayNode mappings = nodes.addObject().put("id", "project").put("kind", "MAP")
+                .putObject("config").putArray("mappings");
+        mappings.addObject().put("source", "id").put("target", "id");
+        ObjectNode config = nodes.addObject().put("id", "sub").put("kind", "SUBFLOW").putObject("config")
+                .put("flowId", "0b6b6e2f-5b8c-4a45-9d5b-4f5c9d5f7c11").put("versionNo", 3);
+        config.putArray("inputMap").addObject().put("outer", "id").put("inner", "uid");
+        config.putArray("outputMap").addObject().put("inner", "uid").put("outer", "id");
+        nodes.addObject().put("id", "sink").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "out");
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "src", "project", "in");
+        edge(edges, "b", "project", "sub", "in");
+        edge(edges, "c", "sub", "sink", "in");
+        return graph;
     }
 
     private static ObjectNode definition(String kind) {

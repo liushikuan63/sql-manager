@@ -10,6 +10,7 @@ import com.sqlmanager.service.etl.EtlFlowStore;
 import com.sqlmanager.service.etl.EtlFlowStore.ReleaseSource;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import com.sqlmanager.service.etl.EtlSubflowContract;
 import com.sqlmanager.service.etl.EtlEnvironment;
 import com.sqlmanager.service.etl.EtlEnvironmentBinding;
 import com.sqlmanager.service.etl.EtlEnvironmentProvider;
@@ -203,20 +204,21 @@ class EtlFlowControllerTest {
         when(store.getDraftForValidation(FLOW, 4L)).thenReturn(Collections.singletonMap("definition", definition));
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1).put("capabilityVersion", "jdbc-batch-v1");
         snapshot.putObject("plan").put("checked", true);
-        when(compiler.compile(definition)).thenReturn(snapshot);
+        when(compiler.compile(eq(definition), any(EtlSubflowContract.Resolver.class))).thenReturn(snapshot);
         http.perform(operator(post("/etl/flows/" + FLOW + "/validate")).content("{\"expectedRevision\":4}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.valid").value(true))
                 .andExpect(jsonPath("$.data.draftRevision").value(4))
                 .andExpect(jsonPath("$.data.plan.checked").value(true));
         verify(store).getDraftForValidation(FLOW, 4L);
-        verify(compiler).compile(definition);
+        // EXP-11C: validation resolves fixed-version SUBFLOW references through the store.
+        verify(compiler).compile(eq(definition), any(EtlSubflowContract.Resolver.class));
     }
 
     @Test
     void publishCompilesTheLockedDefinitionWithoutOpeningAnotherDraftRead() throws Exception {
         JsonNode definition = JSON.readTree(CREATE).path("definition");
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1);
-        when(compiler.compile(definition)).thenReturn(snapshot);
+        when(compiler.compile(eq(definition), any(EtlSubflowContract.Resolver.class))).thenReturn(snapshot);
         when(store.publish(eq(7L), eq(FLOW), eq(4L), eq("publish-1"), any(EtlEnvironment.class), any())).thenAnswer(invocation -> {
             Function<JsonNode, JsonNode> factory = invocation.getArgument(5);
             assertEquals(snapshot, factory.apply(definition));
@@ -225,7 +227,7 @@ class EtlFlowControllerTest {
         http.perform(operator(post("/etl/flows/" + FLOW + "/publish"))
                 .header("Idempotency-Key", "publish-1").content("{\"expectedRevision\":4}"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value(VERSION));
-        verify(compiler).compile(definition);
+        verify(compiler).compile(eq(definition), any(EtlSubflowContract.Resolver.class));
         verify(store, never()).getDraftForValidation(anyString(), anyLong());
     }
 
@@ -463,7 +465,7 @@ class EtlFlowControllerTest {
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1).put("capabilityVersion", "jdbc-batch-v1");
         snapshot.set("definition", definition.deepCopy());
         when(store.getDraftForValidation(FLOW, 4L)).thenReturn(Collections.singletonMap("definition", definition));
-        when(compiler.compile(definition)).thenReturn(snapshot);
+        when(compiler.compile(eq(definition), any(EtlSubflowContract.Resolver.class))).thenReturn(snapshot);
         http.perform(operator(post("/etl/flows/" + FLOW + "/validate"))
                         .content("{\"expectedRevision\":4,\"environmentCode\":\"dev\"}"))
                 .andExpect(status().isOk())
@@ -493,7 +495,7 @@ class EtlFlowControllerTest {
         ObjectNode storedBinding = EtlEnvironmentBinding.describe(definition, snapshot, new EtlEnvironment("prod", "Production"));
         stored.put("binding", storedBinding); stored.put("bindingsHash", String.join("", Collections.nCopies(64, "f")));
         when(store.getVersion(FLOW, VERSION)).thenReturn(stored);
-        when(compiler.compile(definition)).thenReturn(snapshot);
+        when(compiler.compile(eq(definition), any(EtlSubflowContract.Resolver.class))).thenReturn(snapshot);
 
         http.perform(operator(post("/etl/flows/" + FLOW + "/versions/" + VERSION + "/validate")).content("{}"))
                 .andExpect(status().isOk())
@@ -505,7 +507,7 @@ class EtlFlowControllerTest {
         verify(store).getVersion(FLOW, VERSION);
         verify(store, never()).publish(anyLong(), anyString(), anyLong(), anyString(), any(), any());
         verify(store, never()).updateDraft(anyLong(), anyString(), anyLong(), anyString(), anyString(), any());
-        verify(compiler).compile(definition);
+        verify(compiler).compile(eq(definition), any(EtlSubflowContract.Resolver.class));
     }
 
     @Test

@@ -87,13 +87,14 @@ final class EtlWorkerProtocol {
     }
 
     /**
-     * Only the owning trusted snapshot decides whether a RESULT may expand rows. file-dag-v4
-     * admits 1:N JOIN expansion (2); the fixed EXP-09 stateful set keeps 1; everything else 0.
+     * Only the owning trusted snapshot decides whether a RESULT may expand rows. file-dag-v4 and
+     * file-dag-v5 admit 1:N JOIN expansion (2); the fixed EXP-09 stateful set keeps 1; everything else 0.
      */
     static int cardinalityExpectation(JsonNode snapshot) {
         if (snapshot == null) return 0;
         String capability = snapshot.path("capabilityVersion").asText();
-        if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability)) return 2;
+        // EXP-11C: a v5 inline graph may contain JOIN, so it keeps the widened expectation.
+        if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability) || EtlDagPlanner.SUBFLOW_CAPABILITY.equals(capability)) return 2;
         return EtlJdbcCompiler.statefulChainCapability(capability) ? 1 : 0;
     }
 

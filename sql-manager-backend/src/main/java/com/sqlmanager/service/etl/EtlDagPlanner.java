@@ -19,43 +19,88 @@ final class EtlDagPlanner {
     static final String STRING_CAPABILITY = "file-dag-v2";
     static final String LOOKUP_CAPABILITY = "file-dag-v3";
     static final String JOIN_CAPABILITY = "file-dag-v4";
+    static final String SUBFLOW_CAPABILITY = EtlSubflowContract.CAPABILITY;
     static final int SNAPSHOT_BYTES = 1048576;
+    private static final int MAX_STEPS = 30;
 
     private EtlDagPlanner() { }
 
     static boolean supports(String capability) {
         return CAPABILITY.equals(capability) || STRING_CAPABILITY.equals(capability)
-                || LOOKUP_CAPABILITY.equals(capability) || JOIN_CAPABILITY.equals(capability);
+                || LOOKUP_CAPABILITY.equals(capability) || JOIN_CAPABILITY.equals(capability)
+                || SUBFLOW_CAPABILITY.equals(capability);
     }
 
-    /** Frozen graph-only derivation; JOIN wins over LOOKUP, which wins over STRING. */
+    /** Frozen graph-only derivation; SUBFLOW wins over JOIN, which wins over LOOKUP, which wins over STRING. */
     static String capability(JsonNode graph) {
+        boolean subflow = false;
         boolean lookup = false;
         boolean join = false;
         boolean string = false;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
-            if ("JOIN".equals(kind)) join = true;
+            if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) subflow = true;
+            else if ("JOIN".equals(kind)) join = true;
             else if ("LOOKUP".equals(kind)) lookup = true;
             else if ("STRING".equals(kind)) string = true;
         }
+        if (subflow) return SUBFLOW_CAPABILITY;
         if (join) return JOIN_CAPABILITY;
         if (lookup) return LOOKUP_CAPABILITY;
         if (string) return STRING_CAPABILITY;
         return CAPABILITY;
     }
 
+    /**
+     * Contract section 6: without a resolver a SUBFLOW graph cannot be inlined, so it is rejected
+     * rather than published with an incomplete plan.
+     */
     static ObjectNode compile(JsonNode definition) {
         ObjectNode graph = EtlDagContract.validate(definition);
+        if (SUBFLOW_CAPABILITY.equals(capability(graph))) throw invalid("ETL_SUBFLOW_INVALID");
+        return derivePlain(graph);
+    }
+
+    /** Publication-time compile: inlines every SUBFLOW and freezes the reference set. */
+    static ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver) {
+        ObjectNode graph = EtlDagContract.validate(definition);
+        EtlSubflowContract.Expansion expansion =
+                EtlSubflowContract.expand(graph, resolver, EtlSubflowContract.Mode.PUBLISH);
+        ObjectNode result = expansion == null ? derivePlain(graph) : deriveExpanded(expansion, graph);
+        if (result.get("steps").size() > MAX_STEPS) throw invalid("ETL_SUBFLOW_INVALID");
+        return result;
+    }
+
+    /** Step derivation for an already-expanded plain graph; no SUBFLOW node may remain. */
+    static ObjectNode derivePlain(ObjectNode graph) {
+        for (JsonNode node : graph.get("nodes")) {
+            if (EtlSubflowContract.CAPABILITY_KIND.equals(node.get("kind").textValue())) {
+                throw invalid("ETL_SUBFLOW_INVALID");
+            }
+        }
+        return derive(graph, null);
+    }
+
+    private static ObjectNode deriveExpanded(EtlSubflowContract.Expansion expansion, ObjectNode outer) {
+        ObjectNode result = derive(expansion.graph, expansion);
+        ObjectNode plan = JsonNodeFactory.instance.objectNode();
+        plan.set("steps", result.get("steps"));
+        plan.set("outputFields", result.get("outputFields"));
+        plan.set("expandedDefinition", expansion.graph);
+        plan.set("subflowRefs", expansion.refs);
+        return plan;
+    }
+
+    private static ObjectNode derive(ObjectNode graph, EtlSubflowContract.Expansion expansion) {
         // Port-aware parents: LOOKUP splits main/lookup, JOIN splits left/right, and
         // UNION_ALL keeps its existing in0..in7 ordering.
-        Map<String, Map<String, String>> parents = new HashMap<>();
-        for (JsonNode node : graph.get("nodes")) parents.put(node.get("id").textValue(), new LinkedHashMap<>());
+        Map<String, Map<String, String>> parents = new HashMap<String, Map<String, String>>();
+        for (JsonNode node : graph.get("nodes")) parents.put(node.get("id").textValue(), new LinkedHashMap<String, String>());
         for (JsonNode edge : graph.get("edges")) {
             parents.get(edge.get("target").textValue())
                     .put(edge.get("targetPort").textValue(), edge.get("source").textValue());
         }
-        Map<String, ArrayNode> outputs = new HashMap<>();
+        Map<String, ArrayNode> outputs = new HashMap<String, ArrayNode>();
         ArrayNode steps = JsonNodeFactory.instance.arrayNode();
         ArrayNode finalFields = null;
         int maximum = 0;
@@ -110,7 +155,20 @@ final class EtlDagPlanner {
                 step.set("inputFields", input.deepCopy());
                 step.set("rightFields", secondary.deepCopy());
                 step.set("outputFields", EtlLookupJoinContract.outputFields("JOIN", node.get("config"), input, secondary));
-            } else step = EtlChainPlanner.step(node, input, maximum);
+            } else {
+                boolean boundary = expansion != null && expansion.isBoundary(id);
+                if (input == null) throw invalid(boundary ? "ETL_SUBFLOW_INVALID" : "ETL_CHAIN_SCHEMA_INVALID");
+                if (boundary) {
+                    // A missing outer field or a mismatched declaration is a SUBFLOW config problem.
+                    try {
+                        step = EtlChainPlanner.step(node, input, maximum);
+                    } catch (EtlGraphContract.ContractException failure) {
+                        throw invalid("ETL_SUBFLOW_INVALID");
+                    }
+                } else step = EtlChainPlanner.step(node, input, maximum);
+            }
+            // Section 2.2: a boundary MAP must reproduce the referenced declaration exactly.
+            if (expansion != null) expansion.checkBoundary(id, step);
             outputs.put(id, ((ArrayNode) step.get("outputFields")).deepCopy());
             steps.add(step);
         }
@@ -122,13 +180,57 @@ final class EtlDagPlanner {
     }
 
     static void validateSnapshot(JsonNode snapshot) {
-        fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan", "connections", "targetKeys");
+        validateSnapshot(snapshot, null);
+    }
+
+    /**
+     * Contract section 3.2: publication and every run start re-query each referenced row, so a changed
+     * or deleted version surfaces as {@code ETL_SUBFLOW_STALE} instead of executing a stale inline plan.
+     */
+    static void validateSnapshot(JsonNode snapshot, EtlSubflowContract.Resolver resolver) {
+        String capability = text(snapshot, "capabilityVersion", 64, false);
+        boolean subflow = SUBFLOW_CAPABILITY.equals(capability);
+        if (subflow) {
+            fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan", "connections", "targetKeys",
+                    "expandedDefinition", "subflowRefs");
+        } else {
+            fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan", "connections", "targetKeys");
+        }
         integer(snapshot, "protocolVersion", 2, 2);
-        if (snapshot.size() != 6 || !supports(text(snapshot, "capabilityVersion", 64, false))
+        if (snapshot.size() != (subflow ? 8 : 6) || !supports(capability)
                 || snapshot.toString().getBytes(StandardCharsets.UTF_8).length > SNAPSHOT_BYTES) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
         ObjectNode graph = EtlDagContract.validate(snapshot.get("definition"));
-        if (!capability(graph).equals(snapshot.get("capabilityVersion").textValue())) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
-        ObjectNode derived = compile(graph);
+        if (!capability(graph).equals(capability)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+        ObjectNode derived;
+        ObjectNode stepGraph = graph;
+        if (subflow) {
+            if (resolver == null) throw invalid("ETL_SUBFLOW_INVALID");
+            EtlSubflowContract.Expansion expansion =
+                    EtlSubflowContract.expand(graph, resolver, EtlSubflowContract.Mode.REPLAY);
+            if (expansion == null) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            // A changed or removed referenced row makes the frozen triple set disagree first.
+            if (!EtlChainPlanner.same(expansion.refs, snapshot.get("subflowRefs"))) throw invalid("ETL_SUBFLOW_STALE");
+            EtlSubflowContract.validateRefs(snapshot.get("subflowRefs"));
+            JsonNode expanded = snapshot.get("expandedDefinition");
+            if (expanded == null || !expanded.isObject()) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            for (JsonNode node : expanded.path("nodes")) {
+                if (EtlSubflowContract.CAPABILITY_KIND.equals(node.path("kind").asText())) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+            }
+            ObjectNode frozenExpanded;
+            try {
+                frozenExpanded = EtlDagContract.validateExpanded(expanded);
+            } catch (EtlGraphContract.ContractException unsafe) {
+                // Section 3.2: a frozen inline graph that no longer validates is treated as tampering.
+                throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            }
+            if (!EtlChainPlanner.same(expansion.graph, frozenExpanded)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");            derived = deriveExpanded(expansion, graph);
+            if (derived.get("steps").size() > MAX_STEPS) throw invalid("ETL_SUBFLOW_INVALID");
+            stepGraph = frozenExpanded;
+        } else {
+            derived = derivePlain(graph);
+        }
         JsonNode plan = snapshot.get("plan");
         fields(plan, "sources", "sink", "steps", "outputFields", "mappings", "budgets");
         if (plan.size() != 6 || !EtlChainPlanner.same(derived.get("steps"), plan.get("steps"))
@@ -136,7 +238,8 @@ final class EtlDagPlanner {
                 || !EtlChainPlanner.same(EtlChainPlanner.identityMappings(derived.get("outputFields")), plan.get("mappings"))) {
             throw invalid("ETL_CHAIN_SCHEMA_INVALID");
         }
-        Map<String, JsonNode> sources = new TreeMap<>();
+        // plan.sources / plan.sink stay bound to the outer file source and the single outer sink.
+        Map<String, JsonNode> sources = new TreeMap<String, JsonNode>();
         JsonNode sinkNode = null;
         for (JsonNode node : graph.get("nodes")) {
             if ("FILE_SOURCE".equals(node.get("kind").textValue())) sources.put(node.get("id").textValue(), node);
@@ -163,7 +266,7 @@ final class EtlDagPlanner {
                 "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
         if (sink.size() != 14 || sinkNode == null || !sinkNode.get("id").equals(sink.get("nodeId"))
                 || !EtlChainPlanner.same(sinkNode.get("config"), plan.get("budgets"))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
-        Map<Long, String> refs = new LinkedHashMap<>();
+        Map<Long, String> refs = new LinkedHashMap<Long, String>();
         EtlChainPlanner.bindTable(sink, sinkNode, refs);
         JsonNode connections = snapshot.get("connections");
         JsonNode targets = snapshot.get("targetKeys");

@@ -157,7 +157,7 @@ public class EtlFlowController {
         requireEnvironment(body, environment);
         long revision = revision(body);
         JsonNode definition = (JsonNode) store.getDraftForValidation(flowId, revision).get("definition");
-        ObjectNode snapshot = compiler.compile(definition);
+        ObjectNode snapshot = compiler.compile(definition, store::resolveSubflow);
         ObjectNode binding = EtlEnvironmentBinding.describe(definition, snapshot, environment);
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("valid", true);
@@ -181,7 +181,7 @@ public class EtlFlowController {
         long revision = revision(body);
         return Result.success(store.publish(actor(request), flowId, revision, key(request), environment, definition -> {
             try {
-                return compiler.compile(definition);
+                return compiler.compile(definition, store::resolveSubflow);
             } catch (EtlJdbcCompiler.CompilationException rejected) {
                 throw new EtlFlowException(rejected.getCode(), rejected.getStatus());
             } catch (EtlGraphContract.ContractException rejected) {
@@ -321,7 +321,9 @@ public class EtlFlowController {
         Map<String, Object> stored = store.getVersion(flowId, versionId);
         JsonNode snapshot = (JsonNode) stored.get("snapshot");
         JsonNode definition = snapshot.path("definition");
-        ObjectNode compiled = compiler.compile(definition);
+        // EXP-11C: re-resolving a frozen v5 version must re-read every referenced row, so a moved
+        // referenced version surfaces as ETL_SUBFLOW_STALE instead of a silently different plan.
+        ObjectNode compiled = compiler.compile(definition, store::resolveSubflow);
         ObjectNode binding = EtlEnvironmentBinding.describe(definition, compiled, environment);
         ObjectNode storedBinding = stored.get("binding") instanceof ObjectNode ? (ObjectNode) stored.get("binding") : null;
         boolean matches = storedBinding != null

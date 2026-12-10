@@ -21,7 +21,8 @@ final class EtlDagContract {
     static final int MAX_EDGES = 64;
     static final int MAX_SOURCES = 8;
     private static final Set<String> KINDS = new HashSet<>(Arrays.asList(
-            "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN", "JDBC_SINK"));
+            "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN",
+            "SUBFLOW", "JDBC_SINK"));
 
     private EtlDagContract() { }
 
@@ -30,18 +31,33 @@ final class EtlDagContract {
         if (nodes != null && nodes.isArray()) {
             for (JsonNode node : nodes) {
                 String kind = node.path("kind").asText();
-                if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)) return true;
+                if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)
+                        || EtlSubflowContract.CAPABILITY_KIND.equals(kind)) return true;
             }
         }
         return false;
     }
 
     static ObjectNode validate(JsonNode definition) {
+        return validate(definition, false, 4, 3);
+    }
+
+    /**
+     * EXP-11C: an expanded (inlined) graph is a plain graph whose UNION_ALL is optional, because a
+     * fixed-version SUBFLOW can inline to a purely linear chain that has no explicit merge node.
+     * Contract section 2.3 also admits a referenced flow of only three nodes, so the minimum edge
+     * count follows the node count rather than the outer graph's fixed lower bound.
+     */
+    static ObjectNode validateExpanded(JsonNode definition) {
+        return validate(definition, true, 3, 2);
+    }
+
+    private static ObjectNode validate(JsonNode definition, boolean unionOptional, int minimumNodes, int minimumEdges) {
         fields(definition, EtlParameterContract.definitionFields());
         EtlParameterContract.validateSchema(definition);
         integer(definition, "protocolVersion", 2, 2);
-        ArrayNode nodes = array(definition, "nodes", 4, MAX_NODES);
-        ArrayNode edges = array(definition, "edges", 3, MAX_EDGES);
+        ArrayNode nodes = array(definition, "nodes", minimumNodes, MAX_NODES);
+        ArrayNode edges = array(definition, "edges", minimumEdges, MAX_EDGES);
         Map<String, JsonNode> byId = new TreeMap<>();
         Map<String, Integer> in = new HashMap<>();
         Map<String, Integer> out = new HashMap<>();
@@ -51,6 +67,7 @@ final class EtlDagContract {
         int unions = 0;
         int lookups = 0;
         int joins = 0;
+        int subflows = 0;
         for (JsonNode node : nodes) {
             fields(node, "id", "kind", "config");
             String id = nodeId(node, "id");
@@ -70,16 +87,20 @@ final class EtlDagContract {
                 EtlLookupJoinContract.validateConfig("JOIN", config);
                 ports.put(id, new HashSet<>());
                 joins++;
+            } else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) {
+                EtlSubflowContract.validateConfig(config);
+                ports.put(id, new HashSet<>());
+                subflows++;
             } else EtlChainContract.config(kind, config);
             if ("FILE_SOURCE".equals(kind)) sources++;
             if ("JDBC_SINK".equals(kind)) sinks++;
             in.put(id, 0);
             out.put(id, 0);
         }
-        // EXP-11A/11B: LOOKUP and JOIN are themselves explicit DAG merges, so UNION_ALL
-        // is mandatory only for the legacy v1/v2 fan-in shape.
+        // EXP-11A/11B/11C: LOOKUP, JOIN and SUBFLOW are themselves explicit DAG merges or a
+        // single-in single-out boundary, so UNION_ALL is mandatory only for the legacy fan-in shape.
         if (sources < 1 || sources > MAX_SOURCES || sinks != 1
-                || (unions < 1 && lookups == 0 && joins == 0)) {
+                || (unions < 1 && lookups == 0 && joins == 0 && subflows == 0 && !unionOptional)) {
             throw invalid("ETL_INVALID_GRAPH");
         }
         Set<String> edgeIds = new HashSet<>();

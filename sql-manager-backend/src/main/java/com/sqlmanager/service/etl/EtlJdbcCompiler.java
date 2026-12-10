@@ -106,6 +106,14 @@ public class EtlJdbcCompiler {
     }
 
     public ObjectNode compile(JsonNode definition) {
+        return compile(definition, (EtlSubflowContract.Resolver) null);
+    }
+
+    /**
+     * EXP-11C: a SUBFLOW definition can only be published with a resolver, because the frozen snapshot
+     * must carry the referenced version identity and the fully inlined graph.
+     */
+    public ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver) {
         gate.assertReady();
         ObjectNode graph = EtlGraphContract.validate(definition);
         if (graph.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
@@ -116,7 +124,7 @@ public class EtlJdbcCompiler {
                 gate.assertReady();
                 return snapshot;
             }
-            return EtlDagContract.applies(graph) ? compileDag(definition, graph) : compileChain(definition, graph);
+            return EtlDagContract.applies(graph) ? compileDag(definition, graph, resolver) : compileChain(definition, graph);
         }
         Map<String, JsonNode> nodes = new HashMap<>();
         for (JsonNode node : graph.withArray("nodes")) nodes.put(node.path("kind").asText(), node);
@@ -252,8 +260,8 @@ public class EtlJdbcCompiler {
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
 
-    private ObjectNode compileDag(JsonNode definition, ObjectNode graph) {
-        ObjectNode derived = EtlDagPlanner.compile(graph);
+    private ObjectNode compileDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+        ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
         Map<String, JsonNode> inputs = new TreeMap<>();
         JsonNode sinkNode = null;
         for (JsonNode node : graph.get("nodes")) {
@@ -277,13 +285,18 @@ public class EtlJdbcCompiler {
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 2).put("capabilityVersion", EtlDagPlanner.capability(graph));
         snapshot.set("definition", definition.deepCopy());
         snapshot.set("plan", plan);
+        // Contract section 3.1: only a v5 snapshot carries the inlined graph and the frozen references.
+        if (EtlDagPlanner.SUBFLOW_CAPABILITY.equals(snapshot.get("capabilityVersion").textValue())) {
+            snapshot.set("expandedDefinition", derived.get("expandedDefinition"));
+            snapshot.set("subflowRefs", derived.get("subflowRefs"));
+        }
         ArrayNode refs = snapshot.putArray("connections");
         for (Map.Entry<Long, String> ref : references.entrySet()) {
             refs.addObject().put("id", ref.getKey()).put("configurationHash", ref.getValue())
                     .put("credentialRef", "datasource:" + ref.getKey());
         }
         snapshot.putArray("targetKeys").add(sink.get("tableIdentity").textValue());
-        EtlDagPlanner.validateSnapshot(snapshot);
+        EtlDagPlanner.validateSnapshot(snapshot, resolver);
         gate.assertReady();
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
