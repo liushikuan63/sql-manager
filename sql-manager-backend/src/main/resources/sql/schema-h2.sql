@@ -390,6 +390,47 @@ CREATE TABLE IF NOT EXISTS t_etl_target_lock (
     create_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_target_key UNIQUE(target_key)
 );
+
+-- EXP-12A: durable fixed-version schedules. The management ledger intentionally stays at 6
+-- (same decision as EXP-08C): fresh databases create these tables here; existing v6 databases
+-- require the same offline DDL before deploying a scheduler-capable build.
+CREATE TABLE IF NOT EXISTS t_etl_schedule (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    name VARCHAR(120) NOT NULL,
+    flow_id VARCHAR(36) NOT NULL,
+    version_id VARCHAR(36) NOT NULL,
+    version_no BIGINT NOT NULL,
+    parameters_json TEXT,
+    parameters_hash VARCHAR(64),
+    cron_expr VARCHAR(128) NOT NULL,
+    timezone VARCHAR(64) NOT NULL,
+    enabled SMALLINT NOT NULL DEFAULT 1,
+    misfire_policy VARCHAR(16) NOT NULL,
+    misfire_grace_seconds BIGINT NOT NULL,
+    max_catchup_slots INT NOT NULL,
+    overlap_policy VARCHAR(16) NOT NULL,
+    last_planned_at_utc TIMESTAMP NULL,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    update_time TIMESTAMP NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS t_etl_schedule_slot (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    schedule_id VARCHAR(36) NOT NULL,
+    slot_key VARCHAR(128) NOT NULL,
+    planned_at_utc TIMESTAMP NOT NULL,
+    local_planned_at VARCHAR(64) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    run_id VARCHAR(36),
+    attempts INT NOT NULL DEFAULT 0,
+    next_attempt_at TIMESTAMP NULL,
+    last_error VARCHAR(80),
+    create_time TIMESTAMP NOT NULL,
+    update_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_schedule_slot UNIQUE(schedule_id, slot_key)
+);
+
 -- Actual execution facts only. Legacy tasks intentionally have no fabricated phase rows.
 CREATE TABLE IF NOT EXISTS t_migration_task_phase (
     task_id BIGINT NOT NULL,
