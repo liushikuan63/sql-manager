@@ -33,8 +33,7 @@ import static org.mockito.Mockito.when;
  */
 class EtlEnvironmentFlowStoreTest {
     private static final String FLOW = "10000000-0000-8000-8000-000000000001";
-    private static final String SOURCE_IDENTITY = repeat('a', 64);
-    private static final String SINK_IDENTITY = repeat('b', 64);
+
 
     private final ObjectMapper json = new ObjectMapper();
 
@@ -45,6 +44,8 @@ class EtlEnvironmentFlowStoreTest {
 
         assertNotEquals(dev.dataSource.getId(), prod.dataSource.getId());
         assertNotEquals(EtlJdbcCompiler.configurationHash(dev.dataSource), EtlJdbcCompiler.configurationHash(prod.dataSource));
+        assertNotEquals(dev.sinkIdentity, prod.sinkIdentity);
+        assertNotEquals(dev.serverIdentity, prod.serverIdentity);
 
         Map<String, Object> devVersion = publish(dev, 1L, "dev-publish", dev.environment);
         Map<String, Object> prodVersion = publish(prod, 1L, "prod-publish", prod.environment);
@@ -53,8 +54,8 @@ class EtlEnvironmentFlowStoreTest {
 
         assertEquals("dev", devVersion.get("environmentCode"));
         assertEquals("prod", prodVersion.get("environmentCode"));
-        assertBinding(devVersion, dev, 1L);
-        assertBinding(prodVersion, prod, 1L);
+        assertBinding(devVersion, dev);
+        assertBinding(prodVersion, prod);
 
         assertEquals(devVersion.get("bindingsHash"), dev.store.getVersion(dev.flow(), (String) devVersion.get("id")).get("bindingsHash"));
         assertEquals(prodVersion.get("bindingsHash"), prod.store.getVersion(prod.flow(), (String) prodVersion.get("id")).get("bindingsHash"));
@@ -120,7 +121,7 @@ class EtlEnvironmentFlowStoreTest {
         Map<String, Object> run = deployment.store.createRun(7L, flow, (String) v1.get("id"), "run-v1", () -> { });
         assertEquals(firstHash, run.get("snapshotHash"));
         assertEquals(v1.get("id"), run.get("versionId"));
-        assertTrue(deployment.store.isTargetLocked(SINK_IDENTITY));
+        assertTrue(deployment.store.isTargetLocked(deployment.sinkIdentity));
         assertEquals("dev", v2.get("environmentCode"));
         assertNotNull(v2.get("binding"));
     }
@@ -160,7 +161,7 @@ class EtlEnvironmentFlowStoreTest {
                 definition -> snapshot(deployment, definition));
     }
 
-    private void assertBinding(Map<String, Object> version, Deployment deployment, long connectionId) {
+    private void assertBinding(Map<String, Object> version, Deployment deployment) {
         JsonNode binding = (JsonNode) version.get("binding");
         assertNotNull(binding);
         assertEquals(1, binding.path("schemaVersion").asInt());
@@ -174,7 +175,8 @@ class EtlEnvironmentFlowStoreTest {
         assertEquals("main", sink.path("ref").asText());
         assertEquals(deployment.dataSource.getId().longValue(), sink.path("connectionId").asLong());
         assertEquals(EtlJdbcCompiler.configurationHash(deployment.dataSource), sink.path("configurationHash").asText());
-        assertEquals(SINK_IDENTITY, sink.path("tableIdentity").asText());
+        assertEquals(deployment.sinkIdentity, sink.path("tableIdentity").asText());
+        assertEquals(deployment.serverIdentity, sink.path("serverIdentity").asText());
         assertEquals(version.get("bindingsHash"), EtlEnvironmentBinding.hash((ObjectNode) binding));
     }
 
@@ -257,22 +259,22 @@ class EtlEnvironmentFlowStoreTest {
         ObjectNode snapshot = json.createObjectNode().put("protocolVersion", 1);
         snapshot.set("definition", definition.deepCopy());
         ObjectNode plan = snapshot.putObject("plan");
-        plan.set("source", table("source", resolved, configurationHash, SOURCE_IDENTITY));
-        plan.set("sink", table("sink", resolved, configurationHash, SINK_IDENTITY));
+        plan.set("source", table("source", resolved, configurationHash, deployment.sourceIdentity, deployment.serverIdentity));
+        plan.set("sink", table("sink", resolved, configurationHash, deployment.sinkIdentity, deployment.serverIdentity));
         plan.putArray("mappings");
         plan.putObject("budgets");
         snapshot.putArray("connections").addObject().put("id", resolved.getId())
                 .put("configurationHash", configurationHash).put("credentialRef", "datasource:" + resolved.getId());
-        snapshot.putArray("targetKeys").add(SINK_IDENTITY);
+        snapshot.putArray("targetKeys").add(deployment.sinkIdentity);
         return snapshot;
     }
 
-    private ObjectNode table(String nodeId, DataSource dataSource, String configurationHash, String tableIdentity) {
+    private ObjectNode table(String nodeId, DataSource dataSource, String configurationHash, String tableIdentity, String serverIdentity) {
         ObjectNode table = json.createObjectNode().put("nodeId", nodeId).put("connectionId", dataSource.getId())
                 .put("configurationHash", configurationHash).put("dialect", "POSTGRESQL")
                 .put("catalog", dataSource.getDbName()).put("schema", "public")
                 .put("table", "source".equals(nodeId) ? "orders" : "orders_copy")
-                .put("tableIdentity", tableIdentity).put("serverIdentity", SOURCE_IDENTITY)
+                .put("tableIdentity", tableIdentity).put("serverIdentity", serverIdentity)
                 .put("driverName", "PostgreSQL JDBC Driver").put("driverVersion", "42.7.1").put("serverMajorVersion", 16);
         table.putArray("columns");
         return table;
@@ -309,6 +311,7 @@ class EtlEnvironmentFlowStoreTest {
         final DataSourceMapper mapper;
         final DataSource dataSource;
         final EtlEnvironment environment;
+        final String sourceIdentity, sinkIdentity, serverIdentity;
         ObjectNode definition;
         final String flowId;
         String versionId;
@@ -322,6 +325,10 @@ class EtlEnvironmentFlowStoreTest {
             this.environment = environment;
             this.definition = definition;
             this.flowId = flowId;
+            char base = environment.getCode().startsWith("prod") ? 'd' : 'a';
+            this.sourceIdentity = repeat(base, 64);
+            this.sinkIdentity = repeat((char) (base + 1), 64);
+            this.serverIdentity = repeat((char) (base + 2), 64);
         }
 
         String flow() { return flowId; }
