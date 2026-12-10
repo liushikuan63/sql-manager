@@ -322,8 +322,10 @@ public class EtlScheduleStore {
     }
 
     /**
-     * EXP-12B: an upstream run family is the root run plus its direct reruns. The root is resolved by
-     * climbing t_etl_run_rerun.rerun_of_run_id; more than eight hops is broken topology, not a wait.
+     * EXP-12B: an upstream run family is every run whose root is the same root, so the whole rerun
+     * subtree is walked, not just the direct children. A second-generation rerun is still the same
+     * family and its success must release the downstream slot. The root is resolved by climbing
+     * t_etl_run_rerun.rerun_of_run_id; more than eight hops is broken topology, not a wait.
      */
     public RunFamily runFamily(String runId) {
         final String id = identifier(runId);
@@ -341,11 +343,20 @@ public class EtlScheduleStore {
             if (++hops > MAX_RERUN_HOPS) { throw error("ETL_SCHEDULE_DEPENDENCY_BROKEN", 503); }
             root = parents.get(0);
         }
+        final List<String> family = new ArrayList<>();
+        family.add(root);
+        List<String> frontier = Collections.singletonList(root);
         try {
-            List<String> statuses = jdbc.query("SELECT r.status FROM t_etl_run r"
-                            + " LEFT JOIN t_etl_run_rerun rr ON rr.run_id=r.id"
-                            + " WHERE r.id=? OR rr.rerun_of_run_id=? ORDER BY r.id",
-                    (row, index) -> row.getString(1), root, root);
+            for (int depth = 0; depth < MAX_RERUN_HOPS && !frontier.isEmpty(); depth++) {
+                List<String> children = jdbc.query("SELECT run_id FROM t_etl_run_rerun WHERE rerun_of_run_id IN ("
+                                + placeholders(frontier.size()) + ") ORDER BY run_id",
+                        (row, index) -> row.getString(1), frontier.toArray());
+                family.addAll(children);
+                frontier = children;
+            }
+            List<String> statuses = jdbc.query("SELECT status FROM t_etl_run WHERE id IN ("
+                            + placeholders(family.size()) + ") ORDER BY id",
+                    (row, index) -> row.getString(1), family.toArray());
             if (statuses.isEmpty()) { throw error("ETL_SCHEDULE_DEPENDENCY_BROKEN", 503); }
             return new RunFamily(root, statuses);
         } catch (EtlFlowException safeFailure) {
@@ -353,6 +364,16 @@ public class EtlScheduleStore {
         } catch (DataAccessException unavailable) {
             throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
         }
+    }
+
+    /** Positional placeholder list for a bounded IN clause; every value still travels as a bind. */
+    private static String placeholders(int count) {
+        StringBuilder in = new StringBuilder();
+        for (int index = 0; index < count; index++) {
+            if (index > 0) { in.append(','); }
+            in.append('?');
+        }
+        return in.toString();
     }
 
     /** Insert is the slot identity CAS. A duplicate means another scanner owns that occurrence. */
@@ -737,7 +758,7 @@ public class EtlScheduleStore {
         }
     }
 
-    /** Root run of a rerun chain plus the statuses of that root and its direct reruns. */
+    /** Root run of a rerun chain plus the statuses of every run whose root is that same root. */
     public static final class RunFamily {
         public final String rootRunId;
         public final List<String> statuses;

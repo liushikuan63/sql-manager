@@ -260,6 +260,41 @@ class EtlScheduleDependencyTest {
     }
 
     @Test
+    void aSecondGenerationRerunBelongsToTheSameFamilyAndRescuesTheBlock() {
+        ScheduleFixture upstream = schedule("deep-rerun-upstream");
+        ScheduleFixture downstream = schedule("deep-rerun-downstream");
+        store.replaceDependencies(7L, downstream.scheduleId, Collections.singletonList(upstream.scheduleId));
+        clock.set("2026-12-10T10:00:01Z");
+
+        String root = run(upstream, "FAILED");
+        String first = rerunRun(upstream, root, "FAILED");
+        String second = rerunRun(upstream, first, "SUCCEEDED");
+        slot(upstream, WINDOW, "TRIGGERED", second);
+        slot(downstream, WINDOW, "WAITING_DEPENDENCY", null);
+
+        service.evaluateDependencies(clock.instant());
+
+        Map<String, Object> released = slotRow(downstream.scheduleId);
+        assertEquals("PENDING", released.get("STATUS"),
+                "a rerun of a rerun is still the same run family and must release the downstream");
+        assertNull(released.get("LAST_ERROR"));
+        verify(runs, never()).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+    }
+
+    private String rerunRun(ScheduleFixture fixture, String originalRunId, String status) {
+        String id = UUID.randomUUID().toString();
+        Timestamp now = Timestamp.from(clock.instant());
+        jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,"
+                        + "parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time)"
+                        + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                id, fixture.flowId, fixture.versionId, 1L, 1, repeat('c'), null, null, status, 1L, 7L, now, now);
+        jdbc.update("INSERT INTO t_etl_run_rerun (run_id,rerun_of_run_id,original_version_id,original_snapshot_hash,"
+                        + "original_parameters_hash,create_by,create_time) VALUES(?,?,?,?,?,?,?)",
+                id, originalRunId, fixture.versionId, repeat('c'), null, 7L, now);
+        return id;
+    }
+
+    @Test
     void dependencySlotStartsWaitingAndTheDisablePathCancelsIt() {
         ScheduleFixture upstream = schedule("initial-upstream");
         ScheduleFixture downstream = schedule("initial-downstream");
