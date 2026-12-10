@@ -563,6 +563,32 @@ export default {
       generation: 'Committed generation',
       stateVersion: 'State version'
     },
+    evidence: {
+      title: 'Target evidence',
+      hint: 'Read-only target row count and primary-key digest; evidence never changes a run state or releases a target lock.',
+      empty: 'No target evidence yet.',
+      loading: 'Collecting read-only target evidence…',
+      recheck: 'Collect recheck evidence',
+      recheckDone: 'Recheck evidence recorded; run state and target lock were not changed.',
+      error: 'Target evidence could not be collected.',
+      errors: {
+        auth: 'Your session has expired. Sign in again.',
+        forbidden: 'You do not have access to this run evidence.',
+        notFound: 'No target evidence was found for this run.',
+        conflict: 'This evidence conflicts with a different observation already recorded for the phase.',
+        invalid: 'The evidence request or target identity failed validation.',
+        service: 'The target evidence service is temporarily unavailable.',
+        read: 'Target evidence could not be read or collected.'
+      },
+      unavailable: 'Target evidence is temporarily unavailable.',
+      phase: 'Phase',
+      verdict: 'Verdict',
+      count: 'Rows',
+      digest: 'PK digest',
+      sampledAt: 'Sampled at',
+      phases: { BASELINE: 'Before start', RECHECK: 'Recheck' },
+      verdicts: { OBSERVED: 'Observed', INSUFFICIENT: 'Out of bounds', UNAVAILABLE: 'Unavailable' }
+    },
     rejectArtifact: {
       "title": "Rejected rows file",
       "hint": "Violating rows have an independent status and count. Confirmation is a durable historical fact; downloading still checks whether the file is readable.",

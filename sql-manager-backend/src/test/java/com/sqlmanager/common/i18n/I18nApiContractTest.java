@@ -41,7 +41,8 @@ class I18nApiContractTest {
                 "ETL_WATERMARK_KEY_UNSUPPORTED", "ETL_WATERMARK_CONFLICT", "ETL_WATERMARK_STALE",
                 "ETL_WRITE_MODE_UNAVAILABLE", "ETL_UPSERT_KEY_UNSUPPORTED", "ETL_UPSERT_DUPLICATE_KEY",
                 "ETL_UPSERT_UNAVAILABLE", "ETL_CHECKPOINT_ABSENT", "ETL_CHECKPOINT_UNAVAILABLE",
-                "ETL_CHECKPOINT_CORRUPT"};
+                "ETL_CHECKPOINT_CORRUPT", "ETL_EVIDENCE_INVALID", "ETL_EVIDENCE_UNAVAILABLE",
+                "ETL_EVIDENCE_CONFLICT", "ETL_EVIDENCE_NOT_FOUND", "ETL_EVIDENCE_INSUFFICIENT"};
         for (String code : codes) {
             for (Locale locale : new Locale[]{Locale.US, Locale.SIMPLIFIED_CHINESE}) {
                 LocaleContextHolder.setLocale(locale);

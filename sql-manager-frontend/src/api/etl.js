@@ -161,6 +161,17 @@ export function getEtlRunCheckpoint(runId, { signal } = {}) {
   return request({ url: `/etl/runs/${artifactRunSegment(runId)}/checkpoint`, method: 'get', ...(signal ? { signal } : {}), silent: true })
 }
 
+/** EXP-16A: read-only target evidence of one run. */
+export function getEtlRunEvidence(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/evidence`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+/** Explicit bounded RECHECK; no status transition or target unlock is performed. */
+export function observeEtlRunEvidence(runId, idempotencyKey, { signal } = {}) {
+  return request({ url: `/etl/runs/${artifactRunSegment(runId)}/evidence/observe`, method: 'post', data: { phase: 'RECHECK' },
+    headers: { 'Idempotency-Key': idempotencyKey }, ...(signal ? { signal } : {}), silent: true })
+}
+
 export function downloadEtlArtifact(runId, artifactId, { signal } = {}) {
   return request({ url: `/etl/runs/${artifactRunSegment(runId)}/artifacts/${artifactSegment(artifactId)}/download`, method: 'get', responseType: 'blob', ...(signal ? { signal } : {}), silent: true })
 }

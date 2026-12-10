@@ -12,6 +12,7 @@ import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlParameterContract;
 import com.sqlmanager.service.etl.EtlRunService;
+import com.sqlmanager.service.etl.EtlRunEvidenceService;
 import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import com.sqlmanager.config.RequireRoles;
 import org.springframework.core.io.InputStreamResource;
@@ -38,6 +39,7 @@ public class EtlRunController {
     private final RuntimeExecutionGate gate;
     private final EtlRejectArtifactAccessService rejectArtifacts;
     private EtlCheckpointService checkpoints;
+    private EtlRunEvidenceService evidence;
 
     public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate,
                             EtlRejectArtifactAccessService rejectArtifacts) {
@@ -112,6 +114,36 @@ public class EtlRunController {
     private EtlCheckpointService checkpoint() {
         if (checkpoints == null) throw new EtlFlowException("ETL_CHECKPOINT_UNAVAILABLE", 503);
         return checkpoints;
+    }
+
+    /** EXP-16A: read-only target evidence of one run. */
+    @GetMapping("/runs/{runId}/evidence")
+    public Result<?> evidence(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        return new ExplicitDataResult<>(evidenceService().list(runId));
+    }
+
+    /** EXP-16A: explicit RECHECK observation; the evidence row is the idempotency record. */
+    @PostMapping(value = "/runs/{runId}/evidence/observe", consumes = "application/json")
+    public ResponseEntity<Result<?>> observe(@PathVariable String runId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        actor(request);
+        String key = key(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "phase");
+        if (!"RECHECK".equals(EtlGraphContract.text(body, "phase", 16, false))) {
+            throw new EtlFlowException("ETL_EVIDENCE_INVALID", 422);
+        }
+        return ResponseEntity.status(202).body(Result.success(evidenceService().observe(actor(request), key, runId, "RECHECK")));
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
+
+    private EtlRunEvidenceService evidenceService() {
+        if (evidence == null) throw new EtlFlowException("ETL_EVIDENCE_UNAVAILABLE", 503);
+        return evidence;
     }
 
     @GetMapping("/runs/{runId}/artifacts")

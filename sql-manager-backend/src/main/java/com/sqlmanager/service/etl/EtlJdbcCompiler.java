@@ -625,7 +625,7 @@ public class EtlJdbcCompiler {
         if (found != 1) throw failure(422, "ETL_TABLE_NOT_FOUND");
     }
 
-    private static ServerIdentity serverIdentity(Connection connection, boolean mysql, String namespace,
+    static ServerIdentity serverIdentity(Connection connection, boolean mysql, String namespace,
                                                   String table, boolean target) throws Exception {
         String id;
         String canonicalNamespace = namespace;
@@ -922,7 +922,7 @@ public class EtlJdbcCompiler {
 
     private static CompilationException failure(int status, String code) { return new CompilationException(status, code); }
 
-    private static final class ServerIdentity {
+    static final class ServerIdentity {
         final String serverIdentity;
         final String tableIdentity;
         ServerIdentity(String serverIdentity, String tableIdentity) {
