@@ -20,8 +20,10 @@ final class EtlNodeDiagnostics {
     static final int MAX_NODES = 32;
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = set("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE", "FILE_SINK", "JDBC_SINK",
-            "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL");
-    private static final Set<String> CODES = set("TRANSFORM_VALUE_INVALID", "SOURCE_READ_FAILED", "SINK_WRITE_FAILED", "CANCELLED", "TIMEOUT");
+            "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL",
+            "SORT", "DEDUP", "GROUP_BY");
+    private static final Set<String> CODES = set("TRANSFORM_VALUE_INVALID", "SOURCE_READ_FAILED", "SINK_WRITE_FAILED", "CANCELLED", "TIMEOUT",
+            "STATE_LIMIT_EXCEEDED");
     private EtlNodeDiagnostics() { }
 
     static ObjectNode normalize(JsonNode diagnostics, JsonNode snapshot) {

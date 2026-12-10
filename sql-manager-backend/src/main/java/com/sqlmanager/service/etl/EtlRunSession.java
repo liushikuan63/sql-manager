@@ -78,7 +78,8 @@ final class EtlRunSession {
         this.fileOutputSnapshot = fileOutput || reject ? snapshot.deepCopy() : null;
         this.artifacts = fileOutput || reject ? artifacts : null;
         this.protocol = new EtlWorkerProtocol(runId, generation, snapshotHash, nonce,
-                reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null);
+                reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
+                EtlWorkerProtocol.cardinalityExpectation(snapshot));
     }
 
     void enableDiagnostics(JsonNode snapshot) throws IOException {
@@ -241,7 +242,7 @@ final class EtlRunSession {
             return "ACKNOWLEDGED";
         }
         if (!"RESULT".equals(type)) throw invalid();
-        EtlWorkerProtocol.validateResult(frame);
+        EtlWorkerProtocol.validateResult(frame, protocol.cardinalityVersion());
         if (rejectPlan != null) {
             ObjectNode observed = EtlRejectArtifactContract.normalize(frame.get("rejectArtifact"), rejectPlan);
             String role = observed.path("status").asText();

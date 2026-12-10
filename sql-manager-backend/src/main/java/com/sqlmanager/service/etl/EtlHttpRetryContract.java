@@ -13,7 +13,7 @@ final class EtlHttpRetryContract {
 
     static {
         Map<String, String> capabilities = new LinkedHashMap<>();
-        for (String legacy : Arrays.asList("http-jdbc-v1", "http-chain-v1", "http-chain-v2", "http-chain-v3",
+        for (String legacy : Arrays.asList("http-jdbc-v1", "http-chain-v1", "http-chain-v2", "http-chain-v3", "http-chain-v4",
                 "http-file-output-v1", "http-file-output-v2", "http-file-output-v3", "http-file-output-v4",
                 "http-file-output-v5", "http-file-output-v6", "http-file-output-v7", "http-file-output-v8",
                 "http-file-output-v9")) {

@@ -17,7 +17,11 @@ final class EtlResultSummary {
 
     private EtlResultSummary() { }
 
-    /** The caller must first validate the entire frame and its fenced session identity. */
+    /**
+     * The caller must first validate the entire frame and its fenced session identity.
+     * Cardinality is deliberately not re-checked here: the frame was already validated against the
+     * owning run's expectation, and a stateful run may legitimately emit more rows than it read.
+     */
     static ObjectNode fromFrame(ObjectNode frame) {
         ObjectNode projection = JsonNodeFactory.instance.objectNode();
         for (String field : FIELDS) { projection.set(field, frame.get(field)); }
@@ -27,7 +31,7 @@ final class EtlResultSummary {
     static ObjectNode normalize(JsonNode summary) {
         if (summary == null || !summary.isObject() || summary.size() != FIELDS.length) { throw invalid(); }
         for (String field : FIELDS) { if (!summary.hasNonNull(field)) { throw invalid(); } }
-        try { EtlWorkerProtocol.validateResult(summary); }
+        try { EtlWorkerProtocol.validateResultSummary(summary); }
         catch (IOException unsafe) { throw invalid(); }
         // Fixed field order and long-valued counters make idempotency independent of JSON node types/order.
         ObjectNode normalized = JsonNodeFactory.instance.objectNode();
