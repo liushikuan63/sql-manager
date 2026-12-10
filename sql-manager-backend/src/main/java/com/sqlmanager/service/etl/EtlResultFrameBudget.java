@@ -7,7 +7,11 @@ import com.fasterxml.jackson.core.JsonFactory;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 
-/** Raw UTF-8 counterpart of the worker budget; only the transport's terminal LF is excluded. */
+/**
+ * Raw UTF-8 counterpart of the worker budget; only the transport's terminal LF is excluded.
+ * EXP-11D: the paid payload set is {@code diagnostics,rejectArtifact,sinks}; the caller passes the
+ * count its own trusted context admits, so a missing or unexpected section cannot be hidden.
+ */
 final class EtlResultFrameBudget {
     static final int PAYLOAD_BYTES = 4096;
     static final int ENVELOPE_BYTES = 1024;
@@ -16,7 +20,12 @@ final class EtlResultFrameBudget {
     private EtlResultFrameBudget() { }
 
     static void validate(byte[] bytes) throws IOException {
+        validate(bytes, 2);
+    }
+
+    static void validate(byte[] bytes, int expectedPayloads) throws IOException {
         try {
+            if (expectedPayloads < 0 || expectedPayloads > 3) throw invalid();
             if (bytes == null || bytes.length > EtlWorkerProtocol.FRAME_BYTES) throw invalid();
             EtlGraphContract.readObject(new ByteArrayInputStream(bytes));
             long payloadBytes = 0;
@@ -27,8 +36,9 @@ final class EtlResultFrameBudget {
                     if (parser.currentToken() != JsonToken.FIELD_NAME) throw invalid();
                     String name = parser.currentName();
                     JsonToken value = parser.nextToken();
-                    boolean payload = "diagnostics".equals(name) || "rejectArtifact".equals(name);
-                    if (payload && value != JsonToken.START_OBJECT) throw invalid();
+                    boolean sinks = "sinks".equals(name);
+                    boolean payload = "diagnostics".equals(name) || "rejectArtifact".equals(name) || sinks;
+                    if (payload && value != (sinks ? JsonToken.START_ARRAY : JsonToken.START_OBJECT)) throw invalid();
                     long start = parser.getTokenLocation().getByteOffset();
                     parser.skipChildren();
                     if (payload) {
@@ -40,7 +50,7 @@ final class EtlResultFrameBudget {
                 }
                 if (parser.nextToken() != null) throw invalid();
             }
-            if (payloads != 2 || bytes.length - payloadBytes > ENVELOPE_BYTES) throw invalid();
+            if (payloads != expectedPayloads || bytes.length - payloadBytes > ENVELOPE_BYTES) throw invalid();
         } catch (IOException | RuntimeException rejected) {
             throw invalid();
         }

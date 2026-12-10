@@ -63,6 +63,27 @@ class EtlResultFrameBudgetTest {
         reject(spaces(16385 - bytes(base).length) + base);
     }
 
+    /** EXP-11D: the paid payload set is diagnostics, rejectArtifact and the sink section. */
+    @Test void theSinkSectionIsPaidAndTheExpectedCountIsCallerDecided() throws Exception {
+        String three = "{\"diagnostics\":{},\"rejectArtifact\":{},\"sinks\":[{\"nodeId\":\"a\"},{\"nodeId\":\"b\"}]}";
+        EtlResultFrameBudget.validate(bytes(three), 3);
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes(three), 2));
+        String onlySinks = "{\"sinks\":[{\"nodeId\":\"a\"},{\"nodeId\":\"b\"}]}";
+        EtlResultFrameBudget.validate(bytes(onlySinks), 1);
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes(onlySinks), 2));
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes(onlySinks), 0));
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes(onlySinks), 4));
+        // A single-payload frame that also carries a sink section no longer matches the expectation.
+        EtlResultFrameBudget.validate(bytes("{\"diagnostics\":{},\"sinks\":[{\"nodeId\":\"a\"},{\"nodeId\":\"b\"}]}"), 2);
+    }
+
+    @Test void theSinkSectionMustBeAnArrayAndIsChargedAgainstTheSame4096ByteBudget() throws Exception {
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes("{\"sinks\":{}}"), 1));
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes("{\"sinks\":null}"), 1));
+        EtlResultFrameBudget.validate(bytes("{\"sinks\":[" + spaces(4094) + "]}"), 1);
+        assertThrows(IOException.class, () -> EtlResultFrameBudget.validate(bytes("{\"sinks\":[" + spaces(4095) + "]}"), 1));
+    }
+
     private static String frame(String diagnostics, String reject) {
         return "{\"diagnostics\":" + diagnostics + ",\"rejectArtifact\":" + reject + "}";
     }
@@ -70,6 +91,6 @@ class EtlResultFrameBudgetTest {
     private static String spaces(int count) { return repeat(" ", count); }
     private static String repeat(String text, int count) { StringBuilder out = new StringBuilder(); for (int i = 0; i < count; i++) out.append(text); return out.toString(); }
     private static byte[] bytes(String text) { return text.getBytes(StandardCharsets.UTF_8); }
-    private static void accept(String text) throws Exception { EtlResultFrameBudget.validate(bytes(text)); }
+    private static void accept(String text) throws Exception { EtlResultFrameBudget.validate(bytes(text), 2); }
     private static void reject(String text) { assertThrows(IOException.class, () -> accept(text)); }
 }

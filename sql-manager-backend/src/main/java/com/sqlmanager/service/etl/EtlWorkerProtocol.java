@@ -59,6 +59,9 @@ final class EtlWorkerProtocol {
     private final EtlArtifactFormat fileOutputFormat;
     /** Trusted-snapshot derived RESULT cardinality expectation: 0 legacy, 1 versioned expansion. */
     private final int cardinalityVersion;
+    /** EXP-11D: the frozen ascending sink node ids of a v6 run, otherwise null. */
+    private final java.util.List<String> sinkNodeIds;
+    private int sinkIndex;
     private JsonNode diagnosticsSnapshot;
     private EtlRejectArtifactContract.Plan rejectPlan;
     private EtlPreviewCompiler.CompiledPreview previewContext;
@@ -78,13 +81,23 @@ final class EtlWorkerProtocol {
 
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
                       EtlArtifactFormat fileOutputFormat, int cardinalityVersion) {
+        this(runId, generation, snapshotHash, nonce, fileOutputFormat, cardinalityVersion, null);
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
+                      EtlArtifactFormat fileOutputFormat, int cardinalityVersion, java.util.List<String> sinkNodeIds) {
         this.runId = runId;
         this.generation = generation;
         this.snapshotHash = snapshotHash;
         this.nonce = nonce;
         this.fileOutputFormat = fileOutputFormat;
         this.cardinalityVersion = cardinalityVersion;
+        this.sinkNodeIds = sinkNodeIds == null ? null
+                : java.util.Collections.unmodifiableList(new java.util.ArrayList<>(sinkNodeIds));
     }
+
+    /** True only for a v6 run whose trusted snapshot froze two to four sink node ids. */
+    boolean multiSink() { return sinkNodeIds != null; }
 
     /**
      * Only the owning trusted snapshot decides whether a RESULT may expand rows. file-dag-v4 and
@@ -94,7 +107,9 @@ final class EtlWorkerProtocol {
         if (snapshot == null) return 0;
         String capability = snapshot.path("capabilityVersion").asText();
         // EXP-11C: a v5 inline graph may contain JOIN, so it keeps the widened expectation.
-        if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability) || EtlDagPlanner.SUBFLOW_CAPABILITY.equals(capability)) return 2;
+        // EXP-11D: a v6 multi-sink plan keeps the same cardinality expectation.
+        if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability) || EtlDagPlanner.SUBFLOW_CAPABILITY.equals(capability)
+                || EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(capability)) return 2;
         return EtlJdbcCompiler.statefulChainCapability(capability) ? 1 : 0;
     }
 
@@ -348,7 +363,7 @@ final class EtlWorkerProtocol {
                 if (rejectPlan != null) {
                     requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
                             "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis", "diagnostics", "rejectArtifact");
-                    EtlResultFrameBudget.validate(raw);
+                    EtlResultFrameBudget.validate(raw, 2);
                     frame.set("diagnostics", EtlNodeDiagnostics.normalize(frame.get("diagnostics"), diagnosticsSnapshot));
                     frame.set("rejectArtifact", EtlRejectArtifactContract.normalize(frame.get("rejectArtifact"), rejectPlan));
                 } else if (diagnosticsSnapshot != null) {
@@ -358,11 +373,21 @@ final class EtlWorkerProtocol {
                     EtlGraphContract.fields(frame, resultFields(false));
                 }
                 validateResult(frame, cardinalityVersion);
+                if (multiSink()) validateSinkSection(frame, sinkNodeIds);
+                if (multiSink() || diagnosticsSnapshot != null || rejectPlan != null) {
+                    EtlResultFrameBudget.validate(raw, payloadExpectation());
+                }
             } else if ("REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type)) {
                 if (rejectPlan == null) throw invalid();
                 requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
                 EtlRejectRoleFrameBudget.validate(raw);
                 frame.set("artifact", EtlRejectArtifactContract.descriptor(frame.get("artifact"), rejectPlan));
+            } else if (multiSink() && ("BEFORE_COMMIT".equals(type) || "AFTER_COMMIT".equals(type))) {
+                // EXP-11D: one eight-field commit boundary per sink, in ascending sink order.
+                requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "sinkNodeId");
+                String sinkNodeId = EtlGraphContract.text(frame, "sinkNodeId", 128, false);
+                if (sinkIndex >= sinkNodeIds.size() || !sinkNodeIds.get(sinkIndex).equals(sinkNodeId)) throw invalid();
+                if ("AFTER_COMMIT".equals(type)) sinkIndex++;
             } else if (fileOutputFormat != null && "AFTER_COMMIT".equals(type)) {
                 EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
                 frame.set("artifact", EtlFileOutputContract.descriptor(frame.get("artifact"), fileOutputFormat));
@@ -414,7 +439,85 @@ final class EtlWorkerProtocol {
         java.util.List<String> names = new java.util.ArrayList<>(Arrays.asList(base));
         if (diagnostics) names.add("diagnostics");
         if (cardinalityVersion != 0) names.add("cardinalityVersion");
+        if (multiSink()) names.add("sinks");
         return names.toArray(new String[0]);
+    }
+
+    /** The paid payload count this protocol's own trusted context admits. */
+    private int payloadExpectation() {
+        int expected = 0;
+        if (multiSink()) expected++;
+        if (diagnosticsSnapshot != null) expected++;
+        if (rejectPlan != null) expected++;
+        return expected;
+    }
+
+    /**
+     * EXP-11D section 1: the RESULT sink section is two to four eight-key observations in ascending
+     * nodeId order. Counters are the sum of the sinks, and a partially committed run may never be
+     * described as fully committed or as a plain not-started failure.
+     */
+    static void validateSinkSection(JsonNode frame, java.util.List<String> expectedSinkIds) throws IOException {
+        JsonNode sinks = frame.get("sinks");
+        if (sinks == null || !sinks.isArray() || sinks.size() < 2 || sinks.size() > 4) throw invalid();
+        if (expectedSinkIds != null && sinks.size() != expectedSinkIds.size()) throw invalid();
+        String previous = "";
+        long readRows = 0;
+        long batchedRows = 0;
+        long valueBytes = 0;
+        int committed = 0;
+        int uncommitted = 0;
+        int unknown = 0;
+        int index = 0;
+        for (JsonNode sink : sinks) {
+            EtlGraphContract.fields(sink, "nodeId", "status", "code", "targetState", "readRows", "batchedRows",
+                    "valueBytes", "elapsedMillis");
+            if (sink.size() != 8) throw invalid();
+            String nodeId = string(sink, "nodeId");
+            if (previous.compareTo(nodeId) >= 0) throw invalid();
+            previous = nodeId;
+            if (expectedSinkIds != null && !expectedSinkIds.get(index).equals(nodeId)) throw invalid();
+            index++;
+            String status = string(sink, "status");
+            String code = string(sink, "code");
+            String target = string(sink, "targetState");
+            boolean valid = "SUCCEEDED".equals(status)
+                    ? "COMMITTED".equals(target) && "NONE".equals(code)
+                    : "FAILED".equals(status)
+                    ? set("NOT_STARTED", "ROLLED_BACK").contains(target) && !"NONE".equals(code)
+                    : "NOT_STARTED".equals(status)
+                    ? "NOT_STARTED".equals(target) && "NONE".equals(code)
+                    : "COMMIT_OUTCOME_UNKNOWN".equals(status) && "UNKNOWN".equals(target) && !"NONE".equals(code);
+            if (!valid || !CODES.contains(code)) throw invalid();
+            long sinkRead = number(sink, "readRows", 0);
+            long sinkBatched = number(sink, "batchedRows", 0);
+            long sinkBytes = number(sink, "valueBytes", 0);
+            number(sink, "elapsedMillis", 0);
+            if ("NOT_STARTED".equals(status) && (sinkRead != 0 || sinkBatched != 0 || sinkBytes != 0)) throw invalid();
+            if ("SUCCEEDED".equals(status)) committed++;
+            else if ("COMMIT_OUTCOME_UNKNOWN".equals(status)) unknown++;
+            else uncommitted++;
+            readRows += sinkRead;
+            batchedRows += sinkBatched;
+            valueBytes += sinkBytes;
+        }
+        if (number(frame, "readRows", 0) != readRows || number(frame, "batchedRows", 0) != batchedRows
+                || number(frame, "valueBytes", 0) != valueBytes) throw invalid();
+        String frameStatus = string(frame, "status");
+        String frameTarget = string(frame, "targetState");
+        if ("COMMITTED".equals(frameTarget) && committed != sinks.size()) throw invalid();
+        if ("PARTIALLY_COMMITTED".equals(frameTarget)
+                && (!"FAILED".equals(frameStatus) || committed < 1 || uncommitted < 1 || unknown != 0)) throw invalid();
+        if ("UNKNOWN".equals(frameTarget) && unknown < 1) throw invalid();
+        if ("PARTIALLY_COMMITTED".equals(frameTarget)) {
+            String firstFailure = null;
+            for (JsonNode sink : sinks) {
+                if ("SUCCEEDED".equals(sink.get("status").textValue())) continue;
+                firstFailure = sink.get("code").textValue();
+                break;
+            }
+            if (firstFailure == null || !firstFailure.equals(string(frame, "code"))) throw invalid();
+        }
     }
 
     static void validateResult(JsonNode frame) throws IOException {
@@ -463,7 +566,7 @@ final class EtlWorkerProtocol {
         String code = string(frame, "code");
         String target = string(frame, "targetState");
         boolean valid = "SUCCEEDED".equals(status) ? "COMMITTED".equals(target) && "NONE".equals(code)
-                : "FAILED".equals(status) ? set("NOT_STARTED", "ROLLED_BACK").contains(target) && !"NONE".equals(code)
+                : "FAILED".equals(status) ? set("NOT_STARTED", "ROLLED_BACK", "PARTIALLY_COMMITTED").contains(target) && !"NONE".equals(code)
                 : set("ROLLBACK_OUTCOME_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN").contains(status)
                     && "UNKNOWN".equals(target) && !"NONE".equals(code);
         if (!valid || !CODES.contains(code)) throw invalid();

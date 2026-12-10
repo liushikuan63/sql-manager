@@ -167,12 +167,20 @@ public final class EtlLineage {
             }
         }
         if (sources.isEmpty()) { return null; }
-        JsonNode sink = plan.get("sink");
-        if (sink == null || !sink.isObject()) { return null; }
-        String sinkNode = sink.path("nodeId").asText("");
-        if (sinkNode.isEmpty()) { return null; }
-        JsonNode mappings = plan.get("mappings");
-        if (mappings == null || !mappings.isArray() || mappings.size() < 1) { return null; }
+        JsonNode manySinks = plan.get("sinks");
+        boolean multiSink = manySinks != null && manySinks.isArray() && manySinks.size() >= 2;
+        JsonNode sink = null;
+        String sinkNode = null;
+        JsonNode mappings = null;
+        if (!multiSink) {
+            // EXP-11D: a v6 plan has no single top-level sink; each sink entry is frozen separately.
+            sink = plan.get("sink");
+            if (sink == null || !sink.isObject()) { return null; }
+            sinkNode = sink.path("nodeId").asText("");
+            if (sinkNode.isEmpty()) { return null; }
+            mappings = plan.get("mappings");
+            if (mappings == null || !mappings.isArray() || mappings.size() < 1) { return null; }
+        }
 
         Map<String, Map<String, String>> parents = parents(snapshot);
         if (parents == null) { return null; }
@@ -180,7 +188,7 @@ public final class EtlLineage {
         Set<Edge> edges = new LinkedHashSet<Edge>();
         if (steps == null || !steps.isArray() || steps.size() == 0) {
             // Protocol 1 plans freeze one MAP between the source table and the sink table.
-            if (sources.size() != 1) { return null; }
+            if (multiSink || sources.size() != 1) { return null; }
             String sourceNode = sources.keySet().iterator().next();
             return sinkEdges(sourceNode, sources.get(sourceNode), null, sink, sinkNode, mappings);
         }
@@ -215,6 +223,24 @@ public final class EtlLineage {
             previous = nodeId;
         }
         if (previous == null) { return null; }
+        if (multiSink) {
+            for (JsonNode entry : manySinks) {
+                String node = entry.path("nodeId").asText("");
+                JsonNode entryMappings = entry.get("mappings");
+                if (node.isEmpty() || entryMappings == null || !entryMappings.isArray() || entryMappings.size() < 1) {
+                    return null;
+                }
+                Map<String, String> ports = parents.get(node);
+                String parent = ports == null ? null : ports.get("in");
+                if (parent == null) { return null; }
+                ArrayNode fromFields = sources.containsKey(parent) ? (ArrayNode) fields(sources.get(parent)) : outputs.get(parent);
+                if (fromFields == null) { return null; }
+                List<Edge> stage = sinkEdges(parent, null, fromFields, entry, node, entryMappings);
+                if (stage == null) { return null; }
+                edges.addAll(stage);
+            }
+            return new ArrayList<Edge>(edges);
+        }
         List<Edge> sinkStage = sinkEdges(previous, null, outputs.get(previous), sink, sinkNode, mappings);
         if (sinkStage == null) { return null; }
         edges.addAll(sinkStage);

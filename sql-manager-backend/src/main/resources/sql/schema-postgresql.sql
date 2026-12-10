@@ -515,3 +515,15 @@ CREATE TABLE IF NOT EXISTS t_etl_lineage_edge (
     create_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_lineage_edge UNIQUE(version_id, from_node, from_field, to_node, to_field, edge_kind)
 );
+
+-- EXP-11D: one row per committed (or definitely uncommitted) sink of a multi-sink run.
+CREATE TABLE IF NOT EXISTS t_etl_run_sink_result (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL, node_id VARCHAR(128) NOT NULL,
+    execution_generation BIGINT NOT NULL, snapshot_hash VARCHAR(64) NOT NULL,
+    target_key VARCHAR(64) NOT NULL, commit_order INT NOT NULL,
+    status VARCHAR(32) NOT NULL, code VARCHAR(64) NOT NULL, target_state VARCHAR(32) NOT NULL,
+    read_rows BIGINT NULL, batched_rows BIGINT NULL, value_bytes BIGINT NULL, elapsed_millis BIGINT NULL,
+    sink_json TEXT NULL, create_time TIMESTAMP NOT NULL, update_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_run_sink UNIQUE(run_id, node_id)
+);

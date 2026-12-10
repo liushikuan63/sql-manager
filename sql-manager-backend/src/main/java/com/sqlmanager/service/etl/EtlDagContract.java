@@ -20,6 +20,8 @@ final class EtlDagContract {
     static final int MAX_NODES = 32;
     static final int MAX_EDGES = 64;
     static final int MAX_SOURCES = 8;
+    /** EXP-11D: a v6 graph commits two to four JDBC sinks serially. */
+    static final int MAX_SINKS = 4;
     private static final Set<String> KINDS = new HashSet<>(Arrays.asList(
             "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN",
             "SUBFLOW", "JDBC_SINK"));
@@ -28,9 +30,12 @@ final class EtlDagContract {
 
     static boolean applies(JsonNode definition) {
         JsonNode nodes = definition == null ? null : definition.get("nodes");
+        int sinks = 0;
         if (nodes != null && nodes.isArray()) {
             for (JsonNode node : nodes) {
                 String kind = node.path("kind").asText();
+                // EXP-11D: two or more JDBC sinks is itself the v6 trigger, with no merge node.
+                if ("JDBC_SINK".equals(kind) && ++sinks >= 2) return true;
                 if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)
                         || EtlSubflowContract.CAPABILITY_KIND.equals(kind)) return true;
             }
@@ -68,6 +73,17 @@ final class EtlDagContract {
         int lookups = 0;
         int joins = 0;
         int subflows = 0;
+        // EXP-11D: the sink count decides whether this is a v6 graph, so it is counted before any
+        // per-node config is interpreted; a v6 graph can never carry SUBFLOW semantics.
+        int declaredSinks = 0;
+        boolean declaredSubflow = false;
+        for (JsonNode node : nodes) {
+            String kind = node.path("kind").asText();
+            if ("JDBC_SINK".equals(kind)) declaredSinks++;
+            else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) declaredSubflow = true;
+        }
+        boolean multiSink = declaredSinks >= 2;
+        if (multiSink && declaredSubflow) throw invalid("ETL_OPERATOR_UNAVAILABLE");
         for (JsonNode node : nodes) {
             fields(node, "id", "kind", "config");
             String id = nodeId(node, "id");
@@ -99,10 +115,12 @@ final class EtlDagContract {
         }
         // EXP-11A/11B/11C: LOOKUP, JOIN and SUBFLOW are themselves explicit DAG merges or a
         // single-in single-out boundary, so UNION_ALL is mandatory only for the legacy fan-in shape.
-        if (sources < 1 || sources > MAX_SOURCES || sinks != 1
-                || (unions < 1 && lookups == 0 && joins == 0 && subflows == 0 && !unionOptional)) {
+        // EXP-11D: a v6 graph (two or more sinks) needs no merge node and forbids SUBFLOW.
+        if (sources < 1 || sources > MAX_SOURCES || sinks < 1 || sinks > MAX_SINKS
+                || (!multiSink && unions < 1 && lookups == 0 && joins == 0 && subflows == 0 && !unionOptional)) {
             throw invalid("ETL_INVALID_GRAPH");
         }
+        if (sinks >= 2 && subflows > 0) throw invalid("ETL_OPERATOR_UNAVAILABLE");
         Set<String> edgeIds = new HashSet<>();
         Set<String> paths = new HashSet<>();
         for (JsonNode edge : edges) {
@@ -116,6 +134,7 @@ final class EtlDagContract {
             String port = text(edge, "targetPort", 16, false);
             String sourceKind = byId.get(from).get("kind").textValue();
             String targetKind = byId.get(to).get("kind").textValue();
+            if (multiSink && "JDBC_SINK".equals(sourceKind)) throw invalid("ETL_INVALID_GRAPH");
             if (!"out".equals(text(edge, "sourcePort", 16, false))
                     || "JDBC_SINK".equals(sourceKind) || "FILE_SOURCE".equals(targetKind)) {
                 throw invalid("ETL_INVALID_PORT");
@@ -175,6 +194,7 @@ final class EtlDagContract {
                 }
             }
         }
+        if (multiSink) multiSinkTargets(nodes);
         topological(definition);
         ObjectNode result = definition.deepCopy();
         for (JsonNode node : result.get("nodes")) {
@@ -183,6 +203,28 @@ final class EtlDagContract {
             }
         }
         return (ObjectNode) canonical(result);
+    }
+
+    /**
+     * EXP-11D section 1: every v6 sink shares one physical database, and no two sinks may address
+     * the same table. The frozen tableIdentity does not exist in a definition, so the duplicate
+     * identity is the (binding, schema, table) triple the compiler will later resolve.
+     */
+    private static void multiSinkTargets(ArrayNode nodes) {
+        String database = null;
+        Set<String> targets = new HashSet<>();
+        for (JsonNode node : nodes) {
+            if (!"JDBC_SINK".equals(node.path("kind").asText())) continue;
+            JsonNode config = node.get("config");
+            String binding = config.has("dataSourceId")
+                    ? "id:" + config.get("dataSourceId").asText()
+                    : "ref:" + config.get("dataSourceRef").asText();
+            if (database == null) database = binding;
+            else if (!database.equals(binding)) throw invalid("ETL_MULTI_SINK_CROSS_DATABASE");
+            String target = binding + "\u0000" + text(config, "schema", 128, true)
+                    + "\u0000" + text(config, "table", 128, false);
+            if (!targets.add(target)) throw invalid("ETL_MULTI_SINK_DUPLICATE_TARGET");
+        }
     }
 
     static List<JsonNode> topological(JsonNode graph) {

@@ -282,6 +282,113 @@ class EtlDagPlannerTest {
         assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(tampered, resolver));
     }
 
+    @Test void multiSinkCompilesOneSharedStepListAndOneEntryPerSinkInNodeIdOrder() {
+        ObjectNode graph = multiSinkGraph();
+        ObjectNode compiled = EtlDagPlanner.compile(graph);
+        assertEquals(new java.util.HashSet<>(Arrays.asList("steps", "sinks")), new java.util.HashSet<>(fieldNames(compiled)));
+        assertEquals(1, compiled.get("steps").size());
+        assertEquals("project", compiled.at("/steps/0/nodeId").asText());
+        assertEquals(Arrays.asList("write_a", "write_b"), Arrays.asList(
+                compiled.at("/sinks/0/nodeId").asText(), compiled.at("/sinks/1/nodeId").asText()));
+        assertEquals(names(compiled.at("/sinks/0/outputFields")), names(compiled.at("/sinks/1/outputFields")));
+        assertEquals("file-dag-v6", EtlDagPlanner.capability(graph));
+    }
+
+    @Test void multiSinkSnapshotBindsThreePlanKeysSeventeenSinkKeysAndAlignedTargets() throws Exception {
+        ObjectNode snapshot = multiSinkSnapshot();
+        assertEquals(3, snapshot.get("plan").size());
+        assertEquals(new java.util.HashSet<>(Arrays.asList("sources", "steps", "sinks")),
+                new java.util.HashSet<>(fieldNames((ObjectNode) snapshot.get("plan"))));
+        for (JsonNode sink : snapshot.at("/plan/sinks")) assertEquals(17, sink.size());
+        assertEquals(2, snapshot.at("/plan/sinks").size());
+        assertEquals(1, snapshot.at("/connections").size());
+        assertEquals(2, snapshot.at("/targetKeys").size());
+        assertDoesNotThrow(() -> EtlDagPlanner.validateSnapshot(snapshot));
+        JsonNode persisted = new ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
+                .readTree(snapshot.toString());
+        assertDoesNotThrow(() -> EtlDagPlanner.validateSnapshot(persisted));
+    }
+
+    @TestFactory Stream<DynamicTest> multiSinkSnapshotsRejectTargetKeyPlanAndConnectionTampering() {
+        List<Consumer<ObjectNode>> changes = Arrays.asList(
+                s -> ((ArrayNode) s.get("targetKeys")).remove(1),
+                s -> { ArrayNode keys = (ArrayNode) s.get("targetKeys");
+                       keys.removeAll(); keys.add(repeat('f')).add(repeat('d')); },
+                s -> ((ArrayNode) s.get("targetKeys")).set(1, s.get("targetKeys").get(1).asText().replace('f', 'e')),
+                s -> object(s, "/plan").putObject("sink"),
+                s -> object(s, "/plan").putArray("outputFields"),
+                s -> object(s, "/plan").putObject("budgets"),
+                s -> ((ArrayNode) s.get("connections")).addObject().put("id", 9).put("configurationHash", repeat('c'))
+                        .put("credentialRef", "datasource:9"),
+                s -> ((ArrayNode) s.at("/plan/sinks")).remove(1),
+                s -> ((ArrayNode) s.at("/plan/sinks")).remove(0),
+                s -> object(s, "/plan/sinks/0").put("tableIdentity", repeat('f')),
+                s -> object(s, "/plan/sinks/0/budgets").put("maxRows", 7),
+                s -> object(s, "/plan/sinks/0").put("extra", true),
+                s -> object(s, "/plan/sinks/0/outputFields/0").put("name", "changed"),
+                s -> object(s, "/plan/sinks/1/mappings/0").put("source", "id"),
+                s -> object(s, "/definition/nodes/3/config").put("table", "out_a"));
+        return IntStream.range(0, changes.size()).mapToObj(i -> DynamicTest.dynamicTest("multi_snapshot_" + i, () -> {
+            ObjectNode snapshot = multiSinkSnapshot(); changes.get(i).accept(snapshot);
+            assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(snapshot));
+        }));
+    }
+
+    private static ObjectNode multiSinkGraph() {
+        ObjectNode graph = JSON.objectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "read_a").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "JSON_ARRAY")
+                .set("fields", mainFields());
+        ObjectNode project = nodes.addObject().put("id", "project").put("kind", "MAP").putObject("config");
+        ArrayNode mappings = project.putArray("mappings");
+        mappings.addObject().put("source", "id").put("target", "row_id");
+        mappings.addObject().put("source", "name").put("target", "user_name");
+        nodes.addObject().put("id", "write_a").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "out_a");
+        nodes.addObject().put("id", "write_b").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "out_b");
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "read_a", "project", "in");
+        edge(edges, "b", "project", "write_a", "in");
+        edge(edges, "c", "project", "write_b", "in");
+        return graph;
+    }
+
+    private static ObjectNode multiSinkSnapshot() {
+        ObjectNode definition = EtlDagContract.validate(multiSinkGraph());
+        ObjectNode compiled = EtlDagPlanner.compile(definition);
+        ObjectNode snapshot = JSON.objectNode().put("protocolVersion", 2).put("capabilityVersion", "file-dag-v6");
+        snapshot.set("definition", definition);
+        ObjectNode plan = snapshot.putObject("plan");
+        JsonNode sourceConfig = object(definition, "/nodes/0/config");
+        plan.putArray("sources").addObject().put("nodeId", "read_a")
+                .put("assetId", sourceConfig.get("assetId").textValue()).put("sizeBytes", 100)
+                .put("sha256", repeat('a')).put("storageIdentity", repeat('b'))
+                .put("format", sourceConfig.get("format").textValue()).set("fields", sourceConfig.get("fields").deepCopy());
+        plan.set("steps", compiled.get("steps"));
+        ArrayNode sinks = plan.putArray("sinks");
+        char[] identities = {'d', 'f'};
+        for (int index = 0; index < 2; index++) {
+            String nodeId = "write_" + (char) ('a' + index);
+            JsonNode frozen = compiled.get("sinks").get(index).get("outputFields");
+            ObjectNode sink = sinks.addObject().put("nodeId", nodeId).put("connectionId", 2)
+                    .put("configurationHash", repeat('c')).put("dialect", "POSTGRESQL").put("catalog", "warehouse")
+                    .put("schema", "public").put("table", "out_" + (char) ('a' + index))
+                    .put("tableIdentity", repeat(identities[index])).put("serverIdentity", repeat('e'))
+                    .put("driverName", "PostgreSQL JDBC Driver").put("driverVersion", "42.7.1")
+                    .put("serverMajorVersion", 16);
+            sink.putArray("columns"); sink.putArray("primaryKeys");
+            sink.set("outputFields", frozen.deepCopy());
+            sink.set("mappings", EtlChainPlanner.identityMappings(frozen));
+            sink.set("budgets", object(definition, "/nodes/" + (2 + index) + "/config").deepCopy());
+        }
+        snapshot.putArray("connections").addObject().put("id", 2).put("configurationHash", repeat('c'))
+                .put("credentialRef", "datasource:2");
+        snapshot.putArray("targetKeys").add(repeat('d')).add(repeat('f'));
+        return snapshot;
+    }
+
     private static ObjectNode lookupGraph() {
         ObjectNode graph = JSON.objectNode().put("protocolVersion", 2);
         ArrayNode nodes = graph.putArray("nodes");

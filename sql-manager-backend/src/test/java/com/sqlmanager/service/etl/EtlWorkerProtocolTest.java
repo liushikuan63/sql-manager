@@ -1,6 +1,7 @@
 package com.sqlmanager.service.etl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -104,7 +105,51 @@ class EtlWorkerProtocolTest {
         assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v2")));
         assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v1")));
         assertEquals(1, EtlWorkerProtocol.cardinalityExpectation(capability("file-chain-v5")));
+        assertEquals(2, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v6")));
         assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(null));
+    }
+
+    @Test void multiSinkCommitBoundariesCarryTheSinkNodeIdInAscendingOrder() throws Exception {
+        EtlWorkerProtocol protocol = multi();
+        assertTrue(protocol.multiSink());
+        assertFalse(new EtlWorkerProtocol(RUN, 2L, HASH, NONCE).multiSink());
+        // Missing or unknown sink identity is a protocol failure.
+        assertThrows(IOException.class, () -> protocol.read(input(frame(1).put("type", "BEFORE_COMMIT").toString())));
+        assertThrows(IOException.class, () -> protocol.read(input(frame(1).put("type", "BEFORE_COMMIT")
+                .put("sinkNodeId", "sink_c").toString())));
+        // Out of order: the second sink cannot enter its boundary first.
+        assertThrows(IOException.class, () -> protocol.read(input(frame(1).put("type", "BEFORE_COMMIT")
+                .put("sinkNodeId", "sink_b").toString())));
+        assertEquals("sink_a", protocol.read(input(frame(1).put("type", "BEFORE_COMMIT")
+                .put("sinkNodeId", "sink_a").toString())).path("sinkNodeId").asText());
+        assertNotNull(protocol.read(input(frame(2).put("type", "AFTER_COMMIT").put("sinkNodeId", "sink_a").toString())));
+        assertNotNull(protocol.read(input(frame(3).put("type", "BEFORE_COMMIT").put("sinkNodeId", "sink_b").toString())));
+        assertNotNull(protocol.read(input(frame(4).put("type", "AFTER_COMMIT").put("sinkNodeId", "sink_b").toString())));
+        // A single-sink protocol keeps the seven-field boundary and rejects the eighth field.
+        assertThrows(IOException.class, () -> new EtlWorkerProtocol(RUN, 2L, HASH, NONCE)
+                .read(input(frame(1).put("type", "AFTER_COMMIT").put("sinkNodeId", "sink_a").toString())));
+    }
+
+    @Test void multiSinkResultRequiresAValidatedSinkSection() throws Exception {
+        assertNotNull(multi().read(input(multiResult().toString())));
+        assertNotNull(multi().read(input(multiResult().put("targetState", "PARTIALLY_COMMITTED")
+                .put("status", "FAILED").put("code", "WRITE_FAILED")
+                .set("sinks", sinkSection("SUCCEEDED", "COMMITTED", "FAILED", "ROLLED_BACK")).toString())));
+        List<ObjectNode> invalid = new ArrayList<>();
+        invalid.add(withoutSinks(multiResult()));
+        invalid.add(multiResult().deepCopy().set("sinks", sinkSection("SUCCEEDED", "COMMITTED")));
+        invalid.add(multiResult().deepCopy().set("sinks", sinkSection("SUCCEEDED", "COMMITTED", "SUCCEEDED", "COMMITTED",
+                "SUCCEEDED", "COMMITTED", "SUCCEEDED", "COMMITTED", "SUCCEEDED", "COMMITTED")));
+        invalid.add(entryRemoved(multiResult(), "valueBytes"));
+        invalid.add(entryAdded(multiResult()));
+        invalid.add(multiResult().deepCopy().set("sinks", sinkSection("SUCCEEDED", "ROLLED_BACK", "SUCCEEDED", "COMMITTED")));
+        invalid.add(multiResult().deepCopy().set("sinks", sinkSection("FAILED", "NOT_STARTED", "SUCCEEDED", "COMMITTED")));
+        invalid.add(notStartedWithCounters(multiResult()));
+        invalid.add(negativeCounter(multiResult()));
+        invalid.add(multiResult().deepCopy().put("readRows", 7));
+        for (ObjectNode candidate : invalid) {
+            assertThrows(IOException.class, () -> multi().read(input(candidate.toString())));
+        }
     }
 
     @Test void versionTwoResultAdmitsExpansionWithoutTheBatchedRowsCeiling() throws Exception {
@@ -229,6 +274,60 @@ class EtlWorkerProtocolTest {
                 .put("readRows", 3).put("batchedRows", 3).put("valueBytes", 10).put("elapsedMillis", 5);
     }
     private static EtlWorkerProtocol protocol() { return new EtlWorkerProtocol(RUN, 2, HASH, NONCE); }
+
+    private static EtlWorkerProtocol multi() {
+        return new EtlWorkerProtocol(RUN, 2, HASH, NONCE, (EtlArtifactFormat) null, 2,
+                java.util.Arrays.asList("sink_a", "sink_b"));
+    }
+
+    private static ObjectNode multiResult() {
+        return frame(1).put("type", "RESULT").put("status", "SUCCEEDED").put("code", "NONE")
+                .put("targetState", "COMMITTED").put("readRows", 6).put("batchedRows", 6)
+                .put("valueBytes", 20).put("elapsedMillis", 5).put("cardinalityVersion", 2)
+                .set("sinks", sinkSection("SUCCEEDED", "COMMITTED", "SUCCEEDED", "COMMITTED"));
+    }
+
+    /** Two strings per sink: status and targetState. */
+    private static ArrayNode sinkSection(String... pairs) {
+        ArrayNode sinks = JSON.createArrayNode();
+        for (int index = 0; index < pairs.length; index += 2) {
+            String status = pairs[index];
+            String target = pairs[index + 1];
+            String code = "SUCCEEDED".equals(status) ? "NONE"
+                    : "FAILED".equals(status) ? "WRITE_FAILED"
+                    : "COMMIT_OUTCOME_UNKNOWN".equals(status) ? "COMMIT_FAILED" : "NONE";
+            sinks.addObject().put("nodeId", "sink_" + (char) ('a' + index / 2)).put("status", status)
+                    .put("code", code).put("targetState", target).put("readRows", 3L)
+                    .put("batchedRows", 3L).put("valueBytes", 10L).put("elapsedMillis", 5L);
+        }
+        return sinks;
+    }
+
+    private static ObjectNode withoutSinks(ObjectNode frame) {
+        frame.remove("sinks");
+        return frame;
+    }
+
+    private static ObjectNode entryRemoved(ObjectNode frame, String field) {
+        ((ObjectNode) frame.at("/sinks/0")).remove(field);
+        return frame;
+    }
+
+    private static ObjectNode entryAdded(ObjectNode frame) {
+        ((ObjectNode) frame.at("/sinks/0")).put("extra", true);
+        return frame;
+    }
+
+    private static ObjectNode notStartedWithCounters(ObjectNode frame) {
+        ((ObjectNode) frame.at("/sinks/1")).put("status", "NOT_STARTED").put("targetState", "NOT_STARTED").put("code", "NONE");
+        return frame;
+    }
+
+    private static ObjectNode negativeCounter(ObjectNode frame) {
+        ((ObjectNode) frame.at("/sinks/0")).put("readRows", -1);
+        return frame;
+    }
+
     private static ObjectNode capability(String value) { return JSON.createObjectNode().put("capabilityVersion", value); }
     private static ByteArrayInputStream input(String text) { return new ByteArrayInputStream((text + "\n").getBytes(StandardCharsets.UTF_8)); }
     private static String repeat(char value, int count) { char[] chars = new char[count]; java.util.Arrays.fill(chars, value); return new String(chars); }

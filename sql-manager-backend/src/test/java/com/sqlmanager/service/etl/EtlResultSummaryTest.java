@@ -92,6 +92,18 @@ class EtlResultSummaryTest {
         }
     }
 
+    @Test
+    void partiallyCommittedIsOnlyLegalAsAFailedRunWithSevenFields() {
+        ObjectNode partial = valid().put("status", "FAILED").put("code", "WRITE_FAILED").put("targetState", "PARTIALLY_COMMITTED");
+        ObjectNode normalized = EtlResultSummary.normalize(partial.deepCopy());
+        assertEquals(7, normalized.size());
+        assertEquals("PARTIALLY_COMMITTED", normalized.path("targetState").asText());
+        assertEquals("WRITE_FAILED", normalized.path("code").asText());
+        invalid(partial.deepCopy().put("status", "SUCCEEDED").put("code", "NONE"));
+        invalid(partial.deepCopy().put("status", "CANCELLED"));
+        invalid(partial.deepCopy().put("targetState", "COMMITTED"));
+    }
+
     private ObjectNode valid() {
         return json.createObjectNode().put("status", "SUCCEEDED").put("code", "NONE").put("targetState", "COMMITTED")
                 .put("readRows", 7).put("batchedRows", 5).put("valueBytes", 32).put("elapsedMillis", 11);

@@ -38,6 +38,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.UUID;
 import java.util.function.Function;
@@ -60,7 +61,8 @@ public class EtlFlowStore {
     private static final int MAX_NODES = 500;
     private static final int MAX_TARGETS = 128;
     private static final Set<String> STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN")));
+            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED",
+            "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED")));
     private static final Set<String> SENSITIVE_KEYS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "password", "passwd", "pwd", "secret", "clientsecret", "credentials", "credential", "username",
             "token", "accesstoken", "refreshtoken", "apikey", "accesskey", "secretkey", "privatekey",
@@ -956,20 +958,74 @@ public class EtlFlowStore {
     /** Both observations commit atomically before a negotiated RESULT may be acknowledged. */
     public void recordResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
                                         JsonNode summary, JsonNode diagnostics) {
-        recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics, null, null, false);
+        recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics, null, null, false, null);
     }
 
     /**
-     * Non-activated RESULT prerequisite: derive the reject Plan only from the owning frozen
-     * version under the same run lock and transaction as all three writes. No caller Plan is
-     * accepted here. Runtime negotiation and the server's first file confirmation remain closed.
+     * EXP-11D: the v6 RESULT transaction also completes the per-sink observations. Nothing is
+     * acknowledged before the summary, the diagnostics and every sink row are durable together.
      */
+    public void recordMultiSinkResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                                 JsonNode summary, JsonNode diagnostics, JsonNode sinks) {
+        recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics, null, null, false, sinks);
+    }
+
+    /**
+     * EXP-11D: one sink's AFTER_COMMIT. COMMITTED/NONE/COMMITTED with NULL counters, because the
+     * counters only exist in the RESULT frame; the insert is the durable commit fact itself.
+     */
+    public void recordSinkCommit(String runId, long expectedGeneration, String expectedSnapshotHash,
+                                 String sinkNodeId, int commitOrder) {
+        final String id = identifier(runId);
+        if (expectedGeneration < 1L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")
+                || sinkNodeId == null || !identifierText(sinkNodeId, 128)
+                || commitOrder < 1 || commitOrder > EtlDagContract.MAX_SINKS) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
+        safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != expectedGeneration || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            if (!"COMMITTING".equals(current.get("status"))) { throw error("ETL_STATE_CONFLICT", 409); }
+            Snapshot snapshot = inspectSnapshot(owningSnapshot(current, hash), "ETL_SNAPSHOT_CORRUPT", 503);
+            String target = snapshot.sinkTargets.get(sinkNodeId);
+            if (target == null) { throw error("ETL_STATE_CONFLICT", 409); }
+            // The commit order is the frozen ascending sink order, never a caller-chosen position.
+            if (!new ArrayList<>(snapshot.sinkTargets.keySet()).get(commitOrder - 1).equals(sinkNodeId)) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            List<Map<String, Object>> rows = sinkRows(id);
+            if (rows.size() != commitOrder - 1) { throw error("ETL_STATE_CONFLICT", 409); }
+            for (int index = 0; index < rows.size(); index++) {
+                Map<String, Object> row = rows.get(index);
+                if (number(row, "commitOrder") != index + 1L || !"COMMITTED".equals(row.get("status"))
+                        || !"COMMITTED".equals(row.get("targetState")) || !"NONE".equals(row.get("code"))
+                        || !snapshot.targets.contains(row.get("targetKey"))
+                        || number(row, "generation") != expectedGeneration || !hash.equals(row.get("snapshotHash"))) {
+                    throw error("ETL_STATE_CONFLICT", 409);
+                }
+                if (sinkNodeId.equals(row.get("nodeId"))) { throw error("ETL_STATE_CONFLICT", 409); }
+            }
+            Timestamp now = now();
+            if (jdbc.update("INSERT INTO t_etl_run_sink_result (id,run_id,node_id,execution_generation,snapshot_hash,"
+                                    + "target_key,commit_order,status,code,target_state,create_time,update_time)"
+                                    + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    uuid(), id, sinkNodeId, expectedGeneration, hash, target, commitOrder,
+                    "COMMITTED", "NONE", "COMMITTED", now, now) != 1) {
+                throw error("ETL_STORE_UNAVAILABLE", 503);
+            }
+            return null;
+        }));
+    }
+
     void recordResultObservation(String runId, long expectedGeneration, String expectedSnapshotHash,
                                  JsonNode summary, JsonNode diagnostics, JsonNode rejectObservation) {
         if (diagnostics == null) { throw error("ETL_INVALID_NODE_DIAGNOSTICS", 422); }
         if (rejectObservation == null) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
         recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics,
-                null, rejectObservation, true);
+                null, rejectObservation, true, null);
     }
 
     /**
@@ -983,12 +1039,12 @@ public class EtlFlowStore {
                                  JsonNode rejectObservation) {
         if (rejectPlan == null || rejectObservation == null) { throw error("ETL_INVALID_REJECT_ARTIFACT", 422); }
         recordResultObservations(runId, expectedGeneration, expectedSnapshotHash, summary, diagnostics,
-                rejectPlan, rejectObservation, false);
+                rejectPlan, rejectObservation, false, null);
     }
 
     private void recordResultObservations(String runId, long expectedGeneration, String expectedSnapshotHash,
                                           JsonNode summary, JsonNode diagnostics, EtlRejectArtifactContract.Plan rejectPlan,
-                                          JsonNode rejectObservation, boolean deriveOwningReject) {
+                                          JsonNode rejectObservation, boolean deriveOwningReject, JsonNode sinks) {
         final String id = identifier(runId);
         if (expectedGeneration <= 0L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")) {
             throw error("ETL_STATE_CONFLICT", 409);
@@ -1005,8 +1061,9 @@ public class EtlFlowStore {
                 throw error("ETL_STATE_CONFLICT", 409);
             }
             String state = (String) current.get("status");
+            boolean partial = "PARTIALLY_COMMITTED".equals(state);
             if (!("SUCCEEDED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)
-                    || "COMMIT_OUTCOME_UNKNOWN".equals(state))) { throw error("ETL_STATE_CONFLICT", 409); }
+                    || "COMMIT_OUTCOME_UNKNOWN".equals(state) || partial)) { throw error("ETL_STATE_CONFLICT", 409); }
             JsonNode snapshot = owningSnapshot(current, hash);
             EtlRejectArtifactContract.Plan effectiveRejectPlan = deriveOwningReject
                     ? deriveRejectPlan(snapshot, id, expectedGeneration, hash) : rejectPlan;
@@ -1016,7 +1073,11 @@ public class EtlFlowStore {
                     (row, index) -> readResultSummary(current, row.getString("id"), row.getLong("execution_generation"),
                             row.getString("snapshot_hash"), row.getString("summary_json")), id);
             if (!existing.isEmpty()) {
-                if (!normalized.equals(existing.get(0))) { throw error("ETL_RESULT_SUMMARY_CONFLICT", 409); }
+                if (!normalized.equals(existing.get(0))) {
+                    // EXP-11D: a partially committed run keeps its first durable observation; any
+                    // rewrite of the settlement or summary is unresolved rather than silent.
+                    throw error(partial ? "ETL_PARTIAL_COMMIT_UNRESOLVED" : "ETL_RESULT_SUMMARY_CONFLICT", 409);
+                }
             } else if (jdbc.update("INSERT INTO t_etl_run_result (id,execution_generation,snapshot_hash,summary_json,create_time) VALUES(?,?,?,?,?)",
                     id, expectedGeneration, hash, encoded, now()) != 1) { throw error("ETL_STORE_UNAVAILABLE", 503); }
             if (normalizedDiagnostics != null) {
@@ -1053,8 +1114,72 @@ public class EtlFlowStore {
                     }
                 }
             }
+            if (sinks != null) completeSinkObservations(id, expectedGeneration, hash, snapshot, sinks);
             return null;
         }));
+    }
+
+    /**
+     * EXP-11D: fill in the counters and the raw sink JSON of already declared sink rows, or insert
+     * the rows of sinks that never started. A differing status/target or a second, different
+     * completion is a conflict; the same value written twice stays idempotent.
+     */
+    private void completeSinkObservations(String runId, long generation, String hash, JsonNode snapshot, JsonNode sinks) {
+        if (!sinks.isArray() || sinks.size() < 2 || sinks.size() > EtlDagContract.MAX_SINKS) {
+            throw error("ETL_WORKER_PROTOCOL_FAILED", 422);
+        }
+        Map<String, String> targets = inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503).sinkTargets;
+        Map<String, Map<String, Object>> existing = new LinkedHashMap<>();
+        List<Map<String, Object>> rows = sinkRows(runId);
+        if (rows.size() > sinks.size()) { throw error("ETL_SINK_RESULT_CONFLICT", 409); }
+        for (Map<String, Object> row : rows) {
+            if (number(row, "generation") != generation || !hash.equals(row.get("snapshotHash"))
+                    || existing.put((String) row.get("nodeId"), row) != null) {
+                throw error("ETL_SINK_RESULT_CONFLICT", 409);
+            }
+        }
+        int index = 0;
+        for (JsonNode sink : sinks) {
+            String nodeId = EtlGraphContract.identifier(sink, "nodeId", false);
+            String status = EtlGraphContract.text(sink, "status", 32, false);
+            String code = EtlGraphContract.text(sink, "code", 64, false);
+            String targetState = EtlGraphContract.text(sink, "targetState", 32, false);
+            String rowStatus = "SUCCEEDED".equals(status) ? "COMMITTED" : status;
+            long readRows = EtlGraphContract.integer(sink, "readRows", 0, Long.MAX_VALUE);
+            long batchedRows = EtlGraphContract.integer(sink, "batchedRows", 0, Long.MAX_VALUE);
+            long valueBytes = EtlGraphContract.integer(sink, "valueBytes", 0, Long.MAX_VALUE);
+            long elapsedMillis = EtlGraphContract.integer(sink, "elapsedMillis", 0, Long.MAX_VALUE);
+            String target = targets.get(nodeId);
+            if (target == null) { throw error("ETL_SINK_RESULT_CONFLICT", 409); }
+            String encoded = EtlGraphContract.canonical(sink).toString();
+            Map<String, Object> row = existing.get(nodeId);
+            Timestamp now = now();
+            if (row == null) {
+                if (jdbc.update("INSERT INTO t_etl_run_sink_result (id,run_id,node_id,execution_generation,snapshot_hash,"
+                                        + "target_key,commit_order,status,code,target_state,read_rows,batched_rows,"
+                                        + "value_bytes,elapsed_millis,sink_json,create_time,update_time)"
+                                        + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        uuid(), runId, nodeId, generation, hash, target, ++index, rowStatus, code, targetState,
+                        readRows, batchedRows, valueBytes, elapsedMillis, encoded, now, now) != 1) {
+                    throw error("ETL_STORE_UNAVAILABLE", 503);
+                }
+                continue;
+            }
+            if (!rowStatus.equals(row.get("status")) || !targetState.equals(row.get("targetState"))
+                    || !target.equals(row.get("targetKey"))) { throw error("ETL_SINK_RESULT_CONFLICT", 409); }
+            if (row.get("readRows") == null) {
+                if (jdbc.update("UPDATE t_etl_run_sink_result SET read_rows=?,batched_rows=?,value_bytes=?,elapsed_millis=?,"
+                                + "sink_json=?,update_time=? WHERE id=? AND read_rows IS NULL",
+                        readRows, batchedRows, valueBytes, elapsedMillis, encoded, now, row.get("id")) != 1) {
+                    throw error("ETL_SINK_RESULT_CONFLICT", 409);
+                }
+            } else if (number(row, "readRows") != readRows || number(row, "batchedRows") != batchedRows
+                    || number(row, "valueBytes") != valueBytes
+                    || !encoded.equals(EtlGraphContract.canonical(parse((String) row.get("sinkJson"))).toString())) {
+                throw error("ETL_SINK_RESULT_CONFLICT", 409);
+            }
+            index++;
+        }
     }
 
     /** Caller-free internal read. A normal transaction permits FOR UPDATE on PostgreSQL. */
@@ -1250,7 +1375,12 @@ public class EtlFlowStore {
                 nextGeneration++;
             }
             Timestamp now = now();
-            boolean terminal = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus);
+            boolean terminal = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus)
+                    || "PARTIALLY_COMMITTED".equals(nextStatus);
+            boolean settled = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus);
+            if ("PARTIALLY_COMMITTED".equals(nextStatus)) {
+                validatePartialCommitPrefix(id, snapshot, expectedGeneration, (String) current.get("snapshotHash"));
+            }
             int changed = jdbc.update("UPDATE t_etl_run SET status=?,execution_generation=?,update_time=?,start_time=COALESCE(start_time,?),end_time=? WHERE id=? AND status=? AND execution_generation=?",
                     nextStatus, nextGeneration, now, "STARTING".equals(nextStatus) ? now : null, terminal ? now : null,
                     id, expectedStatus, expectedGeneration);
@@ -1263,7 +1393,9 @@ public class EtlFlowStore {
             boolean unclaimedNoWrite = "QUEUED".equals(expectedStatus) && expectedGeneration == 1L
                     && evidence == OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED;
             // A settled primary transaction does not settle an independently permitted REJECT role.
-            if (terminal && (unclaimedNoWrite
+            // EXP-11D: a partial commit keeps the committed sinks' reservations; the uncommitted
+            // ones are released only through releaseUncommittedSinkLocks with Session proof.
+            if (settled && (unclaimedNoWrite
                     || !EtlRejectSnapshotContract.supports(ownedSnapshot.path("capabilityVersion").asText()))) {
                 changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, expectedGeneration);
                 if (changed != snapshot.targets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
@@ -1564,6 +1696,12 @@ public class EtlFlowStore {
 
     @SuppressWarnings("unchecked")
     private void validateStepsAndLocks(String runId, Map<String, Object> run, Snapshot snapshot, String status, long generation) {
+        validateStepsAndLocks(runId, run, snapshot, status, generation, !"PARTIALLY_COMMITTED".equals(status));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void validateStepsAndLocks(String runId, Map<String, Object> run, Snapshot snapshot, String status, long generation,
+                                       boolean allLocks) {
         List<Map<String, Object>> steps = (List<Map<String, Object>>) run.get("steps");
         if (steps.size() != snapshot.nodes.size()) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
         Set<String> nodeIds = new HashSet<>();
@@ -1580,7 +1718,104 @@ public class EtlFlowStore {
         for (Map<String, Object> lock : locks) {
             if (!keys.add((String) lock.get("key")) || number(lock, "generation") != generation) { throw error("ETL_STATE_CONFLICT", 409); }
         }
-        if (!keys.equals(snapshot.targets)) { throw error("ETL_STATE_CONFLICT", 409); }
+        // EXP-11D: after the uncommitted reservations are released, a partially committed run may
+        // EXP-11D: only a partially committed run may hold the commits-only reservation set.
+        Set<String> expected = allLocks ? snapshot.targets : committedTargets(runId, snapshot);
+        if (!keys.equals(expected)) { throw error("ETL_STATE_CONFLICT", 409); }
+    }
+
+    /**
+     * EXP-11D: COMMITTING -> PARTIALLY_COMMITTED requires a durable committed prefix and nothing
+     * unknown. Sinks without a row have not started, which is exactly the not-committed side.
+     */
+    private void validatePartialCommitPrefix(String runId, Snapshot snapshot, long generation, String hash) {
+        if (snapshot.sinkTargets.size() < 2) { throw error("ETL_STATE_CONFLICT", 409); }
+        List<Map<String, Object>> rows = sinkRows(runId);
+        int committed = 0;
+        for (Map<String, Object> row : rows) {
+            if (number(row, "generation") != generation || !hash.equals(row.get("snapshotHash"))
+                    || !snapshot.sinkTargets.containsKey(row.get("nodeId"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            if (!"COMMITTED".equals(row.get("status")) || !"COMMITTED".equals(row.get("targetState"))
+                    || number(row, "commitOrder") != committed + 1L) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            committed++;
+        }
+        if (committed < 1 || committed >= snapshot.sinkTargets.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+    }
+
+    /**
+     * EXP-11D: release only the reservations of sinks that definitely did not commit. The caller
+     * must be the owning closed Session; no HTTP, UI or DBA path can reach this primitive.
+     */
+    public void releaseUncommittedSinkLocks(EtlRunSession.ClosedExecution closed) {
+        if (closed == null || !closed.belongsTo(this) || closed.generation() < 1L
+                || closed.snapshotHash() == null || !closed.snapshotHash().matches("[0-9a-f]{64}")
+                || closed.process() == null || closed.process().isAlive() || closed.rejectRole()) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        final String id = identifier(closed.runId());
+        final long generation = closed.generation();
+        final String hash = closed.snapshotHash();
+        safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != generation || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            if (!"PARTIALLY_COMMITTED".equals(current.get("status"))) { throw error("ETL_STATE_CONFLICT", 409); }
+            Snapshot snapshot = inspectSnapshot(owningSnapshot(current, hash), "ETL_SNAPSHOT_CORRUPT", 503);
+            // The full reservation set still exists at this point; only the release below shrinks it.
+            validateStepsAndLocks(id, current, snapshot, "PARTIALLY_COMMITTED", generation, true);
+            Set<String> committed = committedTargets(id, snapshot);
+            List<String> uncommitted = new ArrayList<>();
+            for (String target : snapshot.targets) if (!committed.contains(target)) uncommitted.add(target);
+            int changed = 0;
+            if (!uncommitted.isEmpty()) {
+                StringBuilder placeholders = new StringBuilder();
+                List<Object> parameters = new ArrayList<>();
+                parameters.add(id);
+                parameters.add(generation);
+                for (String target : uncommitted) {
+                    if (placeholders.length() > 0) placeholders.append(',');
+                    placeholders.append('?');
+                    parameters.add(target);
+                }
+                changed = jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?"
+                        + " AND target_key IN (" + placeholders + ")", parameters.toArray());
+                if (changed != snapshot.targets.size() - committed.size()) { throw error("ETL_STATE_CONFLICT", 409); }
+            }
+            return null;
+        }));
+    }
+
+    /** Target keys of the sinks whose transaction is already durable, per the sink result table. */
+    private Set<String> committedTargets(String runId, Snapshot snapshot) {
+        Set<String> targets = new TreeSet<>();
+        for (Map<String, Object> row : sinkRows(runId)) {
+            String nodeId = (String) row.get("nodeId");
+            String status = (String) row.get("status");
+            String target = snapshot.sinkTargets.get(nodeId);
+            if (target == null || !snapshot.targets.contains(target)) { throw error("ETL_STATE_CONFLICT", 409); }
+            if ("COMMITTED".equals(status) && !targets.add(target)) { throw error("ETL_STATE_CONFLICT", 409); }
+        }
+        return targets;
+    }
+
+    /** Declared sink observations of one run, in commit order. */
+    private List<Map<String, Object>> sinkRows(String runId) {
+        return jdbc.query("SELECT id,run_id,node_id,execution_generation,snapshot_hash,target_key,commit_order,status,code,"
+                        + "target_state,read_rows,batched_rows,value_bytes,elapsed_millis,sink_json FROM t_etl_run_sink_result"
+                        + " WHERE run_id=? ORDER BY commit_order,node_id",
+                (row, index) -> map("id", row.getString("id"), "runId", row.getString("run_id"),
+                        "nodeId", row.getString("node_id"), "generation", row.getLong("execution_generation"),
+                        "snapshotHash", row.getString("snapshot_hash"), "targetKey", row.getString("target_key"),
+                        "commitOrder", row.getLong("commit_order"), "status", row.getString("status"),
+                        "code", row.getString("code"), "targetState", row.getString("target_state"),
+                        "readRows", row.getObject("read_rows"), "batchedRows", row.getObject("batched_rows"),
+                        "valueBytes", row.getObject("value_bytes"), "elapsedMillis", row.getObject("elapsed_millis"),
+                        "sinkJson", row.getString("sink_json")), runId);
     }
 
     private Snapshot inspectSnapshot(JsonNode node, String code, int status) {
@@ -1627,7 +1862,22 @@ public class EtlFlowStore {
                     || kind == null || !kind.isTextual() || !identifierText(kind.textValue(), 64)
                     || identities.put(id.textValue(), kind.textValue()) != null) { throw error(code, status); }
         }
-        return new Snapshot(targets, identities);
+        // EXP-11D: the frozen per-sink target keys let a partial commit keep exactly the
+        // reservations of the sinks whose transaction is already durable.
+        Map<String, String> sinkTargets = new TreeMap<>();
+        JsonNode declaredSinks = node.path("plan").path("sinks");
+        if (declaredSinks.isArray()) {
+            for (JsonNode sink : declaredSinks) {
+                JsonNode nodeId = sink.get("nodeId");
+                JsonNode identity = sink.get("tableIdentity");
+                if (nodeId == null || !nodeId.isTextual() || !identities.containsKey(nodeId.textValue())
+                        || identity == null || !identity.isTextual() || !identity.textValue().matches("[0-9a-fA-F]{64}")) {
+                    throw error(code, status);
+                }
+                sinkTargets.put(nodeId.textValue(), identity.textValue().toLowerCase(Locale.ROOT));
+            }
+        }
+        return new Snapshot(targets, identities, sinkTargets);
     }
 
     /**
@@ -1786,6 +2036,10 @@ public class EtlFlowStore {
     }
 
     private static boolean legal(String from, String to, OutcomeEvidence evidence) {
+        // EXP-11D: PARTIALLY_COMMITTED is absorbing. Only COMMITTING can enter it, and no further
+        // transition or result rewrite is available to the application.
+        if ("PARTIALLY_COMMITTED".equals(from)) return false;
+        if ("PARTIALLY_COMMITTED".equals(to)) return "COMMITTING".equals(from) && evidence == OutcomeEvidence.NONE;
         boolean preCommit = "QUEUED".equals(from) || "STARTING".equals(from) || "RUNNING".equals(from) || "CANCEL_REQUESTED".equals(from);
         if ("FAILED".equals(to) || "CANCELLED".equals(to)) {
             return preCommit && (evidence == OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED
@@ -1894,7 +2148,13 @@ public class EtlFlowStore {
     private static final class Snapshot {
         final Set<String> targets;
         final Map<String, String> nodes;
-        Snapshot(Set<String> targets, Map<String, String> nodes) { this.targets = targets; this.nodes = nodes; }
+        final Map<String, String> sinkTargets;
+        Snapshot(Set<String> targets, Map<String, String> nodes) { this(targets, nodes, Collections.emptyMap()); }
+        Snapshot(Set<String> targets, Map<String, String> nodes, Map<String, String> sinkTargets) {
+            this.targets = targets;
+            this.nodes = nodes;
+            this.sinkTargets = Collections.unmodifiableMap(new TreeMap<>(sinkTargets));
+        }
     }
 
     /** Immutable release source reference supplied by the HTTP layer. */

@@ -48,7 +48,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class EtlRunService {
     private static final Logger LOG = LoggerFactory.getLogger(EtlRunService.class);
     private static final Set<String> TERMINAL = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN")));
+            "SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED")));
     private final EtlFlowStore store;
     private final EtlFileStore fileStore;
     private final EtlArtifactStore artifacts;
@@ -199,6 +199,9 @@ public class EtlRunService {
         if ("COMMITTING".equals(status) || "COMMIT_OUTCOME_UNKNOWN".equals(status)) {
             throw failure("ETL_COMMIT_OUTCOME_UNRESOLVED", 409);
         }
+        if ("PARTIALLY_COMMITTED".equals(status)) {
+            throw failure("ETL_PARTIAL_COMMIT_UNRESOLVED", 409);
+        }
         if (TERMINAL.contains(status) || "CANCEL_REQUESTED".equals(status)) return run;
         return store.transitionRun(runId, generation(run), status,
                 "QUEUED".equals(status) ? "CANCELLED" : "CANCEL_REQUESTED", "QUEUED".equals(status)
@@ -241,7 +244,7 @@ public class EtlRunService {
             }
             stderr = daemonThreads("etl-stderr-").newThread(() -> discard(process.getErrorStream()));
             stderr.start();
-            long timeout = snapshot.path("plan").path("budgets").path("timeoutSeconds").asLong(300L);
+            long timeout = budgetTimeout(snapshot);
             if (timeout < 1 || timeout > 600) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             deadline = deadlines.schedule(process::destroyForcibly, timeout + 30L, TimeUnit.SECONDS);
             BufferedInputStream workerInput = new BufferedInputStream(process.getInputStream());
@@ -299,9 +302,16 @@ public class EtlRunService {
             if (session != null && session.executionExited()) {
                 EtlRunSession.ClosedExecution closed = session.closedExecution();
                 if (closed != null) {
-                    try { store.releaseClosedRejectExecution(closed); }
-                    catch (RuntimeException unresolved) {
-                        LOG.warn("ETL independent role reservation retained: runId={}", execution.runId);
+                    if (closed.rejectRole()) {
+                        try { store.releaseClosedRejectExecution(closed); }
+                        catch (RuntimeException unresolved) {
+                            LOG.warn("ETL independent role reservation retained: runId={}", execution.runId);
+                        }
+                    } else {
+                        try { store.releaseUncommittedSinkLocks(closed); }
+                        catch (RuntimeException unresolved) {
+                            LOG.warn("ETL uncommitted sink reservation retained: runId={}", execution.runId);
+                        }
                     }
                 }
             }
@@ -316,6 +326,24 @@ public class EtlRunService {
             if (stderr != null) stderr.interrupt();
             active.remove(execution.runId, execution);
         }
+    }
+
+    /**
+     * EXP-11D: a v6 run commits its sinks serially, so the supervisor deadline must cover the sum
+     * of the frozen per-sink budgets instead of the only legacy single-sink budget.
+     */
+    private static long budgetTimeout(JsonNode snapshot) {
+        JsonNode sinks = snapshot.path("plan").path("sinks");
+        if (sinks.isArray() && sinks.size() >= 2) {
+            long total = 0L;
+            for (JsonNode sink : sinks) {
+                long budget = sink.path("budgets").path("timeoutSeconds").asLong(300L);
+                if (budget < 1L || budget > 600L) return 330L;
+                total += budget;
+            }
+            return total < 1L || total > 2400L ? 2430L : total + 30L;
+        }
+        return snapshot.path("plan").path("budgets").path("timeoutSeconds").asLong(300L);
     }
 
     private void reconcileWorkerStopped(String runId, EtlRunSession session) {

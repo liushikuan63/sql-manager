@@ -83,6 +83,10 @@ public class EtlPreviewCompiler {
         ObjectNode budgets = parseBudgets(rawBudgets);
         ObjectNode graph = EtlGraphContract.validate(definition);
         if (graph.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION && EtlDagContract.applies(graph)) {
+            // EXP-11D: a v6 multi-sink flow has no single preview target.
+            if (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(EtlDagPlanner.capability(graph))) {
+                throw new EtlFlowException("ETL_MULTI_SINK_UNAVAILABLE", 422);
+            }
             throw new EtlFlowException("ETL_PREVIEW_NODE_UNSUPPORTED", 422);
         }
 

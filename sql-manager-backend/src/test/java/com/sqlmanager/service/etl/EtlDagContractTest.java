@@ -21,6 +21,82 @@ class EtlDagContractTest {
         assertFalse(EtlDagContract.applies(null));
     }
 
+    @Test void appliesRecognizesTwoJdbcSinksWithoutAnyMergeNode() {
+        ObjectNode graph = multiSinkGraph();
+        assertTrue(EtlDagContract.applies(graph));
+        assertFalse(EtlDagContract.applies(singleSinkGraph()), "one sink is a plain chain");
+        assertEquals("file-dag-v6", EtlDagPlanner.capability(graph));
+        assertTrue(EtlDagPlanner.supports("file-dag-v6"));
+    }
+
+    @Test void twoToFourSinksOnOneDatabaseConstituteTheMinimalV6Graph() {
+        ObjectNode graph = multiSinkGraph();
+        assertDoesNotThrow(() -> EtlDagContract.validate(graph));
+        assertEquals("file-dag-v6", EtlDagPlanner.capability(graph));
+        ObjectNode three = multiSinkGraph();
+        ArrayNode nodes = (ArrayNode) three.get("nodes");
+        ObjectNode third = (ObjectNode) nodes.get(2).deepCopy();
+        third.put("id", "write_c");
+        ((ObjectNode) third.get("config")).put("table", "out_c");
+        nodes.add(third);
+        edge((ArrayNode) three.get("edges"), "d", "project", "write_c", "in");
+        assertDoesNotThrow(() -> EtlDagContract.validate(three));
+    }
+
+    @Test void sinkCountOutsideOneToFourIsAnInvalidGraph() {
+        ObjectNode none = noSinkGraph();
+        assertEquals("ETL_INVALID_GRAPH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(none)).getCode());
+        ObjectNode five = multiSinkGraph();
+        ArrayNode nodes = (ArrayNode) five.get("nodes");
+        ArrayNode edges = (ArrayNode) five.get("edges");
+        for (String suffix : Arrays.asList("c", "d", "e")) {
+            ObjectNode extra = (ObjectNode) nodes.get(2).deepCopy();
+            extra.put("id", "write_" + suffix);
+            ((ObjectNode) extra.get("config")).put("table", "out_" + suffix);
+            nodes.add(extra);
+            edge(edges, "edge_" + suffix, "project", "write_" + suffix, "in");
+        }
+        assertEquals("ETL_INVALID_GRAPH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(five)).getCode());
+    }
+
+    @Test void everySinkStillTakesExactlyOneInputAndNoOutput() {
+        ObjectNode extraInput = multiSinkGraph();
+        edge((ArrayNode) extraInput.get("edges"), "d", "read_a", "write_a", "in");
+        assertEquals("ETL_INVALID_GRAPH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(extraInput)).getCode());
+        ObjectNode extraOutput = multiSinkGraph();
+        edge((ArrayNode) extraOutput.get("edges"), "e", "write_a", "write_b", "in");
+        assertEquals("ETL_INVALID_GRAPH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(extraOutput)).getCode());
+    }
+
+    @Test void v6RequiresOneDatabaseAndDistinctTablesAndForbidsSubflow() {
+        ObjectNode cross = multiSinkGraph();
+        ((ObjectNode) cross.at("/nodes/3/config")).put("dataSourceId", 3);
+        assertEquals("ETL_MULTI_SINK_CROSS_DATABASE", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(cross)).getCode());
+        ObjectNode duplicate = multiSinkGraph();
+        ((ObjectNode) duplicate.at("/nodes/3/config")).put("table", "out_a");
+        assertEquals("ETL_MULTI_SINK_DUPLICATE_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(duplicate)).getCode());
+        ObjectNode subflow = multiSinkGraph();
+        ((ObjectNode) subflow.at("/nodes/1")).put("kind", "SUBFLOW");
+        assertEquals("ETL_OPERATOR_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(subflow)).getCode());
+    }
+
+    @Test void singleSinkLegacyGraphsKeepTheirV1ToV5Behaviour() {
+        assertEquals("ETL_INVALID_GRAPH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagContract.validate(plainV1Graph())).getCode());
+        assertEquals("file-dag-v3", EtlDagPlanner.capability(lookupGraph()));
+        assertEquals("file-dag-v4", EtlDagPlanner.capability(joinGraph()));
+        assertEquals("file-dag-v5", EtlDagPlanner.capability(subflowGraph()));
+        ObjectNode single = singleSinkGraph();
+        assertEquals("file-dag-v1", EtlDagPlanner.capability(single));
+    }
+
     @Test void subflowGraphWithoutUnionAllPassesAndRoutesToTheSubflowValidator() {
         ObjectNode graph = subflowGraph();
         assertDoesNotThrow(() -> EtlDagContract.validate(graph));
@@ -80,6 +156,50 @@ class EtlDagContractTest {
             assertEquals("ETL_OPERATOR_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
                     () -> EtlChainContract.validate(graph)).getCode());
         }
+    }
+
+    private static ObjectNode noSinkGraph() {
+        ObjectNode graph = JSON.createObjectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "read_a").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "CSV")
+                .set("fields", fields("id", "INT64"));
+        for (String id : Arrays.asList("p1", "p2", "p3")) {
+            nodes.addObject().put("id", id).put("kind", "MAP").putObject("config")
+                    .putArray("mappings").addObject().put("source", "id").put("target", "id");
+        }
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "read_a", "p1", "in");
+        edge(edges, "b", "p1", "p2", "in");
+        edge(edges, "c", "p2", "p3", "in");
+        return graph;
+    }
+
+    /** read_a -> project -> write_a and write_b: four nodes, three edges, no merge node. */
+    private static ObjectNode multiSinkGraph() {
+        ObjectNode graph = JSON.createObjectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "read_a").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "CSV")
+                .set("fields", fields("id", "INT64"));
+        nodes.addObject().put("id", "project").put("kind", "MAP").putObject("config")
+                .putArray("mappings").addObject().put("source", "id").put("target", "id");
+        nodes.addObject().put("id", "write_a").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "out_a");
+        nodes.addObject().put("id", "write_b").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "out_b");
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "read_a", "project", "in");
+        edge(edges, "b", "project", "write_a", "in");
+        edge(edges, "c", "project", "write_b", "in");
+        return graph;
+    }
+
+    private static ObjectNode singleSinkGraph() {
+        ObjectNode graph = multiSinkGraph();
+        ((ArrayNode) graph.get("nodes")).remove(3);
+        ((ArrayNode) graph.get("edges")).remove(2);
+        return graph;
     }
 
     /** FILE_SOURCE -> MAP -> SUBFLOW -> JDBC_SINK, the smallest legal v5 outer graph. */
