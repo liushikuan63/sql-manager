@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { defineComponent, h, nextTick, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import FileDagEditor from './FileDagEditor.vue'
-import { cloneJson, createFileDagDefinition, emptyDraft } from './flowDefinition'
+import { cloneJson, createFileDagDefinition, emptyDraft, emptyFileDagConfig } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
@@ -363,5 +365,217 @@ describe('file DAG editor real DOM interactions', () => {
     const node = wrapper.get('g[aria-label="__proto__: FILE_SOURCE"]')
     expect(node.attributes('transform')).toMatch(/^translate\(\d+, \d+\)$/)
     expect(wrapper.find('img').exists()).toBe(false)
+  })
+})
+/** Minimal legal v3/v4 graph: read_a -> main/left, read_b -> lookup/right, operator -> sink. */
+function operatorDefinition(kind, config = emptyFileDagConfig(kind)) {
+  const transform = kind === 'LOOKUP' ? { id: 'lk', kind, config } : { id: 'jn', kind, config }
+  const [streamed, state] = kind === 'LOOKUP' ? ['main', 'lookup'] : ['left', 'right']
+  return {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'read_a', kind: 'FILE_SOURCE', config: { assetId: 'asset-a', format: 'CSV', fields: [{ name: 'id', type: 'INT64', nullable: false }] } },
+      { id: 'read_b', kind: 'FILE_SOURCE', config: { assetId: 'asset-b', format: 'CSV', fields: [{ name: 'uid', type: 'INT64', nullable: false }, { name: 'name', type: 'STRING', nullable: true }] } },
+      transform,
+      { id: 'sink', kind: 'JDBC_SINK', config: { dataSourceId: 3, schema: 'public', table: 'rows' } }
+    ],
+    edges: [
+      { id: 'a_out', source: 'read_a', sourcePort: 'out', target: transform.id, targetPort: streamed },
+      { id: 'b_out', source: 'read_b', sourcePort: 'out', target: transform.id, targetPort: state },
+      { id: 'op_out', source: transform.id, sourcePort: 'out', target: 'sink', targetPort: 'in' }
+    ]
+  }
+}
+
+describe('file DAG editor LOOKUP and JOIN nodes', () => {
+  it('adds and removes LOOKUP and JOIN from the contract draft', async () => {
+    render()
+    expect(wrapper.get('[data-testid="dag-new-kind"]').findAll('option').map(option => option.text()))
+      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'UNION_ALL', 'LOOKUP', 'JOIN'])
+    await wrapper.get('[data-testid="dag-new-kind"]').setValue('LOOKUP')
+    await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
+    await flushPromises()
+    const lookup = wrapper.props('definition').nodes.at(-1)
+    expect(lookup).toMatchObject({ id: 'lookup_1', kind: 'LOOKUP' })
+    expect(lookup.config).toEqual(emptyFileDagConfig('LOOKUP'))
+    expect(wrapper.get('[data-testid="dag-lookup-hint"]').text()).toContain('FILE_SOURCE')
+    expect(wrapper.get('[data-testid="dag-lookup-main-0"]').element.value).toBe('main_key_1')
+    expect(wrapper.get('[data-testid="dag-lookup-project-as-0"]').element.value).toBe('lookup_value_1')
+    expect(wrapper.get('[data-testid="dag-lookup-on-missing"]').element.value).toBe('FAIL')
+    expect(wrapper.get('[data-testid="dag-lookup-max-rows"]').element.value).toBe('10000')
+    // The node has no edges yet, so only the wiring is missing; the new kind stays deletable.
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    expect(wrapper.get('[data-testid="dag-remove-node"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="dag-remove-node"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.props('definition').nodes.some(node => node.id === 'lookup_1')).toBe(false)
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    await wrapper.get('[data-testid="dag-new-kind"]').setValue('JOIN')
+    await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
+    await flushPromises()
+    const join = wrapper.props('definition').nodes.at(-1)
+    expect(join).toMatchObject({ id: 'join_1', kind: 'JOIN' })
+    expect(join.config).toEqual(emptyFileDagConfig('JOIN'))
+    expect(wrapper.get('[data-testid="dag-join-hint"]').text()).toContain('FILE_SOURCE')
+    expect(wrapper.get('[data-testid="dag-join-key-left-0"]').element.value).toBe('left_key_1')
+    expect(wrapper.get('[data-testid="dag-join-type"]').element.value).toBe('INNER')
+    expect(wrapper.get('[data-testid="dag-join-max-fanout"]').element.value).toBe('100')
+    await wrapper.get('[data-testid="dag-remove-node"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.props('definition').nodes).toHaveLength(5)
+  })
+
+  it('offers main/lookup and left/right target ports and blocks a duplicate side', async () => {
+    render(operatorDefinition('LOOKUP'))
+    await wrapper.get('.dag-connections summary').trigger('click')
+    const portOf = id => wrapper.get(`[data-edge-id="${id}"] select[aria-label="Target port ${id}"]`)
+    expect(portOf('a_out').findAll('option').map(option => option.text())).toEqual(['main', 'lookup'])
+    expect(portOf('b_out').element.value).toBe('lookup')
+    await portOf('b_out').setValue('main')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await portOf('b_out').setValue('lookup')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    // Retargeting an edge at a LOOKUP resets it to the first named side.
+    await wrapper.get('[data-edge-id="op_out"] select[aria-label="To op_out"]').setValue('lk')
+    expect(portOf('op_out').element.value).toBe('main')
+    wrapper.unmount()
+    wrapper = null
+    render(operatorDefinition('JOIN'))
+    await wrapper.get('.dag-connections summary').trigger('click')
+    expect(portOf('a_out').findAll('option').map(option => option.text())).toEqual(['left', 'right'])
+    expect(portOf('a_out').element.value).toBe('left')
+    await portOf('a_out').setValue('right')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await portOf('b_out').setValue('left')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+  })
+
+  it('edits every LOOKUP field and keeps an explicit key in step', async () => {
+    render(operatorDefinition('LOOKUP', {
+      key: ['id'], match: [{ main: 'id', lookup: 'uid' }], project: [{ lookup: 'name', as: 'user_name' }],
+      onMissing: 'FAIL', maxRows: 10000, maxBufferBytes: 8388608
+    }))
+    const original = cloneJson(wrapper.props('definition'))
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue('lk')
+    const config = () => wrapper.props('definition').nodes.find(node => node.id === 'lk').config
+    await wrapper.get('[data-testid="dag-lookup-main-0"]').setValue('id_2')
+    expect(config().match[0]).toEqual({ main: 'id_2', lookup: 'uid' })
+    expect(config().key).toEqual(['id_2'])
+    await wrapper.get('[data-testid="dag-lookup-lookup-0"]').setValue('uid_2')
+    expect(config().match[0]).toEqual({ main: 'id_2', lookup: 'uid_2' })
+    await wrapper.get('[data-testid="dag-lookup-project-lookup-0"]').setValue('level')
+    await wrapper.get('[data-testid="dag-lookup-project-as-0"]').setValue('user_level')
+    expect(config().project).toEqual([{ lookup: 'level', as: 'user_level' }])
+    await wrapper.get('[data-testid="dag-lookup-on-missing"]').setValue('NULL')
+    await wrapper.get('[data-testid="dag-lookup-max-rows"]').setValue('500')
+    await wrapper.get('[data-testid="dag-lookup-max-buffer-bytes"]').setValue('4096')
+    expect(config()).toMatchObject({ onMissing: 'NULL', maxRows: 500, maxBufferBytes: 4096 })
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    expect(wrapper.props('definition').nodes[0]).toEqual(original.nodes[0])
+    await wrapper.get('[data-testid="dag-lookup-match-add"]').trigger('click')
+    expect(config().match).toHaveLength(2)
+    expect(config().match[1]).toEqual({ main: '', lookup: '' })
+    expect(config().key).toEqual(['id_2', ''])
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-lookup-match-remove-1"]').trigger('click')
+    expect(config().match).toHaveLength(1)
+    expect(config().key).toEqual(['id_2'])
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    // The single match row and single projection row are the contract minimum and cannot be deleted.
+    expect(wrapper.get('[data-testid="dag-lookup-match-remove-0"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="dag-lookup-project-remove-0"]').attributes('disabled')).toBeDefined()
+    for (let index = 0; index < 3; index++) await wrapper.get('[data-testid="dag-lookup-match-add"]').trigger('click')
+    expect(config().match).toHaveLength(4)
+    expect(wrapper.get('[data-testid="dag-lookup-match-add"]').attributes('disabled')).toBeDefined()
+  })
+
+  it('edits JOIN keys, the optional projection list and all three budgets', async () => {
+    render(operatorDefinition('JOIN'))
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue('jn')
+    const config = () => wrapper.props('definition').nodes.find(node => node.id === 'jn').config
+    expect(config()).not.toHaveProperty('project')
+    expect(wrapper.find('[data-testid="dag-join-project-right-0"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="dag-join-project-add"]').trigger('click')
+    expect(config().project).toEqual([{ right: '', as: '' }])
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-join-project-right-0"]').setValue('name')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-join-project-as-0"]').setValue('user_name')
+    expect(config().project).toEqual([{ right: 'name', as: 'user_name' }])
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    // Removing the last projection row drops the optional key, restoring the "all right fields" default.
+    await wrapper.get('[data-testid="dag-join-project-remove-0"]').trigger('click')
+    expect(config()).not.toHaveProperty('project')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    await wrapper.get('[data-testid="dag-join-type"]').setValue('LEFT')
+    await wrapper.get('[data-testid="dag-join-key-left-0"]').setValue('id')
+    await wrapper.get('[data-testid="dag-join-key-right-0"]').setValue('uid')
+    await wrapper.get('[data-testid="dag-join-keys-add"]').trigger('click')
+    expect(config().keys).toHaveLength(2)
+    expect(config().keys[1]).toEqual({ left: '', right: '' })
+    await wrapper.get('[data-testid="dag-join-keys-remove-1"]').trigger('click')
+    expect(config().keys).toHaveLength(1)
+    expect(wrapper.get('[data-testid="dag-join-keys-remove-0"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="dag-join-max-output-rows"]').setValue('200')
+    await wrapper.get('[data-testid="dag-join-max-buffer-bytes"]').setValue('4096')
+    await wrapper.get('[data-testid="dag-join-max-fanout"]').setValue('5')
+    expect(config()).toMatchObject({ type: 'LEFT', keys: [{ left: 'id', right: 'uid' }], maxOutputRows: 200, maxBufferBytes: 4096, maxFanoutPerKey: 5 })
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+  })
+
+  it('labels every LOOKUP and JOIN control for assistive technology', async () => {
+    for (const kind of ['LOOKUP', 'JOIN']) {
+      render(operatorDefinition(kind))
+      await wrapper.get('[data-testid="dag-selected-node"]').setValue(kind === 'LOOKUP' ? 'lk' : 'jn')
+      const panel = wrapper.get('.dag-node-panel')
+      const controls = panel.findAll('.dag-block input, .dag-input-grid input, .dag-input-grid select')
+      expect(controls.length).toBeGreaterThan(0)
+      for (const control of controls) expect(control.attributes('aria-label')).toBeTruthy()
+      for (const button of panel.findAll('.dag-block button')) expect(button.attributes('aria-label')).toBeTruthy()
+      wrapper.unmount()
+      wrapper = null
+    }
+  })
+
+  it('keeps the new row grids fluid at 390px', () => {
+    // jsdom performs no layout, so the narrow-viewport guarantee is pinned at the stylesheet level,
+    // exactly like the stateful designer: min(100%, …) tracks plus a single-column override.
+    const source = readFileSync(path.resolve(process.cwd(), 'src/views/jobs/FileDagEditor.vue'), 'utf8')
+    const style = source.slice(source.indexOf('<style scoped>'))
+    expect(style).toContain('.dag-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr));')
+    expect(style).toMatch(/@media \(max-width: 720px\) \{[\s\S]*\.dag-row \{ grid-template-columns: minmax\(0, 1fr\); \}/)
+    for (const line of style.split('\n').filter(item => item.includes('dag-row') || item.includes('dag-block'))) {
+      expect(line).not.toMatch(/(?:^|[^-])width:\s*\d+px/)
+    }
+  })
+
+  it('adds and edits LOOKUP/JOIN without console errors or warnings', async () => {
+    const messages = []
+    const error = vi.spyOn(console, 'error').mockImplementation((...args) => messages.push(args))
+    const warn = vi.spyOn(console, 'warn').mockImplementation((...args) => messages.push(args))
+    try {
+      render(operatorDefinition('LOOKUP'))
+      await wrapper.get('[data-testid="dag-selected-node"]').setValue('lk')
+      await wrapper.get('[data-testid="dag-lookup-main-0"]').setValue('id')
+      await wrapper.get('[data-testid="dag-lookup-match-add"]').trigger('click')
+      await wrapper.get('[data-testid="dag-lookup-match-remove-1"]').trigger('click')
+      await wrapper.get('[data-testid="dag-lookup-on-missing"]').setValue('NULL')
+      await wrapper.get('.dag-connections summary').trigger('click')
+      await wrapper.get('[data-edge-id="b_out"] select[aria-label="Target port b_out"]').setValue('main')
+      await wrapper.get('[data-edge-id="b_out"] select[aria-label="Target port b_out"]').setValue('lookup')
+      wrapper.unmount()
+      wrapper = null
+      render(operatorDefinition('JOIN'))
+      await wrapper.get('[data-testid="dag-selected-node"]').setValue('jn')
+      await wrapper.get('[data-testid="dag-join-project-add"]').trigger('click')
+      await wrapper.get('[data-testid="dag-join-project-right-0"]').setValue('name')
+      await wrapper.get('[data-testid="dag-join-project-as-0"]').setValue('user_name')
+      await wrapper.get('[data-testid="dag-join-project-remove-0"]').trigger('click')
+      await wrapper.get('[data-testid="dag-join-type"]').setValue('LEFT')
+    } finally {
+      error.mockRestore()
+      warn.mockRestore()
+    }
+    expect(messages).toEqual([])
   })
 })

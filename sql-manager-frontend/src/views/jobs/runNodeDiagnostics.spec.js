@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
-import { readNodeDiagnostics, runDetailsForDisplay } from './runNodeDiagnostics'
+import { readNodeDiagnostics, runDetailsForDisplay, diagnosticCodeKeys } from './runNodeDiagnostics'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
@@ -125,5 +125,30 @@ describe('bounded node diagnostic presentation', () => {
     const original = { id: 'run', resultSummary: { readRows: 0 }, nodeDiagnostics: payload({ rawException: 'PRIVATE_ROW_AND_FIELD_SENTINEL' }) }
     expect(runDetailsForDisplay(original)).toEqual({ id: 'run', resultSummary: { readRows: 0 } })
     expect(original.nodeDiagnostics.rawException).toBe('PRIVATE_ROW_AND_FIELD_SENTINEL')
+  })
+})
+describe('LOOKUP and JOIN runtime diagnostics', () => {
+  it.each(['LOOKUP', 'JOIN'])('accepts %s node counters instead of hiding the whole panel', kind => {
+    const data = payload({ nodes: [node({ kind, input: 4, output: 4 })] })
+    expect(readNodeDiagnostics(data)).toEqual({ state: 'available', nodes: data.nodes, events: [], eventsTruncated: false })
+  })
+
+  it('maps all four v3/v4 codes to labelled messages in both locales', () => {
+    const cases = [
+      ['LOOKUP_DUPLICATE_KEY', 'Duplicate lookup key', '查找侧重复键'],
+      ['LOOKUP_LIMIT_EXCEEDED', 'Lookup materialization budget exceeded', '查找侧超出物化预算'],
+      ['JOIN_CARDINALITY_EXCEEDED', 'Join cardinality limit exceeded', '连接超出基数上限'],
+      ['JOIN_LIMIT_EXCEEDED', 'Right-side materialization budget exceeded', '右侧超出物化预算']
+    ]
+    expect(Object.keys(diagnosticCodeKeys)).toEqual(expect.arrayContaining(cases.map(([code]) => code)))
+    for (const [code, english, chinese] of cases) {
+      // LOOKUP/JOIN failures never leak a rule or field index.
+      const data = payload({ events: [event({ code, ruleIndex: null, fieldIndex: null })] })
+      for (const [locale, label] of [['zh-CN', chinese], ['en-US', english]]) {
+        const component = render(data, locale)
+        expect(component.text()).toContain(label)
+        component.unmount()
+      }
+    }
   })
 })
