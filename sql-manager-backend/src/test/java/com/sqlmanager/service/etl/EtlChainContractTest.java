@@ -404,7 +404,7 @@ class EtlChainContractTest {
         for (String key : new String[]{"dataSourceId", "schema", "table"}) {
             ObjectNode draft = chain("MAP");
             config(draft, "sink").remove(key);
-            rejectSinkLikeProtocolOne("dataSourceId".equals(key) ? "ETL_INVALID_INTEGER" : "ETL_INVALID_TEXT", draft);
+            rejectSinkLikeProtocolOne("dataSourceId".equals(key) ? "ETL_ENVIRONMENT_BINDING_MISSING" : "ETL_INVALID_TEXT", draft);
         }
         for (String key : new String[]{"url", "password", "whereCondition", "upsertKeys"}) {
             ObjectNode draft = chain("MAP");

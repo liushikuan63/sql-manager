@@ -415,11 +415,26 @@ public class EtlJdbcCompiler {
 
     ObjectNode inspect(JsonNode node, boolean target, Map<Long, String> references) {
         JsonNode config = node.path("config");
-        long id = config.path("dataSourceId").longValue();
-        DataSource dataSource = dataSources.selectById(id);
-        if (dataSource == null || Integer.valueOf(1).equals(dataSource.getDeleted())) {
-            throw failure(404, "ETL_CONNECTION_NOT_FOUND");
+        boolean byId = config.has("dataSourceId");
+        boolean byRef = config.has("dataSourceRef");
+        if (byId && byRef) throw failure(409, "ETL_ENVIRONMENT_BINDING_AMBIGUOUS");
+        if (!byId && !byRef) throw failure(422, "ETL_ENVIRONMENT_BINDING_MISSING");
+        DataSource dataSource;
+        if (byRef) {
+            try {
+                dataSource = EtlEnvironmentBinding.resolve(dataSources, config.path("dataSourceRef").asText());
+            } catch (EtlFlowException binding) {
+                throw failure(binding.getStatus(), binding.getCode());
+            }
+        } else {
+            long requestedId = config.path("dataSourceId").longValue();
+            dataSource = dataSources.selectById(requestedId);
+            if (dataSource == null || Integer.valueOf(1).equals(dataSource.getDeleted())) {
+                throw failure(404, "ETL_CONNECTION_NOT_FOUND");
+            }
         }
+        if (dataSource.getId() == null) throw failure(422, "ETL_ENVIRONMENT_BINDING_MISSING");
+        long id = dataSource.getId();
         String dialect = dataSource.getDbType() == null ? "" : dataSource.getDbType().toUpperCase(Locale.ROOT);
         if (!"MYSQL".equals(dialect) && !"POSTGRESQL".equals(dialect)) {
             throw failure(422, "ETL_CONNECTOR_UNAVAILABLE");

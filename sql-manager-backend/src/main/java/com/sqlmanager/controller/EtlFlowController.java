@@ -8,6 +8,11 @@ import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlFlowStore;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import com.sqlmanager.service.etl.EtlEnvironment;
+import com.sqlmanager.service.etl.EtlEnvironmentBinding;
+import com.sqlmanager.service.etl.EtlEnvironmentProvider;
+import com.sqlmanager.entity.DataSource;
+import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.service.etl.EtlParameterContract;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -31,11 +36,32 @@ public class EtlFlowController {
     private final EtlFlowStore store;
     private final EtlJdbcCompiler compiler;
     private final RuntimeExecutionGate gate;
+    private final EtlEnvironmentProvider environments;
+    private final DataSourceMapper dataSources;
 
-    public EtlFlowController(EtlFlowStore store, EtlJdbcCompiler compiler, RuntimeExecutionGate gate) {
+    public EtlFlowController(EtlFlowStore store, EtlJdbcCompiler compiler, RuntimeExecutionGate gate,
+                             EtlEnvironmentProvider environments, DataSourceMapper dataSources) {
         this.store = store;
         this.compiler = compiler;
         this.gate = gate;
+        this.environments = environments;
+        this.dataSources = dataSources;
+    }
+
+    @GetMapping("/environment")
+    public Result<?> environment() {
+        gate.assertReady();
+        return Result.success(environments.current().describe());
+    }
+
+    @PostMapping(value = "/environment/resolve", consumes = "application/json")
+    public Result<?> resolveEnvironment(HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "ref");
+        String ref = EtlEnvironmentBinding.requireRef(EtlGraphContract.text(body, "ref", 128, false));
+        DataSource dataSource = EtlEnvironmentBinding.resolve(dataSources, ref);
+        return Result.success(EtlEnvironmentBinding.resolvedView(ref, dataSource));
     }
 
     @GetMapping("/flows")
@@ -123,16 +149,22 @@ public class EtlFlowController {
     public Result<?> validate(@PathVariable String flowId, HttpServletRequest request) throws IOException {
         gate.assertReady();
         ObjectNode body = body(request);
-        EtlGraphContract.fields(body, "expectedRevision");
+        EtlGraphContract.fields(body, "expectedRevision", "environmentCode");
+        EtlEnvironment environment = environments.current();
+        requireEnvironment(body, environment);
         long revision = revision(body);
         JsonNode definition = (JsonNode) store.getDraftForValidation(flowId, revision).get("definition");
         ObjectNode snapshot = compiler.compile(definition);
+        ObjectNode binding = EtlEnvironmentBinding.describe(definition, snapshot, environment);
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("valid", true);
         response.put("draftRevision", revision);
         response.put("protocolVersion", snapshot.path("protocolVersion").asInt());
         response.put("capabilityVersion", snapshot.path("capabilityVersion").asText());
         response.put("plan", snapshot.path("plan"));
+        response.put("environment", environment.describe());
+        response.put("binding", binding);
+        response.put("bindingHash", EtlEnvironmentBinding.hash(binding));
         return Result.success(response);
     }
 
@@ -140,15 +172,18 @@ public class EtlFlowController {
     public Result<?> publish(@PathVariable String flowId, HttpServletRequest request) throws IOException {
         gate.assertReady();
         ObjectNode body = body(request);
-        EtlGraphContract.fields(body, "expectedRevision");
+        EtlGraphContract.fields(body, "expectedRevision", "environmentCode");
+        EtlEnvironment environment = environments.current();
+        requireEnvironment(body, environment);
         long revision = revision(body);
-        return Result.success(store.publish(actor(request), flowId, revision, key(request), definition -> {
+        return Result.success(store.publish(actor(request), flowId, revision, key(request), environment, definition -> {
             try {
                 return compiler.compile(definition);
             } catch (EtlJdbcCompiler.CompilationException rejected) {
                 throw new EtlFlowException(rejected.getCode(), rejected.getStatus());
             } catch (EtlGraphContract.ContractException rejected) {
-                throw new EtlFlowException(rejected.getCode(), 422);
+                throw new EtlFlowException(rejected.getCode(),
+                        "ETL_ENVIRONMENT_BINDING_AMBIGUOUS".equals(rejected.getCode()) ? 409 : 422);
             }
         }));
     }
@@ -165,6 +200,42 @@ public class EtlFlowController {
     public Result<?> version(@PathVariable String flowId, @PathVariable String versionId) {
         gate.assertReady();
         return Result.success(store.getVersion(flowId, versionId));
+    }
+
+    /** Read-only re-resolution of a frozen definition; the stored version is never modified. */
+    @PostMapping(value = "/flows/{flowId}/versions/{versionId}/validate", consumes = "application/json")
+    public Result<?> validateVersion(@PathVariable String flowId, @PathVariable String versionId,
+                                     HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "environmentCode");
+        EtlEnvironment environment = environments.current();
+        requireEnvironment(body, environment);
+        Map<String, Object> stored = store.getVersion(flowId, versionId);
+        JsonNode snapshot = (JsonNode) stored.get("snapshot");
+        JsonNode definition = snapshot.path("definition");
+        ObjectNode compiled = compiler.compile(definition);
+        ObjectNode binding = EtlEnvironmentBinding.describe(definition, compiled, environment);
+        ObjectNode storedBinding = stored.get("binding") instanceof ObjectNode ? (ObjectNode) stored.get("binding") : null;
+        boolean matches = storedBinding != null
+                && environment.getCode().equals(storedBinding.path("environment").path("code").asText())
+                && EtlGraphContract.canonical(storedBinding.path("entries"))
+                .equals(EtlGraphContract.canonical(binding.path("entries")));
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("valid", true);
+        response.put("versionId", stored.get("id"));
+        response.put("versionNo", stored.get("versionNo"));
+        response.put("draftRevision", stored.get("draftRevision"));
+        response.put("protocolVersion", compiled.path("protocolVersion").asInt());
+        response.put("capabilityVersion", compiled.path("capabilityVersion").asText());
+        response.put("plan", compiled.path("plan"));
+        response.put("environment", environment.describe());
+        response.put("binding", binding);
+        response.put("bindingHash", EtlEnvironmentBinding.hash(binding));
+        response.put("storedBinding", storedBinding);
+        response.put("storedBindingsHash", stored.get("bindingsHash"));
+        response.put("matchesStoredBinding", matches);
+        return Result.success(response);
     }
 
     @GetMapping("/flows/{flowId}/runs")
@@ -205,7 +276,8 @@ public class EtlFlowController {
         } else if (error instanceof EtlGraphContract.ContractException) {
             code = ((EtlGraphContract.ContractException) error).getCode();
             status = "ETL_REQUEST_TOO_LARGE".equals(code) ? 413
-                    : ("ETL_INVALID_JSON".equals(code) || "ETL_INVALID_UTF8".equals(code) ? 400 : 422);
+                    : ("ETL_INVALID_JSON".equals(code) || "ETL_INVALID_UTF8".equals(code) ? 400
+                    : "ETL_ENVIRONMENT_BINDING_AMBIGUOUS".equals(code) ? 409 : 422);
         } else if (error instanceof EtlJdbcCompiler.CompilationException) {
             status = ((EtlJdbcCompiler.CompilationException) error).getStatus();
             code = ((EtlJdbcCompiler.CompilationException) error).getCode();
@@ -237,6 +309,15 @@ public class EtlFlowController {
 
     private static long revision(ObjectNode body) {
         return EtlGraphContract.integer(body, "expectedRevision", 0, Long.MAX_VALUE);
+    }
+
+    /** The caller must opt in to the serving deployment; a mismatch never falls back silently. */
+    private static void requireEnvironment(ObjectNode body, EtlEnvironment environment) {
+        if (!body.has("environmentCode")) { return; }
+        String requested = EtlGraphContract.text(body, "environmentCode", 64, false);
+        if (!requested.equals(environment.getCode())) {
+            throw new EtlFlowException("ETL_ENVIRONMENT_CODE_MISMATCH", 409);
+        }
     }
 
     private static long actor(HttpServletRequest request) {

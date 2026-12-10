@@ -109,6 +109,10 @@ app:
 
 sql-manager:
   etl:
+    # EXP-08B: deployment identity. Each isolated deployment sets its own code/name.
+    environment:
+      code: ${SQL_MANAGER_ETL_ENVIRONMENT_CODE:local}
+      name: ${SQL_MANAGER_ETL_ENVIRONMENT_NAME:Local}
     http:
       allowed-origins: ${SQL_MANAGER_ETL_HTTP_ALLOWED_ORIGINS:}
 

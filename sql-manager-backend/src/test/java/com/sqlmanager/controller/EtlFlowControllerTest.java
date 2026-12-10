@@ -9,6 +9,10 @@ import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlFlowStore;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import com.sqlmanager.service.etl.EtlEnvironment;
+import com.sqlmanager.service.etl.EtlEnvironmentBinding;
+import com.sqlmanager.service.etl.EtlEnvironmentProvider;
+import com.sqlmanager.mapper.DataSourceMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -18,6 +22,7 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.math.BigDecimal;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -38,6 +43,8 @@ class EtlFlowControllerTest {
     private EtlFlowStore store;
     private EtlJdbcCompiler compiler;
     private RuntimeExecutionGate gate;
+    private EtlEnvironmentProvider environments;
+    private DataSourceMapper dataSources;
     private MockMvc http;
 
     @BeforeEach
@@ -45,8 +52,11 @@ class EtlFlowControllerTest {
         store = mock(EtlFlowStore.class);
         compiler = mock(EtlJdbcCompiler.class);
         gate = mock(RuntimeExecutionGate.class);
+        environments = mock(EtlEnvironmentProvider.class);
+        dataSources = mock(DataSourceMapper.class);
         when(gate.isReady()).thenReturn(true);
-        http = MockMvcBuilders.standaloneSetup(new EtlFlowController(store, compiler, gate))
+        when(environments.current()).thenReturn(new EtlEnvironment("dev", "Development"));
+        http = MockMvcBuilders.standaloneSetup(new EtlFlowController(store, compiler, gate, environments, dataSources))
                 .addInterceptors(new RoleAuthorizationInterceptor()).build();
     }
 
@@ -205,8 +215,8 @@ class EtlFlowControllerTest {
         JsonNode definition = JSON.readTree(CREATE).path("definition");
         ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1);
         when(compiler.compile(definition)).thenReturn(snapshot);
-        when(store.publish(eq(7L), eq(FLOW), eq(4L), eq("publish-1"), any())).thenAnswer(invocation -> {
-            Function<JsonNode, JsonNode> factory = invocation.getArgument(4);
+        when(store.publish(eq(7L), eq(FLOW), eq(4L), eq("publish-1"), any(EtlEnvironment.class), any())).thenAnswer(invocation -> {
+            Function<JsonNode, JsonNode> factory = invocation.getArgument(5);
             assertEquals(snapshot, factory.apply(definition));
             return Collections.singletonMap("id", VERSION);
         });
@@ -219,7 +229,7 @@ class EtlFlowControllerTest {
 
     @Test
     void publishReplayDoesNotTouchTheCompilerOrMetadata() throws Exception {
-        when(store.publish(eq(7L), eq(FLOW), eq(4L), eq("publish-1"), any()))
+        when(store.publish(eq(7L), eq(FLOW), eq(4L), eq("publish-1"), any(EtlEnvironment.class), any()))
                 .thenReturn(Collections.singletonMap("id", VERSION));
         http.perform(operator(post("/etl/flows/" + FLOW + "/publish"))
                 .header("Idempotency-Key", "publish-1").content("{\"expectedRevision\":4}"))
@@ -412,6 +422,100 @@ class EtlFlowControllerTest {
         http.perform(get("/etl/runs").requestAttr("role", "VIEWER"))
                 .andExpect(status().isServiceUnavailable()).andExpect(jsonPath("$.message").value("ETL_RUNTIME_UNAVAILABLE"));
         verifyNoMoreInteractions(store);
+    }
+
+    @Test
+    void environmentIsReadableAndResolveReturnsOnlyCredentialFreeIdentity() throws Exception {
+        http.perform(get("/etl/environment").requestAttr("role", "VIEWER"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.code").value("dev"))
+                .andExpect(jsonPath("$.data.name").value("Development"))
+                .andExpect(jsonPath("$.data.resolution").value("DATA_SOURCE_NAME"));
+
+        com.sqlmanager.entity.DataSource source = new com.sqlmanager.entity.DataSource();
+        source.setId(5L); source.setName("main"); source.setDbType("POSTGRESQL");
+        source.setHost("db.internal"); source.setPort(5432); source.setDbName("orders");
+        source.setUsername("reader"); source.setPassword("cipher"); source.setCharset("utf8mb4");
+        when(dataSources.selectActiveByName("main")).thenReturn(Collections.singletonList(source));
+        http.perform(operator(post("/etl/environment/resolve")).content("{\"ref\":\"main\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.ref").value("main"))
+                .andExpect(jsonPath("$.data.dataSource.id").value(5))
+                .andExpect(jsonPath("$.data.dataSource.name").value("main"))
+                .andExpect(jsonPath("$.data.configurationHash").isString())
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("reader"))))
+                .andExpect(content().string(org.hamcrest.Matchers.not(org.hamcrest.Matchers.containsString("cipher"))));
+
+        when(dataSources.selectActiveByName("missing")).thenReturn(Collections.emptyList());
+        http.perform(operator(post("/etl/environment/resolve")).content("{\"ref\":\"missing\"}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value("ETL_ENVIRONMENT_BINDING_MISSING"));
+
+        when(dataSources.selectActiveByName("ambiguous")).thenReturn(Arrays.asList(source, source));
+        http.perform(operator(post("/etl/environment/resolve")).content("{\"ref\":\"ambiguous\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("ETL_ENVIRONMENT_BINDING_AMBIGUOUS"));
+    }
+
+    @Test
+    void preflightReturnsEnvironmentAndBindingAndRejectsForeignEnvironmentCode() throws Exception {
+        ObjectNode definition = (ObjectNode) JSON.readTree("{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}");
+        ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1).put("capabilityVersion", "jdbc-batch-v1");
+        snapshot.set("definition", definition.deepCopy());
+        when(store.getDraftForValidation(FLOW, 4L)).thenReturn(Collections.singletonMap("definition", definition));
+        when(compiler.compile(definition)).thenReturn(snapshot);
+        http.perform(operator(post("/etl/flows/" + FLOW + "/validate"))
+                        .content("{\"expectedRevision\":4,\"environmentCode\":\"dev\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.environment.code").value("dev"))
+                .andExpect(jsonPath("$.data.environment.resolution").value("DATA_SOURCE_NAME"))
+                .andExpect(jsonPath("$.data.binding.schemaVersion").value(1))
+                .andExpect(jsonPath("$.data.binding.environment.code").value("dev"))
+                .andExpect(jsonPath("$.data.binding.entries").isEmpty())
+                .andExpect(jsonPath("$.data.bindingHash").isString());
+
+        reset(store, compiler);
+        http.perform(operator(post("/etl/flows/" + FLOW + "/validate"))
+                        .content("{\"expectedRevision\":4,\"environmentCode\":\"prod\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("ETL_ENVIRONMENT_CODE_MISMATCH"));
+        verifyNoInteractions(store, compiler);
+    }
+
+    @Test
+    void versionPreflightShowsStoredBindingAndIdentityDriftWithoutWriting() throws Exception {
+        ObjectNode definition = (ObjectNode) JSON.readTree("{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}");
+        ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1).put("capabilityVersion", "jdbc-batch-v1");
+        snapshot.set("definition", definition.deepCopy());
+        Map<String, Object> stored = new LinkedHashMap<>();
+        stored.put("id", VERSION); stored.put("versionNo", 3L); stored.put("draftRevision", 4L);
+        stored.put("snapshot", snapshot);
+        ObjectNode storedBinding = EtlEnvironmentBinding.describe(definition, snapshot, new EtlEnvironment("prod", "Production"));
+        stored.put("binding", storedBinding); stored.put("bindingsHash", String.join("", Collections.nCopies(64, "f")));
+        when(store.getVersion(FLOW, VERSION)).thenReturn(stored);
+        when(compiler.compile(definition)).thenReturn(snapshot);
+
+        http.perform(operator(post("/etl/flows/" + FLOW + "/versions/" + VERSION + "/validate")).content("{}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.matchesStoredBinding").value(false))
+                .andExpect(jsonPath("$.data.environment.code").value("dev"))
+                .andExpect(jsonPath("$.data.binding.environment.code").value("dev"))
+                .andExpect(jsonPath("$.data.storedBinding.environment.code").value("prod"))
+                .andExpect(jsonPath("$.data.valid").value(true));
+        verify(store).getVersion(FLOW, VERSION);
+        verify(store, never()).publish(anyLong(), anyString(), anyLong(), anyString(), any(), any());
+        verify(store, never()).updateDraft(anyLong(), anyString(), anyLong(), anyString(), anyString(), any());
+        verify(compiler).compile(definition);
+    }
+
+    @Test
+    void environmentPostEndpointsAreOperatorOnly() throws Exception {
+        for (String path : new String[]{"/etl/flows/" + FLOW + "/validate",
+                "/etl/flows/" + FLOW + "/publish",
+                "/etl/environment/resolve",
+                "/etl/flows/" + FLOW + "/versions/" + VERSION + "/validate"}) {
+            http.perform(post(path).requestAttr("role", "VIEWER").requestAttr("userId", 7L)
+                    .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
+        }
+        verifyNoInteractions(store, compiler, dataSources);
     }
 
     private static MockHttpServletRequestBuilder operator(MockHttpServletRequestBuilder request) {

@@ -248,7 +248,7 @@ public final class EtlGraphContract {
             return;
         }
         if ("JDBC_SOURCE".equals(kind)) {
-            fields(config, "dataSourceId", "schema", "table", "whereCondition");
+            fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition");
             if (config.has("whereCondition")) {
                 String predicate = text(config, "whereCondition", 1024, true).trim();
                 try {
@@ -258,7 +258,7 @@ public final class EtlGraphContract {
                 }
             }
         } else {
-            fields(config, "dataSourceId", "schema", "table", "batchSize", "maxRows",
+            fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "batchSize", "maxRows",
                     "timeoutSeconds", "maxValueBytes", "writeMode");
             optionalInteger(config, "batchSize", 1, 500);
             optionalInteger(config, "maxRows", 1, 100000);
@@ -268,9 +268,25 @@ public final class EtlGraphContract {
                 throw invalid("ETL_WRITE_MODE_UNAVAILABLE");
             }
         }
-        integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+        dataSource(config);
         identifier(config, "schema", true);
         identifier(config, "table", false);
+    }
+
+    /**
+     * EXP-08B: one JDBC endpoint is identified either by local id or by deployment-scoped name.
+     * Exactly one form is allowed; a logical reference is never resolved here.
+     */
+    static long dataSource(JsonNode config) {
+        boolean byId = config.has("dataSourceId");
+        boolean byRef = config.has("dataSourceRef");
+        if (byId && byRef) throw invalid("ETL_ENVIRONMENT_BINDING_AMBIGUOUS");
+        if (byRef) {
+            identifier(config, "dataSourceRef", false);
+            return -1L;
+        }
+        if (!byId) throw invalid("ETL_ENVIRONMENT_BINDING_MISSING");
+        return integer(config, "dataSourceId", 1, Long.MAX_VALUE);
     }
 
     static String identifier(JsonNode node, String field, boolean blankAllowed) {

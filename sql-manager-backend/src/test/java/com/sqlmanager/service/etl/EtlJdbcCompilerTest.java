@@ -914,6 +914,48 @@ class EtlJdbcCompilerTest {
                 () -> compiler.compile(graph())).getCode());
     }
 
+    @Test
+    void resolvesLogicalReferencesByNameAndFreezesResolvedIds() {
+        when(mapper.selectActiveByName("orders")).thenReturn(java.util.Collections.singletonList(sourceDataSource));
+        when(mapper.selectActiveByName("target")).thenReturn(java.util.Collections.singletonList(targetDataSource));
+        ObjectNode snapshot = compiler.compile(refGraph("orders", "target"));
+        assertEquals(1L, snapshot.path("plan").path("source").path("connectionId").asLong());
+        assertEquals(2L, snapshot.path("plan").path("sink").path("connectionId").asLong());
+        assertEquals("datasource:1", snapshot.path("connections").get(0).path("credentialRef").asText());
+        assertEquals("datasource:2", snapshot.path("connections").get(1).path("credentialRef").asText());
+        assertEquals(EtlJdbcCompiler.configurationHash(sourceDataSource),
+                snapshot.path("plan").path("source").path("configurationHash").asText());
+        assertEquals(EtlJdbcCompiler.configurationHash(targetDataSource),
+                snapshot.path("plan").path("sink").path("configurationHash").asText());
+    }
+
+    @Test
+    void missingLogicalReferenceFailsAsBindingMissing() {
+        when(mapper.selectActiveByName("missing")).thenReturn(java.util.Collections.emptyList());
+        EtlJdbcCompiler.CompilationException failure = assertThrows(EtlJdbcCompiler.CompilationException.class,
+                () -> compiler.compile(refGraph("missing", "target")));
+        assertEquals("ETL_ENVIRONMENT_BINDING_MISSING", failure.getCode());
+        assertEquals(422, failure.getStatus());
+    }
+
+    @Test
+    void logicalReferenceAndLocalIdAreMutuallyExclusive() {
+        ObjectNode graph = refGraph("orders", "target");
+        ((ObjectNode) graph.withArray("nodes").get(0).path("config")).put("dataSourceId", 1);
+        EtlGraphContract.ContractException failure = assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph));
+        assertEquals("ETL_ENVIRONMENT_BINDING_AMBIGUOUS", failure.getCode());
+    }
+
+    private ObjectNode refGraph(String sourceRef, String sinkRef) {
+        ObjectNode graph = graph();
+        ((ObjectNode) graph.withArray("nodes").get(0)).putObject("config")
+                .put("dataSourceRef", sourceRef).put("schema", "public").put("table", "orders");
+        ((ObjectNode) graph.withArray("nodes").get(2)).putObject("config")
+                .put("dataSourceRef", sinkRef).put("schema", "public").put("table", "orders_copy");
+        return graph;
+    }
+
     private ObjectNode graph() {
         ObjectNode graph = json.createObjectNode().put("protocolVersion", 1);
         ArrayNode nodes = graph.putArray("nodes");
