@@ -4675,3 +4675,22 @@ describe('EXP-14A version panel schema diff', () => {
     expect(vm.schemaDiffAcknowledge).toBe(false)
   })
 })
+
+// EXP-11D: a partially committed run is unresolved, never a settled success.
+describe('EXP-11D partially committed runs', () => {
+  it('shows a warning, refuses forced cancellation and blocks a new run', async () => {
+    const run = serverRun('PARTIALLY_COMMITTED')
+    api.getFlowRuns.mockResolvedValue(page([run]))
+    const vm = await render()
+    expect(vm.statusType('PARTIALLY_COMMITTED')).toBe('warning')
+    await vm.cancelRun(run)
+    expect(vm.cancellableRun(run)).toBe(false)
+    expect(api.cancelEtlRun).not.toHaveBeenCalled()
+    await vm.runVersion(publishedVersion())
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+    expect(vm.canStartRun).toBe(false)
+    await flushPromises()
+    expect(vm.statusLabel('PARTIALLY_COMMITTED')).toBe(zh.jobs.status.PARTIALLY_COMMITTED)
+    expect(vm.terminalRunStatuses.has('PARTIALLY_COMMITTED')).toBe(false)
+  })
+})

@@ -504,8 +504,11 @@ final class WorkerStart {
                 if (id != filePlan.sink.connectionId) throw WorkerJson.invalid();
                 dialect = filePlan.sink.jdbc.dialect();
             } else if (fileDag) {
-                if (id != fileDagPlan.sink.connectionId) throw WorkerJson.invalid();
-                dialect = fileDagPlan.sink.jdbc.dialect();
+                // EXP-11D: a v6 snapshot freezes one shared connection for every sink.
+                SnapshotPlan.FrozenTable frozenSink = fileDagPlan.multiSink()
+                        ? fileDagPlan.sinks.values().iterator().next().table : fileDagPlan.sink;
+                if (id != frozenSink.connectionId) throw WorkerJson.invalid();
+                dialect = frozenSink.jdbc.dialect();
             } else if (jdbcChain) {
                 if (id == jdbcChainPlan.source.connectionId) dialect = jdbcChainPlan.source.jdbc.dialect();
                 else if (id == jdbcChainPlan.sink.connectionId) dialect = jdbcChainPlan.sink.jdbc.dialect();
@@ -523,9 +526,10 @@ final class WorkerStart {
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();
-        // Derived strictly from the admitted capability: file-dag-v4 and file-dag-v5 widen
-        // cardinality to 2 (an expanded v5 graph may contain JOIN).
+        // Derived strictly from the admitted capability: file-dag-v4, file-dag-v5 and file-dag-v6
+        // widen cardinality to 2 (an expanded v5 graph may contain JOIN).
         int cardinalityVersion = "file-dag-v4".equals(capability) || FileDagProgram.SUBFLOW_CAPABILITY.equals(capability)
+                || FileDagProgram.MULTI_SINK_CAPABILITY.equals(capability)
                 ? 2 : ChainSnapshotSupport.stateful(capability) ? 1 : 0;
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,

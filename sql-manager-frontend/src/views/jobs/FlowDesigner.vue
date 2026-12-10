@@ -1207,7 +1207,7 @@ let artifactDownloadController = null
 const artifactObjectUrls = new Set()
 const cancelId = ref('')
 const terminalRunStatuses = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED'])
-const uncertainRunStatuses = new Set(['UNKNOWN', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN'])
+const uncertainRunStatuses = new Set(['UNKNOWN', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN', 'PARTIALLY_COMMITTED'])
 const cancellableRun = run => {
   if (typeof run?.id !== 'string') return false
   const current = runtimeRun.value?.id === run.id ? (runtimeReconciled.value ? runtimeRun.value : null) : run

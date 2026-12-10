@@ -9,14 +9,15 @@ package com.sqlmanager.etl.connector.jdbc;
 public record ExecutionResult(Status status, FailureCode code, TargetState targetState,
                               long readRows, long batchedRows, long valueBytes, long elapsedMillis) {
     public enum Status { SUCCEEDED, FAILED, ROLLBACK_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN }
-    public enum TargetState { NOT_STARTED, ROLLED_BACK, COMMITTED, UNKNOWN }
+    public enum TargetState { NOT_STARTED, ROLLED_BACK, COMMITTED, UNKNOWN, PARTIALLY_COMMITTED }
     public ExecutionResult {
         java.util.Objects.requireNonNull(status);
         java.util.Objects.requireNonNull(code);
         java.util.Objects.requireNonNull(targetState);
         boolean validState = switch (status) {
             case SUCCEEDED -> targetState == TargetState.COMMITTED && code == FailureCode.NONE;
-            case FAILED -> (targetState == TargetState.NOT_STARTED || targetState == TargetState.ROLLED_BACK) && code != FailureCode.NONE;
+            case FAILED -> (targetState == TargetState.NOT_STARTED || targetState == TargetState.ROLLED_BACK
+                    || targetState == TargetState.PARTIALLY_COMMITTED) && code != FailureCode.NONE;
             case ROLLBACK_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN -> targetState == TargetState.UNKNOWN && code != FailureCode.NONE;
         };
         if (!validState || readRows < 0 || batchedRows < 0 || valueBytes < 0 || elapsedMillis < 0) {

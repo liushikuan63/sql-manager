@@ -23,7 +23,11 @@ final class EtlResultAcknowledgement {
             throw new IOException("ETL_WORKER_PROTOCOL_FAILED");
         }
         ObjectNode summary = EtlResultSummary.fromFrame(frame);
-        if (protocol.rejectArtifactSelected()) {
+        if (protocol.multiSink()) {
+            // EXP-11D: the summary, the diagnostics and every per-sink observation commit together.
+            store.recordMultiSinkResultObservation(runId, generation, snapshotHash, summary, frame.get("diagnostics"),
+                    frame.get("sinks"));
+        } else if (protocol.rejectArtifactSelected()) {
             // D1 derives the plan again from the locked owning version; no caller/wire Plan.
             store.recordResultObservation(runId, generation, snapshotHash, summary,
                     frame.get("diagnostics"), frame.get("rejectArtifact"));

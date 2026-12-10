@@ -114,6 +114,12 @@ public final class EtlSchemaDiff {
                 sink.jdbc = false;
             }
         }
+        // EXP-11D: a v6 plan freezes one entry per sink; without this every sink but one would be
+        // silently absent from the version schema summary.
+        JsonNode manySinks = plan.get("sinks");
+        if (manySinks != null && manySinks.isArray()) {
+            for (JsonNode item : manySinks) { table(tables, item); }
+        }
         return tables;
     }
 

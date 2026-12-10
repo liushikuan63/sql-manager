@@ -215,6 +215,61 @@ public class EtlJdbcCompiler {
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
 
+    /**
+     * EXP-11D section 1: a v6 plan freezes the shared topology once and one seventeen-key entry per
+     * sink, in ascending nodeId order. All sinks share one connection and one target-key per sink.
+     */
+    private ObjectNode compileMultiSinkDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+        ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
+        Map<String, JsonNode> inputs = new TreeMap<String, JsonNode>();
+        Map<String, JsonNode> sinkNodes = new TreeMap<String, JsonNode>();
+        for (JsonNode node : graph.get("nodes")) {
+            if ("FILE_SOURCE".equals(node.get("kind").textValue())) inputs.put(node.get("id").textValue(), node);
+            if ("JDBC_SINK".equals(node.get("kind").textValue())) sinkNodes.put(node.get("id").textValue(), node);
+        }
+        Map<Long, String> references = new TreeMap<Long, String>();
+        ObjectNode plan = JSON.createObjectNode();
+        ArrayNode sources = plan.putArray("sources");
+        for (JsonNode node : inputs.values()) sources.add(inspectFile(node));
+        ArrayNode sinks = plan.putArray("sinks");
+        java.util.List<String> identities = new java.util.ArrayList<String>();
+        for (JsonNode derivedSink : derived.get("sinks")) {
+            String nodeId = derivedSink.get("nodeId").textValue();
+            JsonNode sinkNode = sinkNodes.get(nodeId);
+            if (sinkNode == null) throw failure(422, "ETL_CHAIN_SCHEMA_INVALID");
+            ObjectNode sink = inspect(sinkNode, true, references);
+            ArrayNode outputFields = (ArrayNode) derivedSink.get("outputFields");
+            ArrayNode mappings = EtlChainPlanner.identityMappings(outputFields);
+            ObjectNode output = JSON.createObjectNode();
+            output.set("fields", outputFields.deepCopy());
+            validateRecordMappings(output, sink, mappings);
+            ObjectNode entry = sinks.addObject();
+            for (java.util.Iterator<Map.Entry<String, JsonNode>> fields = sink.fields(); fields.hasNext(); ) {
+                Map.Entry<String, JsonNode> field = fields.next();
+                entry.set(field.getKey(), field.getValue().deepCopy());
+            }
+            entry.set("outputFields", outputFields.deepCopy());
+            entry.set("mappings", mappings);
+            entry.set("budgets", sinkNode.get("config").deepCopy());
+            identities.add(sink.get("tableIdentity").textValue());
+        }
+        plan.set("steps", derived.get("steps"));
+        ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 2)
+                .put("capabilityVersion", EtlDagPlanner.MULTI_SINK_CAPABILITY);
+        snapshot.set("definition", definition.deepCopy());
+        snapshot.set("plan", plan);
+        ArrayNode refs = snapshot.putArray("connections");
+        for (Map.Entry<Long, String> ref : references.entrySet()) {
+            refs.addObject().put("id", ref.getKey()).put("configurationHash", ref.getValue())
+                    .put("credentialRef", "datasource:" + ref.getKey());
+        }
+        ArrayNode targets = snapshot.putArray("targetKeys");
+        for (String identity : identities) targets.add(identity);
+        EtlDagPlanner.validateSnapshot(snapshot, resolver);
+        gate.assertReady();
+        return (ObjectNode) EtlGraphContract.canonical(snapshot);
+    }
+
     private ObjectNode compileFileOutput(JsonNode definition, ObjectNode graph) {
         JsonNode sourceNode = null;
         JsonNode sinkNode = null;
@@ -261,6 +316,9 @@ public class EtlJdbcCompiler {
     }
 
     private ObjectNode compileDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+        if (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(EtlDagPlanner.capability(graph))) {
+            return compileMultiSinkDag(definition, graph, resolver);
+        }
         ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
         Map<String, JsonNode> inputs = new TreeMap<>();
         JsonNode sinkNode = null;

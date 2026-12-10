@@ -1,5 +1,6 @@
 package com.sqlmanager.etl.runtime;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
 import com.sqlmanager.etl.connector.jdbc.ExecutionResult;
 import com.sqlmanager.etl.connector.jdbc.FailureCode;
@@ -97,6 +98,7 @@ public final class EtlWorkerMain {
         Connection source = null;
         Connection target = null;
         ExecutionResult result;
+        ArrayNode sinkSection = null;
         RejectArtifactObservation reject = null;
         boolean executorEntered = false;
         try {
@@ -137,6 +139,15 @@ public final class EtlWorkerMain {
                 executorEntered = true;
                 result = new RecordJdbcExecutor().execute(records, target, start.filePlan.records, hooks,
                         sinkObservations(nodes, start.filePlan.sink.nodeId));
+            } else if (start.fileDagPlan != null && start.fileDagPlan.multiSink()) {
+                // EXP-11D: one serial tour per frozen sink, each with its own connection and commit.
+                executorEntered = true;
+                MultiSinkExecutor.Outcome outcome = new MultiSinkExecutor().execute(start.fileDagPlan,
+                        sink -> sink.source(start.fileDagRoots, hooks, started, nodes),
+                        connectionId -> opener.open(start.connections.get(connectionId)),
+                        hooks, hooks, started, nodes);
+                result = outcome.primary;
+                sinkSection = outcome.sinks;
             } else if (start.fileDagPlan != null) {
                 target = opener.open(start.connections.get(start.fileDagPlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.fileDagPlan.sink);
@@ -197,7 +208,11 @@ public final class EtlWorkerMain {
             if (source != target) close(source);
         }
         try {
-            hooks.result(result, nodes, reject); // Exit 0 is impossible without the durable RESULT ACK.
+            if (sinkSection != null) {
+                hooks.result(result, nodes, sinkSection);
+            } else {
+                hooks.result(result, nodes, reject); // Exit 0 is impossible without the durable RESULT ACK.
+            }
         } catch (Exception failure) {
             if (result.targetState() != ExecutionResult.TargetState.NOT_STARTED) bestEffortUnknown(hooks);
             errors.println("WORKER_ACK_FAILED");

@@ -1,6 +1,7 @@
 package com.sqlmanager.etl.runtime;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sqlmanager.etl.connector.file.FileRecordSource;
 import com.sqlmanager.etl.connector.file.RecordFileLimits;
@@ -144,6 +145,28 @@ final class FileSnapshotPlan {
         String configuredSchema = WorkerJson.identifier(sinkConfig, "schema", true);
         if (!sink.nodeId.equals(WorkerJson.text(sinkNode, "id", 128, false))
                 || !WorkerJson.bindsConnection(sinkConfig, sink.connectionId)
+                || !sink.jdbc.table().equals(WorkerJson.identifier(sinkConfig, "table", false))
+                || (!configuredSchema.isEmpty() && !sink.jdbc.schema().equals(configuredSchema))) throw WorkerJson.invalid();
+        return sink;
+    }
+
+    /**
+     * EXP-11D: a v6 sink entry adds outputFields, mappings and budgets to the fourteen frozen table
+     * keys; the table itself is still validated by the same single-sink rules.
+     */
+    static SnapshotPlan.FrozenTable sinkEntry(JsonNode entry, JsonNode sinkNode) throws IOException {
+        ObjectNode table = WorkerJson.JSON.createObjectNode();
+        for (String key : new String[]{"nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                "columns", "primaryKeys"}) {
+            JsonNode value = entry.get(key);
+            if (value == null) throw WorkerJson.invalid();
+            table.set(key, value);
+        }
+        SnapshotPlan.FrozenTable sink = SnapshotPlan.table(table, false);
+        JsonNode sinkConfig = WorkerJson.object(sinkNode, "config");
+        String configuredSchema = WorkerJson.identifier(sinkConfig, "schema", true);
+        if (!sink.nodeId.equals(WorkerJson.text(sinkNode, "id", 128, false))
                 || !sink.jdbc.table().equals(WorkerJson.identifier(sinkConfig, "table", false))
                 || (!configuredSchema.isEmpty() && !sink.jdbc.schema().equals(configuredSchema))) throw WorkerJson.invalid();
         return sink;

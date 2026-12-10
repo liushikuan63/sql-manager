@@ -1228,8 +1228,205 @@ class EtlFlowStoreTest {
         }
     }
 
-    private String operationRun(long actorId, String name, String status) {
-        String flow = id(store.create(actorId, UUID.randomUUID().toString(), name, "", graph()));
+    @Test
+    void multiSinkRunCommitsSeriallyAndSettlesAsAPartialCommit() throws Exception {
+        ObjectNode snapshot = multiSinkSnapshot();
+        String flow = createMulti();
+        String version = id(store.publish(7L, flow, 1L, "publish-multi", definition -> snapshot));
+        // EXP-11D: publication records every sink, not just the first one.
+        Map<String, EtlSchemaDiff.NodeSchema> schemas = EtlSchemaDiff.schemas(snapshot, true);
+        assertEquals(3, schemas.size());
+        assertEquals(EtlSchemaDiff.SOURCE, schemas.get("read_a").nodeRole);
+        assertEquals(EtlSchemaDiff.SINK, schemas.get("write_a").nodeRole);
+        assertEquals(EtlSchemaDiff.SINK, schemas.get("write_b").nodeRole);
+        EtlLineage.Result lineage = EtlLineage.derive(snapshot);
+        assertFalse(lineage.isUnavailable());
+        assertTrue(lineage.edges.stream().anyMatch(edge -> "write_a".equals(edge.toNode)));
+        assertTrue(lineage.edges.stream().anyMatch(edge -> "write_b".equals(edge.toNode)));        String run = id(store.createRun(7L, flow, version, "run-multi", () -> {}));
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        assertEquals(2, count("t_etl_target_lock"));
+        assertEquals(4, count("t_etl_step_run"));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_step_run WHERE node_kind='JDBC_SINK'", Integer.class));
+
+        store.transitionRun(run, 1L, "QUEUED", "STARTING", NONE);
+        store.transitionRun(run, 2L, "STARTING", "RUNNING", NONE);
+
+        EtlAdmissionGuard admission = mock(EtlAdmissionGuard.class);
+        EtlRunSession session = new EtlRunSession(store, admission, TestExecutionGate.ready(), run, 2L, hash,
+                repeat('c', 64), snapshot, null);
+        String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
+        Process child = new ProcessBuilder(
+                java.nio.file.Paths.get(System.getProperty("java.home"), "bin", executable).toString(), "-version")
+                .redirectErrorStream(true).start();
+        try {
+            session.bindProcess(child);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            try {
+                session.exchange(new ByteArrayInputStream(partialFrames(run, hash, snapshot).getBytes(StandardCharsets.UTF_8)), output);
+            } catch (java.io.IOException rejected) {
+                fail("frames rejected after " + output.size() + " acknowledged bytes: " + rejected.getMessage());
+            }
+            assertEquals(6, new String(output.toByteArray(), StandardCharsets.UTF_8).trim().split("\n").length);
+
+            Map<String, Object> settled = store.getRun(run);
+            assertEquals("PARTIALLY_COMMITTED", settled.get("status"));
+            assertNotNull(settled.get("endTime"));
+            assertEquals(2, count("t_etl_target_lock"), "A partial commit keeps both reservations until release");
+            assertEquals(2, count("t_etl_run_sink_result"));
+            JsonNode summary = (JsonNode) store.getRunDetails(run).get("resultSummary");
+            assertEquals(7, summary.size());
+            assertEquals("FAILED", summary.path("status").asText());
+            assertEquals("WRITE_FAILED", summary.path("code").asText());
+            assertEquals("PARTIALLY_COMMITTED", summary.path("targetState").asText());
+
+            // PARTIALLY_COMMITTED is absorbing: no settlement and no rewrite is available.
+            assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "PARTIALLY_COMMITTED", "SUCCEEDED", COMMIT_CONFIRMED));
+            assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "PARTIALLY_COMMITTED", "FAILED", PRE_COMMIT_ROLLBACK_CONFIRMED));
+            assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "PARTIALLY_COMMITTED", "COMMIT_OUTCOME_UNKNOWN", NONE));
+            assertCode("ETL_PARTIAL_COMMIT_UNRESOLVED", 409, () -> store.recordMultiSinkResultObservation(run, 2L, hash,
+                    json.createObjectNode().put("status", "FAILED").put("code", "WRITE_FAILED")
+                            .put("targetState", "PARTIALLY_COMMITTED").put("readRows", 99).put("batchedRows", 1)
+                            .put("valueBytes", 8).put("elapsedMillis", 9), null, null));
+            store.recordMultiSinkResultObservation(run, 2L, hash, summary, null, sinkSection());
+
+            assertTrue(child.waitFor(10L, TimeUnit.SECONDS));
+            assertTrue(session.executionExited());
+            EtlRunSession.ClosedExecution closed = session.closedExecution();
+            assertNotNull(closed);
+            assertFalse(closed.rejectRole());
+            store.releaseUncommittedSinkLocks(closed);
+            assertEquals(1, count("t_etl_target_lock"));
+            assertTrue(store.isTargetLocked(TARGET));
+            assertFalse(store.isTargetLocked(repeat('b', 64)));
+            assertCode("ETL_STATE_CONFLICT", 409, () -> store.releaseUncommittedSinkLocks(closed));
+            // The committed table stays reserved: reuse is a busy target, never a silent overwrite.
+            assertCode("ETL_TARGET_BUSY", 409, () -> store.createRun(7L, flow, version, "run-again", () -> {}));
+        } finally {
+            if (child.isAlive()) {
+                child.destroyForcibly();
+                assertTrue(child.waitFor(5L, TimeUnit.SECONDS));
+            }
+        }
+    }
+
+    @Test
+    void multiSinkInterruptionAfterOneCommitStaysUnknownAndKeepsBothReservations() throws Exception {
+        ObjectNode snapshot = multiSinkSnapshot();
+        String flow = createMulti();
+        String version = id(store.publish(7L, flow, 1L, "publish-unknown", definition -> snapshot));
+        String run = id(store.createRun(7L, flow, version, "run-unknown", () -> {}));
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        store.transitionRun(run, 1L, "QUEUED", "STARTING", NONE);
+        store.transitionRun(run, 2L, "STARTING", "RUNNING", NONE);
+        store.transitionRun(run, 2L, "RUNNING", "COMMITTING", NONE);
+        // Out of order: order 1 belongs to the frozen first sink, not to the second one.
+        assertCode("ETL_STATE_CONFLICT", 409, () -> store.recordSinkCommit(run, 2L, hash, "write_b", 1));
+        store.recordSinkCommit(run, 2L, hash, "write_a", 1);
+        EtlRunSession session = new EtlRunSession(store, mock(EtlAdmissionGuard.class), TestExecutionGate.ready(),
+                run, 2L, hash, repeat('c', 64), snapshot, null);
+        session.interrupted();
+        assertEquals("COMMIT_OUTCOME_UNKNOWN", store.getRun(run).get("status"));
+        assertEquals(2, count("t_etl_target_lock"), "An unknown outcome never releases a reservation");
+        // A missing commit prefix can never be described as a partial commit.
+        assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED", NONE));
+    }
+
+    private ObjectNode frame(String run, String hash, String type, long sequence, String sinkNodeId) {
+        ObjectNode frame = json.createObjectNode().put("protocolVersion", 1).put("type", type).put("runId", run)
+                .put("generation", 2L).put("snapshotHash", hash).put("nonce", repeat('c', 64)).put("seq", sequence);
+        if (sinkNodeId != null) frame.put("sinkNodeId", sinkNodeId);
+        return frame;
+    }
+
+    private String partialFrames(String run, String hash, JsonNode snapshot) {
+        StringBuilder frames = new StringBuilder();
+        for (String type : Arrays.asList("MAY_WRITE")) frames.append(frame(run, hash, type, 1L, null)).append('\n');
+        frames.append(frame(run, hash, "BEFORE_COMMIT", 2L, "write_a")).append('\n');
+        frames.append(frame(run, hash, "AFTER_COMMIT", 3L, "write_a")).append('\n');
+        frames.append(frame(run, hash, "BEFORE_COMMIT", 4L, "write_b")).append('\n');
+        frames.append(frame(run, hash, "AFTER_ROLLBACK", 5L, null)).append('\n');
+        ObjectNode result = frame(run, hash, "RESULT", 6L, null).put("status", "FAILED").put("code", "WRITE_FAILED")
+                .put("targetState", "PARTIALLY_COMMITTED").put("readRows", 2L).put("batchedRows", 1L)
+                .put("valueBytes", 8L).put("elapsedMillis", 9L).put("cardinalityVersion", 2);
+        result.set("sinks", sinkSection());
+        frames.append(result).append('\n');
+        return frames.toString();
+    }
+
+    private ArrayNode sinkSection() {
+        ArrayNode sinks = json.createArrayNode();
+        sinks.addObject().put("nodeId", "write_a").put("status", "SUCCEEDED").put("code", "NONE")
+                .put("targetState", "COMMITTED").put("readRows", 1L).put("batchedRows", 1L)
+                .put("valueBytes", 8L).put("elapsedMillis", 5L);
+        sinks.addObject().put("nodeId", "write_b").put("status", "FAILED").put("code", "WRITE_FAILED")
+                .put("targetState", "ROLLED_BACK").put("readRows", 1L).put("batchedRows", 0L)
+                .put("valueBytes", 0L).put("elapsedMillis", 4L);
+        return sinks;
+    }
+
+    private ObjectNode multiSinkDefinition() {
+        ObjectNode definition = json.createObjectNode().put("protocolVersion", 2);
+        ArrayNode nodes = definition.putArray("nodes");
+        ObjectNode source = nodes.addObject().put("id", "read_a").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "JSON_ARRAY");
+        source.putArray("fields").addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        ObjectNode project = nodes.addObject().put("id", "project").put("kind", "MAP").putObject("config");
+        project.putArray("mappings").addObject().put("source", "id").put("target", "id");
+        nodes.addObject().put("id", "write_a").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2L).put("schema", "public").put("table", "out_a");
+        nodes.addObject().put("id", "write_b").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2L).put("schema", "public").put("table", "out_b");
+        ArrayNode edges = definition.putArray("edges");
+        edges.addObject().put("id", "a").put("source", "read_a").put("sourcePort", "out").put("target", "project").put("targetPort", "in");
+        edges.addObject().put("id", "b").put("source", "project").put("sourcePort", "out").put("target", "write_a").put("targetPort", "in");
+        edges.addObject().put("id", "c").put("source", "project").put("sourcePort", "out").put("target", "write_b").put("targetPort", "in");
+        return EtlDagContract.validate(definition);
+    }
+
+    private String createMulti() throws Exception {
+        return id(store.create(7L, UUID.randomUUID().toString(), "Multi", "", multiSinkDefinition()));
+    }
+
+    /** read_a -> project -> write_a (TARGET) and write_b (other table), the minimal v6 plan. */
+    private ObjectNode multiSinkSnapshot() {
+        ObjectNode frozenDefinition = multiSinkDefinition();
+        ObjectNode compiled = EtlDagPlanner.compile(frozenDefinition);
+        ObjectNode frozen = json.createObjectNode().put("protocolVersion", 2).put("capabilityVersion", "file-dag-v6");
+        frozen.set("definition", frozenDefinition);
+        ObjectNode plan = frozen.putObject("plan");
+        ArrayNode frozenFields = json.createArrayNode();
+        frozenFields.addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        plan.putArray("sources").addObject().put("nodeId", "read_a")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("sizeBytes", 100L)
+                .put("sha256", repeat('a', 64)).put("storageIdentity", repeat('b', 64)).put("format", "JSON_ARRAY")
+                .set("fields", frozenFields);
+        plan.set("steps", compiled.get("steps"));
+        ArrayNode sinks = plan.putArray("sinks");
+        char[] identities = {'a', 'b'};
+        for (int index = 0; index < 2; index++) {
+            String suffix = index == 0 ? "a" : "b";
+            JsonNode output = compiled.get("sinks").get(index).get("outputFields");
+            ObjectNode sink = sinks.addObject().put("nodeId", "write_" + suffix).put("connectionId", 2L)
+                    .put("configurationHash", repeat('c', 64)).put("dialect", "POSTGRESQL").put("catalog", "warehouse")
+                    .put("schema", "public").put("table", "out_" + suffix)
+                    .put("tableIdentity", repeat(identities[index], 64)).put("serverIdentity", repeat('e', 64))
+                    .put("driverName", "PostgreSQL JDBC Driver").put("driverVersion", "42.7.1")
+                    .put("serverMajorVersion", 16);
+            sink.putArray("primaryKeys").add("id");
+            sink.putArray("columns").addObject().put("name", "id").put("type", "INT64").put("nullable", false)
+                    .put("unsigned", false).put("generated", false).put("precision", 19).put("scale", 0);
+            sink.set("outputFields", output.deepCopy());
+            sink.set("mappings", EtlChainPlanner.identityMappings(output));
+            sink.set("budgets", frozenDefinition.path("nodes").get(2 + index).get("config").deepCopy());
+        }
+        frozen.putArray("connections").addObject().put("id", 2L).put("configurationHash", repeat('c', 64))
+                .put("credentialRef", "datasource:2");
+        frozen.putArray("targetKeys").add(TARGET).add(repeat('b', 64));
+        EtlDagPlanner.validateSnapshot(frozen);
+        return frozen;
+    }
+
+    private String operationRun(long actorId, String name, String status) {        String flow = id(store.create(actorId, UUID.randomUUID().toString(), name, "", graph()));
         String target = UUID.randomUUID().toString().replace("-", "");
         String version = id(store.publish(actorId, flow, 1L, "publish", definition -> snapshot(definition, target + target)));
         String run = id(store.createRun(actorId, flow, version, "run", () -> {}));
