@@ -174,6 +174,35 @@ export default {
       noChanges: '定义内容一致。',
       diffTruncated: '差异较多，仅展示前 200 项。完整内容可查看定义 JSON。'
     },
+    release: {
+      title: '发布记录',
+      hint: '发布记录为不可变追加记录。RELEASE 表示发布某个已发布版本；ROLLBACK 表示记录级回退到某条发布记录，只移动当前发布指针，不修改历史版本、快照、草稿或任何在途运行。',
+      releaseNo: '发布序号',
+      action: '动作',
+      source: '来源',
+      releaseVersion: '发布此版本',
+      releaseSuccess: '版本 {version} 已发布并写入发布记录。',
+      rollback: '回退到此发布',
+      rollbackConfirm: '回退到发布记录 #{release}（版本 {version}）？此操作只新增一条 ROLLBACK 记录并移动当前发布指针，不修改历史版本，也不停止或重跑任何运行。',
+      rollbackSuccess: '已回退到发布记录 #{release}。',
+      empty: '暂无发布记录。',
+      loading: '正在加载发布记录…',
+      loadFailed: '发布记录加载失败。',
+      actionFailed: '发布记录操作失败。',
+      actions: { RELEASE: '发布', ROLLBACK: '回退' },
+      sourceKinds: { GIT: 'Git', UPLOAD: '上传', MANUAL: '手工' },
+      codes: {
+        ETL_RELEASE_NOT_FOUND: '发布记录或版本不存在（ETL_RELEASE_NOT_FOUND）。',
+        ETL_RELEASE_INVALID: '发布或回退参数无效（ETL_RELEASE_INVALID）。',
+        ETL_RELEASE_CONFLICT: '当前发布状态冲突：该版本已是当前发布，或回退目标无变化（ETL_RELEASE_CONFLICT）。',
+        ETL_RELEASE_VERSION_MISMATCH: '版本身份与流程不匹配（ETL_RELEASE_VERSION_MISMATCH）。',
+        ETL_ROLLBACK_CONFLICT: '回退状态冲突，请刷新发布记录后重试（ETL_ROLLBACK_CONFLICT）。',
+        ETL_REVISION_CONFLICT: '流程修订号已变化，请刷新页面后重试（ETL_REVISION_CONFLICT）。',
+        ETL_IDEMPOTENCY_CONFLICT: '幂等键已用于不同请求（ETL_IDEMPOTENCY_CONFLICT）。',
+        ETL_SNAPSHOT_CORRUPT: '版本快照校验失败（ETL_SNAPSHOT_CORRUPT）。',
+        ETL_STORE_UNAVAILABLE: 'ETL 存储当前不可用（ETL_STORE_UNAVAILABLE）。'
+      }
+    },
     environment: {
       label: '部署环境',
       unknown: '未知环境（未读取部署标识）',

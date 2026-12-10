@@ -15,6 +15,7 @@ import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({
   getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), validateFlowVersion: vi.fn(), publishFlow: vi.fn(),
+  diffFlowPromotion: vi.fn(), createFlowRelease: vi.fn(), getFlowReleases: vi.fn(), rollbackFlowRelease: vi.fn(),
   getEtlEnvironment: vi.fn(), resolveEtlDataSource: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
@@ -23,7 +24,7 @@ const api = vi.hoisted(() => ({
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, diffFlowPromotion: api.diffFlowPromotion, createFlowRelease: api.createFlowRelease, getFlowReleases: api.getFlowReleases, rollbackFlowRelease: api.rollbackFlowRelease, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -164,6 +165,7 @@ beforeEach(() => {
   api.getFlow.mockResolvedValue(savedFlow())
   api.getFlows.mockResolvedValue(page([savedFlow()]))
   api.getFlowVersions.mockResolvedValue(page([]))
+  api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 0, records: [], currentReleaseId: null })
   // Version detail is read both by loadDetail and by the run-parameter schema probe. The default
   // answers per requested id with a parameterless published definition.
   api.getFlowVersion.mockImplementation((_flowId, versionId) => Promise.resolve({
@@ -4429,5 +4431,132 @@ describe('deployment environment binding', () => {
       expect(line).not.toMatch(/(?:^|[^-])width:\s*\d+px/)
       expect(line).not.toMatch(/min-width:\s*\d+px/)
     }
+  })
+})
+
+describe('flow release records', () => {
+  const releaseOneId = '9b9a1a1b-6a52-4e4d-9f27-1a5c1f6f6c01'
+  const releaseTwoId = '9b9a1a1b-6a52-4e4d-9f27-1a5c1f6f6c02'
+  const releaseRow = (overrides = {}) => ({
+    id: releaseOneId,
+    flowId,
+    releaseNo: 1,
+    versionId,
+    versionNo: 1,
+    snapshotHash: 'a'.repeat(64),
+    definitionHash: 'b'.repeat(64),
+    protocolVersion: 1,
+    sourceKind: 'GIT',
+    sourceRef: 'refs/tags/flow-v1',
+    sourceCommit: 'c'.repeat(40),
+    sourceExportHash: null,
+    action: 'RELEASE',
+    previousReleaseId: null,
+    rollbackTargetReleaseId: null,
+    createBy: 7,
+    createTime: '2026-12-10T08:00:00',
+    ...overrides
+  })
+
+  it('loads and renders RELEASE and ROLLBACK records in the versions panel', async () => {
+    const records = [
+      releaseRow(),
+      releaseRow({ id: releaseTwoId, releaseNo: 2, versionNo: 2, action: 'ROLLBACK', sourceKind: 'MANUAL',
+        sourceRef: null, sourceCommit: null, previousReleaseId: releaseOneId, rollbackTargetReleaseId: releaseOneId })
+    ]
+    api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 2, records, currentReleaseId: releaseTwoId })
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-versions"]').trigger('click')
+    await flushPromises()
+    expect(api.getFlowReleases).toHaveBeenCalledWith(flowId, { page: 1, pageSize: 20 })
+    expect(vm.releaseHistory.records).toEqual(records)
+    const panel = wrapper.get('[data-testid="release-panel"]')
+    expect(panel.text()).toContain(zh.jobs.release.actions.RELEASE)
+    expect(panel.text()).toContain(zh.jobs.release.actions.ROLLBACK)
+    expect(panel.text()).toContain('refs/tags/flow-v1')
+    expect(panel.text()).toContain('1')
+    expect(panel.text()).toContain('2')
+  })
+
+  it('releases the selected version with the frozen MANUAL body and a caller-owned idempotency key', async () => {
+    api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 1, records: [releaseRow()], currentReleaseId: releaseOneId })
+    api.createFlowRelease.mockResolvedValue(releaseRow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+    const button = wrapper.get('[data-testid="release-version"]')
+    expect(button.text()).toBe(zh.jobs.release.releaseVersion)
+    await button.trigger('click')
+    await flushPromises()
+    expect(api.createFlowRelease).toHaveBeenCalledWith(flowId,
+      { expectedRevision: 3, versionId, source: { kind: 'MANUAL' } }, expect.stringMatching(/^etl-[0-9a-f]{32}$/))
+    expect(api.getFlowReleases.mock.calls.length).toBeGreaterThan(1)
+    expect(vm.notice).toBe('版本 1 已发布并写入发布记录。')
+  })
+
+  it('confirms and rolls back only to a RELEASE record', async () => {
+    const records = [
+      releaseRow(),
+      releaseRow({ id: releaseTwoId, releaseNo: 2, versionNo: 2, action: 'ROLLBACK', sourceKind: 'MANUAL',
+        sourceRef: null, sourceCommit: null, previousReleaseId: releaseOneId, rollbackTargetReleaseId: releaseOneId })
+    ]
+    api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 2, records, currentReleaseId: releaseTwoId })
+    api.rollbackFlowRelease.mockResolvedValue(releaseRow({ id: '9b9a1a1b-6a52-4e4d-9f27-1a5c1f6f6c03', releaseNo: 3, action: 'ROLLBACK' }))
+    api.confirm.mockResolvedValue('confirm')
+    await render(FlowDesigner, { realWidgets: true })
+    await wrapper.get('[data-testid="job-tab-versions"]').trigger('click')
+    await flushPromises()
+    const buttons = wrapper.findAll('[data-testid="rollback-release"]')
+    expect(buttons).toHaveLength(1)
+    await buttons[0].trigger('click')
+    await flushPromises()
+    expect(api.confirm).toHaveBeenCalledTimes(1)
+    expect(api.rollbackFlowRelease).toHaveBeenCalledWith(flowId, releaseOneId, { expectedRevision: 3 }, expect.stringMatching(/^etl-[0-9a-f]{32}$/))
+  })
+
+  it.each([
+    [409, 'etl.error.ETL_RELEASE_CONFLICT'],
+    [422, 'etl.error.ETL_RELEASE_INVALID']
+  ])('shows a %s release error state from the stable message key', async (status, messageKey) => {
+    api.createFlowRelease.mockRejectedValueOnce(Object.assign(httpFailure(status, messageKey), { messageKey }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+    await wrapper.get('[data-testid="release-version"]').trigger('click')
+    await flushPromises()
+    expect(vm.releaseHistory.error).toContain(messageKey.split('.').pop())
+    expect(wrapper.get('[data-testid="release-error"]').text()).toContain(messageKey.split('.').pop())
+  })
+
+  it('does not expose release or rollback write controls to a VIEWER', async () => {
+    api.getFlowReleases.mockResolvedValue({ page: 1, pageSize: 20, total: 1, records: [releaseRow()], currentReleaseId: releaseOneId })
+    const vm = await render(FlowDesigner, { viewer: true, realWidgets: true })
+    await vm.loadDetail('versions', versionId)
+    await flushPromises()
+    expect(wrapper.find('[data-testid="release-version"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="rollback-release"]')).toHaveLength(0)
+    await vm.releaseVersion(publishedVersion())
+    await vm.rollbackRelease(releaseRow())
+    expect(api.createFlowRelease).not.toHaveBeenCalled()
+    expect(api.rollbackFlowRelease).not.toHaveBeenCalled()
+    expect(api.confirm).not.toHaveBeenCalled()
+  })
+
+  it('shows the empty release state when the flow has no records', async () => {
+    const vm = await render(FlowDesigner)
+    vm.activeTab = 'versions'
+    await flushPromises()
+    expect(wrapper.get('[data-testid="release-empty"]').text()).toBe(zh.jobs.release.empty)
+  })
+
+  it('shows the release loading state while the list request is pending', async () => {
+    const pending = deferred()
+    api.getFlowReleases.mockReturnValue(pending.promise)
+    await render(FlowDesigner)
+    expect(wrapper.get('[data-testid="release-panel"]').attributes('aria-busy')).toBe('true')
+    expect(wrapper.get('[data-testid="release-panel"]').text()).toContain(zh.jobs.release.loading)
+    pending.resolve({ page: 1, pageSize: 20, total: 0, records: [], currentReleaseId: null })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="release-panel"]').attributes('aria-busy')).toBe('false')
   })
 })
