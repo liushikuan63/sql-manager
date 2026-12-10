@@ -424,13 +424,17 @@ public class EtlRunService {
      * A failure here never rewrites the run; it keeps the old cursor for the next attempt.
      */
     private void advanceWatermark(String runId, EtlRunSession session, JsonNode snapshot) {
+        if (session != null) { advanceWatermark(runId, session.resultWatermark(), snapshot); }
+    }
+
+    /** Package-private: the SUCCEEDED status gate is the A5/A6 contract and is tested directly. */
+    void advanceWatermark(String runId, JsonNode cursor, JsonNode snapshot) {
         Map<String, Object> expected = expectedWatermarks.remove(runId);
-        if (watermarks == null || session == null || session.resultWatermark() == null) { return; }
+        if (watermarks == null || cursor == null) { return; }
         JsonNode source = snapshot.path("plan").path("source");
         if (!source.has("watermarkMode")) { return; }
         Map<String, Object> run = store.getRun(runId);
         if (!"SUCCEEDED".equals(run.get("status"))) { return; }
-        JsonNode cursor = session.resultWatermark();
         java.util.List<String> columns = new java.util.ArrayList<>();
         java.util.List<String> tags = new java.util.ArrayList<>();
         java.util.List<Object> values = new java.util.ArrayList<>();

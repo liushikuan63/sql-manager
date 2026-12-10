@@ -714,7 +714,7 @@ public class EtlJdbcCompiler {
     }
 
     /** EXP-13A: an append-only cursor must be declared on a subset of the source primary key. */
-    private void applyWatermark(ObjectNode source, JsonNode config) {
+    static void applyWatermark(ObjectNode source, JsonNode config) {
         boolean hasMode = config.has("watermarkMode");
         boolean hasColumns = config.has("watermarkColumns");
         if (!hasMode && !hasColumns) { return; }
