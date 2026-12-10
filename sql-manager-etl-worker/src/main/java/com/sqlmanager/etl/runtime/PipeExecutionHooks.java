@@ -1,5 +1,6 @@
 package com.sqlmanager.etl.runtime;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
 import com.sqlmanager.etl.connector.jdbc.ExecutionResult;
@@ -12,7 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Set;
 
 /** One request, one identity-bound ACK; no write/commit request is ever retried. */
-final class PipeExecutionHooks implements ExecutionHooks {
+final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.SinkSelection {
     private static final Set<String> DECISIONS = Set.of("ACKNOWLEDGED", "REJECTED", "CANCELLED", "LEASE_LOST", "ADMISSION_DENIED");
     private final WorkerStart start;
     private final InputStream input;
@@ -23,6 +24,8 @@ final class PipeExecutionHooks implements ExecutionHooks {
     private final RejectArtifactPlan rejectPlan;
     /** Derived from the admitted snapshot, never asserted by the caller. 0 means absent. */
     private final int cardinalityVersion;
+    /** EXP-11D: the sink whose commit boundary is currently in flight, null otherwise. */
+    private String currentSink;
     private long sequence;
 
     PipeExecutionHooks(WorkerStart start, InputStream input, OutputStream output) {
@@ -65,6 +68,16 @@ final class PipeExecutionHooks implements ExecutionHooks {
     @Override public void afterCommit() throws Exception { acknowledged("AFTER_COMMIT", null); }
     @Override public void afterRollback() throws Exception { acknowledged("AFTER_ROLLBACK", null); }
     @Override public void outcomeUnknown() throws Exception { acknowledged("OUTCOME_UNKNOWN", null); }
+
+    /** EXP-11D: every BEFORE_COMMIT/AFTER_COMMIT names the sink whose transaction is at its boundary. */
+    @Override public void selectSink(String sinkNodeId) {
+        if (sinkNodeId == null || sinkNodeId.isEmpty()) throw new IllegalArgumentException("DAG_SINK_ARGUMENT");
+        currentSink = sinkNodeId;
+    }
+
+    @Override public void clearSink() { currentSink = null; }
+
+    boolean multiSink() { return start != null && start.fileDagPlan != null && start.fileDagPlan.multiSink(); }
 
     void fileOutputCommitted(ObjectNode artifact) throws Exception {
         if (!fileOutputEnabled() || artifact == null) throw WorkerJson.invalid();
@@ -118,7 +131,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
     }
 
     void result(ExecutionResult result, NodeMetrics metrics) throws Exception {
-        result(result, metrics, null);
+        result(result, metrics, (RejectArtifactObservation) null);
     }
 
     void result(ExecutionResult result, NodeMetrics metrics, RejectArtifactObservation reject) throws Exception {
@@ -126,7 +139,15 @@ final class PipeExecutionHooks implements ExecutionHooks {
         if ((diagnosticsVersion == 0) != (metrics == null) || (rejectPlan == null) != (reject == null)) throw WorkerJson.invalid();
         ObjectNode diagnostics = metrics == null ? null : NodeDiagnostics.encode(metrics);
         ObjectNode observation = reject == null ? null : RejectArtifactObservation.parse(rejectPlan, reject.json()).json();
-        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics, observation))) throw WorkerJson.invalid();
+        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics, observation, null))) throw WorkerJson.invalid();
+    }
+
+    /** EXP-11D: the v6 RESULT carries the per-sink section beside the run-level summary. */
+    void result(ExecutionResult result, NodeMetrics metrics, ArrayNode sinks) throws Exception {
+        validateResult(result);
+        if (sinks == null || (diagnosticsVersion == 0) != (metrics == null)) throw WorkerJson.invalid();
+        ObjectNode diagnostics = metrics == null ? null : NodeDiagnostics.encode(metrics);
+        if (!"ACKNOWLEDGED".equals(request("RESULT", result, null, diagnostics, null, sinks))) throw WorkerJson.invalid();
     }
 
     synchronized void previewResult(PreviewExecutor.PreviewOutcome outcome, NodeMetrics metrics) throws Exception {
@@ -205,12 +226,18 @@ final class PipeExecutionHooks implements ExecutionHooks {
 
     private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics,
                                         ObjectNode reject) throws IOException {
+        return request(type, result, artifact, diagnostics, reject, null);
+    }
+
+    private synchronized String request(String type, ExecutionResult result, ObjectNode artifact, ObjectNode diagnostics,
+                                        ObjectNode reject, ArrayNode sinks) throws IOException {
         if (start == null && !"RESULT".equals(type)) throw WorkerJson.invalid();
         boolean role = "REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type);
         if (role && (rejectPlan == null || start == null || artifact == null)) throw WorkerJson.invalid();
         if (artifact != null && !role && (!"AFTER_COMMIT".equals(type) || !fileOutputEnabled())) throw WorkerJson.invalid();
         if (diagnostics != null && (!"RESULT".equals(type) || diagnosticsVersion != NodeMetrics.VERSION)) throw WorkerJson.invalid();
         if ((rejectPlan == null) != (reject == null) && "RESULT".equals(type)) throw WorkerJson.invalid();
+        if (sinks != null && !"RESULT".equals(type)) throw WorkerJson.invalid();
         if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
         long seq = sequence + 1;
         ObjectNode frame = WorkerJson.JSON.createObjectNode().put("protocolVersion", 1).put("type", type)
@@ -224,12 +251,21 @@ final class PipeExecutionHooks implements ExecutionHooks {
             // Only a stateful snapshot may widen cardinality (batchedRows > readRows, or 0 -> 1).
             if (cardinalityVersion != 0) frame.put("cardinalityVersion", cardinalityVersion);
         }
+        if (multiSink() && ("BEFORE_COMMIT".equals(type) || "AFTER_COMMIT".equals(type))) {
+            // EXP-11D: the commit boundary is always bound to exactly one frozen sink.
+            if (currentSink == null) throw WorkerJson.invalid();
+            frame.put("sinkNodeId", currentSink);
+        }
         if (artifact != null) frame.set("artifact", artifact.deepCopy());
         if (diagnostics != null) frame.set("diagnostics", diagnostics.deepCopy());
         if (reject != null) frame.set("rejectArtifact", reject.deepCopy());
+        if (sinks != null) frame.set("sinks", sinks.deepCopy());
         byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
         if (bytes.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
-        if (rejectPlan != null && "RESULT".equals(type)) ResultFrameBudget.validate(bytes);
+        if ("RESULT".equals(type) && (sinks != null || rejectPlan != null)) {
+            int expected = (sinks != null ? 1 : 0) + (diagnostics != null ? 1 : 0) + (reject != null ? 1 : 0);
+            ResultFrameBudget.validate(bytes, expected);
+        }
         if (role) RejectRoleFrameBudget.validate(bytes);
         // Local rejection is still invisible to the parent. Once any write can begin, even
         // a partial write/flush/lost ACK may have been observed: never roll this value back.
@@ -261,7 +297,8 @@ final class PipeExecutionHooks implements ExecutionHooks {
         boolean valid = switch (result.status()) {
             case SUCCEEDED -> result.targetState() == ExecutionResult.TargetState.COMMITTED && result.code() == FailureCode.NONE;
             case FAILED -> (result.targetState() == ExecutionResult.TargetState.NOT_STARTED
-                    || result.targetState() == ExecutionResult.TargetState.ROLLED_BACK) && result.code() != FailureCode.NONE;
+                    || result.targetState() == ExecutionResult.TargetState.ROLLED_BACK
+                    || result.targetState() == ExecutionResult.TargetState.PARTIALLY_COMMITTED) && result.code() != FailureCode.NONE;
             case ROLLBACK_OUTCOME_UNKNOWN, COMMIT_OUTCOME_UNKNOWN -> result.targetState() == ExecutionResult.TargetState.UNKNOWN
                     && result.code() != FailureCode.NONE;
         };

@@ -8,6 +8,7 @@ import com.sqlmanager.etl.core.RecordSchema;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -25,6 +26,9 @@ final class FileDagProgram {
      * worker executes. No SUBFLOW execution semantics exist here.
      */
     static final String SUBFLOW_CAPABILITY = "file-dag-v5";
+
+    /** EXP-11D: two to four JDBC sinks committed serially, one independent transaction each. */
+    static final String MULTI_SINK_CAPABILITY = "file-dag-v6";
 
     /** The capability function over the expanded graph can only ever derive one of these. */
     private static final Set<String> INLINE_CAPABILITIES = Set.of(
@@ -74,7 +78,13 @@ final class FileDagProgram {
 
     final Map<String, Node> nodes;
     final Map<String, JsonNode> sources;
+    /** The single frozen sink node of a v1..v5 graph, or null for a v6 graph. */
     final JsonNode sink;
+    /** EXP-11D: every frozen sink node, in ascending node id order (one entry for v1..v5). */
+    final Map<String, JsonNode> sinkNodes;
+    /** EXP-11D: the input schema each sink receives; one entry per sink. */
+    final Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs;
+    /** The single-sink output schema; null for a v6 graph. */
     final List<RecordSnapshotSupport.FieldSpec> outputFields;
     /** FILE_SOURCE node ids that only feed a LOOKUP.lookup or JOIN.right state port, in id order. */
     final Set<String> stateSources;
@@ -82,26 +92,35 @@ final class FileDagProgram {
     final Set<String> streamSources;
 
     private FileDagProgram(Map<String, Node> nodes, Map<String, JsonNode> sources, JsonNode sink,
+                           Map<String, JsonNode> sinkNodes,
+                           Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs,
                            List<RecordSnapshotSupport.FieldSpec> outputFields, Set<String> stateSources,
                            Set<String> streamSources) {
         this.nodes = Map.copyOf(nodes);
-        this.sources = java.util.Collections.unmodifiableMap(new TreeMap<>(sources));
+        this.sources = Collections.unmodifiableMap(new TreeMap<>(sources));
         this.sink = sink;
-        this.outputFields = List.copyOf(outputFields);
-        this.stateSources = java.util.Collections.unmodifiableSet(new TreeSet<>(stateSources));
-        this.streamSources = java.util.Collections.unmodifiableSet(new TreeSet<>(streamSources));
+        this.sinkNodes = Collections.unmodifiableMap(new TreeMap<>(sinkNodes));
+        Map<String, List<RecordSnapshotSupport.FieldSpec>> frozen = new TreeMap<>();
+        for (Map.Entry<String, List<RecordSnapshotSupport.FieldSpec>> entry : sinkOutputs.entrySet()) {
+            frozen.put(entry.getKey(), List.copyOf(entry.getValue()));
+        }
+        this.sinkOutputs = Collections.unmodifiableMap(frozen);
+        this.outputFields = outputFields == null ? null : List.copyOf(outputFields);
+        this.stateSources = Collections.unmodifiableSet(new TreeSet<>(stateSources));
+        this.streamSources = Collections.unmodifiableSet(new TreeSet<>(streamSources));
     }
 
     static boolean supports(String capability) {
         return "file-dag-v1".equals(capability) || "file-dag-v2".equals(capability)
                 || "file-dag-v3".equals(capability) || "file-dag-v4".equals(capability)
-                || SUBFLOW_CAPABILITY.equals(capability);
+                || SUBFLOW_CAPABILITY.equals(capability) || MULTI_SINK_CAPABILITY.equals(capability);
     }
 
     static FileDagProgram parse(JsonNode snapshot) throws IOException {
         // The capability decides the snapshot shape, so it is read before any key-count rule.
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
         boolean subflow = SUBFLOW_CAPABILITY.equals(capability);
+        boolean multiSink = MULTI_SINK_CAPABILITY.equals(capability);
         if (subflow) {
             WorkerJson.fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan",
                     "connections", "targetKeys", "expandedDefinition", "subflowRefs");
@@ -129,12 +148,13 @@ final class FileDagProgram {
             WorkerJson.integer(graph, "protocolVersion", 2, 2);
         }
         JsonNode plan = WorkerJson.object(snapshot, "plan");
-        WorkerJson.fields(plan, "sources", "sink", "steps", "outputFields", "mappings", "budgets");
+        if (multiSink) WorkerJson.fields(plan, "sources", "steps", "sinks");
+        else WorkerJson.fields(plan, "sources", "sink", "steps", "outputFields", "mappings", "budgets");
         Map<String, JsonNode> declarations = new LinkedHashMap<>();
         Map<String, JsonNode> sources = new TreeMap<>();
+        Map<String, JsonNode> sinkNodes = new TreeMap<>();
         Map<String, List<Incoming>> incoming = new HashMap<>();
         Map<String, List<Edge>> children = new HashMap<>();
-        JsonNode sink = null;
         int unions = 0;
         boolean hasLookup = false;
         boolean hasJoin = false;
@@ -156,8 +176,8 @@ final class FileDagProgram {
                     sources.put(id, node);
                 }
                 case "JDBC_SINK" -> {
-                    if (sink != null) throw WorkerJson.invalid();
-                    sink = node;
+                    // EXP-11D: a v6 graph freezes two to four sinks; every other capability one.
+                    if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
                     WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
@@ -207,11 +227,15 @@ final class FileDagProgram {
         String expected = hasJoin ? "file-dag-v4" : hasLookup ? "file-dag-v3"
                 : hasString ? "file-dag-v2" : "file-dag-v1";
         if (!INLINE_CAPABILITIES.contains(expected)) throw WorkerJson.invalid();
-        if (!subflow && !expected.equals(capability)) throw WorkerJson.invalid();
+        if (!subflow && !multiSink && !expected.equals(capability)) throw WorkerJson.invalid();
+        if (multiSink) {
+            if (sinkNodes.size() < 2 || sinkNodes.size() > 4) throw WorkerJson.invalid();
+        } else if (sinkNodes.size() != 1) throw WorkerJson.invalid();
         // v5 is the only capability whose inline graph may be a plain linear chain: a subflow already
-        // supplies the second branch, so UNION_ALL is not required there.
-        if (sources.isEmpty() || sources.size() > 8 || sink == null
-                || (!subflow && unions == 0 && !hasLookup && !hasJoin)) throw WorkerJson.invalid();
+        // supplies the second branch, so UNION_ALL is not required there. v6 splits the stream into
+        // its sinks, so it needs no merge node either.
+        if (sources.isEmpty() || sources.size() > 8
+                || (!subflow && !multiSink && unions == 0 && !hasLookup && !hasJoin)) throw WorkerJson.invalid();
         Set<String> edgeIds = new HashSet<>();
         Set<String> paths = new HashSet<>();
         Map<String, Set<Integer>> ports = new HashMap<>();
@@ -224,6 +248,7 @@ final class FileDagProgram {
                     || !"out".equals(WorkerJson.text(edge, "sourcePort", 16, false))) throw WorkerJson.invalid();
             String port = WorkerJson.text(edge, "targetPort", 16, false);
             String targetKind = declarations.get(to).get("kind").textValue();
+            if (multiSink && "JDBC_SINK".equals(declarations.get(from).get("kind").textValue())) throw WorkerJson.invalid();
             if ("UNION_ALL".equals(targetKind)) {
                 if (!port.matches("in[0-7]") || !ports.computeIfAbsent(to, ignored -> new HashSet<>()).add(port.charAt(2) - '0')) throw WorkerJson.invalid();
             }
@@ -289,9 +314,13 @@ final class FileDagProgram {
         if (ordered.size() != declarations.size()) throw WorkerJson.invalid();
         ArrayNode steps = WorkerJson.array(plan, "steps", 1, 30);
         int index = 0;
-        int maximum = (int) SnapshotPlan.optionalInteger(sink.get("config"), "maxValueBytes", 65536, 1024, 1048576);
+        int maximum = 0;
+        for (JsonNode sinkNode : sinkNodes.values()) {
+            maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"), "maxValueBytes", 65536, 1024, 1048576));
+        }
         Map<String, List<RecordSnapshotSupport.FieldSpec>> outputs = new HashMap<>();
         Map<String, Node> compiled = new LinkedHashMap<>();
+        Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs = new TreeMap<>();
         List<RecordSnapshotSupport.FieldSpec> finalFields = null;
         for (String id : ordered) {
             JsonNode node = declarations.get(id);
@@ -349,6 +378,7 @@ final class FileDagProgram {
                 input = outputs.get(parents.getFirst().from());
                 if ("JDBC_SINK".equals(kind)) {
                     finalFields = input;
+                    sinkOutputs.put(id, input);
                     output = input;
                 } else {
                     if (index == steps.size()) throw WorkerJson.invalid();
@@ -372,17 +402,63 @@ final class FileDagProgram {
             compiled.put(id, new Node(id, kind, List.copyOf(children.get(id)), List.copyOf(input),
                     RecordSnapshotSupport.schema(input), null, null, transform, null, null));
         }
-        if (index != steps.size() || finalFields == null
-                || !finalFields.equals(RecordSnapshotSupport.fields(WorkerJson.array(plan, "outputFields", 1, 256)))) throw WorkerJson.invalid();
-        ArrayNode expectedMappings = WorkerJson.JSON.createArrayNode();
-        for (RecordSnapshotSupport.FieldSpec spec : finalFields) {
-            String name = spec.field().name();
-            expectedMappings.addObject().put("source", name).put("target", name);
+        if (index != steps.size() || sinkOutputs.size() != sinkNodes.size()) throw WorkerJson.invalid();
+        if (!multiSink) {
+            ArrayNode declared = WorkerJson.array(plan, "outputFields", 1, 256);
+            if (finalFields == null || !finalFields.equals(RecordSnapshotSupport.fields(declared))) throw WorkerJson.invalid();
+            ArrayNode expectedMappings = WorkerJson.JSON.createArrayNode();
+            for (RecordSnapshotSupport.FieldSpec spec : finalFields) {
+                String name = spec.field().name();
+                expectedMappings.addObject().put("source", name).put("target", name);
+            }
+            if (!expectedMappings.equals(WorkerJson.array(plan, "mappings", 1, 256))) throw WorkerJson.invalid();
         }
-        if (!expectedMappings.equals(WorkerJson.array(plan, "mappings", 1, 256))) throw WorkerJson.invalid();
         Set<String> streamSources = new TreeSet<>(sources.keySet());
         streamSources.removeAll(stateSources);
-        return new FileDagProgram(compiled, sources, sink, finalFields, stateSources, streamSources);
+        JsonNode singleSink = multiSink ? null : sinkNodes.values().iterator().next();
+        return new FileDagProgram(compiled, sources, singleSink, sinkNodes, sinkOutputs,
+                multiSink ? null : finalFields, stateSources, streamSources);
+    }
+
+    /**
+     * EXP-11D: the subgraph that a single sink's tour executes. A v6 graph is validated once and
+     * then restricted per sink, so each tour reads its own sources and writes exactly one target.
+     */
+    FileDagProgram project(String sinkNodeId) {
+        JsonNode sinkNode = sinkNodes.get(sinkNodeId);
+        if (sinkNode == null) throw new IllegalArgumentException("DAG_SINK_ARGUMENT");
+        Set<String> keep = new HashSet<>();
+        List<String> pending = new ArrayList<>();
+        pending.add(sinkNodeId);
+        while (!pending.isEmpty()) {
+            String id = pending.remove(pending.size() - 1);
+            if (!keep.add(id)) continue;
+            Node node = nodes.get(id);
+            if (node == null) throw new IllegalArgumentException("DAG_SINK_ARGUMENT");
+            // Reverse reachability needs the incoming edges, which are rebuilt from the children lists.
+            for (Map.Entry<String, Node> candidate : nodes.entrySet()) {
+                for (Edge edge : candidate.getValue().next()) {
+                    if (edge.target().equals(id)) { pending.add(candidate.getKey()); break; }
+                }
+            }
+        }
+        Map<String, Node> restricted = new LinkedHashMap<>();
+        for (Map.Entry<String, Node> entry : nodes.entrySet()) {
+            if (!keep.contains(entry.getKey())) continue;
+            Node node = entry.getValue();
+            List<Edge> next = new ArrayList<>();
+            for (Edge edge : node.next()) if (keep.contains(edge.target())) next.add(edge);
+            restricted.put(node.id(), new Node(node.id(), node.kind(), List.copyOf(next), node.fields(), node.schema(),
+                    node.stateFields(), node.stateSchema(), node.transform(), node.lookup(), node.join()));
+        }
+        Map<String, JsonNode> selected = new TreeMap<>();
+        for (Map.Entry<String, JsonNode> entry : sources.entrySet()) if (keep.contains(entry.getKey())) selected.put(entry.getKey(), entry.getValue());
+        Set<String> state = new TreeSet<>(stateSources);
+        state.retainAll(keep);
+        Set<String> stream = new TreeSet<>(selected.keySet());
+        stream.removeAll(state);
+        return new FileDagProgram(restricted, selected, sinkNode, Map.of(sinkNodeId, sinkNode),
+                Map.of(sinkNodeId, sinkOutputs.get(sinkNodeId)), sinkOutputs.get(sinkNodeId), state, stream);
     }
 
     /**
