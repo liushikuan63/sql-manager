@@ -16,6 +16,7 @@ import java.security.SecureRandom;
 import java.security.spec.X509EncodedKeySpec;
 import java.sql.Types;
 import java.util.Arrays;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.function.Consumer;
@@ -130,6 +131,58 @@ final class RuntimeTestSupport {
     static ObjectNode parameters(ObjectNode frame, JsonNode value) {
         ((ObjectNode) frame.at("/snapshot/definition")).set(WorkerJson.PARAMETERS, value.deepCopy());
         return rehash(frame);
+    }
+
+    /** Definition-level reference used by every REF-mode binding fixture. */
+    static final String DATA_SOURCE_REF = "prod-main";
+    static final String PLAN_BUDGETS = "/snapshot/plan/budgets";
+
+    /** Pointer to a definition node's {@code config}, independent of the fixture's node order. */
+    static String bindingConfig(ObjectNode frame, String nodeId) {
+        ArrayNode nodes = (ArrayNode) frame.at("/snapshot/definition/nodes");
+        for (int i = 0; i < nodes.size(); i++) {
+            if (nodeId.equals(nodes.get(i).path("id").asText())) {
+                return "/snapshot/definition/nodes/" + i + "/config";
+            }
+        }
+        throw new AssertionError("MISSING_TEST_NODE " + nodeId);
+    }
+
+    /** Rewrites each definition/budget config from ID mode to REF mode and rehashes the frame. */
+    static ObjectNode refBindings(ObjectNode frame, String... pointers) {
+        for (String pointer : pointers) {
+            ObjectNode config = (ObjectNode) frame.at(pointer);
+            config.remove(WorkerJson.DATA_SOURCE_ID);
+            config.put(WorkerJson.DATA_SOURCE_REF, DATA_SOURCE_REF);
+        }
+        return rehash(frame);
+    }
+
+    /**
+     * REF-mode selector mutations every parser must reject: id+ref, neither key, explicit null,
+     * blank, non-text, over-long, and an id-only selector that no longer matches the frozen plan.
+     */
+    static List<Consumer<ObjectNode>> refBindingRejections(String... pointers) {
+        List<Consumer<ObjectNode>> changes = new ArrayList<>();
+        for (String pointer : pointers) {
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).put(WorkerJson.DATA_SOURCE_ID, 9));
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).remove(WorkerJson.DATA_SOURCE_REF));
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).putNull(WorkerJson.DATA_SOURCE_REF));
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).put(WorkerJson.DATA_SOURCE_REF, " "));
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).put(WorkerJson.DATA_SOURCE_REF, 9));
+            changes.add(frame -> ((ObjectNode) frame.at(pointer)).put(WorkerJson.DATA_SOURCE_REF, "r".repeat(129)));
+            changes.add(frame -> {
+                ObjectNode config = (ObjectNode) frame.at(pointer);
+                config.remove(WorkerJson.DATA_SOURCE_REF);
+                config.put(WorkerJson.DATA_SOURCE_ID, 9);
+            });
+        }
+        return changes;
+    }
+
+    /** An unknown definition/budget key beside the binding selector must still be rejected. */
+    static Consumer<ObjectNode> unknownBindingKey(String pointer) {
+        return frame -> ((ObjectNode) frame.at(pointer)).put("unexpected", true);
     }
 
     static ObjectNode ack(ObjectNode start, long seq, String decision) {

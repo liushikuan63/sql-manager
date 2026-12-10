@@ -132,8 +132,8 @@ final class ChainSnapshotSupport {
                         RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     }
                     case "JDBC_SOURCE" -> {
-                        WorkerJson.allowed(config, "dataSourceId", "schema", "table", "whereCondition");
-                        WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition");
+                        WorkerJson.bindingId(config);
                         WorkerJson.identifier(config, "schema", true);
                         WorkerJson.identifier(config, "table", false);
                         if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
@@ -144,8 +144,8 @@ final class ChainSnapshotSupport {
                 if (sink != null) throw WorkerJson.invalid();
                 sink = node;
                 if ("JDBC_SINK".equals(sinkKind)) {
-                    WorkerJson.allowed(config, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-                    WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);
                     if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();

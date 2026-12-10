@@ -212,6 +212,29 @@ class SnapshotPlanTest {
         assertThrows(IOException.class, () -> WorkerStart.parse(rehash(unknown)));
     }
 
+    @Test void toleratesDataSourceRefBindingsAndMirroredBudgetsWithoutResolvingThem() throws Exception {
+        ObjectNode base = start();
+        String source = bindingConfig(base, "read");
+        String sink = bindingConfig(base, "write");
+
+        SnapshotPlan plan = WorkerStart.parse(refBindings(base, source, sink, PLAN_BUDGETS)).plan;
+        assertEquals(1L, plan.source.connectionId);
+        assertEquals(2L, plan.sink.connectionId);
+        assertEquals(200, plan.jdbc.budgets().batchSize());
+        assertNotNull(WorkerStart.parse(start()).plan); // Legacy ID-only frames stay unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(source, sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(start(), source, sink, PLAN_BUDGETS);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+        }
+        for (String pointer : List.of(source, sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(start(), source, sink, PLAN_BUDGETS);
+            unknownBindingKey(pointer).accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), pointer);
+        }
+    }
+
     @Test void sourceAndSinkSameIdentityAreRejected() {
         ObjectNode frame = start();
         JsonNode sourceIdentity = frame.at("/snapshot/plan/source/tableIdentity");

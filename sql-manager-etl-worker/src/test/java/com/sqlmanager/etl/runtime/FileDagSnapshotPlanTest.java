@@ -47,6 +47,28 @@ class FileDagSnapshotPlanTest {
         assertThrows(IOException.class, () -> WorkerStart.parseSealed(sealed, keys.getPrivate()));
     }
 
+    @Test void toleratesDataSourceRefSinkBindingAndMirroredBudgets() throws Exception {
+        ObjectNode base = fixture();
+        String sink = bindingConfig(base, "write");
+
+        WorkerStart parsed = WorkerStart.parse(refBindings(base, sink, PLAN_BUDGETS));
+        assertNotNull(parsed.fileDagPlan);
+        assertEquals(2L, parsed.fileDagPlan.sink.connectionId);
+        assertEquals(10_000, parsed.fileDagPlan.records.budgets().maxRows());
+        assertNotNull(WorkerStart.parse(fixture()).fileDagPlan); // Legacy ID-only frame stays unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(fixture(), sink, PLAN_BUDGETS);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+        }
+        for (String pointer : List.of(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(fixture(), sink, PLAN_BUDGETS);
+            unknownBindingKey(pointer).accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), pointer);
+        }
+    }
+
     @Test void acceptsOptionalDefinitionParametersArrayAndRejectsAnythingElse() throws Exception {
         assertNotNull(WorkerStart.parse(fixture()).fileDagPlan);
         assertEquals(Set.of("read_a", "read_b"), WorkerStart.parse(parameters(fixture(), definitionParameters())).fileDagRoots.keySet());

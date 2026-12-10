@@ -63,9 +63,9 @@ final class SnapshotPlan {
             if (!mappings.equals(definition.get("MAP").get("config").get("mappings"))) throw WorkerJson.invalid();
             List<JdbcBatchPlan.Mapping> converted = mappings(source, sink, mappings);
             JsonNode budget = WorkerJson.object(plan, "budgets");
-            WorkerJson.fields(budget, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+            WorkerJson.fieldsWithBinding(budget, "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
             JsonNode sinkConfig = definition.get("JDBC_SINK").get("config");
-            if (WorkerJson.integer(budget, "dataSourceId", 1, Long.MAX_VALUE) != sink.connectionId
+            if (!WorkerJson.bindsConnection(budget, sink.connectionId)
                     || !WorkerJson.identifier(budget, "schema", true).equals(WorkerJson.identifier(sinkConfig, "schema", true))
                     || !WorkerJson.identifier(budget, "table", false).equals(sink.jdbc.table())
                     || !"INSERT".equals(WorkerJson.text(budget, "writeMode", 16, false))) throw WorkerJson.invalid();
@@ -259,17 +259,17 @@ final class SnapshotPlan {
                 }
             } else {
                 if (kind.equals("JDBC_SOURCE")) {
-                    WorkerJson.allowed(config, "dataSourceId", "schema", "table", "whereCondition");
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition");
                     if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
                 } else {
-                    WorkerJson.allowed(config, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
                     if (config.has("writeMode") && !WorkerJson.text(config, "writeMode", 16, false).equals("INSERT")) throw WorkerJson.invalid();
                     optionalInteger(config, "batchSize", 200, 1, 500);
                     optionalInteger(config, "maxRows", 10_000, 1, 100_000);
                     optionalInteger(config, "timeoutSeconds", 300, 1, 600);
                     optionalInteger(config, "maxValueBytes", 65_536, 1024, 1_048_576);
                 }
-                WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+                WorkerJson.bindingId(config);
                 WorkerJson.identifier(config, "schema", true);
                 WorkerJson.identifier(config, "table", false);
             }
@@ -294,7 +294,7 @@ final class SnapshotPlan {
         JsonNode config = node.get("config");
         String configuredSchema = WorkerJson.identifier(config, "schema", true);
         if (!table.nodeId.equals(WorkerJson.text(node, "id", 128, false))
-                || table.connectionId != WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE)
+                || !WorkerJson.bindsConnection(config, table.connectionId)
                 || !table.jdbc.table().equals(WorkerJson.identifier(config, "table", false))
                 || (!configuredSchema.isEmpty() && !table.jdbc.schema().equals(configuredSchema))) throw WorkerJson.invalid();
         if (source) {

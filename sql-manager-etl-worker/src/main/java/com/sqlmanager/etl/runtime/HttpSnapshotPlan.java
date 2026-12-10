@@ -73,7 +73,7 @@ final class HttpSnapshotPlan {
             JsonNode sinkConfig = sinkNode.get("config");
             String configuredSchema = WorkerJson.identifier(sinkConfig, "schema", true);
             if (!sink.nodeId.equals(sinkNode.get("id").textValue())
-                    || sink.connectionId != WorkerJson.integer(sinkConfig, "dataSourceId", 1, Long.MAX_VALUE)
+                    || !WorkerJson.bindsConnection(sinkConfig, sink.connectionId)
                     || !sink.jdbc.table().equals(WorkerJson.identifier(sinkConfig, "table", false))
                     || (!configuredSchema.isEmpty() && !sink.jdbc.schema().equals(configuredSchema))) throw WorkerJson.invalid();
             TransformChain transform = chained ? ChainSnapshotSupport.transform(graph, plan, WorkerJson.array(source, "fields", 1, 256)) : null;
@@ -146,8 +146,8 @@ final class HttpSnapshotPlan {
                     }
                 }
                 case "JDBC_SINK" -> {
-                    WorkerJson.allowed(config, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-                    WorkerJson.integer(config, "dataSourceId", 1, Long.MAX_VALUE);
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);
                     if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();

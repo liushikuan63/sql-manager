@@ -33,6 +33,30 @@ class SourceChainSnapshotPlanTest {
         assertEquals(defaultFields(), JdbcChainSnapshotPlan.fields(start.jdbcChainPlan.source));
     }
 
+    @Test void toleratesDataSourceRefBindingsOnBothChainJdbcNodesAndMirroredBudgets() throws Exception {
+        ObjectNode base = jdbcFrame();
+        String source = bindingConfig(base, "read");
+        String sink = bindingConfig(base, "write");
+
+        WorkerStart parsed = WorkerStart.parse(refBindings(base, source, sink, PLAN_BUDGETS));
+        assertNotNull(parsed.jdbcChainPlan);
+        assertEquals(1L, parsed.jdbcChainPlan.source.connectionId);
+        assertEquals(2L, parsed.jdbcChainPlan.sink.connectionId);
+        assertEquals(10_000, parsed.jdbcChainPlan.records.budgets().maxRows());
+        assertNotNull(WorkerStart.parse(jdbcFrame()).jdbcChainPlan); // Legacy ID-only frame stays unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(source, sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(jdbcFrame(), source, sink, PLAN_BUDGETS);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+        }
+        for (String pointer : List.of(source, sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(jdbcFrame(), source, sink, PLAN_BUDGETS);
+            unknownBindingKey(pointer).accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), pointer);
+        }
+    }
+
     @Test void httpChainKeepsOriginalInputSchemaAndCompilesRenamedSinkSchemaWithoutOpeningTransport() throws Exception {
         ObjectNode frame = httpFrame();
         WorkerStart start = WorkerStart.parse(WorkerJson.parse(line(frame)));

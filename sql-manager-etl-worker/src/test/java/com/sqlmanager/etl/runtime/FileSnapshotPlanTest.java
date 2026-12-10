@@ -303,6 +303,29 @@ class FileSnapshotPlanTest {
         }
     }
 
+    @Test void toleratesDataSourceRefSinkBindingAndMirroredBudgets() throws Exception {
+        ObjectNode base = fileStart();
+        String sink = bindingConfig(base, "write");
+
+        WorkerStart parsed = WorkerStart.parse(refBindings(base, sink, PLAN_BUDGETS));
+        assertNotNull(parsed.filePlan);
+        assertNull(parsed.plan);
+        assertEquals(2L, parsed.filePlan.sink.connectionId);
+        assertEquals(10_000, parsed.filePlan.records.budgets().maxRows());
+        assertNotNull(WorkerStart.parse(fileStart()).filePlan); // Legacy ID-only frame stays unchanged.
+
+        for (Consumer<ObjectNode> change : refBindingRejections(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(fileStart(), sink, PLAN_BUDGETS);
+            change.accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+        }
+        for (String pointer : List.of(sink, PLAN_BUDGETS)) {
+            ObjectNode frame = refBindings(fileStart(), sink, PLAN_BUDGETS);
+            unknownBindingKey(pointer).accept(frame);
+            assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), pointer);
+        }
+    }
+
     private static ObjectNode typedFrame(String type, boolean mysql) {
         ObjectNode frame = fileStart();
         ObjectNode sink = frozen(mysql, "write", 2, "warehouse", mysql ? "" : "public", "output_rows", mysql ? MYSQL_ID : PG_ID);

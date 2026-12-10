@@ -109,6 +109,34 @@ class WorkerJsonTest {
         assertThrows(IOException.class, () -> WorkerJson.fields(withArray, "protocolVersion", "nodes", "edges"));
     }
 
+    @Test void bindingIdAcceptsExactlyOneSelectorAndNeverResolvesAReference() throws Exception {
+        assertEquals(7L, WorkerJson.bindingId(parse("{\"dataSourceId\":7}")));
+        assertEquals(-1L, WorkerJson.bindingId(parse("{\"dataSourceRef\":\"prod-main\"}")));
+        assertEquals(-1L, WorkerJson.bindingId(parse("{\"dataSourceRef\":\"" + "r".repeat(128) + "\"}")));
+        for (String invalid : new String[]{"{}", "{\"dataSourceId\":7,\"dataSourceRef\":\"prod-main\"}",
+                "{\"dataSourceId\":null,\"dataSourceRef\":\"prod-main\"}", "{\"dataSourceRef\":null}",
+                "{\"dataSourceRef\":\"\"}", "{\"dataSourceRef\":\" \"}", "{\"dataSourceRef\":7}",
+                "{\"dataSourceRef\":\"" + "r".repeat(129) + "\"}", "{\"dataSourceId\":0}", "{\"dataSourceId\":\"7\"}"}) {
+            IOException failure = assertThrows(IOException.class, () -> WorkerJson.bindingId(parse(invalid)), invalid);
+            assertEquals("WORKER_PROTOCOL_ERROR", failure.getMessage());
+        }
+        assertTrue(WorkerJson.bindsConnection(parse("{\"dataSourceId\":7}"), 7));
+        assertFalse(WorkerJson.bindsConnection(parse("{\"dataSourceId\":7}"), 8));
+        assertTrue(WorkerJson.bindsConnection(parse("{\"dataSourceRef\":\"prod-main\"}"), 8));
+    }
+
+    @Test void fieldsWithBindingRequiresExactlyOneSelectorAndEveryDeclaredField() throws Exception {
+        assertDoesNotThrow(() -> WorkerJson.fieldsWithBinding(parse("{\"dataSourceId\":2,\"schema\":\"\"}"), "schema"));
+        assertDoesNotThrow(() -> WorkerJson.fieldsWithBinding(
+                parse("{\"dataSourceRef\":\"prod-main\",\"schema\":\"\"}"), "schema"));
+        for (String invalid : new String[]{"{\"schema\":\"\"}",
+                "{\"dataSourceId\":2,\"dataSourceRef\":\"prod-main\",\"schema\":\"\"}",
+                "{\"dataSourceId\":2}", "{\"dataSourceId\":2,\"schema\":\"\",\"unexpected\":true}",
+                "{\"dataSourceRef\":\"\",\"schema\":\"\"}"}) {
+            assertThrows(IOException.class, () -> WorkerJson.fieldsWithBinding(parse(invalid), "schema"), invalid);
+        }
+    }
+
     @Test void integerBooleanAndTextHelpersNeverCoerceOrDefaultNull() throws Exception {
         for (String text : new String[]{"{\"a\":\"1\"}", "{\"a\":1.0}", "{\"a\":null}", "{}", "{\"a\":9223372036854775808}"}) {
             ObjectNode object = parse(text);

@@ -131,8 +131,8 @@ final class RecordSnapshotSupport {
     }
 
     static JdbcBudgets budgets(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config) throws IOException {
-        WorkerJson.fields(budget, "dataSourceId", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-        if (WorkerJson.integer(budget, "dataSourceId", 1, Long.MAX_VALUE) != sink.connectionId
+        WorkerJson.fieldsWithBinding(budget, "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        if (!WorkerJson.bindsConnection(budget, sink.connectionId)
                 || !WorkerJson.identifier(budget, "schema", true).equals(WorkerJson.identifier(config, "schema", true))
                 || !WorkerJson.identifier(budget, "table", false).equals(sink.jdbc.table())
                 || !"INSERT".equals(WorkerJson.text(budget, "writeMode", 16, false))) throw WorkerJson.invalid();
