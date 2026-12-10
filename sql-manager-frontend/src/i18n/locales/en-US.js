@@ -79,7 +79,8 @@ export default {
     validation: 'Validation report',
     typeMapping: 'Type mappings',
     config: 'System configuration',
-    audit: 'Audit log'
+    audit: 'Audit log',
+    schedules: 'Schedules'
   },
   nav: {
     operations: 'Run monitor',
@@ -91,6 +92,7 @@ export default {
     typeMapping: 'Type mappings',
     config: 'System configuration',
     audit: 'Audit log',
+    schedules: 'Schedules',
     menu: 'Navigation',
     primary: 'Primary navigation',
     home: 'Home'
@@ -111,6 +113,40 @@ export default {
     "loading": "Loading runs…",
     "empty": "No runs match these filters",
     "total": "{total} runs"
+  },
+  schedules: {
+    title: 'Schedules',
+    create: 'Create schedule',
+    filters: 'Schedule filters',
+    query: 'Search schedules',
+    queryPlaceholder: 'Schedule name or job name',
+    name: 'Schedule name',
+    flow: 'Job',
+    version: 'Fixed version',
+    cron: 'Cron expression',
+    timezone: 'Timezone',
+    misfirePolicy: 'Misfire policy',
+    overlapPolicy: 'Overlap policy',
+    enabled: 'Enabled',
+    enabledYes: 'Enabled',
+    enabledNo: 'Disabled',
+    updatedAt: 'Updated at',
+    actions: 'Actions',
+    enable: 'Enable',
+    disable: 'Disable',
+    createTitle: 'Create schedule',
+    createFailed: 'Failed to create schedule',
+    toggleFailed: 'Failed to update schedule status',
+    invalidParameters: 'Parameters must be a valid JSON object',
+    invalidResponse: 'The server response does not match the schedule list contract',
+    empty: 'No schedules',
+    total: '{total} schedules',
+    policies: { SKIP: 'Skip (SKIP)', RUN_ONCE: 'Run once (RUN_ONCE)', CATCH_UP: 'Catch up (CATCH_UP)', ALLOW: 'Allow (ALLOW)' },
+    form: {
+      name: 'Schedule name', flowId: 'Job ID', versionId: 'Version ID', cronExpr: 'Cron expression', timezone: 'Timezone (IANA)',
+      misfirePolicy: 'Misfire policy', maxCatchupSlots: 'Maximum catch-up slots', misfireGraceSeconds: 'Misfire grace (seconds)',
+      overlapPolicy: 'Overlap policy', parameters: 'Run parameters (JSON, optional)', parametersPlaceholder: '{"window":"2026-12-01"}'
+    }
   },
   jobs: {
     workspace: {

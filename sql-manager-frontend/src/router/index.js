@@ -92,6 +92,12 @@ const routes = [
     meta: { titleKey: 'routes.operations', icon: 'Monitor' }
   },
   {
+    path: '/operations/schedules',
+    name: 'ScheduleList',
+    component: () => import('@/views/operations/ScheduleList.vue'),
+    meta: { titleKey: 'routes.schedules', icon: 'Timer' }
+  },
+  {
     path: '/validation/:taskId',
     name: 'ValidationReport',
     component: () => import('@/views/validation/ValidationReport.vue'),

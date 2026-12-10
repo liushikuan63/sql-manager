@@ -197,7 +197,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
 import { ElMessage, ElNotification } from 'element-plus'
-import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor } from '@element-plus/icons-vue'
+import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer } from '@element-plus/icons-vue'
 import { activeLocale, setLocale } from '@/i18n'
 import { getElementPlusLocale } from '@/i18n/element-plus'
 import IdentityRecovery from '@/views/IdentityRecovery.vue'
@@ -215,7 +215,7 @@ const navigationGroups = computed(() => [
     ...(userStore.canOperate ? [{ path: '/datasource', key: 'datasource', icon: Connection }] : []),
     { path: '/typemapping', key: 'typeMapping', icon: Switch }
   ] },
-  { key: 'operations', items: [{ path: '/operations', key: 'operations', icon: Monitor }] },
+  { key: 'operations', items: [{ path: '/operations', key: 'operations', icon: Monitor }, { path: '/operations/schedules', key: 'schedules', icon: Timer }] },
   { key: 'administration', items: [
     { path: '/config', key: 'config', icon: Setting },
     ...(userStore.isAdmin ? [{ path: '/audit', key: 'audit', icon: Document }] : [])

@@ -63,7 +63,7 @@ describe('P1 jobs entry in the existing workbench menus', () => {
     await render({ role })
     const surfaces = wrapper.findAll('nav')
     expect(surfaces).toHaveLength(2)
-    const expected = ['/dashboard', '/jobs', '/project', ...(role === 'VIEWER' ? [] : ['/datasource']), '/typemapping', '/operations', '/config', ...(role === 'ADMIN' ? ['/audit'] : [])]
+    const expected = ['/dashboard', '/jobs', '/project', ...(role === 'VIEWER' ? [] : ['/datasource']), '/typemapping', '/operations', '/operations/schedules', '/config', ...(role === 'ADMIN' ? ['/audit'] : [])]
     for (const surface of surfaces) {
       expect(surface.findAll('a').map(item => item.attributes('href'))).toEqual(expected)
       const groups = surface.findAll('[data-menu-group]')
