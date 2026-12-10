@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from '@/utils/request'
-import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact, startFlowPreview, getFlowPreview, cancelFlowPreview } from './etl'
+import { getFlows, getFlow, createFlow, importFlow, exportFlow, cloneFlow, restoreFlowVersion, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRuns, getEtlRun, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, getEtlRunArtifacts, downloadEtlArtifact, getEtlRunRejectArtifact, downloadEtlRejectArtifact, startFlowPreview, getFlowPreview, cancelFlowPreview, getEtlEnvironment, resolveEtlDataSource } from './etl'
 import { getSourceColumns } from './datasource'
 
 vi.mock('@/utils/request', () => ({ default: vi.fn() }))
@@ -33,8 +33,35 @@ describe('ETL P1 HTTP contract', () => {
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/draft', method: 'put', data: { expectedRevision: 2, ...body }, silent: true })
     await validateFlow('flow-1', 3)
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/validate', method: 'post', data: { expectedRevision: 3 }, silent: true })
+    await validateFlow('flow-1', 4, 'dev')
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/validate', method: 'post', data: { expectedRevision: 4, environmentCode: 'dev' }, silent: true })
     await publishFlow('flow-1', { expectedRevision: 3 }, 'publish-key')
     expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/publish', method: 'post', data: { expectedRevision: 3 }, headers: { 'Idempotency-Key': 'publish-key' }, silent: true })
+    const published = Object.freeze({ expectedRevision: 4, environmentCode: 'dev' })
+    await publishFlow('flow-1', published, 'publish-env-key')
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/publish', method: 'post', data: published, headers: { 'Idempotency-Key': 'publish-env-key' }, silent: true })
+    expect(request.mock.calls.at(-1)[0].data).toBe(published)
+  })
+  it('reads deployment identity and resolves a name through the environment routes', async () => {
+    const environment = { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' }
+    request.mockResolvedValueOnce(environment)
+    expect(await getEtlEnvironment()).toBe(environment)
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/environment', method: 'get', silent: true })
+    const resolved = { ref: 'prod-main', dataSource: { id: 42, name: 'prod-main', dbType: 'POSTGRESQL', host: 'db.internal', port: 5432, dbName: 'orders' }, configurationHash: 'a'.repeat(64) }
+    request.mockResolvedValueOnce(resolved)
+    expect(await resolveEtlDataSource('prod-main')).toBe(resolved)
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/environment/resolve', method: 'post', data: { ref: 'prod-main' }, silent: true })
+  })
+  it('revalidates a published version read-only with an optional environment code', async () => {
+    const result = { valid: true, versionId: 'version/2', draftRevision: 3, matchesStoredBinding: false }
+    request.mockResolvedValueOnce(result)
+    expect(await validateFlowVersion('flow/1', 'version/2', 'dev')).toBe(result)
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow%2F1/versions/version%2F2/validate', method: 'post', data: { environmentCode: 'dev' }, silent: true })
+    await validateFlowVersion('flow-1', 'version-1')
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/flows/flow-1/versions/version-1/validate', method: 'post', data: {}, silent: true })
+    const error = Object.assign(new Error('ETL_ENVIRONMENT_BINDING_CORRUPT'), { response: { status: 503 } })
+    request.mockRejectedValueOnce(error)
+    await expect(validateFlowVersion('flow-1', 'version-1', 'prod')).rejects.toBe(error)
   })
   it('uses separate paginated histories and snapshot/run detail endpoints', async () => {
     await getFlowVersions('flow-1')

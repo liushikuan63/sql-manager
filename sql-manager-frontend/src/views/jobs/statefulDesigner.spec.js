@@ -10,7 +10,8 @@ import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({
-  getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), publishFlow: vi.fn(),
+  getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), validateFlowVersion: vi.fn(), publishFlow: vi.fn(),
+  getEtlEnvironment: vi.fn(), resolveEtlDataSource: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
   uploadEtlFile: vi.fn(), getEtlFileUpload: vi.fn(), getEtlFile: vi.fn(),
@@ -18,7 +19,7 @@ const api = vi.hoisted(() => ({
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -88,6 +89,12 @@ beforeEach(() => {
   api.getSourceSchemas.mockResolvedValue(['archive'])
   api.getSourceTables.mockResolvedValue([{ tableName: 'orders_copy', schema: 'archive' }])
   api.getSourceColumns.mockResolvedValue(cloneJson(targetColumns))
+  api.getEtlEnvironment.mockResolvedValue({ code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' })
+  api.resolveEtlDataSource.mockImplementation(ref => Promise.resolve({ ref,
+    dataSource: { id: 3, name: ref, dbType: 'POSTGRESQL' }, configurationHash: 'f'.repeat(64) }))
+  api.validateFlowVersion.mockResolvedValue({ valid: true, versionId: 'version-1', versionNo: 1, draftRevision: 3,
+    binding: { schemaVersion: 1, environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' }, entries: [] },
+    environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' }, matchesStoredBinding: true })
   api.saveFlowDraft.mockImplementation((id, body) => Promise.resolve({ ...statefulFlow(), id, revision: body.expectedRevision + 1, definition: cloneJson(body.definition) }))
   api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 3, protocolVersion: 2, plan: {} })
   api.publishFlow.mockResolvedValue({ id: 'version-1', flowId, versionNo: 1, draftRevision: 3, snapshotHash: 'immutable-hash' })

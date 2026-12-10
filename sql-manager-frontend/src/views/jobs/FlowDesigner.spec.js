@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, webcrypto } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 import { defineComponent, h, nextTick, reactive } from 'vue'
 import { flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
@@ -12,7 +14,8 @@ import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({
-  getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), publishFlow: vi.fn(),
+  getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), validateFlowVersion: vi.fn(), publishFlow: vi.fn(),
+  getEtlEnvironment: vi.fn(), resolveEtlDataSource: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
   uploadEtlFile: vi.fn(), getEtlFileUpload: vi.fn(), getEtlFile: vi.fn(),
@@ -20,7 +23,7 @@ const api = vi.hoisted(() => ({
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, publishFlow: api.publishFlow, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
+vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
@@ -172,6 +175,15 @@ beforeEach(() => {
   api.getSourceSchemas.mockImplementation(id => Promise.resolve(id === 3 ? ['archive', 'public'] : id === 2 ? ['catalog_b'] : ['mysql_catalog']))
   api.getSourceTables.mockImplementation((_id, schema) => Promise.resolve([{ tableName: schema === 'archive' ? 'orders_copy' : 'orders', schema }]))
   api.getSourceColumns.mockImplementation(id => Promise.resolve(cloneJson(id === 3 ? targetColumns : columns)))
+  api.getEtlEnvironment.mockResolvedValue({ code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' })
+  api.resolveEtlDataSource.mockImplementation(ref => Promise.resolve({ ref,
+    dataSource: { id: 9, name: ref, dbType: 'POSTGRESQL', host: 'db.internal', port: 5432, dbName: 'orders' },
+    configurationHash: 'f'.repeat(64) }))
+  api.validateFlowVersion.mockImplementation((_flowId, id) => Promise.resolve({ valid: true, versionId: id,
+    versionNo: 1, draftRevision: 3, protocolVersion: 1, capabilityVersion: 'jdbc-chain-v1', plan: {},
+    environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' },
+    binding: { schemaVersion: 1, environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' }, entries: [] },
+    bindingHash: 'e'.repeat(64), storedBinding: null, storedBindingsHash: null, matchesStoredBinding: false }))
   api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 3, protocolVersion: 1, capabilityVersion: 'jdbc-batch-v1', plan: { source: {}, sink: {}, mappings: [], budgets: {} } })
   api.saveFlowDraft.mockImplementation((id, body) => Promise.resolve(savedFlow({ ...body, id, revision: body.expectedRevision + 1 })))
   api.createFlow.mockImplementation(body => Promise.resolve({ ...cloneJson(body), id: flowId, revision: 0 }))
@@ -863,7 +875,7 @@ describe('revision-bound validation, publishing and safe uncertain writes', () =
     expect(vm.flow.revision).toBe(4)
     api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 4, protocolVersion: 1, plan: {} })
     await vm.preflight()
-    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4)
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4, 'dev')
     expect(vm.canPublish).toBe(true)
     vm.setConfig('sink', 'batchSize', 50)
     expect(vm.validation).toBeNull()
@@ -941,7 +953,7 @@ describe('revision-bound validation, publishing and safe uncertain writes', () =
     await vm.preflight()
     await vm.publish()
     const original = api.publishFlow.mock.calls[0]
-    expect(original[1]).toEqual({ expectedRevision: 3 })
+    expect(original[1]).toEqual({ expectedRevision: 3, environmentCode: 'dev' })
     expect(vm.pendingOperation.kind).toBe('publish')
     await vm.retryPending()
     expect(api.publishFlow.mock.calls[1]).toEqual(original)
@@ -2482,8 +2494,8 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     const vm = await render()
     await vm.saveDraft(); await vm.preflight(); await vm.publish()
     expect(api.saveFlowDraft).toHaveBeenCalledWith(flowId, expect.objectContaining({ expectedRevision: 3 }))
-    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4)
-    expect(api.publishFlow).toHaveBeenCalledWith(flowId, { expectedRevision: 4 }, expect.any(String))
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 4, 'dev')
+    expect(api.publishFlow).toHaveBeenCalledWith(flowId, { expectedRevision: 4, environmentCode: 'dev' }, expect.any(String))
     await vm.runVersion(publishedVersion({ draftRevision: 4 }))
     expect(api.startFlowRun).toHaveBeenCalledWith(flowId, { versionId }, expect.any(String))
     expect(vm.runtimeRun.status).toBe('RUNNING')
@@ -2503,7 +2515,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     api.getFlowVersion.mockResolvedValue({ ...publishedVersion(), snapshot: { definition: savedHttpFlow().definition } })
     const vm = await render()
     await vm.preflight()
-    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 3)
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 3, 'dev')
     expect(vm.operationError).toContain('ETL_HTTP_URL_REJECTED')
     expect(vm.operationError).not.toContain('private-marker')
     expect(vm.operationError).not.toContain('sample-marker')
@@ -4263,5 +4275,159 @@ describe('stateful operator configuration', () => {
     expect(vm.form.chain.steps.map(step => step.kind)).toEqual(['MAP', 'FILTER', 'SORT', 'GROUP_BY'])
     expect(vm.chainDraftError).toBe('')
     expect(vm.chainOutputFields.map(field => field.name)).toEqual(['title', 'cnt'])
+  })
+})
+describe('deployment environment binding', () => {
+  const bindingEntry = (overrides = {}) => ({ nodeId: 'sink', kind: 'JDBC_SINK', mode: 'ID', connectionId: 3,
+    configurationHash: 'a'.repeat(64), tableIdentity: 'b'.repeat(64), serverIdentity: 'c'.repeat(64), ...overrides })
+  const binding = (overrides = {}) => ({ schemaVersion: 1,
+    environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' },
+    entries: [bindingEntry()], ...overrides })
+
+  it('shows the deployment badge and sends the environment code on preflight and publish', async () => {
+    api.validateFlow.mockResolvedValue({ valid: true, draftRevision: 3, protocolVersion: 1, plan: {},
+      environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' },
+      binding: binding(), bindingHash: 'd'.repeat(64) })
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    expect(wrapper.get('[data-testid="current-environment"]').text()).toContain('Development (dev)')
+    await vm.preflight()
+    expect(api.validateFlow).toHaveBeenCalledWith(flowId, 3, 'dev')
+    await nextTick()
+    expect(wrapper.get('[data-testid="preflight-environment"]').text()).toContain('Development (dev)')
+    const card = wrapper.get('[data-testid="preflight-binding"]')
+    expect(card.text()).toContain('sink')
+    expect(card.text()).toContain('ID')
+    expect(card.text()).toContain('3')
+    expect(card.text()).toContain('aaaaaaaaaaaa')
+    expect(card.text()).toContain('bbbbbbbbbbbb')
+    await vm.publish()
+    expect(api.publishFlow).toHaveBeenCalledWith(flowId, { expectedRevision: 3, environmentCode: 'dev' }, expect.any(String))
+  })
+
+  it('keeps the editor usable but blocks publishing when the deployment identity is unavailable', async () => {
+    api.getEtlEnvironment.mockRejectedValue(httpFailure(503, 'environment unavailable'))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    expect(vm.loaded).toBe(true)
+    expect(vm.environment).toBeNull()
+    expect(wrapper.get('[data-testid="current-environment"]').text()).toContain(zh.jobs.environment.unknown)
+    expect(wrapper.get('[data-testid="environment-error"]').text()).toContain('environment unavailable')
+    await vm.preflight()
+    expect(vm.validation).not.toBeNull()
+    expect(vm.canPublish).toBe(false)
+    await vm.publish()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('reports a missing reference and never fabricates a resolved id', async () => {
+    api.resolveEtlDataSource.mockRejectedValueOnce(httpFailure(422, 'ETL_ENVIRONMENT_BINDING_MISSING'))
+    const vm = await render()
+    vm.changeBindingMode('source', 'REF')
+    vm.setBindingRef('source', 'missing-source')
+    await vm.resolveDataSource('source')
+    expect(api.resolveEtlDataSource).toHaveBeenCalledWith('missing-source')
+    expect(vm.resolveErrors.source).toContain('ETL_ENVIRONMENT_BINDING_MISSING')
+    expect(vm.resolvedDataSources.source).toBeNull()
+    expect(vm.metadata.source.columns).toEqual([])
+    expect(vm.draftBody.definition.nodes[0].config).toEqual({ dataSourceRef: 'missing-source', schema: '', table: '', whereCondition: '' })
+    expect(vm.draftBody.definition.nodes[0].config).not.toHaveProperty('dataSourceId')
+    expect(api.resolveEtlDataSource).toHaveBeenCalledTimes(1)
+  })
+
+  it('resolves a REF to a local id and reuses the existing metadata endpoints', async () => {
+    const vm = await render()
+    const schemaCalls = api.getSourceSchemas.mock.calls.length
+    vm.changeBindingMode('source', 'REF')
+    vm.setBindingRef('source', ' prod-main ')
+    await vm.resolveDataSource('source')
+    expect(api.resolveEtlDataSource).toHaveBeenCalledWith('prod-main')
+    expect(vm.resolvedDataSources.source).toEqual({ id: 9, name: 'prod-main', dbType: 'POSTGRESQL' })
+    await flushPromises()
+    expect(api.getSourceSchemas.mock.calls.slice(schemaCalls).some(call => call[0] === 9)).toBe(true)
+    expect(vm.form.source.dataSourceId).toBeNull()
+    expect(vm.form.source.dataSourceRef).toBe(' prod-main ')
+    expect(vm.draftBody.definition.nodes[0].config.dataSourceRef).toBe('prod-main')
+    expect(vm.draftBody.definition.nodes[0].config).not.toHaveProperty('dataSourceId')
+    expect(vm.metadata.source.schemas).toContain('mysql_catalog')
+  })
+
+  it('clears the opposite binding on every mode switch so id and ref are never submitted together', async () => {
+    const vm = await render()
+    expect(vm.form.source.bindingMode).toBe('ID')
+    expect(vm.form.source.dataSourceId).toBe(1)
+    vm.changeBindingMode('source', 'REF')
+    expect(vm.form.source.dataSourceId).toBeNull()
+    expect(vm.form.source.dataSourceRef).toBe('')
+    vm.setBindingRef('source', 'prod-main')
+    expect(vm.draftBody.definition.nodes[0].config).toEqual({ dataSourceRef: 'prod-main', schema: '', table: '', whereCondition: '' })
+    vm.changeBindingMode('source', 'ID')
+    expect(vm.form.source.dataSourceRef).toBe('')
+    expect(vm.draftBody.definition.nodes[0].config).not.toHaveProperty('dataSourceRef')
+    expect(vm.draftBody.definition.nodes[0].config.dataSourceId).toBeNull()
+    vm.changeBindingMode('sink', 'REF')
+    vm.setBindingRef('sink', 'prod-target')
+    expect(vm.draftBody.definition.nodes[2].config.dataSourceRef).toBe('prod-target')
+    expect(vm.draftBody.definition.nodes[2].config).not.toHaveProperty('dataSourceId')
+    expect(vm.form.sink.dataSourceId).toBeNull()
+  })
+
+  it('revalidates a frozen version in the current environment and surfaces identity drift without changing it', async () => {
+    const stored = binding()
+    const current = binding({ entries: [bindingEntry({ mode: 'REF', ref: 'prod-target', connectionId: 42,
+      configurationHash: '1'.repeat(64), tableIdentity: '2'.repeat(64) })] })
+    api.getFlowVersion.mockResolvedValue({ ...publishedVersion(), environmentCode: 'dev', bindingsHash: '3'.repeat(64),
+      binding: stored, snapshot: { definition: savedFlow().definition } })
+    api.validateFlowVersion.mockResolvedValue({ valid: true, versionId, versionNo: 1, draftRevision: 3,
+      protocolVersion: 1, capabilityVersion: 'jdbc-chain-v1', plan: {},
+      environment: { code: 'dev', name: 'Development', resolution: 'DATA_SOURCE_NAME' },
+      binding: current, bindingHash: '4'.repeat(64), storedBinding: stored, storedBindingsHash: '3'.repeat(64),
+      matchesStoredBinding: false })
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.loadDetail('versions', versionId)
+    await nextTick()
+    expect(wrapper.get('[data-testid="version-binding"]').text()).toContain('sink')
+    await wrapper.get('[data-testid="revalidate-version"]').trigger('click')
+    await flushPromises()
+    expect(api.validateFlowVersion).toHaveBeenCalledWith(flowId, versionId, 'dev')
+    expect(vm.versionRevalidation.result.matchesStoredBinding).toBe(false)
+    expect(wrapper.get('[data-testid="binding-drift"]').text()).toContain('身份漂移')
+    expect(wrapper.get('[data-testid="revalidated-binding"]').text()).toContain('42')
+    expect(wrapper.get('[data-testid="revalidated-binding"]').text()).toContain('prod-target')
+    expect(wrapper.get('[data-testid="stored-binding"]').text()).toContain('3')
+    expect(vm.details.versions.binding).toEqual(stored)
+  })
+
+  it('shows a historical note instead of a fabricated binding for an old version', async () => {
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.loadDetail('versions', versionId)
+    await nextTick()
+    expect(wrapper.get('[data-testid="version-binding-historical"]').text()).toBe(zh.jobs.binding.historical)
+    expect(wrapper.find('[data-testid="version-binding"]').exists()).toBe(false)
+  })
+
+  it('exposes the mode selectors and the reference input with their contract test ids', async () => {
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    expect(wrapper.find('[data-testid="source-binding-mode"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="sink-binding-mode"]').exists()).toBe(true)
+    vm.changeBindingMode('source', 'REF')
+    await nextTick()
+    expect(wrapper.find('[data-testid="source-data-source-ref"]').exists()).toBe(true)
+    const refControl = wrapper.get('[data-testid="source-data-source-ref"]')
+    const refInput = refControl.element.matches('input, textarea') ? refControl : refControl.get('input')
+    await refInput.setValue('prod-main')
+    expect(vm.form.source.dataSourceRef).toBe('prod-main')
+    expect(vm.form.source.dataSourceId).toBeNull()
+  })
+
+  it('wraps every binding table in a scroll container with no fixed pixel width for 390px', () => {
+    const source = readFileSync(path.resolve(process.cwd(), 'src/views/jobs/FlowDesigner.vue'), 'utf8')
+    const style = source.slice(source.indexOf('<style scoped>'))
+    expect(style).toContain('.jobs-table-scroll { overflow-x: auto; min-width: 0; }')
+    expect(source).toContain('<div v-if="validation.result.binding" class="jobs-table-scroll" role="region"')
+    expect(source).toContain('<div v-if="details.versions.binding" class="jobs-table-scroll" role="region"')
+    expect(source).toContain('<div class="jobs-table-scroll" role="region" :aria-label="t(\'jobs.binding.current\')" tabindex="0" data-testid="revalidated-binding">')
+    for (const line of style.split('\n').filter(item => item.includes('binding'))) {
+      expect(line).not.toMatch(/(?:^|[^-])width:\s*\d+px/)
+      expect(line).not.toMatch(/min-width:\s*\d+px/)
+    }
   })
 })
