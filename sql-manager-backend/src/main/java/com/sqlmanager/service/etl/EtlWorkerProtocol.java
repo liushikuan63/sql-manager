@@ -61,6 +61,8 @@ final class EtlWorkerProtocol {
     private final int cardinalityVersion;
     /** EXP-11D: the frozen ascending sink node ids of a v6 run, otherwise null. */
     private final java.util.List<String> sinkNodeIds;
+    /** EXP-13A: a watermark snapshot may carry one bounded cursor in RESULT. */
+    private final boolean watermarkExpected;
     private int sinkIndex;
     private JsonNode diagnosticsSnapshot;
     private EtlRejectArtifactContract.Plan rejectPlan;
@@ -86,6 +88,12 @@ final class EtlWorkerProtocol {
 
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
                       EtlArtifactFormat fileOutputFormat, int cardinalityVersion, java.util.List<String> sinkNodeIds) {
+        this(runId, generation, snapshotHash, nonce, fileOutputFormat, cardinalityVersion, sinkNodeIds, false);
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
+                      EtlArtifactFormat fileOutputFormat, int cardinalityVersion, java.util.List<String> sinkNodeIds,
+                      boolean watermarkExpected) {
         this.runId = runId;
         this.generation = generation;
         this.snapshotHash = snapshotHash;
@@ -94,6 +102,7 @@ final class EtlWorkerProtocol {
         this.cardinalityVersion = cardinalityVersion;
         this.sinkNodeIds = sinkNodeIds == null ? null
                 : java.util.Collections.unmodifiableList(new java.util.ArrayList<>(sinkNodeIds));
+        this.watermarkExpected = watermarkExpected;
     }
 
     /** True only for a v6 run whose trusted snapshot froze two to four sink node ids. */
@@ -373,6 +382,8 @@ final class EtlWorkerProtocol {
                     EtlGraphContract.fields(frame, resultFields(false));
                 }
                 validateResult(frame, cardinalityVersion);
+                if (watermarkExpected) validateWatermark(frame.get("watermark"));
+                else if (frame.has("watermark")) throw invalid();
                 if (multiSink()) validateSinkSection(frame, sinkNodeIds);
                 if (multiSink() || diagnosticsSnapshot != null || rejectPlan != null) {
                     EtlResultFrameBudget.validate(raw, payloadExpectation());
@@ -404,6 +415,23 @@ final class EtlWorkerProtocol {
             return frame;
         } catch (EtlGraphContract.ContractException | IllegalArgumentException | EtlFlowException unsafe) {
             throw invalid();
+        }
+    }
+
+    /** The optional RESULT cursor is bounded and typed; it never carries free-form text. */
+    private static void validateWatermark(JsonNode node) throws IOException {
+        if (node == null || !node.isObject()) throw invalid();
+        EtlGraphContract.fields(node, "cols", "typeTags", "values");
+        JsonNode cols = node.get("cols");
+        JsonNode tags = node.get("typeTags");
+        JsonNode values = node.get("values");
+        if (cols == null || !cols.isArray() || cols.size() < 1 || cols.size() > 8
+                || tags == null || !tags.isArray() || tags.size() != cols.size()
+                || values == null || !values.isArray() || values.size() != cols.size()) throw invalid();
+        for (int index = 0; index < cols.size(); index++) {
+            if (!cols.get(index).isTextual() || !tags.get(index).isTextual()) throw invalid();
+            JsonNode value = values.get(index);
+            if (value == null || value.isContainerNode() || value.isNull()) throw invalid();
         }
     }
 
@@ -440,6 +468,7 @@ final class EtlWorkerProtocol {
         if (diagnostics) names.add("diagnostics");
         if (cardinalityVersion != 0) names.add("cardinalityVersion");
         if (multiSink()) names.add("sinks");
+        if (watermarkExpected) names.add("watermark");
         return names.toArray(new String[0]);
     }
 

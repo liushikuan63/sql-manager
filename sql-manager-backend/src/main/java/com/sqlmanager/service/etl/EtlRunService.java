@@ -76,6 +76,9 @@ public class EtlRunService {
     private final Object lifecycle = new Object();
     private volatile boolean recovered;
     private volatile boolean closing;
+    private EtlWatermarkStore watermarks;
+    /** EXP-13A: the cursor each run loaded at START, used as the advance CAS expectation. */
+    private final java.util.Map<String, java.util.Map<String, Object>> expectedWatermarks = new java.util.concurrent.ConcurrentHashMap<>();
 
     public EtlRunService(EtlFlowStore store, EtlFileStore fileStore, EtlHttpPolicy httpPolicy,
                          EtlAdmissionGuard admission, DataSourceMapper dataSources,
@@ -114,6 +117,10 @@ public class EtlRunService {
         this.javaExecutable = javaExecutable;
         this.workerJar = workerJar;
     }
+
+    /** EXP-13A: optional so existing tests that construct the service directly keep working. */
+    @Autowired(required = false)
+    public void setWatermarkStore(EtlWatermarkStore value) { this.watermarks = value; }
 
     @EventListener(ApplicationReadyEvent.class)
     public void recoverUnfinishedRuns() {
@@ -343,6 +350,7 @@ public class EtlRunService {
                 }
             }
             session.exchange(workerInput, process.getOutputStream());
+            advanceWatermark(execution.runId, session, snapshot);
             process.getOutputStream().close();
             if (!process.waitFor(10L, TimeUnit.SECONDS)) stopWorker(execution);
         } catch (Exception unsafe) {
@@ -409,6 +417,38 @@ public class EtlRunService {
             return total < 1L || total > 2400L ? 2430L : total + 30L;
         }
         return snapshot.path("plan").path("budgets").path("timeoutSeconds").asLong(300L);
+    }
+
+    /**
+     * EXP-13A: advance only after the run reached SUCCEEDED (the commit ACK is already durable).
+     * A failure here never rewrites the run; it keeps the old cursor for the next attempt.
+     */
+    private void advanceWatermark(String runId, EtlRunSession session, JsonNode snapshot) {
+        Map<String, Object> expected = expectedWatermarks.remove(runId);
+        if (watermarks == null || session == null || session.resultWatermark() == null) { return; }
+        JsonNode source = snapshot.path("plan").path("source");
+        if (!source.has("watermarkMode")) { return; }
+        Map<String, Object> run = store.getRun(runId);
+        if (!"SUCCEEDED".equals(run.get("status"))) { return; }
+        JsonNode cursor = session.resultWatermark();
+        java.util.List<String> columns = new java.util.ArrayList<>();
+        java.util.List<String> tags = new java.util.ArrayList<>();
+        java.util.List<Object> values = new java.util.ArrayList<>();
+        for (JsonNode column : cursor.path("cols")) { columns.add(column.asText()); }
+        for (JsonNode tag : cursor.path("typeTags")) { tags.add(tag.asText()); }
+        for (JsonNode value : cursor.path("values")) {
+            values.add(value.isNumber() ? value.decimalValue() : value.asText());
+        }
+        String expectedHash = expected == null ? null : (String) expected.get("cursorHash");
+        long expectedGeneration = expected == null ? 0L
+                : ((Number) expected.get("committedGeneration")).longValue();
+        try {
+            watermarks.advance((String) run.get("flowId"), (String) run.get("versionId"),
+                    source.path("nodeId").asText(), expectedHash, expectedGeneration, runId,
+                    ((Number) run.get("executionGeneration")).longValue(), columns, tags, values);
+        } catch (RuntimeException failure) {
+            LOG.warn("ETL watermark advance rejected; the old cursor is kept: runId={}", runId);
+        }
     }
 
     private void reconcileWorkerStopped(String runId, EtlRunSession session) {
@@ -538,6 +578,14 @@ public class EtlRunService {
                         .put("password", password == null ? "" : password);
             } catch (RuntimeException unsafe) {
                 throw failure("ETL_CONNECTION_UNAVAILABLE", 503);
+            }
+        }
+        if (watermarks != null && snapshot.path("plan").path("source").has("watermarkMode")) {
+            Map<String, Object> cursor = watermarks.load((String) run.get("flowId"), (String) run.get("versionId"),
+                    snapshot.path("plan").path("source").path("nodeId").asText());
+            if (cursor != null && cursor.get("cursor") != null) {
+                start.set("watermark", ((JsonNode) cursor.get("cursor")).deepCopy());
+                expectedWatermarks.put((String) run.get("id"), cursor);
             }
         }
         return start;
