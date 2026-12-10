@@ -9,8 +9,10 @@ import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -33,6 +35,16 @@ public class EtlScheduleService {
     private static final DateTimeFormatter LOCAL = DateTimeFormatter.ISO_LOCAL_DATE_TIME;
     private static final int MAX_OCCURRENCES_PER_SCAN = 10000;
     private static final int MAX_PENDING_PER_SCAN = 200;
+    private static final int MAX_BACKFILL_SLOTS = 500;
+    private static final int MAX_REPORTED_SLOTS = 200;
+    private static final Duration MAX_BACKFILL_SPAN = Duration.ofDays(366L);
+    private static final String PENDING = "PENDING";
+    private static final String TRIGGERED = "TRIGGERED";
+    private static final String WAITING = "WAITING_DEPENDENCY";
+    private static final String BLOCKED = "BLOCKED";
+    private static final String UNRESOLVED = "ETL_DEPENDENCY_UNRESOLVED";
+    private static final Set<String> ACTIVE_RUN_STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED")));
     private static final Set<String> RETRYABLE = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "ETL_TARGET_BUSY", "ETL_WORKER_CAPACITY", "ETL_RUNTIME_UNAVAILABLE",
             "ETL_LEGACY_TARGET_UNRESOLVED", "ETL_REJECT_RUNTIME_UNAVAILABLE")));
@@ -67,16 +79,21 @@ public class EtlScheduleService {
         }
     }
 
-    /** One deterministic scan; exposed for focused DST/misfire tests. */
+    /**
+     * One deterministic scan; exposed for focused DST/misfire tests. EXP-12B inserts the dependency
+     * step between planning and triggering so a slot released here fires in the same scan.
+     */
     public void scanOnce() {
         final Instant now = clock.instant();
+        final Set<String> dependent = store.dependentScheduleIds();
         for (EtlScheduleStore.ScheduleRecord schedule : store.enabledSchedules()) {
-            planSchedule(schedule, now);
+            planSchedule(schedule, now, dependent.contains(schedule.id));
         }
+        evaluateDependencies(now);
         triggerPending(now);
     }
 
-    private void planSchedule(EtlScheduleStore.ScheduleRecord schedule, Instant now) {
+    private void planSchedule(EtlScheduleStore.ScheduleRecord schedule, Instant now, boolean dependent) {
         final ZoneId zone;
         final CronExpression cron;
         try {
@@ -106,22 +123,24 @@ public class EtlScheduleService {
         final Instant latest = due.get(due.size() - 1).plannedAt;
         final boolean misfire = due.get(0).plannedAt.plusSeconds(schedule.misfireGraceSeconds).isBefore(now);
         if (!misfire) {
-            for (Occurrence occurrence : due) { insert(schedule, occurrence, occurrence.gap ? "SKIPPED_DST_GAP" : "PENDING"); }
+            for (Occurrence occurrence : due) {
+                insert(schedule, occurrence, occurrence.gap ? "SKIPPED_DST_GAP" : PENDING, dependent);
+            }
         } else {
             List<Occurrence> regular = new ArrayList<>();
             for (Occurrence occurrence : due) {
-                if (occurrence.gap) { insert(schedule, occurrence, "SKIPPED_DST_GAP"); }
+                if (occurrence.gap) { insert(schedule, occurrence, "SKIPPED_DST_GAP", dependent); }
                 else { regular.add(occurrence); }
             }
             if (!regular.isEmpty()) {
                 if ("SKIP".equals(schedule.misfirePolicy)) {
-                    insert(schedule, regular.get(regular.size() - 1), "SKIPPED_MISFIRE");
+                    insert(schedule, regular.get(regular.size() - 1), "SKIPPED_MISFIRE", dependent);
                 } else if ("RUN_ONCE".equals(schedule.misfirePolicy)) {
-                    insert(schedule, regular.get(regular.size() - 1), "PENDING");
+                    insert(schedule, regular.get(regular.size() - 1), PENDING, dependent);
                 } else {
                     int from = Math.max(0, regular.size() - schedule.maxCatchupSlots);
                     for (int index = from; index < regular.size(); index++) {
-                        insert(schedule, regular.get(index), "PENDING");
+                        insert(schedule, regular.get(index), PENDING, dependent);
                     }
                 }
             }
@@ -129,11 +148,101 @@ public class EtlScheduleService {
         store.updateCursor(schedule.id, latest);
     }
 
-    private void insert(EtlScheduleStore.ScheduleRecord schedule, Occurrence occurrence, String status) {
-        String slotKey = schedule.id + (occurrence.gap ? ":LOCAL:" : ":") + (occurrence.gap
+    /**
+     * The only change to 12A slot identity: a schedule that declares an upstream dependency starts
+     * its slot in WAITING_DEPENDENCY, because pendingSlots would otherwise fire it in this scan.
+     */
+    private EtlScheduleStore.InsertedSlot insert(EtlScheduleStore.ScheduleRecord schedule, Occurrence occurrence,
+                                                String status, boolean dependent) {
+        final String slotKey = schedule.id + (occurrence.gap ? ":LOCAL:" : ":") + (occurrence.gap
                 ? occurrence.local.format(LOCAL) : occurrence.plannedAt.toString());
-        store.insertSlotIfAbsent(schedule.id, slotKey, occurrence.plannedAt,
-                occurrence.local.format(LOCAL), status);
+        final String effective = dependent && PENDING.equals(status) ? WAITING : status;
+        return store.insertSlotCounted(schedule.id, slotKey, occurrence.plannedAt,
+                occurrence.local.format(LOCAL), effective);
+    }
+
+    // ------------------------------------------------------------ dependency evaluation
+
+    /**
+     * EXP-12B: reads only upstream slot/run facts and CASes only the downstream slot. Only
+     * ETL_DEPENDENCY_UNRESOLVED freezes a slot; every other code is re-evaluated each scan and can
+     * be rescued by an upstream rerun.
+     */
+    public void evaluateDependencies(Instant now) {
+        for (EtlScheduleStore.SlotRecord slot : store.dependencySlots(MAX_PENDING_PER_SCAN)) {
+            final EtlScheduleStore.ScheduleRecord schedule;
+            try {
+                schedule = store.schedule(slot.scheduleId);
+            } catch (EtlFlowException missing) {
+                store.markStatus(slot.id, slot.status, "FAILED", "ETL_SCHEDULE_NOT_FOUND");
+                continue;
+            }
+            if (!schedule.enabled) {
+                if (PENDING.equals(slot.status) || WAITING.equals(slot.status)) {
+                    store.markStatus(slot.id, slot.status, "CANCELLED", null);
+                }
+                continue;
+            }
+            List<EtlScheduleStore.DependencyRecord> dependencies = store.upstreamDependencies(slot.scheduleId);
+            if (dependencies.isEmpty()) {
+                store.releaseDependency(slot.id, now);
+                continue;
+            }
+            apply(slot, dependencies, now);
+        }
+    }
+
+    private void apply(EtlScheduleStore.SlotRecord slot, List<EtlScheduleStore.DependencyRecord> dependencies,
+                       Instant now) {
+        String blocked = null;
+        String waiting = null;
+        for (EtlScheduleStore.DependencyRecord dependency : dependencies) {
+            Verdict verdict = verdict(dependency, slot.plannedAt);
+            if (verdict.passed) { continue; }
+            if (verdict.blocked) {
+                if (UNRESOLVED.equals(verdict.code) || blocked == null) { blocked = verdict.code; }
+            } else if (waiting == null) {
+                waiting = verdict.code;
+            }
+        }
+        if (blocked == null && waiting == null) {
+            store.releaseDependency(slot.id, now);
+        } else if (blocked != null) {
+            store.holdDependency(slot.id, BLOCKED, blocked, now);
+        } else {
+            store.holdDependency(slot.id, WAITING, waiting, now);
+        }
+    }
+
+    private Verdict verdict(EtlScheduleStore.DependencyRecord dependency, Instant plannedAt) {
+        EtlScheduleStore.SlotRecord upstream = store.upstreamSlot(dependency.upstreamScheduleId,
+                plannedAt.plusSeconds(dependency.windowOffsetSeconds));
+        if (upstream == null) { return Verdict.waiting("ETL_DEPENDENCY_MISSING"); }
+        if (PENDING.equals(upstream.status) || WAITING.equals(upstream.status)
+                || (TRIGGERED.equals(upstream.status) && blank(upstream.runId))) {
+            return Verdict.waiting("ETL_DEPENDENCY_WAITING");
+        }
+        if (TRIGGERED.equals(upstream.status)) { return runFamilyVerdict(upstream.runId); }
+        // BLOCKED, CANCELLED, FAILED, SKIPPED_* and any unknown persisted state fail closed.
+        return Verdict.blocked("ETL_DEPENDENCY_UPSTREAM_BLOCKED");
+    }
+
+    /** Any SUCCEEDED releases; a frozen commit outcome blocks forever; live states keep waiting. */
+    private Verdict runFamilyVerdict(String runId) {
+        EtlScheduleStore.RunFamily family = store.runFamily(runId);
+        boolean active = false;
+        boolean unresolved = false;
+        for (String status : family.statuses) {
+            if ("SUCCEEDED".equals(status)) { return Verdict.passed(); }
+            if ("COMMIT_OUTCOME_UNKNOWN".equals(status) || "PARTIALLY_COMMITTED".equals(status)) {
+                unresolved = true;
+            } else if (ACTIVE_RUN_STATES.contains(status)) {
+                active = true;
+            }
+        }
+        if (unresolved) { return Verdict.blocked(UNRESOLVED); }
+        if (active) { return Verdict.waiting("ETL_DEPENDENCY_WAITING"); }
+        return Verdict.blocked("ETL_DEPENDENCY_UPSTREAM_NOT_SUCCEEDED");
     }
 
     private void triggerPending(Instant now) {
@@ -142,20 +251,20 @@ public class EtlScheduleService {
             try {
                 schedule = store.schedule(slot.scheduleId);
             } catch (EtlFlowException missing) {
-                store.markStatus(slot.id, "FAILED", "ETL_SCHEDULE_NOT_FOUND");
+                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_NOT_FOUND");
                 continue;
             }
             if (!schedule.enabled) {
-                store.markStatus(slot.id, "CANCELLED", null);
+                store.markStatus(slot.id, PENDING, "CANCELLED", null);
                 continue;
             }
             if ("SKIP".equals(schedule.overlapPolicy) && store.hasActiveRun(schedule.id)) {
-                store.markStatus(slot.id, "SKIPPED_OVERLAP", null);
+                store.markStatus(slot.id, PENDING, "SKIPPED_OVERLAP", null);
                 continue;
             }
             String idempotencyKey = "sched:" + schedule.id + ":" + slot.slotKey;
             if (idempotencyKey.length() > 128) {
-                store.markStatus(slot.id, "FAILED", "ETL_SCHEDULE_INVALID");
+                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_INVALID");
                 continue;
             }
             try {
@@ -171,12 +280,92 @@ public class EtlScheduleService {
                     int attempts = slot.attempts + 1;
                     store.markRetry(slot.id, failure.getCode(), now.plusSeconds(backoffSeconds(attempts)));
                 } else {
-                    store.markStatus(slot.id, "FAILED", failure.getCode());
+                    store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
                 }
             } catch (RuntimeException failure) {
-                store.markStatus(slot.id, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
+                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
             }
         }
+    }
+
+    // ---------------------------------------------------------------------- backfill
+
+    /**
+     * Re-plans an explicit [from,to) range through the same cron/DST enumeration as planSchedule.
+     * The slot unique key is the request identity: repeating or racing the same range creates
+     * nothing, and no t_etl_request row is written (it could collide with CREATE_RUN:&lt;flow&gt;).
+     */
+    public Map<String, Object> backfill(long actorId, String scheduleId, String from, String to) {
+        if (actorId < 1L) { throw error("ETL_AUTH_REQUIRED", 401); }
+        final Instant start = explicitInstant(from);
+        final Instant end = explicitInstant(to);
+        final EtlScheduleStore.ScheduleRecord schedule = store.schedule(scheduleId);
+        if (!start.isBefore(end)) { throw error("ETL_SCHEDULE_BACKFILL_RANGE", 400); }
+        final Instant now = clock.instant();
+        if (end.isAfter(now) || end.isAfter(start.plus(MAX_BACKFILL_SPAN))) {
+            throw error("ETL_SCHEDULE_BACKFILL_RANGE", 400);
+        }
+        final ZoneId zone;
+        final CronExpression cron;
+        try {
+            zone = ZoneId.of(schedule.timezone);
+            cron = CronExpression.parse(schedule.cronExpr);
+        } catch (RuntimeException corrupt) {
+            throw error("ETL_SCHEDULE_INVALID", 422);
+        }
+        final List<Occurrence> occurrences = occurrencesBetween(cron, zone, start, end);
+        if (occurrences.size() > MAX_BACKFILL_SLOTS) { throw error("ETL_SCHEDULE_SLOT_LIMIT", 422); }
+        if (!schedule.enabled) { throw error("ETL_SCHEDULE_DISABLED", 409); }
+
+        final boolean dependent = !store.upstreamDependencies(schedule.id).isEmpty();
+        int created = 0;
+        int existing = 0;
+        int skippedGap = 0;
+        List<Map<String, Object>> slots = new ArrayList<>();
+        for (Occurrence occurrence : occurrences) {
+            if (occurrence.gap) { skippedGap++; }
+            EtlScheduleStore.InsertedSlot inserted = insert(schedule, occurrence,
+                    occurrence.gap ? "SKIPPED_DST_GAP" : PENDING, dependent);
+            if (inserted.created) { created++; } else { existing++; }
+            if (inserted.slot != null && slots.size() < MAX_REPORTED_SLOTS) {
+                slots.add(map("id", inserted.slot.id, "slotKey", inserted.slot.slotKey,
+                        "plannedAt", inserted.slot.plannedAt.toString(),
+                        "localPlannedAt", inserted.slot.localPlannedAt,
+                        "status", inserted.slot.status));
+            }
+        }
+        return map("scheduleId", schedule.id, "from", start.toString(), "to", end.toString(),
+                "considered", occurrences.size(), "created", created, "existing", existing,
+                "skippedGap", skippedGap, "slots", slots);
+    }
+
+    /** Explicit offset or Z is part of the request identity; a bare local string is not a range. */
+    private static Instant explicitInstant(String value) {
+        try {
+            return OffsetDateTime.parse(value == null ? "" : value, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                    .toInstant();
+        } catch (RuntimeException invalid) {
+            throw error("ETL_SCHEDULE_BACKFILL_INVALID", 422);
+        }
+    }
+
+    /** Bounded [from,to) enumeration; more than the slot budget returns one element over it. */
+    private static List<Occurrence> occurrencesBetween(CronExpression cron, ZoneId zone, Instant from, Instant to) {
+        List<Occurrence> occurrences = new ArrayList<>();
+        LocalDateTime probe = from.atZone(zone).toLocalDateTime().minusSeconds(1L);
+        LocalDateTime next = nextLocal(cron, probe);
+        int guard = 0;
+        while (next != null && guard++ <= MAX_BACKFILL_SLOTS + 1) {
+            Occurrence occurrence = resolve(zone, next);
+            if (!occurrence.plannedAt.isBefore(from)) {
+                if (!occurrence.plannedAt.isBefore(to)) { break; }
+                occurrences.add(occurrence);
+                if (occurrences.size() > MAX_BACKFILL_SLOTS) { return occurrences; }
+            }
+            probe = next;
+            next = nextLocal(cron, probe);
+        }
+        return occurrences;
     }
 
     private static long backoffSeconds(int attempts) {
@@ -200,6 +389,34 @@ public class EtlScheduleService {
         }
         ZoneOffset earlier = Collections.max(offsets, Comparator.comparingInt(ZoneOffset::getTotalSeconds));
         return new Occurrence(local, local.atOffset(earlier).toInstant(), false);
+    }
+
+    private static boolean blank(String value) { return value == null || value.isEmpty(); }
+
+    private static EtlFlowException error(String code, int status) { return new EtlFlowException(code, status); }
+
+    private static Map<String, Object> map(Object... entries) {
+        Map<String, Object> value = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < entries.length; i += 2) { value.put((String) entries[i], entries[i + 1]); }
+        return value;
+    }
+
+    private static final class Verdict {
+        final boolean passed;
+        final boolean blocked;
+        final String code;
+
+        private Verdict(boolean passed, boolean blocked, String code) {
+            this.passed = passed;
+            this.blocked = blocked;
+            this.code = code;
+        }
+
+        static Verdict passed() { return new Verdict(true, false, null); }
+
+        static Verdict waiting(String code) { return new Verdict(false, false, code); }
+
+        static Verdict blocked(String code) { return new Verdict(false, true, code); }
     }
 
     private static final class Occurrence {

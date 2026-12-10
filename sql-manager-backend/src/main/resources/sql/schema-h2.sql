@@ -431,6 +431,33 @@ CREATE TABLE IF NOT EXISTS t_etl_schedule_slot (
     CONSTRAINT uk_etl_schedule_slot UNIQUE(schedule_id, slot_key)
 );
 
+-- EXP-12B: schedule dependency topology only. One row means the downstream occurrence at
+-- planned_at_utc + window_offset_seconds requires the upstream schedule's occurrence at that
+-- same instant to have succeeded. The management ledger intentionally stays at 6.
+CREATE TABLE IF NOT EXISTS t_etl_schedule_dependency (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    upstream_schedule_id VARCHAR(36) NOT NULL,
+    downstream_schedule_id VARCHAR(36) NOT NULL,
+    window_offset_seconds BIGINT NOT NULL DEFAULT 0,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    update_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_schedule_dependency UNIQUE(upstream_schedule_id, downstream_schedule_id)
+);
+
+-- EXP-12B: rerun identity only. t_etl_run keeps its own shape; this table binds a new run to the
+-- original run's frozen version, snapshot hash and parameter hash. rerun_of_run_id is deliberately
+-- not unique: one original run may be rerun more than once.
+CREATE TABLE IF NOT EXISTS t_etl_run_rerun (
+    run_id VARCHAR(36) NOT NULL PRIMARY KEY,
+    rerun_of_run_id VARCHAR(36) NOT NULL,
+    original_version_id VARCHAR(36) NOT NULL,
+    original_snapshot_hash VARCHAR(64) NOT NULL,
+    original_parameters_hash VARCHAR(64) NULL,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL
+);
+
 -- Actual execution facts only. Legacy tasks intentionally have no fabricated phase rows.
 CREATE TABLE IF NOT EXISTS t_migration_task_phase (
     task_id BIGINT NOT NULL,

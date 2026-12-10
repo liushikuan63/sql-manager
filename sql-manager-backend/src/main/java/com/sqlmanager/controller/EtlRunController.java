@@ -73,6 +73,19 @@ public class EtlRunController {
         return Result.success(runs.cancel(runId));
     }
 
+    @PostMapping(value = "/runs/{runId}/rerun", consumes = "application/json")
+    public ResponseEntity<Result<?>> rerun(@PathVariable String runId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actor = actor(request);
+        String idempotencyKey = key(request);
+        if (request.getContentLength() > 0) {
+            // A rerun body carries no caller-controlled identity: version, snapshot and parameters
+            // are the original run's frozen values, so only an empty JSON object is accepted.
+            EtlGraphContract.fields(EtlGraphContract.readObject(request.getInputStream()));
+        }
+        return ResponseEntity.status(202).body(Result.success(runs.rerun(actor, runId, idempotencyKey)));
+    }
+
     @GetMapping("/runs/{runId}/artifacts")
     public Result<?> artifacts(@PathVariable String runId, HttpServletRequest request) {
         gate.assertReady();

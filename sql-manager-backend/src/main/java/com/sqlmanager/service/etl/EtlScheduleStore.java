@@ -27,9 +27,13 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -49,6 +53,13 @@ public class EtlScheduleStore {
     private static final Set<String> OVERLAP_POLICIES = new HashSet<>(Arrays.asList("SKIP", "ALLOW"));
     private static final Set<String> ACTIVE_RUN_STATES = new HashSet<>(Arrays.asList(
             "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED"));
+    /** Expected-state CAS target set: EXP-12B adds the two dependency states to the original five. */
+    private static final Set<String> MARKABLE_STATUSES = new HashSet<>(Arrays.asList(
+            "SKIPPED_DST_GAP", "SKIPPED_MISFIRE", "SKIPPED_OVERLAP", "CANCELLED", "FAILED",
+            "WAITING_DEPENDENCY", "BLOCKED"));
+    private static final String UNRESOLVED = "ETL_DEPENDENCY_UNRESOLVED";
+    private static final int MAX_UPSTREAM = 32;
+    private static final int MAX_RERUN_HOPS = 8;
     private static final String SCHEDULE_COLUMNS = "id,name,flow_id,version_id,version_no,parameters_json,parameters_hash,"
             + "cron_expr,timezone,enabled,misfire_policy,misfire_grace_seconds,max_catchup_slots,overlap_policy,"
             + "last_planned_at_utc,create_by,create_time,update_time";
@@ -168,6 +179,81 @@ public class EtlScheduleStore {
         return get(scheduleId);
     }
 
+    // ------------------------------------------------------------ dependency topology
+
+    /** Read-only topology view: upstream ids this schedule waits for and downstream ids waiting on it. */
+    public Map<String, Object> dependencies(String scheduleId) {
+        final String id = identifier(scheduleId);
+        record(id);
+        try {
+            return map("scheduleId", id,
+                    "upstream", jdbc.query("SELECT upstream_schedule_id FROM t_etl_schedule_dependency"
+                                    + " WHERE downstream_schedule_id=? ORDER BY upstream_schedule_id",
+                            (row, index) -> row.getString(1), id),
+                    "downstream", jdbc.query("SELECT downstream_schedule_id FROM t_etl_schedule_dependency"
+                                    + " WHERE upstream_schedule_id=? ORDER BY downstream_schedule_id",
+                            (row, index) -> row.getString(1), id));
+        } catch (EtlFlowException safeFailure) {
+            throw safeFailure;
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /**
+     * Whole-set replacement inside one transaction. The cycle search runs before any write, so a
+     * rejected replacement leaves the persisted topology byte-identical (T1).
+     */
+    public Map<String, Object> replaceDependencies(long actorId, String scheduleId, List<String> upstreamScheduleIds) {
+        actor(actorId);
+        final String id = identifier(scheduleId);
+        final List<String> upstream = upstreamIds(upstreamScheduleIds);
+        try {
+            transaction(() -> {
+                record(id);
+                for (String upstreamId : upstream) {
+                    if (upstreamId.equals(id)) { throw error("ETL_SCHEDULE_DEPENDENCY_CYCLE", 422); }
+                    if (!scheduleExists(upstreamId)) { throw error("ETL_SCHEDULE_INVALID", 422); }
+                }
+                if (cycle(id, upstream)) { throw error("ETL_SCHEDULE_DEPENDENCY_CYCLE", 422); }
+                jdbc.update("DELETE FROM t_etl_schedule_dependency WHERE downstream_schedule_id=?", id);
+                Timestamp stamp = now();
+                for (String upstreamId : upstream) {
+                    jdbc.update("INSERT INTO t_etl_schedule_dependency (id,upstream_schedule_id,"
+                                    + "downstream_schedule_id,window_offset_seconds,create_by,create_time,update_time)"
+                                    + " VALUES(?,?,?,?,?,?,?)",
+                            uuid(), upstreamId, id, 0L, actorId, stamp, stamp);
+                }
+                return null;
+            });
+        } catch (EtlFlowException safeFailure) {
+            throw safeFailure;
+        } catch (DataAccessException | TransactionException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+        return dependencies(id);
+    }
+
+    /** One query per scan: only these schedules start a slot in WAITING_DEPENDENCY. */
+    public Set<String> dependentScheduleIds() {
+        try {
+            return new HashSet<>(jdbc.query("SELECT DISTINCT downstream_schedule_id FROM t_etl_schedule_dependency",
+                    (row, index) -> row.getString(1)));
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    public List<DependencyRecord> upstreamDependencies(String scheduleId) {
+        try {
+            return jdbc.query("SELECT upstream_schedule_id,window_offset_seconds FROM t_etl_schedule_dependency"
+                            + " WHERE downstream_schedule_id=? ORDER BY upstream_schedule_id",
+                    (row, index) -> new DependencyRecord(row.getString(1), row.getLong(2)), scheduleId);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
     // --------------------------------------------------------------- internal read model
 
     public List<ScheduleRecord> enabledSchedules() {
@@ -204,9 +290,85 @@ public class EtlScheduleStore {
         }
     }
 
+    /**
+     * Dependency candidates: two dependency states plus a still-PENDING slot whose schedule gained a
+     * dependency after the slot was planned. A frozen UNRESOLVED slot is never a candidate again.
+     */
+    public List<SlotRecord> dependencySlots(int limit) {
+        if (limit < 1 || limit > 500) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        try {
+            return jdbc.query("SELECT s." + SLOT_COLUMNS.replace(",", ",s.") + " FROM t_etl_schedule_slot s"
+                            + " WHERE s.status IN ('PENDING','WAITING_DEPENDENCY','BLOCKED')"
+                            + " AND (s.last_error IS NULL OR s.last_error<>'" + UNRESOLVED + "')"
+                            + " AND EXISTS (SELECT 1 FROM t_etl_schedule_dependency d"
+                            + " WHERE d.downstream_schedule_id=s.schedule_id)"
+                            + " ORDER BY s.planned_at_utc,s.id LIMIT ?",
+                    SLOT_ROW, limit);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /** The upstream occurrence for one window; the slot unique key keeps it to at most one row. */
+    public SlotRecord upstreamSlot(String scheduleId, Instant plannedAt) {
+        try {
+            List<SlotRecord> rows = jdbc.query("SELECT " + SLOT_COLUMNS + " FROM t_etl_schedule_slot"
+                            + " WHERE schedule_id=? AND planned_at_utc=? ORDER BY id LIMIT 1",
+                    SLOT_ROW, scheduleId, Timestamp.from(plannedAt));
+            return rows.isEmpty() ? null : rows.get(0);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /**
+     * EXP-12B: an upstream run family is the root run plus its direct reruns. The root is resolved by
+     * climbing t_etl_run_rerun.rerun_of_run_id; more than eight hops is broken topology, not a wait.
+     */
+    public RunFamily runFamily(String runId) {
+        final String id = identifier(runId);
+        String root = id;
+        int hops = 0;
+        for (;;) {
+            List<String> parents;
+            try {
+                parents = jdbc.query("SELECT rerun_of_run_id FROM t_etl_run_rerun WHERE run_id=?",
+                        (row, index) -> row.getString(1), root);
+            } catch (DataAccessException unavailable) {
+                throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+            }
+            if (parents.isEmpty()) { break; }
+            if (++hops > MAX_RERUN_HOPS) { throw error("ETL_SCHEDULE_DEPENDENCY_BROKEN", 503); }
+            root = parents.get(0);
+        }
+        try {
+            List<String> statuses = jdbc.query("SELECT r.status FROM t_etl_run r"
+                            + " LEFT JOIN t_etl_run_rerun rr ON rr.run_id=r.id"
+                            + " WHERE r.id=? OR rr.rerun_of_run_id=? ORDER BY r.id",
+                    (row, index) -> row.getString(1), root, root);
+            if (statuses.isEmpty()) { throw error("ETL_SCHEDULE_DEPENDENCY_BROKEN", 503); }
+            return new RunFamily(root, statuses);
+        } catch (EtlFlowException safeFailure) {
+            throw safeFailure;
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
     /** Insert is the slot identity CAS. A duplicate means another scanner owns that occurrence. */
     public SlotRecord insertSlotIfAbsent(String scheduleId, String slotKey, Instant plannedAt, String localPlannedAt,
                                          String status) {
+        return insertSlot(scheduleId, slotKey, plannedAt, localPlannedAt, status).slot;
+    }
+
+    /** Same CAS, additionally reporting whether this call created the row (backfill counts). */
+    public InsertedSlot insertSlotCounted(String scheduleId, String slotKey, Instant plannedAt, String localPlannedAt,
+                                          String status) {
+        return insertSlot(scheduleId, slotKey, plannedAt, localPlannedAt, status);
+    }
+
+    private InsertedSlot insertSlot(String scheduleId, String slotKey, Instant plannedAt, String localPlannedAt,
+                                    String status) {
         final String id = uuid();
         final Timestamp planned = Timestamp.from(plannedAt);
         final Timestamp now = now();
@@ -218,9 +380,9 @@ public class EtlScheduleStore {
                         id, scheduleId, slotKey, planned, localPlannedAt, status, null, 0, null, null, now, now);
                 return null;
             });
-            return slotById(id);
+            return new InsertedSlot(slotById(id), true);
         } catch (DuplicateKeyException duplicate) {
-            return slotByKey(scheduleId, slotKey);
+            return new InsertedSlot(slotByKey(scheduleId, slotKey), false);
         } catch (EtlFlowException safeFailure) {
             throw safeFailure;
         } catch (DataAccessException | TransactionException unavailable) {
@@ -269,14 +431,44 @@ public class EtlScheduleStore {
         }
     }
 
-    public void markStatus(String slotId, String status, String errorCode) {
-        if (!Arrays.asList("SKIPPED_DST_GAP", "SKIPPED_MISFIRE", "SKIPPED_OVERLAP", "CANCELLED", "FAILED")
-                .contains(status)) {
+    /** Expected-state CAS: the caller names the state it believes the slot is in; 0 rows means lost. */
+    public void markStatus(String slotId, String expectedStatus, String status, String errorCode) {
+        if (!MARKABLE_STATUSES.contains(status)) {
             throw error("ETL_INVALID_ARGUMENT", 400);
         }
         try {
-            jdbc.update("UPDATE t_etl_schedule_slot SET status=?,last_error=?,update_time=? WHERE id=? AND status='PENDING'",
-                    status, errorCode, now(), slotId);
+            jdbc.update("UPDATE t_etl_schedule_slot SET status=?,last_error=?,update_time=? WHERE id=? AND status=?",
+                    status, errorCode, now(), slotId, expectedStatus);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /**
+     * Hold a slot behind its upstream. The write predicate and the UNRESOLVED guard are the only
+     * here and now defence: a slot frozen by an unresolved upstream commit is never re-labelled.
+     */
+    public void holdDependency(String slotId, String status, String errorCode, Instant at) {
+        if (!"WAITING_DEPENDENCY".equals(status) && !"BLOCKED".equals(status)) {
+            throw error("ETL_INVALID_ARGUMENT", 400);
+        }
+        try {
+            jdbc.update("UPDATE t_etl_schedule_slot SET status=?,last_error=?,next_attempt_at=NULL,update_time=?"
+                            + " WHERE id=? AND status IN('PENDING','WAITING_DEPENDENCY','BLOCKED')"
+                            + " AND (last_error IS NULL OR last_error<>'" + UNRESOLVED + "')",
+                    status, errorCode, Timestamp.from(at), slotId);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /** Release CAS for a satisfied dependency set; 0 rows means another scanner already moved it. */
+    public void releaseDependency(String slotId, Instant at) {
+        try {
+            jdbc.update("UPDATE t_etl_schedule_slot SET status='PENDING',last_error=NULL,next_attempt_at=NULL,update_time=?"
+                            + " WHERE id=? AND status IN('WAITING_DEPENDENCY','BLOCKED')"
+                            + " AND (last_error IS NULL OR last_error<>'" + UNRESOLVED + "')",
+                    Timestamp.from(at), slotId);
         } catch (DataAccessException unavailable) {
             throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
         }
@@ -403,6 +595,38 @@ public class EtlScheduleStore {
         if (id < 1L) { throw error("ETL_SCHEDULE_INVALID", 422); }
     }
 
+    // ------------------------------------------------------------- dependency helpers
+
+    /** Request identity only: at most 32 distinct schedule ids, duplicates collapse to one edge. */
+    private static List<String> upstreamIds(List<String> requested) {
+        if (requested == null) { return Collections.emptyList(); }
+        if (requested.size() > MAX_UPSTREAM) { throw error("ETL_SCHEDULE_INVALID", 422); }
+        Set<String> unique = new LinkedHashSet<>();
+        for (String value : requested) { unique.add(identifier(value)); }
+        return new ArrayList<>(unique);
+    }
+
+    private boolean scheduleExists(String scheduleId) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_schedule WHERE id=?", Long.class, scheduleId) == 1L;
+    }
+
+    /**
+     * Bounded reverse BFS over the prospective upstream closure. Expansion stops after 32 visited
+     * nodes; reaching the downstream schedule again is the only cycle that a replacement can add.
+     */
+    private boolean cycle(String downstream, List<String> newUpstream) {
+        Deque<String> pending = new ArrayDeque<>(newUpstream);
+        Set<String> visited = new HashSet<>();
+        while (!pending.isEmpty() && visited.size() < MAX_UPSTREAM) {
+            String node = pending.removeFirst();
+            if (node.equals(downstream)) { return true; }
+            if (!visited.add(node)) { continue; }
+            pending.addAll(jdbc.query("SELECT upstream_schedule_id FROM t_etl_schedule_dependency"
+                    + " WHERE downstream_schedule_id=?", (row, index) -> row.getString(1), node));
+        }
+        return false;
+    }
+
     private static String identifier(String value) {
         if (value == null || !value.matches("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")) {
             throw error("ETL_SCHEDULE_INVALID", 422);
@@ -499,6 +723,39 @@ public class EtlScheduleStore {
             this.createTime = createTime;
             this.updateTime = updateTime;
             this.flowName = flowName;
+        }
+    }
+
+    /** One dependency edge: the upstream schedule plus the window offset applied to a downstream slot. */
+    public static final class DependencyRecord {
+        public final String upstreamScheduleId;
+        public final long windowOffsetSeconds;
+
+        DependencyRecord(String upstreamScheduleId, long windowOffsetSeconds) {
+            this.upstreamScheduleId = upstreamScheduleId;
+            this.windowOffsetSeconds = windowOffsetSeconds;
+        }
+    }
+
+    /** Root run of a rerun chain plus the statuses of that root and its direct reruns. */
+    public static final class RunFamily {
+        public final String rootRunId;
+        public final List<String> statuses;
+
+        RunFamily(String rootRunId, List<String> statuses) {
+            this.rootRunId = rootRunId;
+            this.statuses = statuses;
+        }
+    }
+
+    /** Insert outcome for callers that must distinguish a fresh slot from a duplicate occurrence. */
+    public static final class InsertedSlot {
+        public final SlotRecord slot;
+        public final boolean created;
+
+        InsertedSlot(SlotRecord slot, boolean created) {
+            this.slot = slot;
+            this.created = created;
         }
     }
 

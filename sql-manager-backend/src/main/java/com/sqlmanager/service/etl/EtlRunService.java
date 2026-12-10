@@ -28,9 +28,11 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +51,11 @@ public class EtlRunService {
     private static final Logger LOG = LoggerFactory.getLogger(EtlRunService.class);
     private static final Set<String> TERMINAL = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED")));
+    /** EXP-12B: only a settled run can be rerun; an in-flight run must be cancelled or awaited. */
+    private static final Set<String> RERUNNABLE = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "SUCCEEDED", "FAILED", "CANCELLED")));
+    private static final Set<String> ACTIVE = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED")));
     private final EtlFlowStore store;
     private final EtlFileStore fileStore;
     private final EtlArtifactStore artifacts;
@@ -182,6 +189,64 @@ public class EtlRunService {
             }
         }
         return accepted;
+    }
+
+    /**
+     * EXP-12B rerun: a new run through the existing admission path, bound to the original run's
+     * frozen version, snapshot hash and parameter hash. The link row is written only after createRun
+     * committed; a failed link cancels the new run instead of leaving an unbound run behind.
+     */
+    public Map<String, Object> rerun(long actorId, String runId, String idempotencyKey) {
+        if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
+        gate.assertReady();
+        Map<String, Object> original = store.getRun(runId);
+        String status = (String) original.get("status");
+        if ("COMMIT_OUTCOME_UNKNOWN".equals(status) || "PARTIALLY_COMMITTED".equals(status)) {
+            throw failure("ETL_RUN_OUTCOME_UNRESOLVED", 409);
+        }
+        if (ACTIVE.contains(status)) { throw failure("ETL_RUN_RERUN_CONFLICT", 409); }
+        if (!RERUNNABLE.contains(status)) { throw failure("ETL_RUN_RERUN_CONFLICT", 409); }
+
+        final String flowId = (String) original.get("flowId");
+        final String versionId = (String) original.get("versionId");
+        final String snapshotHash = (String) original.get("snapshotHash");
+        final String parametersHash = (String) original.get("parametersHash");
+        final JsonNode parameters = (JsonNode) original.get("parameters");
+        final Map<String, Object> version;
+        try {
+            version = store.getVersion(flowId, versionId);
+        } catch (EtlFlowException missing) {
+            throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+        }
+        if (!Objects.equals(snapshotHash, version.get("snapshotHash"))) {
+            throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+        }
+        if (parameters != null) {
+            ObjectNode resolved;
+            try {
+                resolved = EtlParameterContract.resolve(((JsonNode) version.get("snapshot")).get("definition"), parameters);
+            } catch (RuntimeException invalid) {
+                throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+            }
+            if (resolved == null || !EtlParameterContract.hash(resolved).equals(parametersHash)) {
+                throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+            }
+        } else if (parametersHash != null) {
+            throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+        }
+
+        Map<String, Object> accepted = createRun(actorId, flowId, versionId, idempotencyKey, parameters);
+        String newRunId = accepted == null ? null : (String) accepted.get("id");
+        if (newRunId == null || newRunId.isEmpty()) throw failure("ETL_STORE_UNAVAILABLE", 503);
+        try {
+            store.writeRerunLink(newRunId, runId, versionId, snapshotHash, parametersHash, actorId);
+        } catch (RuntimeException linkFailure) {
+            try { cancel(newRunId); } catch (RuntimeException compensation) { /* residual risk documented */ }
+            throw failure("ETL_STORE_UNAVAILABLE", 503);
+        }
+        Map<String, Object> result = new LinkedHashMap<>(accepted);
+        result.put("rerunOfRunId", runId);
+        return result;
     }
 
     /** Independent parameter identity read; values are the exact frozen texts, never re-derived. */
