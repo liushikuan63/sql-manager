@@ -15,6 +15,8 @@ public final class JdbcRecordSource implements RecordSource {
     private final JdbcPredicate predicate;
     private final JdbcBatchExecutor.Run run;
     private final boolean previewReadLimit;
+    private final java.util.List<String> watermarkColumns;
+    private com.sqlmanager.etl.connector.jdbc.JdbcWatermark resultWatermark;
     private boolean transactionStarted;
     private boolean read;
     private boolean closed;
@@ -26,12 +28,22 @@ public final class JdbcRecordSource implements RecordSource {
 
     public JdbcRecordSource(Connection connection, JdbcTable table, JdbcPredicate predicate,
                             JdbcBudgets budgets, ExecutionHooks hooks, boolean previewReadLimit) {
+        this(connection, table, predicate, budgets, hooks, previewReadLimit, null);
+    }
+
+    public JdbcRecordSource(Connection connection, JdbcTable table, JdbcPredicate predicate,
+                            JdbcBudgets budgets, ExecutionHooks hooks, boolean previewReadLimit,
+                            java.util.List<String> watermarkColumns) {
         this.connection = java.util.Objects.requireNonNull(connection);
         this.table = java.util.Objects.requireNonNull(table);
         this.predicate = java.util.Objects.requireNonNull(predicate);
         this.run = new JdbcBatchExecutor.Run(budgets, hooks, System::nanoTime);
         this.previewReadLimit = previewReadLimit;
+        this.watermarkColumns = watermarkColumns;
     }
+
+    /** EXP-13A: the max tuple of the rows actually read, or null when no watermark is declared. */
+    public com.sqlmanager.etl.connector.jdbc.JdbcWatermark resultWatermark() { return resultWatermark; }
 
     @Override public void read(RowConsumer consumer) throws Exception {
         if (read || closed) throw new JdbcProblem(FailureCode.READ_FAILED);
@@ -93,6 +105,7 @@ public final class JdbcRecordSource implements RecordSource {
                             throw new JdbcProblem(FailureCode.ROW_LIMIT_EXCEEDED);
                         }
                         com.sqlmanager.etl.core.TypedRecord row = JdbcValues.read(rows, columns, table.dialect(), run);
+                        captureWatermark(row);
                         if (rows.getWarnings() != null || (table.dialect() != JdbcDialect.MYSQL8
                                 && (statement.getWarnings() != null || connection.getWarnings() != null))) {
                             throw new JdbcProblem(FailureCode.INVALID_VALUE);
@@ -118,6 +131,18 @@ public final class JdbcRecordSource implements RecordSource {
             connection.rollback();
             transactionStarted = false;
         }
+    }
+
+    private void captureWatermark(com.sqlmanager.etl.core.TypedRecord row) {
+        if (watermarkColumns == null) { return; }
+        java.util.List<String> tags = new java.util.ArrayList<>();
+        java.util.List<Object> values = new java.util.ArrayList<>();
+        for (String name : watermarkColumns) {
+            JdbcColumn column = column(name);
+            tags.add(column.field().type().name());
+            values.add(row.get(name));
+        }
+        resultWatermark = new com.sqlmanager.etl.connector.jdbc.JdbcWatermark(watermarkColumns, tags, values);
     }
 
     private JdbcColumn column(String name) {

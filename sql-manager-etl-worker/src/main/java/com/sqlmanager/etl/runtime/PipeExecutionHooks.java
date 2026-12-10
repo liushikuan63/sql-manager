@@ -27,6 +27,8 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
     /** EXP-11D: the sink whose commit boundary is currently in flight, null otherwise. */
     private String currentSink;
     private long sequence;
+    /** EXP-13A: max cursor read by the JDBC chain, emitted only in RESULT. */
+    private com.sqlmanager.etl.connector.jdbc.JdbcWatermark resultWatermark;
 
     PipeExecutionHooks(WorkerStart start, InputStream input, OutputStream output) {
         this.start = start; this.input = input; this.output = output;
@@ -44,6 +46,8 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
         this.diagnosticsVersion = NodeMetrics.VERSION; this.rejectPlan = context.plan;
         this.cardinalityVersion = 0;
     }
+
+    void resultWatermark(com.sqlmanager.etl.connector.jdbc.JdbcWatermark value) { this.resultWatermark = value; }
 
     @Override public void checkMayWrite() throws Exception {
         String decision = request("MAY_WRITE", null);
@@ -250,6 +254,12 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
                     .put("elapsedMillis", result.elapsedMillis());
             // Only a stateful snapshot may widen cardinality (batchedRows > readRows, or 0 -> 1).
             if (cardinalityVersion != 0) frame.put("cardinalityVersion", cardinalityVersion);
+        }
+        if ("RESULT".equals(type) && resultWatermark != null) {
+            ObjectNode cursor = frame.putObject("watermark");
+            cursor.set("cols", WorkerJson.JSON.valueToTree(resultWatermark.columns()));
+            cursor.set("typeTags", WorkerJson.JSON.valueToTree(resultWatermark.typeTags()));
+            cursor.set("values", WorkerJson.JSON.valueToTree(resultWatermark.values()));
         }
         if (multiSink() && ("BEFORE_COMMIT".equals(type) || "AFTER_COMMIT".equals(type))) {
             // EXP-11D: the commit boundary is always bound to exactly one frozen sink.

@@ -30,6 +30,8 @@ final class EtlRunSession {
     private final EtlRejectConfirmation rejectConfirmation;
     /** EXP-11D: ascending frozen sink node ids of a v6 run, otherwise null. */
     private final java.util.List<String> sinkNodeIds;
+    /** EXP-13A: the bounded cursor reported by the worker, null when absent. */
+    private JsonNode resultWatermark;
     private ObjectNode confirmedArtifact;
     private ObjectNode rejectDescriptor;
     private ObjectNode confirmedReject;
@@ -83,7 +85,8 @@ final class EtlRunSession {
                 snapshot.path("capabilityVersion").asText()) ? sinkNodeIds(snapshot) : null;
         this.protocol = new EtlWorkerProtocol(runId, generation, snapshotHash, nonce,
                 reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
-                EtlWorkerProtocol.cardinalityExpectation(snapshot), sinkNodeIds);
+                EtlWorkerProtocol.cardinalityExpectation(snapshot), sinkNodeIds,
+                snapshot != null && snapshot.path("plan").path("source").has("watermarkMode"));
     }
 
     /** The trusted v6 plan freezes two to four sinks in ascending nodeId order; nothing is guessed. */
@@ -156,6 +159,8 @@ final class EtlRunSession {
         boolean rejectRole() { return rejectRole; }
     }
 
+    JsonNode resultWatermark() { return resultWatermark; }
+
     void exchange(InputStream input, OutputStream output) throws IOException {
         if (exchanging || completed) throw invalid();
         exchanging = true;
@@ -170,6 +175,7 @@ final class EtlRunSession {
                 writesPossible = true;
             }
             if ("RESULT".equals(type)) {
+                this.resultWatermark = frame.get("watermark");
                 EtlResultAcknowledgement.persist(store, protocol, runId, generation, snapshotHash, frame, decision);
                 protocol.acknowledge(frame, decision, output);
                 completed = true;

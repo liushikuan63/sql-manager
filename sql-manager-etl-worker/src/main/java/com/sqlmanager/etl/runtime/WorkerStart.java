@@ -194,6 +194,7 @@ final class WorkerStart {
         else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "file", "output");
         else if (file) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "file");
         else if (http) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http");
+        else if (ChainSnapshotSupport.jdbcChain(capability) && frame.has("watermark")) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "watermark");
         else WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections");
         if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
                 || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
@@ -436,6 +437,30 @@ final class WorkerStart {
         return NodeMetrics.VERSION;
     }
 
+    /** EXP-13A: START watermark cursor, 1..8 typed values; the snapshot already declared the columns. */
+    private static com.sqlmanager.etl.connector.jdbc.JdbcWatermark parseWatermark(JsonNode node) throws IOException {
+        WorkerJson.fields(node, "cols", "typeTags", "values");
+        java.util.List<String> columns = new java.util.ArrayList<>();
+        java.util.List<String> tags = new java.util.ArrayList<>();
+        java.util.List<Object> values = new java.util.ArrayList<>();
+        for (JsonNode column : WorkerJson.array(node, "cols", 1, 8)) {
+            if (!column.isTextual()) throw WorkerJson.invalid();
+            columns.add(column.textValue());
+        }
+        for (JsonNode tag : WorkerJson.array(node, "typeTags", 1, 8)) {
+            if (!tag.isTextual()) throw WorkerJson.invalid();
+            tags.add(tag.textValue());
+        }
+        for (JsonNode value : WorkerJson.array(node, "values", 1, 8)) {
+            if (value.isNumber()) values.add(value.decimalValue());
+            else if (value.isTextual()) values.add(value.textValue());
+            else if (value.isBoolean()) values.add(value.booleanValue());
+            else throw WorkerJson.invalid();
+        }
+        if (columns.size() != tags.size() || columns.size() != values.size()) throw WorkerJson.invalid();
+        return new com.sqlmanager.etl.connector.jdbc.JdbcWatermark(columns, tags, values);
+    }
+
     private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion) throws IOException {
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
@@ -452,6 +477,7 @@ final class WorkerStart {
         else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file", "output");
         else if (file) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file");
         else if (http) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http");
+        else if (ChainSnapshotSupport.jdbcChain(capability) && frame.has("watermark")) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "watermark");
         else WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections");
         if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
                 || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
@@ -469,6 +495,9 @@ final class WorkerStart {
         FileDagSnapshotPlan fileDagPlan = fileDag ? FileDagSnapshotPlan.parse(snapshot) : null;
         HttpSnapshotPlan httpPlan = http ? HttpSnapshotPlan.parse(snapshot) : null;
         JdbcChainSnapshotPlan jdbcChainPlan = jdbcChain ? JdbcChainSnapshotPlan.parse(snapshot) : null;
+        if (jdbcChainPlan != null && frame.has("watermark")) {
+            jdbcChainPlan.watermark(parseWatermark(WorkerJson.object(frame, "watermark")));
+        }
         FileOutputSnapshotPlan fileOutputPlan = fileOutput ? FileOutputSnapshotPlan.parse(snapshot) : null;
         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan = jdbcFileOutput ? JdbcFileOutputSnapshotPlan.parse(snapshot) : null;
         String fileRoot = file ? filePlan.fileRoot(WorkerJson.object(frame, "file")) : null;

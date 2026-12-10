@@ -8,6 +8,7 @@ import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
 import com.sqlmanager.etl.connector.jdbc.JdbcPredicate;
+import com.sqlmanager.etl.connector.jdbc.JdbcWatermark;
 import com.sqlmanager.etl.connector.jdbc.JdbcRecordSource;
 import com.sqlmanager.etl.connector.jdbc.RecordJdbcPlan;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
@@ -24,6 +25,8 @@ final class JdbcChainSnapshotPlan {
     final RecordJdbcPlan records;
     final Map<Long, String> connectionHashes;
     private final JdbcPredicate predicate;
+    private JdbcWatermark watermark;
+    private JdbcRecordSource lastSource;
     private final TransformChain transform;
 
     private JdbcChainSnapshotPlan(SnapshotPlan.FrozenTable source, SnapshotPlan.FrozenTable sink,
@@ -78,14 +81,27 @@ final class JdbcChainSnapshotPlan {
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos) {
-        return source(connection, hooks, startedNanos, null);
+        return source(connection, hooks, startedNanos, null, null);
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
-        RecordSource delegate = new JdbcRecordSource(connection, source.jdbc, predicate, records.budgets(), hooks);
-        delegate = ObservedRecordSource.wrap(delegate, metrics, source.nodeId, "JDBC_SOURCE");
+        return source(connection, hooks, startedNanos, metrics, null);
+    }
+
+    RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics,
+                        com.sqlmanager.etl.connector.jdbc.JdbcWatermark watermark) {
+        JdbcPredicate effective = watermark == null ? predicate
+                : predicate.withTupleGreater(watermark.columns(), watermark.typeTags(), watermark.values());
+        JdbcRecordSource raw = new JdbcRecordSource(connection, source.jdbc, effective, records.budgets(), hooks, false,
+                watermark == null ? null : watermark.columns());
+        this.lastSource = raw;
+        RecordSource delegate = ObservedRecordSource.wrap(raw, metrics, source.nodeId, "JDBC_SOURCE");
         return new ChainRecordSource(delegate, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }
+
+    void watermark(JdbcWatermark value) { this.watermark = value; }
+    JdbcWatermark watermark() { return watermark; }
+    JdbcWatermark resultWatermark() { return lastSource == null ? null : lastSource.resultWatermark(); }
 
     static ArrayNode fields(SnapshotPlan.FrozenTable table) throws IOException {
         if (table.columns.size() > 256) throw WorkerJson.invalid();

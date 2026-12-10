@@ -44,6 +44,25 @@ public final class JdbcPredicate {
         return new Compiled(expression.sql(dialect, parameters), List.copyOf(parameters));
     }
 
+    /**
+     * EXP-13A: append an append-only tuple bound. Identifiers resolve against the frozen schema and
+     * every value stays a bind parameter; the row-value comparison is the only new grammar node.
+     */
+    public JdbcPredicate withTupleGreater(List<String> columns, List<String> typeTags, List<Object> values) {
+        if (columns == null || typeTags == null || values == null || columns.isEmpty()
+                || columns.size() != typeTags.size() || columns.size() != values.size()) throw invalid();
+        List<FieldDefinition> selected = new ArrayList<>();
+        for (String name : columns) {
+            FieldDefinition found = null;
+            for (FieldDefinition candidate : schema.fields()) {
+                if (candidate.name().equals(name)) { found = candidate; break; }
+            }
+            if (found == null) throw invalid();
+            selected.add(found);
+        }
+        return new JdbcPredicate(schema, new Logical(expression, "AND", new TupleGreater(selected, values, typeTags)));
+    }
+
     record Parameter(FieldDefinition field, Object value) { }
     record Compiled(String sql, List<Parameter> parameters) { }
     private static IllegalArgumentException invalid() { return new IllegalArgumentException("INVALID_PREDICATE"); }
@@ -68,6 +87,16 @@ public final class JdbcPredicate {
                 case "BETWEEN", "NOT BETWEEN" -> name + " " + operator + " ? AND ?";
                 default -> name + " " + operator + " ?";
             };
+        }
+    }
+    private record TupleGreater(List<FieldDefinition> fields, List<Object> values, List<String> typeTags) implements Expr {
+        public String sql(JdbcDialect dialect, List<Parameter> parameters) {
+            for (int index = 0; index < fields.size(); index++) {
+                parameters.add(new Parameter(fields.get(index), values.get(index)));
+            }
+            return "(" + fields.stream().map(field -> dialect.quoteIdentifier(field.name()))
+                    .collect(java.util.stream.Collectors.joining(",")) + ") > ("
+                    + String.join(",", java.util.Collections.nCopies(values.size(), "?")) + ")";
         }
     }
 

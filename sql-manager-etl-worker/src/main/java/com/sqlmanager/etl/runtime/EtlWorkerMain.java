@@ -166,6 +166,7 @@ public final class EtlWorkerMain {
                 executorEntered = true;
                 result = new RecordJdbcExecutor().execute(records, target, start.jdbcChainPlan.records, hooks,
                         sinkObservations(nodes, start.jdbcChainPlan.sink.nodeId));
+                hooks.resultWatermark(start.jdbcChainPlan.resultWatermark());
             } else {
                 source = opener.open(start.connections.get(start.plan.source.connectionId));
                 PhysicalConnectionVerifier.verify(source, start.plan.source);

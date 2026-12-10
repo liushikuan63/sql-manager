@@ -185,12 +185,18 @@ final class EtlChainPlanner {
         boolean hasString = false;
         boolean hasNumber = false;
         boolean hasStateful = false;
+        boolean jdbcWatermark = false;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
             if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind)) sourceKind = kind;
             if ("STRING".equals(kind)) hasString = true;
             if ("NUMBER".equals(kind)) hasNumber = true;
             if (EtlChainContract.stateful(kind)) hasStateful = true;
+            if ("JDBC_SOURCE".equals(kind) && node.path("config").has("watermarkMode")) jdbcWatermark = true;
+        }
+        if (jdbcWatermark) {
+            if ("JDBC_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION;
+            throw invalid();
         }
         if (hasStateful) {
             if ("FILE_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.STATEFUL_CHAIN_CAPABILITY_VERSION;

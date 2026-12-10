@@ -53,6 +53,38 @@ class JdbcRecordSourceTest {
 
     private static JdbcBudgets normal() { return limits(2, 100, 65536, 8 * 1024 * 1024); }
 
+    @Test void emptyDeltaReadsNothingAndReportsNoCursor() throws Exception {
+        try (Fixture f = new Fixture()) {
+            JdbcTable frozen = snapshot(f.admin, "src");
+            JdbcPredicate base = JdbcPredicate.parse("", frozen.recordSchema());
+            JdbcPredicate effective = base.withTupleGreater(List.of("id"), List.of("INT64"), List.of(99L));
+            JdbcRecordSource source = new JdbcRecordSource(f.source.connection, frozen, effective, normal(), f.hooks,
+                    false, List.of("id"));
+            List<TypedRecord> rows = new ArrayList<>();
+            source.read(rows::add);
+            assertTrue(rows.isEmpty());
+            assertNull(source.resultWatermark(), "an empty delta must not advance the cursor");
+            source.close();
+        }
+    }
+
+    @Test void watermarkTupleFiltersStrictlyAfterAndReportsTheMaxRead() throws Exception {
+        try (Fixture f = new Fixture()) {
+            JdbcTable frozen = snapshot(f.admin, "src");
+            JdbcPredicate base = JdbcPredicate.parse("", frozen.recordSchema());
+            JdbcPredicate effective = base.withTupleGreater(List.of("id"), List.of("INT64"), List.of(1L));
+            JdbcRecordSource source = new JdbcRecordSource(f.source.connection, frozen, effective, normal(), f.hooks,
+                    false, List.of("id"));
+            List<TypedRecord> rows = new ArrayList<>();
+            source.read(rows::add);
+            assertEquals(2, rows.size());
+            assertEquals(2L, rows.get(0).get("id"));
+            assertEquals(3L, rows.get(1).get("id"));
+            assertEquals(new JdbcWatermark(List.of("id"), List.of("INT64"), List.of(3L)), source.resultWatermark());
+            source.close();
+        }
+    }
+
     @Test void typedPredicateStreamsExactValuesAndClosesReadSnapshotBeforeTargetCommit() throws Exception {
         try (Fixture f = new Fixture()) {
             JdbcRecordSource source = f.source(normal(), "id >= 2");

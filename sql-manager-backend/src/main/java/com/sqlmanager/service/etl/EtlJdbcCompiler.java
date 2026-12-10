@@ -48,6 +48,7 @@ public class EtlJdbcCompiler {
     public static final String STATEFUL_CHAIN_CAPABILITY_VERSION = "file-chain-v5";
     public static final String HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION = "http-chain-v4";
     public static final String JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v4";
+    public static final String WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v5-watermark-v1";
 
     static boolean httpJdbcCapability(String capability) {
         return HTTP_CAPABILITY_VERSION.equals(EtlHttpRetryContract.baseCapability(capability));
@@ -64,7 +65,8 @@ public class EtlJdbcCompiler {
         capability = EtlQualityContract.baseCapability(capability);
         return JDBC_CHAIN_CAPABILITY_VERSION.equals(capability) || JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(capability)
                 || JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability)
-                || JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability);
+                || JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION.equals(capability);
     }
     static boolean fileChainCapability(String capability) {
         capability = EtlQualityContract.baseCapability(capability);
@@ -186,7 +188,7 @@ public class EtlJdbcCompiler {
                 throw failure(422, "ETL_SOURCE_EQUALS_TARGET");
             }
             validatePredicate(source, sourceNode.get("config"),
-                    EtlChainPlanner.identityMappings(EtlChainPlanner.jdbcFields(source)));
+                    EtlChainPlanner.identityMappings(EtlChainPlanner.jdbcFields(source)), true);
         }
         ObjectNode derived = EtlChainPlanner.compile(graph, source);
         ArrayNode mappings = EtlChainPlanner.identityMappings(derived.get("outputFields"));
@@ -671,8 +673,16 @@ public class EtlJdbcCompiler {
     }
 
     void validatePredicate(ObjectNode source, JsonNode config, ArrayNode mappings) {
+        validatePredicate(source, config, mappings, false);
+    }
+
+    void validatePredicate(ObjectNode source, JsonNode config, ArrayNode mappings, boolean allowWatermark) {
         String predicate = config.has("whereCondition") ? config.path("whereCondition").textValue().trim() : "";
         source.put("whereCondition", predicate);
+        if (allowWatermark) applyWatermark(source, config);
+        else if (config.has("watermarkMode") || config.has("watermarkColumns")) {
+            throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+        }
         String dialect = source.path("dialect").asText();
         Set<String> names = new java.util.LinkedHashSet<>();
         for (JsonNode mapping : mappings) names.add(mapping.path("source").asText());
@@ -701,6 +711,34 @@ public class EtlJdbcCompiler {
             gate.assertReady();
             throw failure(422, "ETL_SOURCE_QUERY_REJECTED");
         }
+    }
+
+    /** EXP-13A: an append-only cursor must be declared on a subset of the source primary key. */
+    static void applyWatermark(ObjectNode source, JsonNode config) {
+        boolean hasMode = config.has("watermarkMode");
+        boolean hasColumns = config.has("watermarkColumns");
+        if (!hasMode && !hasColumns) { return; }
+        if (!hasMode || !hasColumns || !"APPEND_ONLY".equals(config.path("watermarkMode").asText())) {
+            throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+        }
+        JsonNode requested = config.path("watermarkColumns");
+        if (!requested.isArray() || requested.size() < 1 || requested.size() > 8) {
+            throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+        }
+        java.util.Set<String> primaryKeys = new java.util.HashSet<>();
+        for (JsonNode key : source.path("primaryKeys")) { primaryKeys.add(key.asText()); }
+        java.util.Set<String> unique = new java.util.LinkedHashSet<>();
+        ArrayNode copy = JSON.createArrayNode();
+        for (JsonNode column : requested) {
+            if (!column.isTextual()) { throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED"); }
+            String name = column.textValue();
+            if (!unique.add(name) || !primaryKeys.contains(name)) {
+                throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+            }
+            copy.add(name);
+        }
+        source.set("watermarkColumns", copy);
+        source.put("watermarkMode", "APPEND_ONLY");
     }
 
     private static void validateMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings) {
