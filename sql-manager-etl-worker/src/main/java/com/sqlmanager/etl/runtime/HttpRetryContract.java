@@ -12,6 +12,7 @@ final class HttpRetryContract {
             Map.entry("http-chain-v1-retry-v1", "http-chain-v1"),
             Map.entry("http-chain-v2-retry-v1", "http-chain-v2"),
             Map.entry("http-chain-v3-retry-v1", "http-chain-v3"),
+            Map.entry("http-chain-v4-retry-v1", "http-chain-v4"),
             Map.entry("http-file-output-v1-retry-v1", "http-file-output-v1"),
             Map.entry("http-file-output-v2-retry-v1", "http-file-output-v2"),
             Map.entry("http-file-output-v3-retry-v1", "http-file-output-v3"),

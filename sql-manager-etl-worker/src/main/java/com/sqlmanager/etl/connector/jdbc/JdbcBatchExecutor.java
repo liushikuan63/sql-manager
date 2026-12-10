@@ -254,6 +254,8 @@ public final class JdbcBatchExecutor {
     }
     private static FailureCode code(Exception failure, FailureCode phase) {
         if (failure instanceof JdbcProblem p) return p.code;
+        // Buffered-operator budget exhaustion is pre-commit and distinct from source limits.
+        if (failure instanceof StateLimitExceeded) return FailureCode.STATE_LIMIT_EXCEEDED;
         if (failure instanceof ExecutionHooks.Halt halt) return halt.code();
         if (failure instanceof SQLTimeoutException) return FailureCode.TIMEOUT;
         if (failure instanceof IllegalArgumentException || failure instanceof ArithmeticException) return FailureCode.INVALID_VALUE;

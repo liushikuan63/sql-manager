@@ -57,6 +57,11 @@ final class WorkerStart {
     final int rejectArtifactVersion;
     final PreviewSnapshotPlan previewPlan;
     final int previewVersion;
+    /**
+     * RESULT-frame cardinality protocol version, derived from the admitted snapshot's capability
+     * (never caller-asserted). 0 means the optional field must be absent.
+     */
+    final int cardinalityVersion;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -72,7 +77,7 @@ final class WorkerStart {
                 jdbcChainPlan, fileDagPlan, fileDagRoots, fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
                 jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
                 metrics, rejectExecutionPlan, rejectArtifactPlan, rejectFileRoot, rejectOutputRoot,
-                rejectArtifactVersion, null, 0);
+                rejectArtifactVersion, null, 0, 0);
     }
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
@@ -85,7 +90,7 @@ final class WorkerStart {
                         Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics,
                         RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
                         String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion,
-                        PreviewSnapshotPlan previewPlan, int previewVersion) {
+                        PreviewSnapshotPlan previewPlan, int previewVersion, int cardinalityVersion) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
@@ -103,6 +108,7 @@ final class WorkerStart {
         this.rejectArtifactVersion = rejectArtifactVersion;
         this.previewPlan = previewPlan;
         this.previewVersion = previewVersion;
+        this.cardinalityVersion = cardinalityVersion;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -384,7 +390,7 @@ final class WorkerStart {
                 null, null, null, null, null, null,
                 connections, NodeMetrics.VERSION, preview.createMetrics(),
                 null, null, null, null, 0,
-                preview, PreviewSnapshotPlan.VERSION);
+                preview, PreviewSnapshotPlan.VERSION, 0);
     }
 
     private static RejectProtocolContext rejectSelection(ObjectNode frame, boolean diagnosticsOffered,
@@ -421,8 +427,7 @@ final class WorkerStart {
         return new WorkerStart(selection.runId, selection.generation, selection.snapshotHash, selection.nonce,
                 null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, Map.of(), NodeMetrics.VERSION, selection.metrics(),
-                execution, artifact, sourceRoot, outputRoot, RejectArtifactObservation.VERSION);
-    }
+                execution, artifact, sourceRoot, outputRoot, RejectArtifactObservation.VERSION);    }
 
     private static int diagnosticsVersion(ObjectNode frame, boolean offered) throws IOException {
         if (frame == null) throw WorkerJson.invalid();
@@ -518,11 +523,14 @@ final class WorkerStart {
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();
+        // Derived strictly from the admitted capability: only stateful chains widen cardinality.
+        int cardinalityVersion = ChainSnapshotSupport.stateful(capability) ? 1 : 0;
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
                 jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
-                diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot), null, null, null, null, 0);
+                diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot), null, null, null, null, 0,
+                null, 0, cardinalityVersion);
     }
 
     static final class Credentials {

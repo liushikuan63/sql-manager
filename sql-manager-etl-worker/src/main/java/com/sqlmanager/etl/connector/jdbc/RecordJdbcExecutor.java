@@ -281,6 +281,8 @@ public final class RecordJdbcExecutor {
     private static FailureCode code(Exception failure, FailureCode phase) {
         if (failure instanceof JdbcProblem problem) return problem.code;
         if (failure instanceof RecordSource.LimitExceeded limit) return limit.code();
+        // Buffered-operator budget exhaustion is pre-commit and distinct from source limits.
+        if (failure instanceof StateLimitExceeded) return FailureCode.STATE_LIMIT_EXCEEDED;
         if (failure instanceof ExecutionHooks.Halt halt) return halt.code();
         if (failure instanceof SQLTimeoutException) return FailureCode.TIMEOUT;
         if (failure instanceof IllegalArgumentException || failure instanceof ArithmeticException) return FailureCode.INVALID_VALUE;

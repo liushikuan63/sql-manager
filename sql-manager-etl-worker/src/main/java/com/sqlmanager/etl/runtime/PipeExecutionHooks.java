@@ -21,6 +21,8 @@ final class PipeExecutionHooks implements ExecutionHooks {
     private final long generation;
     private final int diagnosticsVersion;
     private final RejectArtifactPlan rejectPlan;
+    /** Derived from the admitted snapshot, never asserted by the caller. 0 means absent. */
+    private final int cardinalityVersion;
     private long sequence;
 
     PipeExecutionHooks(WorkerStart start, InputStream input, OutputStream output) {
@@ -28,6 +30,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
         this.runId = start.runId; this.generation = start.generation;
         this.snapshotHash = start.snapshotHash; this.nonce = start.nonce;
         this.diagnosticsVersion = start.diagnosticsVersion; this.rejectPlan = start.rejectArtifactPlan;
+        this.cardinalityVersion = start.cardinalityVersion;
     }
 
     /** Protocol-only context cannot issue execution permits or open sources. */
@@ -36,6 +39,7 @@ final class PipeExecutionHooks implements ExecutionHooks {
         this.runId = context.runId; this.generation = context.generation;
         this.snapshotHash = context.snapshotHash; this.nonce = context.nonce;
         this.diagnosticsVersion = NodeMetrics.VERSION; this.rejectPlan = context.plan;
+        this.cardinalityVersion = 0;
     }
 
     @Override public void checkMayWrite() throws Exception {
@@ -217,6 +221,8 @@ final class PipeExecutionHooks implements ExecutionHooks {
                     .put("targetState", result.targetState().name()).put("readRows", result.readRows())
                     .put("batchedRows", result.batchedRows()).put("valueBytes", result.valueBytes())
                     .put("elapsedMillis", result.elapsedMillis());
+            // Only a stateful snapshot may widen cardinality (batchedRows > readRows, or 0 -> 1).
+            if (cardinalityVersion != 0) frame.put("cardinalityVersion", cardinalityVersion);
         }
         if (artifact != null) frame.set("artifact", artifact.deepCopy());
         if (diagnostics != null) frame.set("diagnostics", diagnostics.deepCopy());
