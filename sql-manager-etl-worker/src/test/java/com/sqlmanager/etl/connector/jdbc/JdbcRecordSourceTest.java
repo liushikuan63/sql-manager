@@ -53,6 +53,21 @@ class JdbcRecordSourceTest {
 
     private static JdbcBudgets normal() { return limits(2, 100, 65536, 8 * 1024 * 1024); }
 
+    @Test void emptyDeltaReadsNothingAndReportsNoCursor() throws Exception {
+        try (Fixture f = new Fixture()) {
+            JdbcTable frozen = snapshot(f.admin, "src");
+            JdbcPredicate base = JdbcPredicate.parse("", frozen.recordSchema());
+            JdbcPredicate effective = base.withTupleGreater(List.of("id"), List.of("INT64"), List.of(99L));
+            JdbcRecordSource source = new JdbcRecordSource(f.source.connection, frozen, effective, normal(), f.hooks,
+                    false, List.of("id"));
+            List<TypedRecord> rows = new ArrayList<>();
+            source.read(rows::add);
+            assertTrue(rows.isEmpty());
+            assertNull(source.resultWatermark(), "an empty delta must not advance the cursor");
+            source.close();
+        }
+    }
+
     @Test void watermarkTupleFiltersStrictlyAfterAndReportsTheMaxRead() throws Exception {
         try (Fixture f = new Fixture()) {
             JdbcTable frozen = snapshot(f.admin, "src");
