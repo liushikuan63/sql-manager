@@ -49,6 +49,7 @@ final class EtlWorkerProtocol {
     private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
             "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
             "READ_FAILED", "WRITE_FAILED", "INVALID_VALUE", "ROW_LIMIT_EXCEEDED", "VALUE_LIMIT_EXCEEDED", "BATCH_LIMIT_EXCEEDED", "TIMEOUT",
+            "STATE_LIMIT_EXCEEDED",
             "CANCELLED", "LEASE_LOST", "ADMISSION_DENIED", "HOOK_FAILED", "COMMIT_REJECTED", "COMMIT_ACK_FAILED", "COMMIT_FAILED",
             "ROLLBACK_FAILED", "ROLLBACK_ACK_FAILED", "INTERNAL_ERROR");
     private final String runId;
@@ -56,6 +57,8 @@ final class EtlWorkerProtocol {
     private final String snapshotHash;
     private final String nonce;
     private final EtlArtifactFormat fileOutputFormat;
+    /** Trusted-snapshot derived RESULT cardinality expectation: 0 legacy, 1 versioned expansion. */
+    private final int cardinalityVersion;
     private JsonNode diagnosticsSnapshot;
     private EtlRejectArtifactContract.Plan rejectPlan;
     private EtlPreviewCompiler.CompiledPreview previewContext;
@@ -70,12 +73,29 @@ final class EtlWorkerProtocol {
     }
 
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce, EtlArtifactFormat fileOutputFormat) {
+        this(runId, generation, snapshotHash, nonce, fileOutputFormat, 0);
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
+                      EtlArtifactFormat fileOutputFormat, int cardinalityVersion) {
         this.runId = runId;
         this.generation = generation;
         this.snapshotHash = snapshotHash;
         this.nonce = nonce;
         this.fileOutputFormat = fileOutputFormat;
+        this.cardinalityVersion = cardinalityVersion;
     }
+
+    /**
+     * Only the owning trusted snapshot decides whether a RESULT may expand rows. A caller-asserted
+     * flag is never accepted, and the stateful set is the fixed EXP-09 one.
+     */
+    static int cardinalityExpectation(JsonNode snapshot) {
+        return snapshot != null && EtlJdbcCompiler.statefulChainCapability(
+                snapshot.path("capabilityVersion").asText()) ? 1 : 0;
+    }
+
+    int cardinalityVersion() { return cardinalityVersion; }
 
     static PublicKey readHello(InputStream input) throws IOException {
         return readHandshake(input, false).key;
@@ -149,6 +169,8 @@ final class EtlWorkerProtocol {
     void enableDiagnostics(JsonNode snapshot) throws IOException {
         if (sequence != 0 || diagnosticsSnapshot != null || snapshot == null || !snapshot.isObject()
                 || !snapshotHash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) throw invalid();
+        // The trusted snapshot must agree with the expectation this protocol was created with.
+        if (cardinalityExpectation(snapshot) != cardinalityVersion) throw invalid();
         diagnosticsSnapshot = snapshot.deepCopy();
     }
 
@@ -327,14 +349,12 @@ final class EtlWorkerProtocol {
                     frame.set("diagnostics", EtlNodeDiagnostics.normalize(frame.get("diagnostics"), diagnosticsSnapshot));
                     frame.set("rejectArtifact", EtlRejectArtifactContract.normalize(frame.get("rejectArtifact"), rejectPlan));
                 } else if (diagnosticsSnapshot != null) {
-                    EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
-                            "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis", "diagnostics");
+                    EtlGraphContract.fields(frame, resultFields(true));
                     frame.set("diagnostics", EtlNodeDiagnostics.normalize(frame.get("diagnostics"), diagnosticsSnapshot));
                 } else {
-                    EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
-                            "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis");
+                    EtlGraphContract.fields(frame, resultFields(false));
                 }
-                validateResult(frame);
+                validateResult(frame, cardinalityVersion);
             } else if ("REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type)) {
                 if (rejectPlan == null) throw invalid();
                 requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
@@ -381,7 +401,58 @@ final class EtlWorkerProtocol {
         output.flush();
     }
 
+    /**
+     * The optional versioned field is admitted only under this protocol's own trusted expectation,
+     * never because the frame claims it.
+     */
+    private String[] resultFields(boolean diagnostics) {
+        String[] base = {"protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis"};
+        java.util.List<String> names = new java.util.ArrayList<>(Arrays.asList(base));
+        if (diagnostics) names.add("diagnostics");
+        if (cardinalityVersion == 1) names.add("cardinalityVersion");
+        return names.toArray(new String[0]);
+    }
+
     static void validateResult(JsonNode frame) throws IOException {
+        validateResult(frame, 0);
+    }
+
+    /**
+     * Expected cardinality version comes from the owning trusted snapshot: 0 keeps the legacy
+     * {@code batchedRows <= readRows} rule, 1 admits row expansion and global aggregation.
+     */
+    static void validateResult(JsonNode frame, int expectedCardinalityVersion) throws IOException {
+        validateResultShape(frame);
+        long batchedRows = number(frame, "batchedRows", 0);
+        long readRows = number(frame, "readRows", 0);
+        if (expectedCardinalityVersion == 1) {
+            if (number(frame, "cardinalityVersion", 1) != 1) throw invalid();
+        } else if (expectedCardinalityVersion == 0) {
+            if (frame.has("cardinalityVersion")) throw invalid();
+            if (batchedRows > readRows) throw invalid();
+        } else throw invalid();
+    }
+
+    /**
+     * The seven-field summary carries no cardinality version, so it cannot re-derive the owning
+     * run's expectation. A buffered stage never emits more rows than it consumed, so the only
+     * expansion a summary can describe is the global aggregation of an empty input
+     * (0 read rows, 1 emitted row); every other expansion belongs to the frame, which was already
+     * validated against the owning run's expectation.
+     */
+    static void validateResultSummary(JsonNode frame) throws IOException {
+        validateResultShape(frame);
+        long readRows = number(frame, "readRows", 0);
+        long batchedRows = number(frame, "batchedRows", 0);
+        if (batchedRows > readRows && !(readRows == 0 && batchedRows == 1)) throw invalid();
+    }
+
+    /**
+     * Status, code, target and counter shape only. The cardinality inequality is deliberately not
+     * applied here because it depends on the owning run's expectation.
+     */
+    static void validateResultShape(JsonNode frame) throws IOException {
         String status = string(frame, "status");
         String code = string(frame, "code");
         String target = string(frame, "targetState");
@@ -389,7 +460,9 @@ final class EtlWorkerProtocol {
                 : "FAILED".equals(status) ? set("NOT_STARTED", "ROLLED_BACK").contains(target) && !"NONE".equals(code)
                 : set("ROLLBACK_OUTCOME_UNKNOWN", "COMMIT_OUTCOME_UNKNOWN").contains(status)
                     && "UNKNOWN".equals(target) && !"NONE".equals(code);
-        if (!valid || !CODES.contains(code) || number(frame, "batchedRows", 0) > number(frame, "readRows", 0)) throw invalid();
+        if (!valid || !CODES.contains(code)) throw invalid();
+        number(frame, "readRows", 0);
+        number(frame, "batchedRows", 0);
         number(frame, "valueBytes", 0);
         number(frame, "elapsedMillis", 0);
     }

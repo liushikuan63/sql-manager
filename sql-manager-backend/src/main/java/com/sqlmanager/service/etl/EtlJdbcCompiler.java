@@ -45,6 +45,9 @@ public class EtlJdbcCompiler {
     public static final String ADVANCED_CHAIN_CAPABILITY_VERSION = "file-chain-v4";
     public static final String HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION = "http-chain-v3";
     public static final String JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v3";
+    public static final String STATEFUL_CHAIN_CAPABILITY_VERSION = "file-chain-v5";
+    public static final String HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION = "http-chain-v4";
+    public static final String JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION = "jdbc-chain-v4";
 
     static boolean httpJdbcCapability(String capability) {
         return HTTP_CAPABILITY_VERSION.equals(EtlHttpRetryContract.baseCapability(capability));
@@ -53,18 +56,29 @@ public class EtlJdbcCompiler {
     static boolean httpChainCapability(String capability) {
         String base = EtlHttpRetryContract.baseCapability(capability);
         return HTTP_CHAIN_CAPABILITY_VERSION.equals(base) || HTTP_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(base)
-                || HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(base);
+                || HTTP_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(base)
+                || HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(base);
     }
 
     static boolean jdbcChainCapability(String capability) {
         capability = EtlQualityContract.baseCapability(capability);
         return JDBC_CHAIN_CAPABILITY_VERSION.equals(capability) || JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION.equals(capability)
-                || JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability);
+                || JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability);
     }
     static boolean fileChainCapability(String capability) {
         capability = EtlQualityContract.baseCapability(capability);
         return CHAIN_CAPABILITY_VERSION.equals(capability) || STRING_CHAIN_CAPABILITY_VERSION.equals(capability)
-                || NUMBER_CHAIN_CAPABILITY_VERSION.equals(capability) || ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability);
+                || NUMBER_CHAIN_CAPABILITY_VERSION.equals(capability) || ADVANCED_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability);
+    }
+
+    /** Trusted-snapshot derivation for the versioned cardinality expectation (EXP-10). */
+    static boolean statefulChainCapability(String capability) {
+        capability = EtlHttpRetryContract.baseCapability(capability);
+        return STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability)
+                || JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION.equals(capability);
     }
     private static final ObjectMapper JSON = new ObjectMapper();
     private final DataSourceMapper dataSources;

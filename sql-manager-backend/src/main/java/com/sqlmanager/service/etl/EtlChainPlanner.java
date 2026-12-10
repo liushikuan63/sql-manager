@@ -103,6 +103,17 @@ final class EtlChainPlanner {
                 predicate(node.get("config").get("predicate"), fieldsByName(fields), maxValueBytes, 1, new int[1]);
                 output = fields.deepCopy();
                 break;
+            case "SORT":
+            case "DEDUP":
+                // Both preserve row identity and every column declaration.
+                EtlChainContract.config(kind, node.get("config"));
+                orderKeys(node.get("config"), fields, kind);
+                output = fields.deepCopy();
+                break;
+            case "GROUP_BY":
+                EtlChainContract.config(kind, node.get("config"));
+                output = groupBy(fields, node.get("config"));
+                break;
             default:
                 throw invalid();
         }
@@ -173,11 +184,20 @@ final class EtlChainPlanner {
         String sourceKind = null;
         boolean hasString = false;
         boolean hasNumber = false;
+        boolean hasStateful = false;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
             if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind)) sourceKind = kind;
             if ("STRING".equals(kind)) hasString = true;
             if ("NUMBER".equals(kind)) hasNumber = true;
+            if (EtlChainContract.stateful(kind)) hasStateful = true;
+        }
+        if (hasStateful) {
+            if ("FILE_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.STATEFUL_CHAIN_CAPABILITY_VERSION;
+            if ("HTTP_SOURCE".equals(sourceKind)) return EtlHttpRetryContract.capability(
+                    EtlJdbcCompiler.HTTP_STATEFUL_CHAIN_CAPABILITY_VERSION, graph);
+            if ("JDBC_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION;
+            throw invalid();
         }
         if (hasAdvancedTransforms(graph)) {
             if ("FILE_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.ADVANCED_CHAIN_CAPABILITY_VERSION;
@@ -318,6 +338,69 @@ final class EtlChainPlanner {
             output.add(renamed);
         }
         return output;
+    }
+
+    /** SORT and DEDUP only read keys: they never add, remove, retype or reorder a column. */
+    private static void orderKeys(JsonNode config, ArrayNode fields, String kind) {
+        Map<String, JsonNode> input = fieldsByName(fields);
+        for (JsonNode key : config.get("keys")) {
+            String name = "SORT".equals(kind) ? EtlGraphContract.identifier(key, "field", false) : key.textValue();
+            JsonNode field = input.get(name);
+            if (field == null) throw invalid();
+            // Buffered keys must be stably comparable, so opaque bytes are not orderable here.
+            if ("BINARY".equals(field.get("type").textValue())) throw invalid();
+        }
+    }
+
+    /**
+     * Output order is groupBy (reusing the input declaration) then aggregates in declared order.
+     * DECIMAL sums widen to precision 38 while keeping the source scale exactly.
+     */
+    private static ArrayNode groupBy(ArrayNode fields, JsonNode config) {
+        Map<String, JsonNode> input = fieldsByName(fields);
+        ArrayNode output = JsonNodeFactory.instance.arrayNode();
+        Set<String> names = new HashSet<>();
+        for (JsonNode group : config.get("groupBy")) {
+            String name = group.textValue();
+            JsonNode field = input.get(name);
+            if (field == null || !names.add(name)) throw invalid();
+            output.add(field.deepCopy());
+        }
+        for (JsonNode aggregate : config.get("aggregates")) {
+            String name = EtlGraphContract.identifier(aggregate, "name", false);
+            if (!names.add(name)) throw invalid();
+            String function = aggregate.get("function").textValue();
+            ObjectNode field = JsonNodeFactory.instance.objectNode();
+            if ("COUNT".equals(function)) {
+                // COUNT(*) and COUNT(field) both count rows/non-null values, never NULL themselves.
+                if (aggregate.has("field")) require(input, aggregate, null);
+                field.put("name", name).put("type", "INT64").put("nullable", false);
+            } else if ("SUM".equals(function)) {
+                JsonNode source = require(input, aggregate, "BINARY");
+                String type = source.get("type").textValue();
+                if ("INT64".equals(type)) {
+                    field.put("name", name).put("type", "INT64");
+                } else if ("DECIMAL".equals(type)) {
+                    field.put("name", name).put("type", "DECIMAL")
+                            .put("precision", 38).put("scale", source.get("scale").intValue());
+                } else throw invalid();
+                field.put("nullable", true);
+            } else {
+                // MIN/MAX keep the source type and constraints; only the name and nullability change.
+                JsonNode source = require(input, aggregate, "BINARY");
+                field = source.deepCopy();
+                field.put("name", name).put("nullable", true);
+            }
+            output.add(field);
+        }
+        return output;
+    }
+
+    private static JsonNode require(Map<String, JsonNode> input, JsonNode aggregate, String forbidden) {
+        JsonNode field = input.get(EtlGraphContract.identifier(aggregate, "field", false));
+        if (field == null) throw invalid();
+        if (forbidden != null && forbidden.equals(field.get("type").textValue())) throw invalid();
+        return field;
     }
 
     private static ArrayNode cast(ArrayNode fields, JsonNode config) {

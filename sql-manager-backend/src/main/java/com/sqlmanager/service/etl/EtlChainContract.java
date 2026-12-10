@@ -22,6 +22,8 @@ public final class EtlChainContract {
     public static final int PROTOCOL_VERSION = 2;
     private static final int MAX_FILTER_DEPTH = 8;
     private static final int MAX_FILTER_NODES = 128;
+    private static final int MAX_KEYS = 8;
+    private static final int MAX_AGGREGATES = 16;
 
     private EtlChainContract() { }
 
@@ -50,6 +52,12 @@ public final class EtlChainContract {
             config(kind, node.get("config"));
         }
         if (sourceId == null || sinkId == null) throw invalid("ETL_P2_LINEAR_GRAPH_REQUIRED");
+        // Stateful operators buffer across records: only the JDBC sink chain may carry them here.
+        if ("FILE_SINK".equals(byId.get(sinkId).path("kind").asText())) {
+            for (JsonNode node : byId.values()) {
+                if (stateful(node.path("kind").asText())) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+            }
+        }
         if ("FILE_SINK".equals(byId.get(sinkId).path("kind").asText())
                 && !"FILE_SOURCE".equals(byId.get(sourceId).path("kind").asText())
                 && !"HTTP_SOURCE".equals(byId.get(sourceId).path("kind").asText())
@@ -177,9 +185,114 @@ public final class EtlChainContract {
                 predicate(config.get("predicate"), 1, new int[1]);
                 if (config.has("quality")) EtlQualityContract.validate(config.get("quality"));
                 return;
+            case "SORT":
+                sort(config);
+                return;
+            case "DEDUP":
+                dedup(config);
+                return;
+            case "GROUP_BY":
+                groupBy(config);
+                return;
             default:
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");
         }
+    }
+
+    /** The stateful set is fixed; a new buffered operator needs its own capability version. */
+    static boolean stateful(String kind) {
+        return "SORT".equals(kind) || "DEDUP".equals(kind) || "GROUP_BY".equals(kind);
+    }
+
+    private static void sort(JsonNode config) {
+        fields(config, "keys", "maxRows", "maxBufferBytes");
+        orderedKeys(config);
+        optionalInteger(config, "maxRows", 1, 100000);
+        optionalInteger(config, "maxBufferBytes", 1024, 67108864);
+    }
+
+    private static void dedup(JsonNode config) {
+        fields(config, "keys", "keep", "maxRows", "maxBufferBytes");
+        keyNames(config);
+        // Only exact FIRST is defined; LAST is a separate later card.
+        if (!"FIRST".equals(text(config, "keep", 16, false))) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        optionalInteger(config, "maxRows", 1, 100000);
+        optionalInteger(config, "maxBufferBytes", 1024, 67108864);
+    }
+
+    private static void groupBy(JsonNode config) {
+        fields(config, "groupBy", "aggregates", "maxGroups", "maxStateBytes");
+        Set<String> names = groupNames(config);
+        for (JsonNode aggregate : array(config, "aggregates", 1, MAX_AGGREGATES)) {
+            fields(aggregate, "name", "function", "field");
+            String name = identifier(aggregate, "name", false);
+            if (!names.add(name)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            String function = text(aggregate, "function", 16, false);
+            switch (function) {
+                case "COUNT":
+                    // COUNT(*) omits the field; COUNT(field) names an existing column later.
+                    if (aggregate.has("field")) identifier(aggregate, "field", false);
+                    break;
+                case "SUM":
+                case "MIN":
+                case "MAX":
+                    identifier(aggregate, "field", false);
+                    break;
+                default:
+                    throw invalid("ETL_OPERATOR_UNAVAILABLE");
+            }
+        }
+        optionalInteger(config, "maxGroups", 1, 100000);
+        optionalInteger(config, "maxStateBytes", 1024, 67108864);
+    }
+
+    /** SORT keys are complete objects: field, direction and NULL placement are all required. */
+    private static void orderedKeys(JsonNode config) {
+        JsonNode keys = config.get("keys");
+        if (keys == null || !keys.isArray() || keys.size() < 1 || keys.size() > MAX_KEYS) throw invalid("ETL_INVALID_ARRAY");
+        Set<String> names = new HashSet<>();
+        for (JsonNode key : keys) {
+            fields(key, "field", "direction", "nulls");
+            if (!names.add(identifier(key, "field", false))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            String direction = text(key, "direction", 16, false);
+            if (!"ASC".equals(direction) && !"DESC".equals(direction)) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+            String nulls = text(key, "nulls", 16, false);
+            if (!"FIRST".equals(nulls) && !"LAST".equals(nulls)) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        }
+    }
+
+    /** DEDUP keys are bare column names; exact FIRST keeps the first row of each key group. */
+    private static void keyNames(JsonNode config) {
+        JsonNode keys = config.get("keys");
+        if (keys == null || !keys.isArray() || keys.size() < 1 || keys.size() > MAX_KEYS) throw invalid("ETL_INVALID_ARRAY");
+        Set<String> names = new HashSet<>();
+        for (JsonNode key : keys) {
+            if (!names.add(name(key))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+        }
+    }
+
+    private static Set<String> groupNames(JsonNode config) {
+        JsonNode groupBy = config.get("groupBy");
+        // An empty array is the global aggregation and stays legal.
+        if (groupBy == null || !groupBy.isArray() || groupBy.size() > MAX_KEYS) throw invalid("ETL_INVALID_ARRAY");
+        Set<String> names = new HashSet<>();
+        for (JsonNode field : groupBy) {
+            if (!names.add(name(field))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+        }
+        return names;
+    }
+
+    /** Field names appear as bare JSON strings; they reuse the identifier character rules. */
+    private static String name(JsonNode value) {
+        if (value == null || !value.isTextual() || value.textValue().length() > 128
+                || value.textValue().trim().isEmpty()) throw invalid("ETL_INVALID_TEXT");
+        String name = value.textValue();
+        for (int i = 0; i < name.length(); i++) {
+            if (Character.isISOControl(name.charAt(i)) || Character.isSurrogate(name.charAt(i))) {
+                throw invalid("ETL_INVALID_IDENTIFIER");
+            }
+        }
+        return name;
     }
 
     private static void textOperations(JsonNode config) {
