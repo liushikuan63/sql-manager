@@ -523,8 +523,10 @@ final class WorkerStart {
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();
-        // Derived strictly from the admitted capability: file-dag-v4 widens cardinality to 2.
-        int cardinalityVersion = "file-dag-v4".equals(capability) ? 2 : ChainSnapshotSupport.stateful(capability) ? 1 : 0;
+        // Derived strictly from the admitted capability: file-dag-v4 and file-dag-v5 widen
+        // cardinality to 2 (an expanded v5 graph may contain JOIN).
+        int cardinalityVersion = "file-dag-v4".equals(capability) || FileDagProgram.SUBFLOW_CAPABILITY.equals(capability)
+                ? 2 : ChainSnapshotSupport.stateful(capability) ? 1 : 0;
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,

@@ -50,7 +50,15 @@ final class NodeMetrics {
 
     static NodeMetrics fromSnapshot(com.fasterxml.jackson.databind.JsonNode snapshot) throws java.io.IOException {
         NodeMetrics metrics = new NodeMetrics();
-        for (var node : WorkerJson.array(WorkerJson.object(snapshot, "definition"), "nodes", 1, MAX_NODES)) {
+        // EXP-11C: a file-dag-v5 snapshot keeps the user graph (with SUBFLOW nodes) in `definition`
+        // and the executed, subflow-free graph in `expandedDefinition`. Diagnostics describe the
+        // executed nodes only, exactly like every other capability.
+        com.fasterxml.jackson.databind.JsonNode graph = WorkerJson.object(snapshot, "definition");
+        if (FileDagProgram.SUBFLOW_CAPABILITY.equals(snapshot.path("capabilityVersion").asText())
+                && snapshot.path("expandedDefinition").isObject()) {
+            graph = snapshot.get("expandedDefinition");
+        }
+        for (var node : WorkerJson.array(graph, "nodes", 1, MAX_NODES)) {
             metrics.register(SnapshotPlan.nodeId(node, "id"), WorkerJson.text(node, "kind", 32, false));
         }
         return metrics;
