@@ -16,11 +16,12 @@ final class NodeMetrics {
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = Set.of("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE",
             "FILE_SINK", "JDBC_SINK", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
-            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL", "SORT", "DEDUP", "GROUP_BY");
+            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL", "SORT", "DEDUP", "GROUP_BY", "LOOKUP", "JOIN");
 
     enum Outcome { OUTPUT, DROPPED, REJECTED }
     enum ErrorCode { TRANSFORM_VALUE_INVALID, SOURCE_READ_FAILED, SINK_WRITE_FAILED, CANCELLED, TIMEOUT,
-        STATE_LIMIT_EXCEEDED }
+        STATE_LIMIT_EXCEEDED, LOOKUP_DUPLICATE_KEY, LOOKUP_LIMIT_EXCEEDED, JOIN_LIMIT_EXCEEDED,
+        JOIN_CARDINALITY_EXCEEDED }
 
     record ErrorDetail(ErrorCode code, Integer ruleIndex, Integer fieldIndex) {
         ErrorDetail {
@@ -110,6 +111,15 @@ final class NodeMetrics {
         if (error != null) log(error.code(), nodeId, error.ruleIndex(), error.fieldIndex());
     }
 
+    /** JOIN is the only operator whose output cardinality may exceed its left input cardinality. */
+    synchronized void recordJoin(String nodeId, long input, long output, long dropped) {
+        Counter node = nodes.get(nodeId);
+        if (node == null || !"JOIN".equals(node.kind) || input < 0 || output < 0 || dropped < 0) throw invalid();
+        node.input = add(node.input, input);
+        node.output = add(node.output, output);
+        node.dropped = add(node.dropped, dropped);
+    }
+
     JdbcObservations jdbc(String source, String map, String sink) {
         return new JdbcObservations() {
             public void sourceOutput() { record(source, Outcome.OUTPUT, 1, null); }
@@ -135,8 +145,16 @@ final class NodeMetrics {
     }
 
     void failure(String nodeId, boolean sink, FailureCode code) {
-        log(code == FailureCode.CANCELLED ? ErrorCode.CANCELLED : code == FailureCode.TIMEOUT
-                ? ErrorCode.TIMEOUT : sink ? ErrorCode.SINK_WRITE_FAILED : ErrorCode.SOURCE_READ_FAILED, nodeId, null, null);
+        NodeMetrics.ErrorCode mapped = switch (code) {
+            case CANCELLED -> ErrorCode.CANCELLED;
+            case TIMEOUT -> ErrorCode.TIMEOUT;
+            case LOOKUP_DUPLICATE_KEY -> ErrorCode.LOOKUP_DUPLICATE_KEY;
+            case LOOKUP_LIMIT_EXCEEDED -> ErrorCode.LOOKUP_LIMIT_EXCEEDED;
+            case JOIN_LIMIT_EXCEEDED -> ErrorCode.JOIN_LIMIT_EXCEEDED;
+            case JOIN_CARDINALITY_EXCEEDED -> ErrorCode.JOIN_CARDINALITY_EXCEEDED;
+            default -> sink ? ErrorCode.SINK_WRITE_FAILED : ErrorCode.SOURCE_READ_FAILED;
+        };
+        log(mapped, nodeId, null, null);
     }
     synchronized List<Event> events() { return List.copyOf(events); }
     synchronized boolean eventsTruncated() { return eventsTruncated; }
