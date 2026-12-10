@@ -111,6 +111,11 @@ export function diffFlowPromotion(data) {
   return request({ url: `${flows}/promotion/diff`, method: 'post', data, silent: true })
 }
 
+/** EXP-14A read-only schema diff: the draft is compiled in memory and never persisted. */
+export function diffFlowSchema(id, data) {
+  return request({ url: `${flowPath(id)}/schema-diff`, method: 'post', data, silent: true })
+}
+
 /** Append an immutable RELEASE record for an already published version. */
 export function createFlowRelease(id, data, idempotencyKey) {
   return request({ url: `${flowPath(id)}/releases`, method: 'post', data, headers: { 'Idempotency-Key': idempotencyKey }, silent: true })

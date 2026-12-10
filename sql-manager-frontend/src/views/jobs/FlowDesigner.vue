@@ -788,6 +788,35 @@
               </div>
               <p v-if="versionComparison.truncated" role="status">{{ t('jobs.lifecycle.diffTruncated') }}</p>
             </section>
+            <section v-if="kind === 'versions'" class="version-schema-diff" data-testid="schema-diff-panel" :aria-busy="schemaDiffPanel.loading">
+              <h3>{{ t('jobs.lifecycle.schemaDiffTitle') }}</h3>
+              <p class="field-hint">{{ t('jobs.lifecycle.schemaDiffHint') }}</p>
+              <p v-if="schemaDiffPanel.loading" role="status" class="field-hint">{{ t('jobs.lifecycle.schemaDiffLoading') }}</p>
+              <p v-if="schemaDiffPanel.error" role="alert" class="inline-error" data-testid="schema-diff-error">{{ schemaDiffPanel.error }}</p>
+              <template v-if="schemaDiffPanel.result">
+                <dl class="schema-diff-summary">
+                  <div><dt>{{ t('jobs.lifecycle.schemaDiffPolicy') }}</dt><dd><code>{{ schemaDiffPanel.result.policyVersion }}</code></dd></div>
+                  <div><dt>{{ t('jobs.lifecycle.schemaDiffVerdict') }}</dt><dd data-testid="schema-diff-verdict">{{ schemaVerdictLabel(schemaDiffPanel.result.verdict) }}</dd></div>
+                  <div><dt>{{ t('jobs.lifecycle.schemaDiffChangeCount') }}</dt><dd data-testid="schema-diff-count">{{ schemaDiffChanges.length }}</dd></div>
+                </dl>
+                <p v-if="!schemaDiffPanel.result.base" class="field-hint" data-testid="schema-diff-no-baseline">{{ t('jobs.lifecycle.schemaDiffNoBaseline') }}</p>
+                <p v-else-if="!schemaDiffChanges.length" class="field-hint" data-testid="schema-diff-empty">{{ t('jobs.lifecycle.schemaDiffNoChanges') }}</p>
+                <div v-else class="jobs-table-scroll" role="region" :aria-label="t('jobs.lifecycle.schemaDiffTitle')" tabindex="0" data-testid="schema-diff-table">
+                  <el-table :data="schemaDiffChanges">
+                    <el-table-column prop="nodeId" :label="t('jobs.lifecycle.schemaDiffNode')" min-width="120" />
+                    <el-table-column prop="nodeRole" :label="t('jobs.lifecycle.schemaDiffRole')" width="110" />
+                    <el-table-column prop="code" :label="t('jobs.lifecycle.schemaDiffCode')" min-width="190" />
+                    <el-table-column prop="path" :label="t('jobs.lifecycle.path')" min-width="100" />
+                    <el-table-column :label="t('jobs.lifecycle.before')" min-width="200"><template #default="{ row }"><code>{{ row.before }}</code></template></el-table-column>
+                    <el-table-column :label="t('jobs.lifecycle.after')" min-width="200"><template #default="{ row }"><code>{{ row.after }}</code></template></el-table-column>
+                    <el-table-column :label="t('jobs.lifecycle.schemaDiffSeverity')" min-width="150"><template #default="{ row }">{{ schemaSeverityLabel(row.severity) }}</template></el-table-column>
+                  </el-table>
+                </div>
+                <p v-if="schemaDiffPanel.result.truncated" role="status" data-testid="schema-diff-truncated">{{ t('jobs.lifecycle.schemaDiffTruncated') }}</p>
+                <el-alert v-if="schemaDiffPanel.result.verdict === 'INCOMPATIBLE'" :title="t('jobs.lifecycle.schemaDiffPublishBlocked')" type="warning" :closable="false" show-icon data-testid="schema-diff-incompatible" />
+                <el-switch v-if="userStore.canOperate && schemaDiffPanel.result.verdict === 'INCOMPATIBLE'" :model-value="schemaDiffAcknowledge" :active-text="t('jobs.lifecycle.schemaDiffAcknowledge')" :disabled="editorLocked" data-testid="schema-diff-acknowledge" @update:model-value="value => { schemaDiffAcknowledge = value === true }" />
+              </template>
+            </section>
             <section v-if="kind === 'versions'" class="version-binding">
               <h3>{{ t('jobs.binding.version') }}</h3>
               <dl class="binding-environment">
@@ -978,7 +1007,7 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource } from '@/api/etl'
+import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource, diffFlowSchema } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
@@ -1140,6 +1169,11 @@ const resolveErrors = reactive({ source: '', sink: '' })
 const resolveRequest = { source: 0, sink: 0 }
 const versionRevalidation = reactive({ versionId: '', loading: false, error: '', result: null })
 let versionRevalidationRequest = 0
+// EXP-14A read-only schema diff of the current draft against the latest published version.
+const newSchemaDiff = () => ({ revision: 0, loading: false, error: '', result: null })
+const schemaDiffPanel = reactive(newSchemaDiff())
+const schemaDiffAcknowledge = ref(false)
+let schemaDiffRequest = 0
 const newMetadata = () => ({ schemas: [], tables: [], columns: [], loading: false, error: '' })
 const metadata = reactive({ source: newMetadata(), sink: newMetadata() })
 const newHistory = () => ({ page: 1, total: 0, records: [], loading: false, error: '' })
@@ -1203,6 +1237,9 @@ const versionComparison = computed(() => {
   return { ...result, changes: result.changes.map(change => ({ ...change,
     before: redactUrlText(change.before), after: redactUrlText(change.after) })) }
 })
+// The endpoint caps the list, so the rendered row count is the number of reported changes.
+const schemaDiffChanges = computed(() => Array.isArray(schemaDiffPanel.result?.changes) ? schemaDiffPanel.result.changes : [])
+const schemaDiffIncompatible = computed(() => schemaDiffPanel.result?.verdict === 'INCOMPATIBLE')
 const editorLocked = computed(() => !userStore.canOperate || !loaded.value || !supported.value || loading.value || !!busy.value || !!pendingOperation.value || conflict.value || saveUnknown.value)
 const isFileSource = computed(() => form.sourceKind === 'FILE_SOURCE')
 const isHttpSource = computed(() => form.sourceKind === 'HTTP_SOURCE')
@@ -1631,6 +1668,7 @@ function applyFlow(result) {
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
   Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
   clearVersionRevalidation()
+  clearSchemaDiff()
   flow.value = cloneJson(result)
   rawDefinition.value = cloneJson(result.definition)
   supported.value = canEditDefinition(result.definition)
@@ -1681,6 +1719,7 @@ async function initialize() {
     resetResolvedDataSource(side)
   }
   clearVersionRevalidation()
+  clearSchemaDiff()
   for (const kind of historyKinds) {
     historyRequest[kind]++; detailRequest[kind]++
     Object.assign(history[kind], newHistory())
@@ -2698,7 +2737,9 @@ async function publish() {
   if (!canPublish.value || !sessionReady()) return
   operationError.value = ''
   noticeMessage.value = null
-  try { pendingOperation.value = { kind: 'publish', flowId: flow.value.id, key: idempotencyKey(), body: immutableBody({ expectedRevision: flow.value.revision, ...(environment.value?.code ? { environmentCode: environment.value.code } : {}) }) } }
+  // The flag is only sent after an explicit acknowledgement of an INCOMPATIBLE schema verdict.
+  const acknowledge = schemaDiffIncompatible.value && schemaDiffAcknowledge.value
+  try { pendingOperation.value = { kind: 'publish', flowId: flow.value.id, key: idempotencyKey(), body: immutableBody({ expectedRevision: flow.value.revision, ...(environment.value?.code ? { environmentCode: environment.value.code } : {}), ...(acknowledge ? { acknowledgeIncompatible: true } : {}) }) } }
   catch (error) { operationError.value = diagnosticText(error, t('common.operationFailed')); return }
   await submitPending()
 }
@@ -3129,6 +3170,50 @@ async function rollbackRelease(row) {
     if (current()) releaseHistory.error = releaseFailure(error, t('jobs.release.actionFailed'))
   } finally { if (current()) { releaseBusy.value = ''; rollbackReleaseId.value = '' } }
 }
+function schemaVerdictLabel(verdict) {
+  if (verdict === 'INCOMPATIBLE') return t('jobs.lifecycle.schemaDiffIncompatible')
+  if (verdict === 'REVIEW_REQUIRED') return t('jobs.lifecycle.schemaDiffReview')
+  return t('jobs.lifecycle.schemaDiffCompatible')
+}
+function schemaSeverityLabel(severity) {
+  return schemaVerdictLabel(severity)
+}
+function clearSchemaDiff() {
+  schemaDiffRequest++
+  Object.assign(schemaDiffPanel, newSchemaDiff())
+  schemaDiffAcknowledge.value = false
+}
+/**
+ * Read-only schema diff for the current draft. The baseline is the flow's latest published version,
+ * which is exactly what the publish transaction compares against, so the verdict shown here is the
+ * verdict a publication would decide. Nothing is persisted by this call.
+ */
+async function loadSchemaDiff() {
+  if (!flow.value || !supported.value || !sessionReady()) { clearSchemaDiff(); return }
+  const current = currentScope()
+  const seq = ++schemaDiffRequest
+  const flowId = flow.value.id
+  const revision = flow.value.revision
+  schemaDiffPanel.revision = revision
+  schemaDiffPanel.loading = true
+  schemaDiffPanel.error = ''
+  try {
+    const result = await diffFlowSchema(flowId, { expectedRevision: revision, limit: 200 })
+    if (!current() || seq !== schemaDiffRequest) return
+    if (!result || typeof result.verdict !== 'string' || !Array.isArray(result.changes)) {
+      throw new Error(t('jobs.invalidResponse'))
+    }
+    schemaDiffPanel.result = cloneJson(result)
+  } catch (error) {
+    if (current() && seq === schemaDiffRequest) {
+      // An unsupported or unbuildable draft simply has no diff to show; the error stays visible.
+      schemaDiffPanel.result = null
+      schemaDiffPanel.error = diagnosticText(error, t('common.operationFailed'))
+    }
+  } finally {
+    if (current() && seq === schemaDiffRequest) schemaDiffPanel.loading = false
+  }
+}
 function clearVersionRevalidation() {
   versionRevalidationRequest++
   versionRevalidation.versionId = ''
@@ -3176,7 +3261,10 @@ async function loadDetail(kind, id) {
     if (result?.id !== id || (result.flowId && result.flowId !== flowId)) throw new Error(t('jobs.invalidResponse'))
     if (kind === 'runs') assertRun(result, id, flowId, runtimeRun.value?.id === id ? runtimeRun.value.versionId : null)
     details[kind] = result
-    if (kind === 'versions') rememberParameterSchema(result)
+    if (kind === 'versions') {
+      rememberParameterSchema(result)
+      void loadSchemaDiff()
+    }
     if (kind === 'runs') {
       updateRunRow(result)
       if (runtimeRun.value?.id === id) {
