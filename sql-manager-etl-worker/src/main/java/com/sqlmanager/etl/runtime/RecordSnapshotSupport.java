@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
+import com.sqlmanager.etl.connector.jdbc.RecordJdbcPlan;
 import com.sqlmanager.etl.core.FieldDefinition;
 import com.sqlmanager.etl.core.RecordSchema;
 import com.sqlmanager.etl.core.TypedRecord;
@@ -130,12 +131,26 @@ final class RecordSnapshotSupport {
         return List.copyOf(result);
     }
 
+    record Budgets(JdbcBudgets budgets, RecordJdbcPlan.WriteMode writeMode) { }
+
     static JdbcBudgets budgets(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config) throws IOException {
+        return budgetsAndMode(budget, sink, config).budgets();
+    }
+
+    static Budgets budgetsAndMode(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config) throws IOException {
         WorkerJson.fieldsWithBinding(budget, "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String mode = WorkerJson.text(budget, "writeMode", 16, false);
+        RecordJdbcPlan.WriteMode writeMode = switch (mode) {
+            case "INSERT" -> RecordJdbcPlan.WriteMode.INSERT;
+            case "UPSERT" -> RecordJdbcPlan.WriteMode.UPSERT;
+            case "DELETE_MARKED" -> RecordJdbcPlan.WriteMode.DELETE_MARKED;
+            default -> throw WorkerJson.invalid();
+        };
+        String configuredMode = config.has("writeMode") ? WorkerJson.text(config, "writeMode", 16, false) : "INSERT";
         if (!WorkerJson.bindsConnection(budget, sink.connectionId)
                 || !WorkerJson.identifier(budget, "schema", true).equals(WorkerJson.identifier(config, "schema", true))
                 || !WorkerJson.identifier(budget, "table", false).equals(sink.jdbc.table())
-                || !"INSERT".equals(WorkerJson.text(budget, "writeMode", 16, false))) throw WorkerJson.invalid();
+                || !mode.equals(configuredMode)) throw WorkerJson.invalid();
         int batchSize = (int) WorkerJson.integer(budget, "batchSize", 1, 500);
         long maxRows = WorkerJson.integer(budget, "maxRows", 1, 100_000);
         int timeout = (int) WorkerJson.integer(budget, "timeoutSeconds", 1, 600);
@@ -144,6 +159,6 @@ final class RecordSnapshotSupport {
                 || maxRows != SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, 100_000)
                 || timeout != SnapshotPlan.optionalInteger(config, "timeoutSeconds", 300, 1, 600)
                 || maxValueBytes != SnapshotPlan.optionalInteger(config, "maxValueBytes", 65_536, 1024, 1_048_576)) throw WorkerJson.invalid();
-        return new JdbcBudgets(batchSize, maxRows, timeout, maxValueBytes, 8L * 1024 * 1024, Math.min(batchSize, 200));
+        return new Budgets(new JdbcBudgets(batchSize, maxRows, timeout, maxValueBytes, 8L * 1024 * 1024, Math.min(batchSize, 200)), writeMode);
     }
 }

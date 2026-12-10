@@ -249,7 +249,8 @@ public final class EtlGraphContract {
         }
         if ("JDBC_SOURCE".equals(kind)) {
             fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition",
-                    "watermarkColumns", "watermarkMode");
+                    "watermarkColumns", "watermarkMode", "deleteFlagColumn");
+            if (config.has("deleteFlagColumn")) identifier(config, "deleteFlagColumn", false);
             if (config.has("whereCondition")) {
                 String predicate = text(config, "whereCondition", 1024, true).trim();
                 try {

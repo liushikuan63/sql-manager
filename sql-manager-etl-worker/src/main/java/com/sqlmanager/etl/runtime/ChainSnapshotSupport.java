@@ -37,7 +37,8 @@ final class ChainSnapshotSupport {
         capability = QualityCapability.baseCapability(capability);
         return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability)
                 || "jdbc-chain-v3".equals(capability) || "jdbc-chain-v4".equals(capability)
-                || "jdbc-chain-v5-watermark-v1".equals(capability);
+                || "jdbc-chain-v5-watermark-v1".equals(capability)
+                || "jdbc-chain-v6-upsert-v1".equals(capability);
     }
 
     /**
@@ -107,6 +108,8 @@ final class ChainSnapshotSupport {
         boolean hasNumber = false;
         boolean hasAdvanced = false;
         boolean hasStateful = false;
+        String writeMode = "INSERT";
+        boolean deleteFlag = false;
         for (JsonNode node : WorkerJson.array(definition, "nodes", 3, 18)) {
             WorkerJson.fields(node, "id", "kind", "config");
             String id = SnapshotPlan.nodeId(node, "id");
@@ -133,11 +136,15 @@ final class ChainSnapshotSupport {
                         RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     }
                     case "JDBC_SOURCE" -> {
-                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition");
+                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition", "deleteFlagColumn");
                         WorkerJson.bindingId(config);
                         WorkerJson.identifier(config, "schema", true);
                         WorkerJson.identifier(config, "table", false);
                         if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
+                        if (config.has("deleteFlagColumn")) {
+                            WorkerJson.identifier(config, "deleteFlagColumn", false);
+                            deleteFlag = true;
+                        }
                     }
                     default -> throw WorkerJson.invalid();
                 }
@@ -149,7 +156,11 @@ final class ChainSnapshotSupport {
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);
-                    if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();
+                    if (config.has("writeMode")) {
+                        String mode = WorkerJson.text(config, "writeMode", 16, false);
+                        if (!Set.of("INSERT", "UPSERT", "DELETE_MARKED").contains(mode)) throw WorkerJson.invalid();
+                        writeMode = mode;
+                    }
                     SnapshotPlan.optionalInteger(config, "batchSize", 200, 1, 500);
                     SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, 100_000);
                     SnapshotPlan.optionalInteger(config, "timeoutSeconds", 300, 1, 600);
@@ -181,6 +192,10 @@ final class ChainSnapshotSupport {
                 throw WorkerJson.invalid();
             }
         }
+        // EXP-13B: a non-INSERT write mode and the delete flag exist only under the upsert capability.
+        boolean upsertCapability = "jdbc-chain-v6-upsert-v1".equals(capability);
+        if ((!"INSERT".equals(writeMode) || deleteFlag) && !upsertCapability) throw WorkerJson.invalid();
+        if ("DELETE_MARKED".equals(writeMode) != deleteFlag) throw WorkerJson.invalid();
         if (source == null || sink == null
                 || statefulEnabled != hasStateful
                 // The stateful capability inherits the advanced operator set without requiring one.

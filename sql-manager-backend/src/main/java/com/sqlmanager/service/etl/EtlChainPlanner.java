@@ -186,6 +186,8 @@ final class EtlChainPlanner {
         boolean hasNumber = false;
         boolean hasStateful = false;
         boolean jdbcWatermark = false;
+        String writeMode = "INSERT";
+        boolean deleteFlag = false;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
             if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind)) sourceKind = kind;
@@ -193,6 +195,16 @@ final class EtlChainPlanner {
             if ("NUMBER".equals(kind)) hasNumber = true;
             if (EtlChainContract.stateful(kind)) hasStateful = true;
             if ("JDBC_SOURCE".equals(kind) && node.path("config").has("watermarkMode")) jdbcWatermark = true;
+            if ("JDBC_SOURCE".equals(kind) && node.path("config").has("deleteFlagColumn")) deleteFlag = true;
+            if ("JDBC_SINK".equals(kind) && node.path("config").has("writeMode")) {
+                writeMode = node.path("config").path("writeMode").asText();
+            }
+        }
+        // EXP-13B: the upsert capability is the only one that admits a non-INSERT target write.
+        if (!"INSERT".equals(writeMode) || deleteFlag) {
+            if (!"JDBC_SOURCE".equals(sourceKind) || hasStateful || hasAdvancedTransforms(graph)
+                    || hasValueTransforms(graph)) throw EtlGraphContract.invalid("ETL_WRITE_MODE_UNAVAILABLE");
+            return EtlJdbcCompiler.UPSERT_JDBC_CHAIN_CAPABILITY_VERSION;
         }
         if (jdbcWatermark) {
             if ("JDBC_SOURCE".equals(sourceKind)) return EtlJdbcCompiler.WATERMARK_JDBC_CHAIN_CAPABILITY_VERSION;
@@ -258,8 +270,11 @@ final class EtlChainPlanner {
                 || !sinkNode.get("id").equals(sink.get("nodeId"))
                 || !same(sinkNode.get("config"), plan.get("budgets"))) throw invalid();
         String kind = sourceNode.get("kind").textValue();
+        String declaredCapability = EtlGraphContract.text(snapshot, "capabilityVersion", 64, false);
+        // EXP-13B: a frozen snapshot that claims an older capability may not smuggle a new write mode.
+        assertWriteModeCapability(sourceNode, sinkNode, declaredCapability);
         String expectedCapability = capability(graph);
-        if (!expectedCapability.equals(EtlGraphContract.text(snapshot, "capabilityVersion", 64, false))) throw invalid();
+        if (!expectedCapability.equals(declaredCapability)) throw invalid();
         Map<Long, String> expectedReferences = new LinkedHashMap<>();
         if ("FILE_SOURCE".equals(kind)) {
             EtlGraphContract.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
@@ -273,9 +288,33 @@ final class EtlChainPlanner {
         } else if ("HTTP_SOURCE".equals(kind)) {
             EtlHttpSourceContract.validate(sourceNode, source, expectedCapability);
         } else {
-            EtlGraphContract.fields(source, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
-                    "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys", "whereCondition");
-            if (source.size() != 15 || !source.has("whereCondition")) throw invalid();
+            java.util.List<String> allowed = new java.util.ArrayList<>(Arrays.asList(
+                    "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
+                    "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                    "columns", "primaryKeys", "whereCondition"));
+            int expectedSize = 15;
+            if (source.has("watermarkMode") || source.has("watermarkColumns")) {
+                allowed.add("watermarkColumns");
+                allowed.add("watermarkMode");
+                expectedSize += 2;
+            }
+            if (source.has("deleteFlagColumn")) {
+                allowed.add("deleteFlagColumn");
+                expectedSize += 1;
+            }
+            EtlGraphContract.fields(source, allowed.toArray(new String[0]));
+            if (source.size() != expectedSize || !source.has("whereCondition")) throw invalid();
+            if (source.has("watermarkMode") || source.has("watermarkColumns")) {
+                if (!"APPEND_ONLY".equals(EtlGraphContract.text(source, "watermarkMode", 16, false))
+                        || !same(source.get("watermarkColumns"), sourceNode.get("config").get("watermarkColumns"))) {
+                    throw invalid();
+                }
+            }
+            if (source.has("deleteFlagColumn")
+                    && (!sourceNode.get("config").has("deleteFlagColumn")
+                    || !source.get("deleteFlagColumn").equals(sourceNode.get("config").get("deleteFlagColumn")))) {
+                throw invalid();
+            }
             bindTable(source, sourceNode, expectedReferences);
             String predicate = sourceNode.get("config").has("whereCondition")
                     ? sourceNode.get("config").get("whereCondition").textValue().trim() : "";
@@ -285,6 +324,12 @@ final class EtlChainPlanner {
         ObjectNode derived = compile(graph, source);
         if (!same(derived.get("steps"), plan.get("steps")) || !same(derived.get("outputFields"), plan.get("outputFields"))
                 || !same(identityMappings(derived.get("outputFields")), plan.get("mappings"))) throw invalid();
+        if ("JDBC_SOURCE".equals(kind)) {
+            String deleteFlag = EtlJdbcCompiler.applyWriteMode((ObjectNode) source, (ObjectNode) sink,
+                    identityMappings(derived.get("outputFields")), sinkNode.get("config"), sourceNode.get("config"));
+            if (deleteFlag == null ? source.has("deleteFlagColumn")
+                    : !deleteFlag.equals(source.path("deleteFlagColumn").asText())) throw invalid();
+        }
         bindTable(sink, sinkNode, expectedReferences);
         JsonNode refs = snapshot.get("connections");
         JsonNode targets = snapshot.get("targetKeys");
@@ -301,6 +346,17 @@ final class EtlChainPlanner {
         String identity = EtlGraphContract.text(sink, "tableIdentity", 64, false);
         if (!identity.matches("[0-9a-f]{64}") || !targets.get(0).isTextual()
                 || !identity.equals(targets.get(0).textValue())) throw invalid();
+    }
+
+    /** A frozen snapshot may select a new write mode only when it declares the upsert capability. */
+    static void assertWriteModeCapability(JsonNode sourceNode, JsonNode sinkNode, String declaredCapability) {
+        boolean nonInsert = sinkNode.get("config").has("writeMode")
+                && !"INSERT".equals(sinkNode.get("config").path("writeMode").asText());
+        if ((nonInsert || sourceNode.get("config").has("deleteFlagColumn"))
+                && !EtlJdbcCompiler.UPSERT_JDBC_CHAIN_CAPABILITY_VERSION.equals(
+                        EtlQualityContract.baseCapability(declaredCapability))) {
+            throw EtlGraphContract.invalid("ETL_WRITE_MODE_UNAVAILABLE");
+        }
     }
 
     static void bindTable(JsonNode table, JsonNode node, Map<Long, String> references) {

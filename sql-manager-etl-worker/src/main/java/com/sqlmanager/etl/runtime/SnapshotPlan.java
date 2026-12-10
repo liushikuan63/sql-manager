@@ -49,6 +49,8 @@ final class SnapshotPlan {
             WorkerJson.fields(plan, "source", "sink", "mappings", "budgets");
             FrozenTable source = table(WorkerJson.object(plan, "source"), true);
             FrozenTable sink = table(WorkerJson.object(plan, "sink"), false);
+            // EXP-13B: the delete flag exists only under the chain upsert capability.
+            if (source.deleteFlagColumn != null) throw WorkerJson.invalid();
             if (WorkerJson.sameHash(source.tableIdentity, sink.tableIdentity)) throw WorkerJson.invalid();
             if (source.connectionId == sink.connectionId && (source.jdbc.dialect() != sink.jdbc.dialect()
                     || !source.configurationHash.equals(sink.configurationHash)
@@ -102,15 +104,16 @@ final class SnapshotPlan {
 
     static FrozenTable table(JsonNode node, boolean source) throws IOException {
         if (source) {
+            java.util.List<String> allowed = new ArrayList<>(java.util.Arrays.asList(
+                    "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                    "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                    "columns", "primaryKeys", "whereCondition"));
             if (node.has("watermarkMode") || node.has("watermarkColumns")) {
-                WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
-                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
-                        "columns", "primaryKeys", "whereCondition", "watermarkColumns", "watermarkMode");
-            } else {
-                WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
-                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
-                        "columns", "primaryKeys", "whereCondition");
+                allowed.add("watermarkColumns");
+                allowed.add("watermarkMode");
             }
+            if (node.has("deleteFlagColumn")) allowed.add("deleteFlagColumn");
+            WorkerJson.fields(node, allowed.toArray(new String[0]));
         } else WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
         String nodeId = nodeId(node, "nodeId");
         long connectionId = WorkerJson.integer(node, "connectionId", 1, Long.MAX_VALUE);
@@ -173,11 +176,17 @@ final class SnapshotPlan {
         } else if (node.has("watermarkColumns")) {
             throw WorkerJson.invalid();
         }
+        String deleteFlagColumn = null;
+        if (source && node.has("deleteFlagColumn")) {
+            deleteFlagColumn = WorkerJson.identifier(node, "deleteFlagColumn", false);
+            JsonNode flag = metadata.get(deleteFlagColumn);
+            if (flag == null || !"BOOLEAN".equals(flag.path("type").asText())) throw WorkerJson.invalid();
+        }
         return new FrozenTable(nodeId, connectionId, configHash, catalog, schema,
                 WorkerJson.hex(node, "tableIdentity"), WorkerJson.hex(node, "serverIdentity"),
                 WorkerJson.text(node, "driverName", 256, false), WorkerJson.text(node, "driverVersion", 256, false),
                 major, source ? WorkerJson.text(node, "whereCondition", 1024, true) : "", table, Map.copyOf(metadata),
-                watermarkColumns, watermarkMode);
+                watermarkColumns, watermarkMode, deleteFlagColumn);
     }
 
     private static List<JdbcBatchPlan.Mapping> mappings(FrozenTable source, FrozenTable sink, ArrayNode mappings) throws IOException {
@@ -338,6 +347,13 @@ final class SnapshotPlan {
             } else if (config.has("watermarkMode") || config.has("watermarkColumns")) {
                 throw WorkerJson.invalid();
             }
+            if (table.deleteFlagColumn != null) {
+                if (!table.deleteFlagColumn.equals(WorkerJson.identifier(config, "deleteFlagColumn", false))) {
+                    throw WorkerJson.invalid();
+                }
+            } else if (config.has("deleteFlagColumn")) {
+                throw WorkerJson.invalid();
+            }
         }
     }
 
@@ -367,16 +383,18 @@ final class SnapshotPlan {
         final Map<String, JsonNode> columns;
         final List<String> watermarkColumns;
         final String watermarkMode;
+        final String deleteFlagColumn;
 
         private FrozenTable(String nodeId, long connectionId, String configurationHash, String catalog, String schema,
                             String tableIdentity, String serverIdentity, String driverName, String driverVersion,
                             int serverMajorVersion, String whereCondition, JdbcTable jdbc, Map<String, JsonNode> columns,
-                            List<String> watermarkColumns, String watermarkMode) {
+                            List<String> watermarkColumns, String watermarkMode, String deleteFlagColumn) {
             this.nodeId = nodeId; this.connectionId = connectionId; this.configurationHash = configurationHash;
             this.catalog = catalog; this.schema = schema; this.tableIdentity = tableIdentity; this.serverIdentity = serverIdentity;
             this.driverName = driverName; this.driverVersion = driverVersion; this.serverMajorVersion = serverMajorVersion;
             this.whereCondition = whereCondition; this.jdbc = jdbc; this.columns = columns;
             this.watermarkColumns = watermarkColumns; this.watermarkMode = watermarkMode;
+            this.deleteFlagColumn = deleteFlagColumn;
         }
     }
 }
