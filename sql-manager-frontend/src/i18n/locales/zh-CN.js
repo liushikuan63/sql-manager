@@ -79,7 +79,8 @@ export default {
     validation: '校验报告',
     typeMapping: '类型映射',
     config: '系统配置',
-    audit: '审计日志'
+    audit: '审计日志',
+    schedules: '调度管理'
   },
   nav: {
     operations: '运行监控',
@@ -91,6 +92,7 @@ export default {
     typeMapping: '类型映射',
     config: '系统配置',
     audit: '审计日志',
+    schedules: '调度管理',
     menu: '导航菜单',
     primary: '主导航',
     home: '首页'
@@ -111,6 +113,40 @@ export default {
     "loading": "正在加载运行…",
     "empty": "暂无符合条件的运行",
     "total": "共 {total} 次运行"
+  },
+  schedules: {
+    title: '调度管理',
+    create: '新建调度',
+    filters: '调度筛选',
+    query: '搜索调度',
+    queryPlaceholder: '调度名称或作业名称',
+    name: '调度名称',
+    flow: '作业',
+    version: '固定版本',
+    cron: 'Cron 表达式',
+    timezone: '时区',
+    misfirePolicy: '补算策略',
+    overlapPolicy: '重叠策略',
+    enabled: '启用状态',
+    enabledYes: '已启用',
+    enabledNo: '已停用',
+    updatedAt: '更新时间',
+    actions: '操作',
+    enable: '启用',
+    disable: '停用',
+    createTitle: '新建调度',
+    createFailed: '创建调度失败',
+    toggleFailed: '更新调度状态失败',
+    invalidParameters: '参数必须是合法 JSON 对象',
+    invalidResponse: '服务端响应不符合调度列表契约',
+    empty: '暂无调度',
+    total: '共 {total} 个调度',
+    policies: { SKIP: '跳过（SKIP）', RUN_ONCE: '补跑一次（RUN_ONCE）', CATCH_UP: '全部补算（CATCH_UP）', ALLOW: '允许（ALLOW）' },
+    form: {
+      name: '调度名称', flowId: '作业 ID', versionId: '版本 ID', cronExpr: 'Cron 表达式', timezone: '时区（IANA）',
+      misfirePolicy: '补算策略', maxCatchupSlots: '最大补算槽位数', misfireGraceSeconds: '错过宽限（秒）',
+      overlapPolicy: '重叠策略', parameters: '运行参数（JSON，可选）', parametersPlaceholder: '{"window":"2026-12-01"}'
+    }
   },
   jobs: {
     workspace: {
