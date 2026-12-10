@@ -49,7 +49,7 @@ final class EtlWorkerProtocol {
     private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
             "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
             "READ_FAILED", "WRITE_FAILED", "INVALID_VALUE", "ROW_LIMIT_EXCEEDED", "VALUE_LIMIT_EXCEEDED", "BATCH_LIMIT_EXCEEDED", "TIMEOUT",
-            "STATE_LIMIT_EXCEEDED",
+            "STATE_LIMIT_EXCEEDED", "LOOKUP_DUPLICATE_KEY", "LOOKUP_LIMIT_EXCEEDED", "JOIN_LIMIT_EXCEEDED", "JOIN_CARDINALITY_EXCEEDED",
             "CANCELLED", "LEASE_LOST", "ADMISSION_DENIED", "HOOK_FAILED", "COMMIT_REJECTED", "COMMIT_ACK_FAILED", "COMMIT_FAILED",
             "ROLLBACK_FAILED", "ROLLBACK_ACK_FAILED", "INTERNAL_ERROR");
     private final String runId;
@@ -87,12 +87,14 @@ final class EtlWorkerProtocol {
     }
 
     /**
-     * Only the owning trusted snapshot decides whether a RESULT may expand rows. A caller-asserted
-     * flag is never accepted, and the stateful set is the fixed EXP-09 one.
+     * Only the owning trusted snapshot decides whether a RESULT may expand rows. file-dag-v4
+     * admits 1:N JOIN expansion (2); the fixed EXP-09 stateful set keeps 1; everything else 0.
      */
     static int cardinalityExpectation(JsonNode snapshot) {
-        return snapshot != null && EtlJdbcCompiler.statefulChainCapability(
-                snapshot.path("capabilityVersion").asText()) ? 1 : 0;
+        if (snapshot == null) return 0;
+        String capability = snapshot.path("capabilityVersion").asText();
+        if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability)) return 2;
+        return EtlJdbcCompiler.statefulChainCapability(capability) ? 1 : 0;
     }
 
     int cardinalityVersion() { return cardinalityVersion; }
@@ -410,7 +412,7 @@ final class EtlWorkerProtocol {
                 "status", "code", "targetState", "readRows", "batchedRows", "valueBytes", "elapsedMillis"};
         java.util.List<String> names = new java.util.ArrayList<>(Arrays.asList(base));
         if (diagnostics) names.add("diagnostics");
-        if (cardinalityVersion == 1) names.add("cardinalityVersion");
+        if (cardinalityVersion != 0) names.add("cardinalityVersion");
         return names.toArray(new String[0]);
     }
 
@@ -420,13 +422,16 @@ final class EtlWorkerProtocol {
 
     /**
      * Expected cardinality version comes from the owning trusted snapshot: 0 keeps the legacy
-     * {@code batchedRows <= readRows} rule, 1 admits row expansion and global aggregation.
+     * {@code batchedRows <= readRows} rule, 1 admits row expansion and global aggregation,
+     * 2 admits 1:N JOIN expansion with no row-count ceiling.
      */
     static void validateResult(JsonNode frame, int expectedCardinalityVersion) throws IOException {
         validateResultShape(frame);
         long batchedRows = number(frame, "batchedRows", 0);
         long readRows = number(frame, "readRows", 0);
-        if (expectedCardinalityVersion == 1) {
+        if (expectedCardinalityVersion == 2) {
+            if (number(frame, "cardinalityVersion", 1) != 2) throw invalid();
+        } else if (expectedCardinalityVersion == 1) {
             if (number(frame, "cardinalityVersion", 1) != 1) throw invalid();
         } else if (expectedCardinalityVersion == 0) {
             if (frame.has("cardinalityVersion")) throw invalid();

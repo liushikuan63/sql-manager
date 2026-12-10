@@ -21,9 +21,9 @@ final class EtlNodeDiagnostics {
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = set("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE", "FILE_SINK", "JDBC_SINK",
             "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL",
-            "SORT", "DEDUP", "GROUP_BY");
+            "LOOKUP", "JOIN", "SORT", "DEDUP", "GROUP_BY");
     private static final Set<String> CODES = set("TRANSFORM_VALUE_INVALID", "SOURCE_READ_FAILED", "SINK_WRITE_FAILED", "CANCELLED", "TIMEOUT",
-            "STATE_LIMIT_EXCEEDED");
+            "STATE_LIMIT_EXCEEDED", "LOOKUP_DUPLICATE_KEY", "LOOKUP_LIMIT_EXCEEDED", "JOIN_LIMIT_EXCEEDED", "JOIN_CARDINALITY_EXCEEDED");
     private EtlNodeDiagnostics() { }
 
     static ObjectNode normalize(JsonNode diagnostics, JsonNode snapshot) {
@@ -63,8 +63,14 @@ final class EtlNodeDiagnostics {
                 if (!kind.equals(expected.get(id)) || normalizedNodes.containsKey(id)) throw invalid();
                 long input = number(node, "input", 0), output = number(node, "output", 0);
                 long dropped = number(node, "dropped", 0), rejected = number(node, "rejected", 0);
-                // Subtraction avoids overflow, and permits unresolved inputs after cancellation/write failure.
-                if (input > bound || output > input || dropped > input - output || rejected > input - output - dropped) throw invalid();
+                if (input > bound) throw invalid();
+                if ("JOIN".equals(kind)) {
+                    // A JOIN may emit one row per matching right row: output can exceed input.
+                    if (output > bound || dropped > input || rejected > input - dropped) throw invalid();
+                } else {
+                    // Subtraction avoids overflow, and permits unresolved inputs after cancellation/write failure.
+                    if (output > input || dropped > input - output || rejected > input - output - dropped) throw invalid();
+                }
                 ObjectNode normalized = object().put("nodeId", id).put("kind", kind).put("input", input)
                         .put("output", output).put("dropped", dropped).put("rejected", rejected);
                 if (node.get("error").isNull()) normalized.putNull("error");

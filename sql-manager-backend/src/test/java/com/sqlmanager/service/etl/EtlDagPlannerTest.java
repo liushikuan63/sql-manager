@@ -12,6 +12,7 @@ import org.junit.jupiter.api.TestFactory;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Consumer;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
@@ -159,6 +160,219 @@ class EtlDagPlannerTest {
         fields.remove(1);
         object(config, "/fields/0").put("expression", "not-supported");
         assertThrows(EtlGraphContract.ContractException.class, () -> EtlChainContract.config("STRING", config));
+    }
+
+    @Test void lookupAndJoinStepsCarryBothSideFieldsAndDerivedOutputSchemas() {
+        ObjectNode lookupGraph = lookupGraph();
+        ObjectNode lookup = EtlDagPlanner.compile(lookupGraph);
+        assertEquals(1, lookup.get("steps").size());
+        ObjectNode lookupStep = (ObjectNode) lookup.get("steps").get(0);
+        assertEquals(new java.util.HashSet<>(Arrays.asList("nodeId", "kind", "config", "inputFields", "lookupFields", "outputFields")),
+                new java.util.HashSet<>(fieldNames(lookupStep)));
+        assertEquals("lk", lookupStep.get("nodeId").textValue());
+        assertEquals("LOOKUP", lookupStep.get("kind").textValue());
+        assertEquals(mainFields(), lookupStep.get("inputFields"));
+        assertEquals(lookupFields(), lookupStep.get("lookupFields"));
+        assertEquals(Arrays.asList("id", "name", "user_name", "user_level"), names(lookupStep.get("outputFields")));
+        assertTrue(lookupStep.at("/outputFields/2/nullable").booleanValue());
+        assertTrue(lookupStep.at("/outputFields/3/nullable").booleanValue());
+        assertEquals("file-dag-v3", EtlDagPlanner.capability(lookupGraph));
+
+        ObjectNode joinGraph = joinGraph();
+        ObjectNode join = EtlDagPlanner.compile(joinGraph);
+        ObjectNode joinStep = (ObjectNode) join.get("steps").get(0);
+        assertEquals(new java.util.HashSet<>(Arrays.asList("nodeId", "kind", "config", "inputFields", "rightFields", "outputFields")),
+                new java.util.HashSet<>(fieldNames(joinStep)));
+        assertEquals("jn", joinStep.get("nodeId").textValue());
+        assertEquals("JOIN", joinStep.get("kind").textValue());
+        assertEquals(leftFields(), joinStep.get("inputFields"));
+        assertEquals(rightFields(), joinStep.get("rightFields"));
+        assertEquals(Arrays.asList("id", "dept", "user_name"), names(joinStep.get("outputFields")));
+        assertTrue(joinStep.at("/outputFields/2/nullable").booleanValue());
+        assertEquals("file-dag-v4", EtlDagPlanner.capability(joinGraph));
+    }
+
+    @Test void capabilityDerivationUsesTheStrongestNewKind() {
+        ObjectNode base = graph();
+        assertEquals("file-dag-v1", EtlDagPlanner.capability(base));
+        ObjectNode stringGraph = base.deepCopy();
+        ((ArrayNode) stringGraph.get("nodes")).addObject().put("id", "trim").put("kind", "STRING")
+                .putObject("config").putArray("fields").addObject().put("name", "id").put("action", "TRIM");
+        assertEquals("file-dag-v2", EtlDagPlanner.capability(stringGraph));
+        ObjectNode lookup = lookupGraph();
+        assertEquals("file-dag-v3", EtlDagPlanner.capability(lookup));
+        ObjectNode lookupWithString = lookup.deepCopy();
+        ((ArrayNode) lookupWithString.get("nodes")).addObject().put("id", "trim").put("kind", "STRING")
+                .putObject("config").putArray("fields").addObject().put("name", "name").put("action", "TRIM");
+        assertEquals("file-dag-v3", EtlDagPlanner.capability(lookupWithString));
+        ObjectNode join = joinGraph();
+        assertEquals("file-dag-v4", EtlDagPlanner.capability(join));
+        ObjectNode joinWithLookup = join.deepCopy();
+        ((ArrayNode) joinWithLookup.get("nodes")).addObject().put("id", "extra").put("kind", "LOOKUP")
+                .set("config", lookupConfig());
+        assertEquals("file-dag-v4", EtlDagPlanner.capability(joinWithLookup));
+    }
+
+    @Test void lookupAndJoinSnapshotsRoundTripAndRejectTamperedSteps() throws Exception {
+        for (ObjectNode graph : Arrays.asList(lookupGraph(), joinGraph())) {
+            ObjectNode snapshot = dagSnapshot(graph);
+            assertDoesNotThrow(() -> EtlDagPlanner.validateSnapshot(snapshot));
+            JsonNode persisted = new ObjectMapper().enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_INTEGER_FOR_INTS)
+                    .readTree(snapshot.toString());
+            assertDoesNotThrow(() -> EtlDagPlanner.validateSnapshot(persisted));
+
+            List<ObjectNode> tampered = new ArrayList<>();
+            tampered.add(snapshot.deepCopy());
+            object(tampered.get(0), "/plan/steps/0/outputFields/0").put("nullable", true);
+            tampered.add(snapshot.deepCopy());
+            if ("LOOKUP".equals(snapshot.at("/plan/steps/0/kind").textValue())) {
+                object(tampered.get(1), "/plan/steps/0/config").put("maxRows", 5);
+            } else {
+                object(tampered.get(1), "/plan/steps/0/config").put("maxFanoutPerKey", 5);
+            }
+            tampered.add(snapshot.deepCopy());
+            object(tampered.get(2), "/plan/steps/0").put("kind", "MAP");
+            if ("LOOKUP".equals(snapshot.at("/plan/steps/0/kind").textValue())) {
+                tampered.add(snapshot.deepCopy());
+                object(tampered.get(3), "/plan/steps/0/lookupFields/0").put("name", "changed");
+            } else {
+                tampered.add(snapshot.deepCopy());
+                object(tampered.get(3), "/plan/steps/0/rightFields/0").put("name", "changed");
+            }
+            tampered.add(snapshot.deepCopy().put("capabilityVersion",
+                    "LOOKUP".equals(snapshot.at("/plan/steps/0/kind").asText()) ? "file-dag-v4" : "file-dag-v3"));
+            for (ObjectNode changed : tampered) {
+                assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(changed));
+            }
+        }
+    }
+
+    private static ObjectNode lookupGraph() {
+        ObjectNode graph = JSON.objectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "main_src").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000001").put("format", "JSON_ARRAY")
+                .set("fields", mainFields());
+        nodes.addObject().put("id", "lk_src").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000002").put("format", "CSV")
+                .set("fields", lookupFields());
+        nodes.addObject().put("id", "lk").put("kind", "LOOKUP").set("config", lookupConfig());
+        nodes.addObject().put("id", "write").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "output_rows");
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "main_src", "lk", "main"); edge(edges, "b", "lk_src", "lk", "lookup");
+        edge(edges, "c", "lk", "write", "in");
+        return graph;
+    }
+
+    private static ObjectNode joinGraph() {
+        ObjectNode graph = JSON.objectNode().put("protocolVersion", 2);
+        ArrayNode nodes = graph.putArray("nodes");
+        nodes.addObject().put("id", "left_src").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000003").put("format", "JSON_ARRAY")
+                .set("fields", leftFields());
+        nodes.addObject().put("id", "right_src").put("kind", "FILE_SOURCE").putObject("config")
+                .put("assetId", "00000000-0000-8000-8000-000000000004").put("format", "CSV")
+                .set("fields", rightFields());
+        nodes.addObject().put("id", "jn").put("kind", "JOIN").set("config", joinConfig());
+        nodes.addObject().put("id", "write").put("kind", "JDBC_SINK").putObject("config")
+                .put("dataSourceId", 2).put("schema", "public").put("table", "output_rows");
+        ArrayNode edges = graph.putArray("edges");
+        edge(edges, "a", "left_src", "jn", "left"); edge(edges, "b", "right_src", "jn", "right");
+        edge(edges, "c", "jn", "write", "in");
+        return graph;
+    }
+
+    private static ObjectNode lookupConfig() {
+        ObjectNode config = JSON.objectNode();
+        config.putArray("match").addObject().put("main", "id").put("lookup", "uid");
+        ArrayNode project = config.putArray("project");
+        project.addObject().put("lookup", "name").put("as", "user_name");
+        project.addObject().put("lookup", "level").put("as", "user_level");
+        config.put("onMissing", "NULL");
+        return config;
+    }
+
+    private static ObjectNode joinConfig() {
+        ObjectNode config = JSON.objectNode().put("type", "LEFT");
+        config.putArray("keys").addObject().put("left", "id").put("right", "uid");
+        config.putArray("project").addObject().put("right", "name").put("as", "user_name");
+        return config;
+    }
+
+    private static ArrayNode mainFields() {
+        ArrayNode fields = JSON.arrayNode();
+        fields.addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        fields.addObject().put("name", "name").put("type", "STRING").put("nullable", false).put("maxLength", 50);
+        return fields;
+    }
+
+    private static ArrayNode lookupFields() {
+        ArrayNode fields = JSON.arrayNode();
+        fields.addObject().put("name", "uid").put("type", "INT64").put("nullable", false);
+        fields.addObject().put("name", "name").put("type", "STRING").put("nullable", true).put("maxLength", 100);
+        fields.addObject().put("name", "level").put("type", "INT64").put("nullable", false);
+        return fields;
+    }
+
+    private static ArrayNode leftFields() {
+        ArrayNode fields = JSON.arrayNode();
+        fields.addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        fields.addObject().put("name", "dept").put("type", "STRING").put("nullable", true).put("maxLength", 20);
+        return fields;
+    }
+
+    private static ArrayNode rightFields() {
+        ArrayNode fields = JSON.arrayNode();
+        fields.addObject().put("name", "uid").put("type", "INT64").put("nullable", false);
+        fields.addObject().put("name", "name").put("type", "STRING").put("nullable", false).put("maxLength", 100);
+        return fields;
+    }
+
+    private static List<String> names(JsonNode fields) {
+        List<String> names = new ArrayList<>();
+        for (JsonNode field : fields) names.add(field.get("name").textValue());
+        return names;
+    }
+
+    private static List<String> fieldNames(ObjectNode node) {
+        List<String> names = new ArrayList<>();
+        node.fieldNames().forEachRemaining(names::add);
+        return names;
+    }
+
+    private static ObjectNode dagSnapshot(ObjectNode graph) {
+        ObjectNode validated = EtlDagContract.validate(graph);
+        ObjectNode compiled = EtlDagPlanner.compile(validated);
+        ObjectNode snapshot = JSON.objectNode().put("protocolVersion", 2)
+                .put("capabilityVersion", EtlDagPlanner.capability(validated));
+        snapshot.set("definition", validated);
+        ObjectNode plan = snapshot.putObject("plan");
+        ArrayNode sources = plan.putArray("sources");
+        java.util.TreeMap<String, JsonNode> files = new java.util.TreeMap<>();
+        JsonNode sinkNode = null;
+        for (JsonNode node : validated.get("nodes")) {
+            if ("FILE_SOURCE".equals(node.get("kind").textValue())) files.put(node.get("id").textValue(), node);
+            if ("JDBC_SINK".equals(node.get("kind").textValue())) sinkNode = node;
+        }
+        for (Map.Entry<String, JsonNode> file : files.entrySet()) {
+            JsonNode config = file.getValue().get("config");
+            sources.addObject().put("nodeId", file.getKey()).put("assetId", config.get("assetId").textValue())
+                    .put("sizeBytes", 100).put("sha256", repeat('a')).put("storageIdentity", repeat('b'))
+                    .put("format", config.get("format").textValue()).set("fields", config.get("fields").deepCopy());
+        }
+        ObjectNode sink = plan.putObject("sink").put("nodeId", "write").put("connectionId", 2).put("configurationHash", repeat('c'))
+                .put("dialect", "POSTGRESQL").put("catalog", "warehouse").put("schema", "public").put("table", "output_rows")
+                .put("tableIdentity", repeat('d')).put("serverIdentity", repeat('e')).put("driverName", "PostgreSQL JDBC Driver")
+                .put("driverVersion", "42.7.1").put("serverMajorVersion", 16);
+        sink.putArray("columns"); sink.putArray("primaryKeys");
+        plan.set("steps", compiled.get("steps")); plan.set("outputFields", compiled.get("outputFields"));
+        plan.set("mappings", EtlChainPlanner.identityMappings(compiled.get("outputFields")));
+        plan.set("budgets", sinkNode.get("config").deepCopy());
+        snapshot.putArray("connections").addObject().put("id", 2).put("configurationHash", repeat('c'))
+                .put("credentialRef", "datasource:2");
+        snapshot.putArray("targetKeys").add(repeat('d'));
+        return snapshot;
     }
 
     private static ObjectNode snapshot() {

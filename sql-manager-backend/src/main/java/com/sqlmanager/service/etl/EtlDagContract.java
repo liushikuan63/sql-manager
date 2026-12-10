@@ -21,14 +21,17 @@ final class EtlDagContract {
     static final int MAX_EDGES = 64;
     static final int MAX_SOURCES = 8;
     private static final Set<String> KINDS = new HashSet<>(Arrays.asList(
-            "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "JDBC_SINK"));
+            "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN", "JDBC_SINK"));
 
     private EtlDagContract() { }
 
     static boolean applies(JsonNode definition) {
         JsonNode nodes = definition == null ? null : definition.get("nodes");
         if (nodes != null && nodes.isArray()) {
-            for (JsonNode node : nodes) if ("UNION_ALL".equals(node.path("kind").asText())) return true;
+            for (JsonNode node : nodes) {
+                String kind = node.path("kind").asText();
+                if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)) return true;
+            }
         }
         return false;
     }
@@ -46,6 +49,8 @@ final class EtlDagContract {
         int sources = 0;
         int sinks = 0;
         int unions = 0;
+        int lookups = 0;
+        int joins = 0;
         for (JsonNode node : nodes) {
             fields(node, "id", "kind", "config");
             String id = nodeId(node, "id");
@@ -57,13 +62,24 @@ final class EtlDagContract {
                 fields(config);
                 ports.put(id, new HashSet<>());
                 unions++;
+            } else if ("LOOKUP".equals(kind)) {
+                EtlLookupJoinContract.validateConfig("LOOKUP", config);
+                ports.put(id, new HashSet<>());
+                lookups++;
+            } else if ("JOIN".equals(kind)) {
+                EtlLookupJoinContract.validateConfig("JOIN", config);
+                ports.put(id, new HashSet<>());
+                joins++;
             } else EtlChainContract.config(kind, config);
             if ("FILE_SOURCE".equals(kind)) sources++;
             if ("JDBC_SINK".equals(kind)) sinks++;
             in.put(id, 0);
             out.put(id, 0);
         }
-        if (sources < 1 || sources > MAX_SOURCES || sinks != 1 || unions < 1) {
+        // EXP-11A/11B: LOOKUP and JOIN are themselves explicit DAG merges, so UNION_ALL
+        // is mandatory only for the legacy v1/v2 fan-in shape.
+        if (sources < 1 || sources > MAX_SOURCES || sinks != 1
+                || (unions < 1 && lookups == 0 && joins == 0)) {
             throw invalid("ETL_INVALID_GRAPH");
         }
         Set<String> edgeIds = new HashSet<>();
@@ -77,13 +93,22 @@ final class EtlDagContract {
             if (from.equals(to)) throw invalid("ETL_CYCLE");
             if (!paths.add(from + ":" + to)) throw invalid("ETL_DUPLICATE_EDGE");
             String port = text(edge, "targetPort", 16, false);
+            String sourceKind = byId.get(from).get("kind").textValue();
+            String targetKind = byId.get(to).get("kind").textValue();
             if (!"out".equals(text(edge, "sourcePort", 16, false))
-                    || "JDBC_SINK".equals(byId.get(from).get("kind").textValue())
-                    || "FILE_SOURCE".equals(byId.get(to).get("kind").textValue())) {
+                    || "JDBC_SINK".equals(sourceKind) || "FILE_SOURCE".equals(targetKind)) {
                 throw invalid("ETL_INVALID_PORT");
             }
-            if (ports.containsKey(to)) {
+            if ("UNION_ALL".equals(targetKind)) {
                 if (!port.matches("in[0-7]") || !ports.get(to).add(port)) throw invalid("ETL_INVALID_PORT");
+            } else if ("LOOKUP".equals(targetKind)) {
+                if (!("main".equals(port) || "lookup".equals(port)) || !ports.get(to).add(port)) {
+                    throw invalid("ETL_LOOKUP_INVALID");
+                }
+            } else if ("JOIN".equals(targetKind)) {
+                if (!("left".equals(port) || "right".equals(port)) || !ports.get(to).add(port)) {
+                    throw invalid("ETL_JOIN_INVALID");
+                }
             } else if (!"in".equals(port)) throw invalid("ETL_INVALID_PORT");
             out.put(from, out.get(from) + 1);
             in.put(to, in.get(to) + 1);
@@ -102,7 +127,32 @@ final class EtlDagContract {
                 for (int i = 0; i < inputs; i++) {
                     if (!ports.get(id).contains("in" + i)) throw invalid("ETL_INVALID_PORT");
                 }
+            } else if ("LOOKUP".equals(kind)) {
+                if (inputs != 2 || outputs < 1
+                        || !ports.get(id).contains("main") || !ports.get(id).contains("lookup")) {
+                    throw invalid("ETL_LOOKUP_INVALID");
+                }
+            } else if ("JOIN".equals(kind)) {
+                if (inputs != 2 || outputs < 1
+                        || !ports.get(id).contains("left") || !ports.get(id).contains("right")) {
+                    throw invalid("ETL_JOIN_INVALID");
+                }
             } else if (inputs != 1 || outputs < 1) throw invalid("ETL_INVALID_GRAPH");
+        }
+        // Contract section 2.2: the state source must be a FILE_SOURCE with exactly one
+        // outgoing edge, and that edge must be the unique state-port edge itself.
+        for (JsonNode edge : edges) {
+            String targetKind = byId.get(edge.get("target").textValue()).get("kind").textValue();
+            String port = edge.get("targetPort").textValue();
+            boolean lookupState = "LOOKUP".equals(targetKind) && "lookup".equals(port);
+            boolean joinState = "JOIN".equals(targetKind) && "right".equals(port);
+            if (lookupState || joinState) {
+                String code = lookupState ? "ETL_LOOKUP_INVALID" : "ETL_JOIN_INVALID";
+                String from = edge.get("source").textValue();
+                if (!"FILE_SOURCE".equals(byId.get(from).get("kind").textValue()) || out.get(from) != 1) {
+                    throw invalid(code);
+                }
+            }
         }
         topological(definition);
         ObjectNode result = definition.deepCopy();
