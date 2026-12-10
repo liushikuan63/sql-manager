@@ -563,6 +563,32 @@ export default {
       generation: '提交代数',
       stateVersion: '状态版本'
     },
+    evidence: {
+      title: '目标证据',
+      hint: '只读采集目标表的行数与主键摘要；证据不改变运行状态，也不解锁目标。',
+      empty: '尚无目标证据。',
+      loading: '正在采集只读目标证据…',
+      recheck: '采集复测证据',
+      recheckDone: '复测证据已记录；运行状态和目标锁未改变。',
+      error: '无法采集目标证据。',
+      errors: {
+        auth: '登录状态已失效，请重新登录。',
+        forbidden: '无权查看此运行的目标证据。',
+        notFound: '未找到此运行的目标证据。',
+        conflict: '证据与该运行阶段已记录的观测冲突。',
+        invalid: '证据请求或目标身份校验失败。',
+        service: '目标证据服务暂时不可用。',
+        read: '读取或采集目标证据失败。'
+      },
+      unavailable: '目标证据暂不可用。',
+      phase: '阶段',
+      verdict: '结论',
+      count: '行数',
+      digest: '主键摘要',
+      sampledAt: '采样时间',
+      phases: { BASELINE: '启动前', RECHECK: '复测' },
+      verdicts: { OBSERVED: '已观测', INSUFFICIENT: '超出边界', UNAVAILABLE: '不可用' }
+    },
     rejectArtifact: {
       "title": "拒绝行文件",
       "hint": "独立记录违规行，与主产物的状态和数量分别显示。已确认是持久历史事实，下载时仍需核验文件是否可读。",

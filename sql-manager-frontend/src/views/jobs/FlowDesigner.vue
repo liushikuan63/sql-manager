@@ -919,6 +919,7 @@
             </dl>
             <RunNodeDiagnostics v-if="kind === 'runs'" :diagnostics="details.runs.nodeDiagnostics" />
             <RunCheckpointPanel v-if="kind === 'runs'" :run="details.runs" :active="activeTab === 'runs'" />
+            <RunEvidencePanel v-if="kind === 'runs'" :run="details.runs" :active="activeTab === 'runs'" />
             <RunLineage v-if="kind === 'runs'" :run="details.runs" />
             <section v-if="kind === 'runs' && resolvedRunParameters" class="run-parameters" data-testid="run-parameters">
               <h3>{{ t('jobs.runParameters.resolved') }}</h3>
@@ -1014,6 +1015,7 @@ import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } fr
 import FileDagEditor from './FileDagEditor.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import RunCheckpointPanel from './RunCheckpointPanel.vue'
+import RunEvidencePanel from './RunEvidencePanel.vue'
 import RunLineage from './RunLineage.vue'
 import RunRejectArtifact from './RunRejectArtifact.vue'
 import NodeSamplePreview from './NodeSamplePreview.vue'

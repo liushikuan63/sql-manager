@@ -591,3 +591,18 @@ CREATE TABLE IF NOT EXISTS t_etl_watermark (
     update_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_watermark UNIQUE(flow_id, version_id, source_node_id)
 );
+
+CREATE TABLE IF NOT EXISTS t_etl_run_evidence (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL,
+    execution_generation BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    target_key VARCHAR(64) NOT NULL,
+    phase VARCHAR(16) NOT NULL,
+    adapter VARCHAR(32) NOT NULL,
+    verdict_class VARCHAR(24) NOT NULL,
+    observation_json TEXT NOT NULL,
+    observation_hash VARCHAR(64) NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_run_evidence UNIQUE(run_id, execution_generation, phase)
+);

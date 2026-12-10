@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.service.etl.EtlArtifactAccessService;
 import com.sqlmanager.service.etl.EtlCheckpointService;
 import com.sqlmanager.service.etl.EtlFlowException;
+import com.sqlmanager.service.etl.EtlRunEvidenceService;
 import com.sqlmanager.service.etl.EtlRunService;
 import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import org.junit.jupiter.api.BeforeEach;
@@ -438,6 +439,38 @@ class EtlRunControllerTest {
             closeCalls++;
             delegate.close();
         }
+    }
+
+    @Test void evidenceEndpointsRequireAnOperatorAndAnExplicitRecheck() throws Exception {
+        EtlRunEvidenceService evidence = mock(EtlRunEvidenceService.class);
+        ObjectNode view = JsonNodeFactory.instance.objectNode().put("runId", RUN);
+        when(evidence.list(RUN)).thenReturn(view);
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("phase", "RECHECK");
+        when(evidence.observe(eq(7L), anyString(), eq(RUN), eq("RECHECK"))).thenReturn(row);
+        EtlRunController controller = new EtlRunController(runs, artifacts, gate, rejectArtifacts);
+        controller.setEvidenceService(evidence);
+        http = MockMvcBuilders.standaloneSetup(controller).addInterceptors(new RoleAuthorizationInterceptor()).build();
+
+        http.perform(operator(get("/etl/runs/" + RUN + "/evidence")))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.runId").value(RUN));
+        http.perform(operator(post("/etl/runs/" + RUN + "/evidence/observe"))
+                        .header("Idempotency-Key", "evidence-1").content("{\"phase\":\"RECHECK\"}"))
+                .andExpect(status().isAccepted()).andExpect(jsonPath("$.data.phase").value("RECHECK"));
+        http.perform(operator(post("/etl/runs/" + RUN + "/evidence/observe"))
+                        .header("Idempotency-Key", "evidence-2").content("{\"phase\":\"BASELINE\"}"))
+                .andExpect(status().isUnprocessableEntity());
+        http.perform(get("/etl/runs/" + RUN + "/evidence")
+                        .requestAttr("role", "VIEWER").requestAttr("userId", 7L))
+                .andExpect(status().isForbidden());
+        verify(evidence).list(RUN);
+        verify(evidence).observe(eq(7L), eq("evidence-1"), eq(RUN), eq("RECHECK"));
+
+        http = MockMvcBuilders.standaloneSetup(new EtlRunController(runs, artifacts, gate, rejectArtifacts))
+                .addInterceptors(new RoleAuthorizationInterceptor()).build();
+        http.perform(operator(get("/etl/runs/" + RUN + "/evidence")))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.message").value("ETL_EVIDENCE_UNAVAILABLE"));
     }
 
     @Test void checkpointEndpointsAreReadOnlyOperatorViews() throws Exception {

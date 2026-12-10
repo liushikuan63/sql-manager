@@ -77,6 +77,8 @@ public class EtlRunService {
     private volatile boolean recovered;
     private volatile boolean closing;
     private EtlWatermarkStore watermarks;
+    /** EXP-16A: optional read-only target evidence; a failure never blocks a run. */
+    private EtlRunEvidenceService evidence;
     /** EXP-13A: the cursor each run loaded at START, used as the advance CAS expectation. */
     private final java.util.Map<String, java.util.Map<String, Object>> expectedWatermarks = new java.util.concurrent.ConcurrentHashMap<>();
     /** EXP-13C: bounded read-only memory of the cursor each run loaded at START, kept for audit. */
@@ -129,6 +131,19 @@ public class EtlRunService {
     /** EXP-13A: optional so existing tests that construct the service directly keep working. */
     @Autowired(required = false)
     public void setWatermarkStore(EtlWatermarkStore value) { this.watermarks = value; }
+
+    @Autowired(required = false)
+    public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
+
+    /** EXP-16A: BASELINE evidence is advisory; an unreachable target or store never blocks the run. */
+    private void baselineEvidence(String runId) {
+        if (evidence == null) return;
+        try {
+            evidence.observe(0L, "baseline-" + runId, runId, "BASELINE");
+        } catch (RuntimeException failure) {
+            LOG.warn("ETL baseline evidence could not be recorded; the run continues: runId={}", runId);
+        }
+    }
 
     @EventListener(ApplicationReadyEvent.class)
     public void recoverUnfinishedRuns() {
@@ -305,6 +320,7 @@ public class EtlRunService {
                     || !hash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) {
                 throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             }
+            baselineEvidence(execution.runId);
             String nonce = nonce();
             boolean reject = EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText());
             execution.generation = generation(run);
