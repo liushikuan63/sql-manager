@@ -14,12 +14,16 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 
 /** Durable ETL schedule definition, dependency, backfill and enable/disable API. */
@@ -95,6 +99,22 @@ public class EtlScheduleController {
         return Result.success(store.setEnabled(id, false));
     }
 
+    @GetMapping("/{id}/dependencies")
+    public Result<?> dependencies(@PathVariable String id) {
+        gate.assertReady();
+        return Result.success(store.dependencies(id));
+    }
+
+    @PutMapping("/{id}/dependencies")
+    @RequireRoles({"ADMIN", "DBA"})
+    public Result<?> replaceDependencies(@PathVariable String id, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actor = actor(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "upstreamScheduleIds");
+        return Result.success(store.replaceDependencies(actor, id, upstream(body)));
+    }
+
     @PostMapping("/{id}/backfill")
     @RequireRoles({"ADMIN", "DBA"})
     public Result<?> backfill(@PathVariable String id, HttpServletRequest request) throws IOException {
@@ -129,6 +149,19 @@ public class EtlScheduleController {
         Object actor = request.getAttribute("userId");
         if (!(actor instanceof Long) || (Long) actor < 1L) { throw new EtlFlowException("ETL_AUTH_REQUIRED", 401); }
         return (Long) actor;
+    }
+
+    /** null or an absent array is the empty set; the store still enforces UUID, dedupe and the cap. */
+    private static List<String> upstream(ObjectNode body) {
+        JsonNode value = body.get("upstreamScheduleIds");
+        if (value == null || value.isNull()) { return Collections.emptyList(); }
+        if (!value.isArray() || value.size() > 32) { throw new EtlFlowException("ETL_SCHEDULE_INVALID", 422); }
+        List<String> ids = new ArrayList<>();
+        for (JsonNode element : value) {
+            if (!element.isTextual()) { throw new EtlFlowException("ETL_SCHEDULE_INVALID", 422); }
+            ids.add(element.textValue());
+        }
+        return ids;
     }
 
     /** A missing or non-textual range endpoint is a backfill format error, not a generic contract error. */

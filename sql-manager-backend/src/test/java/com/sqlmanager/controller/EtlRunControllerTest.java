@@ -35,6 +35,7 @@ class EtlRunControllerTest {
     private static final String FLOW = "10000000-0000-0000-0000-000000000001";
     private static final String VERSION = "20000000-0000-0000-0000-000000000001";
     private static final String RUN = "30000000-0000-0000-0000-000000000001";
+    private static final String NEW_RUN = "30000000-0000-0000-0000-000000000002";
     private static final String CREATE = "{\"versionId\":\"" + VERSION + "\"}";
     private EtlRunService runs;
     private EtlArtifactAccessService artifacts;
@@ -124,6 +125,53 @@ class EtlRunControllerTest {
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("ETL_COMMIT_OUTCOME_UNRESOLVED"));
         http.perform(operator(post("/etl/flows/" + FLOW + "/runs")).header("Idempotency-Key", "one").content(CREATE))
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("ETL_IDEMPOTENCY_CONFLICT"));
+    }
+
+    @Test void rerunRequiresAnOperatorAnIdempotencyKeyAndAnEmptyBody() throws Exception {
+        when(runs.rerun(7L, RUN, "rerun-1")).thenReturn(rerun());
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "rerun-1").content("{}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.id").value(NEW_RUN))
+                .andExpect(jsonPath("$.data.rerunOfRunId").value(RUN));
+        // An absent body is the same empty request as {}.
+        when(runs.rerun(7L, RUN, "rerun-2")).thenReturn(rerun());
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "rerun-2"))
+                .andExpect(status().isAccepted());
+        verify(runs).rerun(7L, RUN, "rerun-1");
+        verify(runs).rerun(7L, RUN, "rerun-2");
+        verifyNoMoreInteractions(runs);
+    }
+
+    @Test void rerunIsForbiddenForViewersAndRejectsUntrustedBodies() throws Exception {
+        http.perform(post("/etl/runs/" + RUN + "/rerun").requestAttr("role", "VIEWER").requestAttr("userId", 7L)
+                        .contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "one").content("{}"))
+                .andExpect(status().isForbidden());
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).content("{}"))
+                .andExpect(status().isBadRequest());
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "bad key").content("{}"))
+                .andExpect(status().isBadRequest());
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "one")
+                        .content("{\"versionId\":\"" + VERSION + "\"}"))
+                .andExpect(status().isUnprocessableEntity());
+        http.perform(post("/etl/runs/" + RUN + "/rerun").requestAttr("role", "ADMIN")
+                        .contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "one").content("{}"))
+                .andExpect(status().isUnauthorized());
+        verifyNoInteractions(runs);
+    }
+
+    @Test void rerunErrorsKeepTheirDocumentedStatusesAndCodes() throws Exception {
+        doThrow(new EtlFlowException("ETL_RUN_OUTCOME_UNRESOLVED", 409)).when(runs).rerun(7L, RUN, "one");
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "one").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("ETL_RUN_OUTCOME_UNRESOLVED"));
+        doThrow(new EtlFlowException("ETL_RUN_RERUN_CONFLICT", 409)).when(runs).rerun(7L, RUN, "two");
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "two").content("{}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.messageKey").value("etl.error.ETL_RUN_RERUN_CONFLICT"));
+        doThrow(new EtlFlowException("ETL_STORE_UNAVAILABLE", 503)).when(runs).rerun(7L, RUN, "three");
+        http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "three").content("{}"))
+                .andExpect(status().isServiceUnavailable());
     }
 
     @Test void viewerCannotListOrDownloadRunArtifacts() throws Exception {
@@ -394,6 +442,15 @@ class EtlRunControllerTest {
     private static MockHttpServletRequestBuilder operator(MockHttpServletRequestBuilder request) {
         return request.requestAttr("role", "DBA").requestAttr("userId", 7L).contentType(MediaType.APPLICATION_JSON);
     }
+    private static Map<String, Object> rerun() {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("id", NEW_RUN);
+        result.put("status", "QUEUED");
+        result.put("versionId", VERSION);
+        result.put("rerunOfRunId", RUN);
+        return result;
+    }
+
     private static Map<String, Object> run(String status) {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("id", RUN); result.put("status", status); result.put("versionId", VERSION);
