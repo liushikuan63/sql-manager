@@ -6,11 +6,9 @@ import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -19,27 +17,43 @@ import static com.sqlmanager.service.etl.EtlGraphContract.*;
 final class EtlDagPlanner {
     static final String CAPABILITY = "file-dag-v1";
     static final String STRING_CAPABILITY = "file-dag-v2";
+    static final String LOOKUP_CAPABILITY = "file-dag-v3";
+    static final String JOIN_CAPABILITY = "file-dag-v4";
     static final int SNAPSHOT_BYTES = 1048576;
 
     private EtlDagPlanner() { }
 
     static boolean supports(String capability) {
-        return CAPABILITY.equals(capability) || STRING_CAPABILITY.equals(capability);
+        return CAPABILITY.equals(capability) || STRING_CAPABILITY.equals(capability)
+                || LOOKUP_CAPABILITY.equals(capability) || JOIN_CAPABILITY.equals(capability);
     }
 
+    /** Frozen graph-only derivation; JOIN wins over LOOKUP, which wins over STRING. */
     static String capability(JsonNode graph) {
+        boolean lookup = false;
+        boolean join = false;
+        boolean string = false;
         for (JsonNode node : graph.get("nodes")) {
-            if ("STRING".equals(node.get("kind").textValue())) return STRING_CAPABILITY;
+            String kind = node.get("kind").textValue();
+            if ("JOIN".equals(kind)) join = true;
+            else if ("LOOKUP".equals(kind)) lookup = true;
+            else if ("STRING".equals(kind)) string = true;
         }
+        if (join) return JOIN_CAPABILITY;
+        if (lookup) return LOOKUP_CAPABILITY;
+        if (string) return STRING_CAPABILITY;
         return CAPABILITY;
     }
 
     static ObjectNode compile(JsonNode definition) {
         ObjectNode graph = EtlDagContract.validate(definition);
-        Map<String, List<String>> parents = new HashMap<>();
-        for (JsonNode node : graph.get("nodes")) parents.put(node.get("id").textValue(), new ArrayList<>());
+        // Port-aware parents: LOOKUP splits main/lookup, JOIN splits left/right, and
+        // UNION_ALL keeps its existing in0..in7 ordering.
+        Map<String, Map<String, String>> parents = new HashMap<>();
+        for (JsonNode node : graph.get("nodes")) parents.put(node.get("id").textValue(), new LinkedHashMap<>());
         for (JsonNode edge : graph.get("edges")) {
-            parents.get(edge.get("target").textValue()).add(edge.get("source").textValue());
+            parents.get(edge.get("target").textValue())
+                    .put(edge.get("targetPort").textValue(), edge.get("source").textValue());
         }
         Map<String, ArrayNode> outputs = new HashMap<>();
         ArrayNode steps = JsonNodeFactory.instance.arrayNode();
@@ -57,21 +71,45 @@ final class EtlDagPlanner {
                 outputs.put(id, EtlFileSchema.validateFields(node.get("config").get("fields")).deepCopy());
                 continue;
             }
-            List<String> inputs = parents.get(id);
-            ArrayNode input = outputs.get(inputs.get(0));
+            Map<String, String> incoming = parents.get(id);
+            ArrayNode input;
+            ArrayNode secondary = null;
+            if ("LOOKUP".equals(kind)) {
+                input = outputs.get(incoming.get("main"));
+                secondary = outputs.get(incoming.get("lookup"));
+            } else if ("JOIN".equals(kind)) {
+                input = outputs.get(incoming.get("left"));
+                secondary = outputs.get(incoming.get("right"));
+            } else if ("UNION_ALL".equals(kind)) {
+                input = outputs.get(incoming.get("in0"));
+            } else {
+                input = outputs.get(incoming.get("in"));
+            }
             if ("JDBC_SINK".equals(kind)) {
                 finalFields = input.deepCopy();
                 continue;
             }
             ObjectNode step;
             if ("UNION_ALL".equals(kind)) {
-                for (String parent : inputs) {
+                for (String parent : incoming.values()) {
                     if (!EtlChainPlanner.same(input, outputs.get(parent))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
                 }
                 step = JsonNodeFactory.instance.objectNode().put("nodeId", id).put("kind", kind);
                 step.set("config", node.get("config").deepCopy());
                 step.set("inputFields", input.deepCopy());
                 step.set("outputFields", input.deepCopy());
+            } else if ("LOOKUP".equals(kind)) {
+                step = JsonNodeFactory.instance.objectNode().put("nodeId", id).put("kind", kind);
+                step.set("config", node.get("config").deepCopy());
+                step.set("inputFields", input.deepCopy());
+                step.set("lookupFields", secondary.deepCopy());
+                step.set("outputFields", EtlLookupJoinContract.outputFields("LOOKUP", node.get("config"), input, secondary));
+            } else if ("JOIN".equals(kind)) {
+                step = JsonNodeFactory.instance.objectNode().put("nodeId", id).put("kind", kind);
+                step.set("config", node.get("config").deepCopy());
+                step.set("inputFields", input.deepCopy());
+                step.set("rightFields", secondary.deepCopy());
+                step.set("outputFields", EtlLookupJoinContract.outputFields("JOIN", node.get("config"), input, secondary));
             } else step = EtlChainPlanner.step(node, input, maximum);
             outputs.put(id, ((ArrayNode) step.get("outputFields")).deepCopy());
             steps.add(step);

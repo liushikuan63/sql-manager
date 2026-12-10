@@ -98,6 +98,37 @@ class EtlWorkerProtocolTest {
         assertThrows(IOException.class, () -> protocol().read(input(result("FAILED", "COMMIT_FAILED", "UNKNOWN").toString())));
     }
 
+    @Test void cardinalityExpectationIsTwoForJoinDagAndZeroForLookupOrLegacyDags() {
+        assertEquals(2, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v4")));
+        assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v3")));
+        assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v2")));
+        assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(capability("file-dag-v1")));
+        assertEquals(1, EtlWorkerProtocol.cardinalityExpectation(capability("file-chain-v5")));
+        assertEquals(0, EtlWorkerProtocol.cardinalityExpectation(null));
+    }
+
+    @Test void versionTwoResultAdmitsExpansionWithoutTheBatchedRowsCeiling() throws Exception {
+        ObjectNode expansion = result("SUCCEEDED", "NONE", "COMMITTED")
+                .put("readRows", 1).put("batchedRows", 9).put("cardinalityVersion", 2);
+        assertDoesNotThrow(() -> EtlWorkerProtocol.validateResult(expansion, 2));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.validateResult(expansion.deepCopy().remove("cardinalityVersion"), 2));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.validateResult(expansion.deepCopy().put("cardinalityVersion", 1), 2));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.validateResult(expansion, 1));
+        assertThrows(IOException.class, () -> EtlWorkerProtocol.validateResult(expansion, 0));
+        EtlWorkerProtocol v4 = new EtlWorkerProtocol(RUN, 2L, HASH, NONCE, (EtlArtifactFormat) null, 2);
+        assertNotNull(v4.read(input(expansion.toString())));
+        assertEquals(9, v4.read(input(result("SUCCEEDED", "NONE", "COMMITTED")
+                .put("readRows", 1).put("batchedRows", 9).put("cardinalityVersion", 2).put("seq", 2).toString())).path("batchedRows").longValue());
+    }
+
+    @Test void sevenFieldSummaryStillCarriesNoCardinalityVersion() {
+        ObjectNode frame = result("SUCCEEDED", "NONE", "COMMITTED")
+                .put("readRows", 3).put("batchedRows", 3).put("cardinalityVersion", 2);
+        ObjectNode summary = EtlResultSummary.fromFrame(frame);
+        assertEquals(7, summary.size());
+        assertFalse(summary.has("cardinalityVersion"));
+    }
+
     @Test void sealsCredentialsWithFreshKeysAndAuthenticatedExecutionIdentity() throws Exception {
         KeyPair worker = keyPair(2048, RSAKeyGenParameterSpec.F4);
         ObjectNode start = frame(1).put("type", "START");
@@ -198,6 +229,7 @@ class EtlWorkerProtocolTest {
                 .put("readRows", 3).put("batchedRows", 3).put("valueBytes", 10).put("elapsedMillis", 5);
     }
     private static EtlWorkerProtocol protocol() { return new EtlWorkerProtocol(RUN, 2, HASH, NONCE); }
+    private static ObjectNode capability(String value) { return JSON.createObjectNode().put("capabilityVersion", value); }
     private static ByteArrayInputStream input(String text) { return new ByteArrayInputStream((text + "\n").getBytes(StandardCharsets.UTF_8)); }
     private static String repeat(char value, int count) { char[] chars = new char[count]; java.util.Arrays.fill(chars, value); return new String(chars); }
 }

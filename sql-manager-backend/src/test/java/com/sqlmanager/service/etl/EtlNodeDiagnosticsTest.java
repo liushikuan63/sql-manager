@@ -127,6 +127,39 @@ class EtlNodeDiagnosticsTest {
         assertEquals(normalized, EtlNodeDiagnostics.read(normalized.toString(), snapshot));
     }
 
+    @Test void lookupAndJoinKindsAcceptTheirRuntimeCodesAndJoinExpansion() {
+        ObjectNode snapshot = json.createObjectNode();
+        ArrayNode identities = snapshot.putObject("definition").putArray("nodes");
+        identities.addObject().put("id", "main").put("kind", "FILE_SOURCE");
+        identities.addObject().put("id", "lk_src").put("kind", "FILE_SOURCE");
+        identities.addObject().put("id", "lk").put("kind", "LOOKUP");
+        identities.addObject().put("id", "jn").put("kind", "JOIN");
+        identities.addObject().put("id", "sink").put("kind", "JDBC_SINK");
+        snapshot.putObject("plan").putObject("budgets").put("maxRows", 10);
+
+        ObjectNode data = json.createObjectNode().put("version", 1).put("eventsTruncated", false);
+        ArrayNode nodes = data.putArray("nodes");
+        nodes.add(node("main", "FILE_SOURCE").put("input", 1).put("output", 1));
+        nodes.add(node("lk_src", "FILE_SOURCE").put("input", 1).put("output", 1));
+        nodes.add(node("lk", "LOOKUP").put("input", 1).put("output", 1));
+        nodes.add(node("jn", "JOIN").put("input", 1).put("output", 3));
+        nodes.add(node("sink", "JDBC_SINK").put("input", 3).put("output", 0));
+        ArrayNode events = data.putArray("events");
+        events.add(event(1, 0).put("code", "LOOKUP_DUPLICATE_KEY").put("nodeId", "lk"));
+        events.add(event(2, 0).put("code", "JOIN_CARDINALITY_EXCEEDED").put("nodeId", "jn"));
+        ObjectNode normalized = EtlNodeDiagnostics.normalize(data, snapshot);
+        assertEquals(3, normalized.at("/nodes/0/output").longValue());
+
+        for (String code : Arrays.asList("LOOKUP_DUPLICATE_KEY", "LOOKUP_LIMIT_EXCEEDED", "JOIN_LIMIT_EXCEEDED", "JOIN_CARDINALITY_EXCEEDED")) {
+            ObjectNode candidate = data.deepCopy();
+            ((ObjectNode) candidate.at("/nodes/3")).putObject("error").put("code", code).putNull("ruleIndex").putNull("fieldIndex");
+            assertEquals(code, EtlNodeDiagnostics.normalize(candidate, snapshot).at("/nodes/0/error/code").textValue());
+        }
+        ObjectNode unknown = data.deepCopy();
+        ((ObjectNode) unknown.at("/nodes/3")).putObject("error").put("code", "LOOKUP_UNKNOWN").putNull("ruleIndex").putNull("fieldIndex");
+        assertThrows(EtlFlowException.class, () -> EtlNodeDiagnostics.normalize(unknown, snapshot));
+    }
+
     private void invalid(JsonNode data) {
         EtlFlowException error = assertThrows(EtlFlowException.class, () -> EtlNodeDiagnostics.normalize(data, snapshot()));
         assertEquals("ETL_INVALID_NODE_DIAGNOSTICS", error.getMessage()); assertNull(error.getCause());
