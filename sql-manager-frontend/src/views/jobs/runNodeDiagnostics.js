@@ -1,6 +1,8 @@
 const kinds = new Set(['FILE_SOURCE', 'HTTP_SOURCE', 'JDBC_SOURCE', 'FILE_SINK', 'JDBC_SINK', 'MAP', 'FILTER',
-  'TYPE_CAST', 'NULL_POLICY', 'STRING', 'NUMBER', 'TEXT', 'DATE', 'ASSERT', 'UNION_ALL'])
-const codes = new Set(['TRANSFORM_VALUE_INVALID', 'SOURCE_READ_FAILED', 'SINK_WRITE_FAILED', 'CANCELLED', 'TIMEOUT'])
+  'TYPE_CAST', 'NULL_POLICY', 'STRING', 'NUMBER', 'TEXT', 'DATE', 'ASSERT', 'UNION_ALL', 'LOOKUP', 'JOIN'])
+// §7: LOOKUP/JOIN share one node-level code each for materialization budget and cardinality/duplicates.
+const codes = new Set(['TRANSFORM_VALUE_INVALID', 'SOURCE_READ_FAILED', 'SINK_WRITE_FAILED', 'CANCELLED', 'TIMEOUT',
+  'LOOKUP_DUPLICATE_KEY', 'LOOKUP_LIMIT_EXCEEDED', 'JOIN_CARDINALITY_EXCEEDED', 'JOIN_LIMIT_EXCEEDED'])
 const fields = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
 const integer = (value, max = Number.MAX_SAFE_INTEGER) => Number.isSafeInteger(value) && value >= 0 && value <= max
@@ -50,4 +52,5 @@ export function runDetailsForDisplay(value) {
 }
 
 export const diagnosticCodeKeys = Object.freeze({ TRANSFORM_VALUE_INVALID: 'transform', 'SOURCE_READ_FAILED': 'source',
-  SINK_WRITE_FAILED: 'sink', CANCELLED: 'cancelled', TIMEOUT: 'timeout' })
+  SINK_WRITE_FAILED: 'sink', CANCELLED: 'cancelled', TIMEOUT: 'timeout', LOOKUP_DUPLICATE_KEY: 'lookupDuplicate',
+  LOOKUP_LIMIT_EXCEEDED: 'lookupLimit', JOIN_CARDINALITY_EXCEEDED: 'joinCardinality', JOIN_LIMIT_EXCEEDED: 'joinLimit' })

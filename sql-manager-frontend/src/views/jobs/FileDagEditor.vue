@@ -68,6 +68,36 @@
           <p class="dag-hint">INSERT · {{ t('jobs.dag.preflightHint') }}</p>
         </template>
         <p v-else-if="selectedNode.kind === 'UNION_ALL'" class="dag-hint">{{ t('jobs.dag.unionHint') }}</p>
+        <template v-else-if="rowEditors.length">
+          <p v-if="selectedNode.kind === 'LOOKUP'" class="dag-hint" data-testid="dag-lookup-hint">{{ t('jobs.dag.lookupHint') }}</p>
+          <p v-else class="dag-hint" data-testid="dag-join-hint">{{ t('jobs.dag.joinHint') }}</p>
+          <div v-for="editor in rowEditors" :key="editor.key" class="dag-block" :data-testid="`${editor.prefix}-block`">
+            <h4>{{ t(editor.title) }}</h4>
+            <div class="dag-rows">
+              <div v-for="(row, index) in configRows(editor.key)" :key="`${editor.key}_${index}`" class="dag-row">
+                <label v-for="field in editor.fields" :key="field.name">
+                  {{ t(field.label) }}
+                  <input :value="row[field.name]" autocomplete="off" :aria-label="`${t(field.label)} ${index + 1}`" :data-testid="`${field.testid}-${index}`" @input="updateRow(editor.key, index, field.name, $event.target.value)">
+                </label>
+                <el-button :disabled="disabled || configRows(editor.key).length <= editor.minimum" :aria-label="`${t(editor.remove)} ${index + 1}`" :data-testid="`${editor.prefix}-remove-${index}`" @click="removeRow(editor.key, index, editor.minimum)">{{ t('common.delete') }}</el-button>
+              </div>
+            </div>
+            <div class="dag-row-actions">
+              <el-button :disabled="disabled || configRows(editor.key).length >= editor.maximum" :aria-label="t(editor.add)" :data-testid="`${editor.prefix}-add`" @click="addRow(editor.key, editor.row, editor.maximum)">{{ t(editor.add) }}</el-button>
+            </div>
+          </div>
+          <div v-if="selectedNode.kind === 'LOOKUP'" class="dag-input-grid">
+            <label>{{ t('jobs.dag.onMissing') }}<select :value="selectedNode.config.onMissing || 'FAIL'" :aria-label="t('jobs.dag.onMissing')" data-testid="dag-lookup-on-missing" @change="updateConfig('onMissing', $event.target.value)"><option v-for="action in lookupMissingActions" :key="action" :value="action">{{ t(`jobs.dag.missing.${action}`) }}</option></select></label>
+            <label>{{ t('jobs.dag.maxRows') }}<input type="number" min="1" max="100000" step="1" :value="selectedNode.config.maxRows" :aria-label="t('jobs.dag.maxRows')" data-testid="dag-lookup-max-rows" @input="updateConfig('maxRows', Number($event.target.value))"></label>
+            <label>{{ t('jobs.dag.maxBufferBytes') }}<input type="number" min="1024" max="67108864" step="1" :value="selectedNode.config.maxBufferBytes" :aria-label="t('jobs.dag.maxBufferBytes')" data-testid="dag-lookup-max-buffer-bytes" @input="updateConfig('maxBufferBytes', Number($event.target.value))"></label>
+          </div>
+          <div v-if="selectedNode.kind === 'JOIN'" class="dag-input-grid">
+            <label>{{ t('jobs.dag.joinType') }}<select :value="selectedNode.config.type || 'INNER'" :aria-label="t('jobs.dag.joinType')" data-testid="dag-join-type" @change="updateConfig('type', $event.target.value)"><option v-for="type in joinTypes" :key="type" :value="type">{{ t(`jobs.dag.joinTypes.${type}`) }}</option></select></label>
+            <label>{{ t('jobs.dag.maxOutputRows') }}<input type="number" min="1" max="100000" step="1" :value="selectedNode.config.maxOutputRows" :aria-label="t('jobs.dag.maxOutputRows')" data-testid="dag-join-max-output-rows" @input="updateConfig('maxOutputRows', Number($event.target.value))"></label>
+            <label>{{ t('jobs.dag.maxBufferBytes') }}<input type="number" min="1024" max="67108864" step="1" :value="selectedNode.config.maxBufferBytes" :aria-label="t('jobs.dag.maxBufferBytes')" data-testid="dag-join-max-buffer-bytes" @input="updateConfig('maxBufferBytes', Number($event.target.value))"></label>
+            <label>{{ t('jobs.dag.maxFanoutPerKey') }}<input type="number" min="1" max="1000" step="1" :value="selectedNode.config.maxFanoutPerKey" :aria-label="t('jobs.dag.maxFanoutPerKey')" data-testid="dag-join-max-fanout" @input="updateConfig('maxFanoutPerKey', Number($event.target.value))"></label>
+          </div>
+        </template>
         <template v-else>
           <label>{{ t('jobs.dag.configJson') }}<textarea :value="jsonText(selectedNode, 'config')" rows="10" spellcheck="false" data-testid="dag-config-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:config`]" :aria-describedby="parseErrors[`${selectedNode.id}:config`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'config', $event.target.value)" /></label>
           <p class="dag-hint">{{ t('jobs.dag.configHint') }}</p>
@@ -99,7 +129,7 @@
 <script setup>
 import { computed, getCurrentInstance, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { chainStepKinds, cloneJson, emptyChainStep, fileDagOrder, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
 
 const props = defineProps({
   definition: { type: Object, required: true },
@@ -114,7 +144,8 @@ const { t } = useI18n()
 const instanceId = getCurrentInstance().uid
 const jsonErrorId = `dag-json-error-${instanceId}`
 const sourceErrorId = `dag-source-error-${instanceId}`
-const addKinds = ['FILE_SOURCE', ...chainStepKinds, 'STRING', 'UNION_ALL']
+// The single JDBC sink is created with the DAG, so every other contract kind is addable.
+const addKinds = fileDagNodeKinds.filter(kind => kind !== 'JDBC_SINK')
 const budgetKeys = ['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 const historyLimit = 50
 const undoStack = ref([])
@@ -128,6 +159,26 @@ const selectedId = ref(props.definition.nodes[0]?.id || '')
 const jsonBuffers = reactive({})
 const parseErrors = reactive({})
 const selectedNode = computed(() => props.definition.nodes.find(node => node.id === selectedId.value))
+// Structured row editors per contracting kind; labels are i18n keys so both locales stay in sync.
+const rowEditors = computed(() => {
+  if (selectedNode.value?.kind === 'LOOKUP') return [
+    { key: 'match', prefix: 'dag-lookup-match', title: 'jobs.dag.matchKeys', add: 'jobs.dag.addMatch', remove: 'jobs.dag.removeMatch',
+      fields: [{ name: 'main', label: 'jobs.dag.lookupMain', testid: 'dag-lookup-main' }, { name: 'lookup', label: 'jobs.dag.lookupLookup', testid: 'dag-lookup-lookup' }],
+      row: { main: '', lookup: '' }, minimum: 1, maximum: 4 },
+    { key: 'project', prefix: 'dag-lookup-project', title: 'jobs.dag.projectFields', add: 'jobs.dag.addProject', remove: 'jobs.dag.removeProject',
+      fields: [{ name: 'lookup', label: 'jobs.dag.projectLookup', testid: 'dag-lookup-project-lookup' }, { name: 'as', label: 'jobs.dag.projectAs', testid: 'dag-lookup-project-as' }],
+      row: { lookup: '', as: '' }, minimum: 1, maximum: 16 }
+  ]
+  if (selectedNode.value?.kind === 'JOIN') return [
+    { key: 'keys', prefix: 'dag-join-keys', title: 'jobs.dag.joinKeys', add: 'jobs.dag.addKey', remove: 'jobs.dag.removeKey',
+      fields: [{ name: 'left', label: 'jobs.dag.joinLeft', testid: 'dag-join-key-left' }, { name: 'right', label: 'jobs.dag.joinRight', testid: 'dag-join-key-right' }],
+      row: { left: '', right: '' }, minimum: 1, maximum: 4 },
+    { key: 'project', prefix: 'dag-join-project', title: 'jobs.dag.projectFields', add: 'jobs.dag.addProject', remove: 'jobs.dag.removeProject',
+      fields: [{ name: 'right', label: 'jobs.dag.projectRight', testid: 'dag-join-project-right' }, { name: 'as', label: 'jobs.dag.projectAs', testid: 'dag-join-project-as' }],
+      row: { right: '', as: '' }, minimum: 0, maximum: 16 }
+  ]
+  return []
+})
 const sourceCount = computed(() => props.definition.nodes.filter(node => node.kind === 'FILE_SOURCE').length)
 const topologyValid = computed(() => fileDagOrder(props.definition) !== null)
 const editorValid = computed(() => topologyValid.value && Object.keys(parseErrors).length === 0)
@@ -244,17 +295,61 @@ function nextId(prefix, items) {
   while (items.some(item => item.id === `${prefix}_${index}`)) index++
   return `${prefix}_${index}`
 }
+function newNode(id) {
+  if (newKind.value === 'FILE_SOURCE') {
+    const source = props.definition.nodes.find(node => node.kind === 'FILE_SOURCE')
+    return { id, kind: 'FILE_SOURCE', config: { assetId: '', format: 'CSV', fields: cloneJson(source?.config.fields || []) } }
+  }
+  if (newKind.value === 'UNION_ALL') return { id, kind: 'UNION_ALL', config: {} }
+  if (newKind.value === 'STRING') return { id, kind: 'STRING', config: { fields: [{ name: '', action: 'TRIM' }] } }
+  // LOOKUP/JOIN start from the contract's minimal structural draft, so only the wiring is missing.
+  const config = emptyFileDagConfig(newKind.value)
+  return config ? { id, kind: newKind.value, config } : { ...emptyChainStep(newKind.value), id }
+}
 function addNode() {
   if (props.disabled || props.definition.nodes.length >= 32 || (newKind.value === 'FILE_SOURCE' && sourceCount.value >= 8)) return
   const id = nextId(newKind.value.toLowerCase(), props.definition.nodes)
-  const source = props.definition.nodes.find(node => node.kind === 'FILE_SOURCE')
-  const node = newKind.value === 'FILE_SOURCE'
-    ? { id, kind: 'FILE_SOURCE', config: { assetId: '', format: 'CSV', fields: cloneJson(source?.config.fields || []) } }
-    : newKind.value === 'UNION_ALL' ? { id, kind: 'UNION_ALL', config: {} }
-      : newKind.value === 'STRING' ? { id, kind: 'STRING', config: { fields: [{ name: '', action: 'TRIM' }] } }
-        : { ...emptyChainStep(newKind.value), id }
-  change(definition => { definition.nodes.push(node) })
+  change(definition => { definition.nodes.push(newNode(id)) })
   selectedId.value = id
+}
+/** Rows of one config list; a JOIN draft may omit the optional `project` list entirely. */
+function configRows(key) {
+  const rows = selectedNode.value?.config?.[key]
+  return Array.isArray(rows) ? rows : []
+}
+function editSelectedConfig(update) {
+  if (props.disabled || !selectedNode.value) return
+  change(definition => update(definition.nodes.find(node => node.id === selectedId.value).config))
+}
+/** `key` is an optional copy of match[].main; edits keep it in step rather than dropping it. */
+function syncLookupKey(config) {
+  if (Array.isArray(config.key)) config.key = (config.match || []).map(item => item.main)
+}
+function updateRow(key, index, field, value) {
+  editSelectedConfig(config => {
+    const row = Array.isArray(config[key]) ? config[key][index] : undefined
+    if (!row) return
+    row[field] = value
+    if (key === 'match') syncLookupKey(config)
+  })
+}
+function addRow(key, row, maximum) {
+  editSelectedConfig(config => {
+    if (!Array.isArray(config[key])) config[key] = []
+    if (config[key].length >= maximum) return
+    config[key].push(cloneJson(row))
+    if (key === 'match') syncLookupKey(config)
+  })
+}
+function removeRow(key, index, minimum) {
+  editSelectedConfig(config => {
+    const rows = config[key]
+    if (!Array.isArray(rows) || rows.length <= minimum) return
+    rows.splice(index, 1)
+    // An empty JOIN projection means "all right-side fields", so the optional key goes away.
+    if (key === 'project' && !rows.length) delete config.project
+    if (key === 'match') syncLookupKey(config)
+  })
 }
 function removeNode() {
   if (props.disabled || !selectedNode.value || selectedNode.value.kind === 'JDBC_SINK') return
@@ -269,7 +364,11 @@ function removeNode() {
   }
 }
 function ports(id) {
-  return props.definition.nodes.find(node => node.id === id)?.kind === 'UNION_ALL' ? Array.from({ length: 8 }, (_, index) => `in${index}`) : ['in']
+  const kind = props.definition.nodes.find(node => node.id === id)?.kind
+  if (kind === 'UNION_ALL') return Array.from({ length: 8 }, (_, index) => `in${index}`)
+  if (kind === 'LOOKUP') return ['main', 'lookup']
+  if (kind === 'JOIN') return ['left', 'right']
+  return ['in']
 }
 function addEdge() {
   if (props.definition.edges.length >= 64) return
@@ -327,6 +426,12 @@ h3 { font-size: 15px; overflow-wrap: anywhere; }
 .dag-node-panel { padding: 16px; border: 1px solid var(--workbench-border, var(--el-border-color)); border-radius: 6px; background: var(--workbench-panel-muted, var(--el-fill-color-light)); }
 .dag-node-panel > .dag-toolbar { justify-content: space-between; margin-top: 0; }
 .dag-input-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 16px; }
+.dag-block { min-width: 0; margin-bottom: 16px; }
+.dag-block h4 { margin: 12px 0 8px; font-size: 14px; color: var(--workbench-text, var(--el-text-color-primary)); }
+.dag-rows { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+/* min(100%, 140px) tracks can never exceed the panel, so a 390px viewport cannot overflow horizontally. */
+.dag-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap: 12px; align-items: end; min-width: 0; padding: 12px; border: 1px solid var(--workbench-border, var(--el-border-color-lighter)); border-radius: 6px; }
+.dag-row-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .dag-source-search { margin-bottom: 16px; }
 .dag-limits, .dag-connections, .dag-help { margin-top: 16px; }
 .dag-limits summary, .dag-connections summary, .dag-help summary { cursor: pointer; color: var(--workbench-text-regular); font-size: 13px; }
@@ -351,5 +456,6 @@ fieldset:disabled input, fieldset:disabled select, fieldset:disabled textarea { 
   .file-dag-editor :deep(.el-card__body) { padding: 16px; }
   .dag-counts { gap: 20px; }
   .dag-node-panel { padding: 12px; }
+  .dag-row { grid-template-columns: minmax(0, 1fr); }
 }
 </style>

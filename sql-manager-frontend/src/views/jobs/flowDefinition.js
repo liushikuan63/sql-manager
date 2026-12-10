@@ -488,9 +488,16 @@ function canEditChainDefinition(definition) {
   return current === sink && visited.size === definition.nodes.length
 }
 
+// §1.3: any of these kinds routes the definition to the file DAG contract instead of a linear chain.
+// LOOKUP and JOIN are the v3/v4 additions; a graph with either may omit UNION_ALL entirely.
+export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN'])
+export const lookupMissingActions = Object.freeze(['FAIL', 'NULL'])
+export const joinTypes = Object.freeze(['INNER', 'LEFT'])
+export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK'])
+
 export function isFileDagDefinition(definition) {
   return definition?.protocolVersion === 2 && Array.isArray(definition.nodes)
-    && definition.nodes.some(node => node?.kind === 'UNION_ALL')
+    && definition.nodes.some(node => fileDagOperationalKinds.includes(node?.kind))
 }
 
 function safeDagNumbers(value) {
@@ -520,9 +527,93 @@ export function parseFileDagJson(text) {
   return value
 }
 
+/**
+ * Field references follow `EtlGraphContract.identifier`: 1..128 characters, not blank in the Java
+ * sense, and free of ISO control characters and UTF-16 surrogates. Field-name validity against the
+ * two input schemas stays a server-side (preflight/publish) concern.
+ */
+function dagIdentifier(value) {
+  if (typeof value !== 'string' || value.length > 128) return false
+  const codes = value.split('').map(character => character.charCodeAt(0))
+  // Not blank in the Java sense (String.trim() drops codes <= U+0020) and free of ISO controls/surrogates.
+  return codes.some(code => code > 32)
+    && codes.every(code => code >= 32 && (code < 127 || code > 159) && (code < 55296 || code > 57343))
+}
+
+/** A strict row list: exactly the two named keys and both values are identifiers. */
+function dagPairRows(value, minimum, maximum, left, right) {
+  return Array.isArray(value) && value.length >= minimum && value.length <= maximum
+    && value.every(item => object(item) && Object.keys(item).length === 2
+      && Object.keys(item).every(key => key === left || key === right)
+      && dagIdentifier(item[left]) && dagIdentifier(item[right]))
+}
+
+const uniqueDagNames = (rows, name) => new Set(rows.map(row => row[name])).size === rows.length
+
+/** §12 #1: `key` is only an explicit copy of `match[].main`, so it must repeat it in order. */
+function dagKeyMatchesMatch(key, match) {
+  return Array.isArray(key) && key.length === match.length && key.every((name, index) => name === match[index].main)
+}
+
+/**
+ * LOOKUP (§3.1): strict whitelist, 1..4 unique match keys, 1..16 unique projections, FAIL/NULL and the
+ * optional `key`/`maxRows`/`maxBufferBytes` decorations. Duplicate lookups are a runtime concern only.
+ */
+export function validLookupConfig(config) {
+  if (!object(config) || Object.keys(config).some(key => !['key', 'match', 'project', 'onMissing', 'maxRows', 'maxBufferBytes'].includes(key))) return false
+  if (!dagPairRows(config.match, 1, 4, 'main', 'lookup')
+    || !uniqueDagNames(config.match, 'main') || !uniqueDagNames(config.match, 'lookup')) return false
+  if ('key' in config && !dagKeyMatchesMatch(config.key, config.match)) return false
+  if (!dagPairRows(config.project, 1, 16, 'lookup', 'as')
+    || !uniqueDagNames(config.project, 'lookup') || !uniqueDagNames(config.project, 'as')) return false
+  if (!lookupMissingActions.includes(config.onMissing)) return false
+  if ('maxRows' in config && !statefulBudget(config.maxRows, 1, 100000)) return false
+  if ('maxBufferBytes' in config && !statefulBudget(config.maxBufferBytes, 1024, 67108864)) return false
+  return true
+}
+
+/**
+ * JOIN (§4.1): strict whitelist, INNER/LEFT, 1..4 unique keys, optional 1..16 projections (an absent
+ * `project` means every right-side field under its own name) and three optional budgets.
+ */
+export function validJoinConfig(config) {
+  if (!object(config) || Object.keys(config).some(key => !['type', 'keys', 'project', 'maxOutputRows', 'maxBufferBytes', 'maxFanoutPerKey'].includes(key))) return false
+  if (!joinTypes.includes(config.type)) return false
+  if (!dagPairRows(config.keys, 1, 4, 'left', 'right')
+    || !uniqueDagNames(config.keys, 'left') || !uniqueDagNames(config.keys, 'right')) return false
+  if ('project' in config && (!dagPairRows(config.project, 1, 16, 'right', 'as')
+    || !uniqueDagNames(config.project, 'right') || !uniqueDagNames(config.project, 'as'))) return false
+  if ('maxOutputRows' in config && !statefulBudget(config.maxOutputRows, 1, 100000)) return false
+  if ('maxBufferBytes' in config && !statefulBudget(config.maxBufferBytes, 1024, 67108864)) return false
+  if ('maxFanoutPerKey' in config && !statefulBudget(config.maxFanoutPerKey, 1, 1000)) return false
+  return true
+}
+
+/**
+ * Minimal structural draft for the v3/v4 operators (§9). The backend rejects `key`-less or blank names,
+ * so the placeholders are already identifier-legal; the user replaces them with real upstream fields
+ * before preflight, exactly as a draft `emptyChainStep` is completed in the designer.
+ */
+export function emptyFileDagConfig(kind) {
+  if (kind === 'LOOKUP') {
+    return {
+      match: [{ main: 'main_key_1', lookup: 'lookup_key_1' }],
+      project: [{ lookup: 'lookup_value_1', as: 'lookup_value_1' }],
+      onMissing: 'FAIL', maxRows: 10000, maxBufferBytes: 8388608
+    }
+  }
+  if (kind === 'JOIN') {
+    // No `project` yet: the contract default (every right-side field under its own name) is legal.
+    return { type: 'INNER', keys: [{ left: 'left_key_1', right: 'right_key_1' }], maxOutputRows: 10000, maxBufferBytes: 8388608, maxFanoutPerKey: 100 }
+  }
+  return null
+}
+
 export function validFileDagConfig(kind, config) {
   if (!safeDagNumbers(config)) return false
   if (kind === 'UNION_ALL') return object(config) && Object.keys(config).length === 0
+  if (kind === 'LOOKUP') return validLookupConfig(config)
+  if (kind === 'JOIN') return validJoinConfig(config)
   if (kind === 'STRING') return object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
     && config.fields.length >= 1 && config.fields.length <= 256
     && new Set(config.fields.map(field => field?.name)).size === config.fields.length
@@ -535,7 +626,20 @@ export function validFileDagConfig(kind, config) {
         return code >= 32 && (code < 127 || code > 159) && (code < 55296 || code > 57343)
       })
       && stringActions.includes(field.action))
-  return ['FILE_SOURCE', ...chainStepKinds, 'JDBC_SINK'].includes(kind) && validChainConfig(kind, config)
+  return fileDagNodeKinds.includes(kind) && validChainConfig(kind, config)
+}
+
+/** LOOKUP/JOIN take one edge per named side; every other kind keeps the single `in` port. */
+function dagSidePorts(kind) {
+  if (kind === 'LOOKUP') return ['main', 'lookup']
+  if (kind === 'JOIN') return ['left', 'right']
+  return null
+}
+
+function validDagTargetPort(kind, port) {
+  if (kind === 'UNION_ALL') return /^in[0-7]$/.test(port)
+  const sides = dagSidePorts(kind)
+  return sides ? sides.includes(port) : port === 'in'
 }
 
 export function fileDagOrder(definition) {
@@ -551,6 +655,9 @@ export function fileDagOrder(definition) {
   const sources = [...nodes.values()].filter(node => node.kind === 'FILE_SOURCE')
   const sinks = [...nodes.values()].filter(node => node.kind === 'JDBC_SINK')
   if (!sources.length || sources.length > 8 || sinks.length !== 1) return null
+  // §1.3: UNION_ALL is only mandatory while the graph has neither LOOKUP nor JOIN.
+  const kinds = new Set([...nodes.values()].map(node => node.kind))
+  if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('UNION_ALL')) return null
   const incoming = new Map([...nodes.keys()].map(id => [id, []]))
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]))
   const edgeIds = new Set()
@@ -559,8 +666,7 @@ export function fileDagOrder(definition) {
     if (!object(edge) || Object.keys(edge).some(key => !['id', 'source', 'sourcePort', 'target', 'targetPort'].includes(key))
       || !validChainId(edge.id) || edgeIds.has(edge.id) || !nodes.has(edge.source) || !nodes.has(edge.target)
       || edge.source === edge.target || edge.sourcePort !== 'out') return null
-    const target = nodes.get(edge.target)
-    if (target.kind === 'UNION_ALL' ? !/^in[0-7]$/.test(edge.targetPort) : edge.targetPort !== 'in') return null
+    if (!validDagTargetPort(nodes.get(edge.target).kind, edge.targetPort)) return null
     const path = JSON.stringify([edge.source, edge.target])
     if (paths.has(path)) return null
     paths.add(path)
@@ -570,10 +676,20 @@ export function fileDagOrder(definition) {
   }
   for (const node of nodes.values()) {
     const inputs = incoming.get(node.id)
-    if (node.kind === 'FILE_SOURCE' ? inputs.length !== 0 : node.kind === 'UNION_ALL'
-      ? inputs.length < 2 || inputs.length > 8 : inputs.length !== 1) return null
+    const sides = dagSidePorts(node.kind)
+    if (node.kind === 'FILE_SOURCE') {
+      if (inputs.length !== 0) return null
+    } else if (sides) {
+      // Exactly one incoming edge per named side, so both sides are always present.
+      if (inputs.length !== sides.length || sides.some(side => inputs.filter(edge => edge.targetPort === side).length !== 1)) return null
+      // §2.2 state source: the lookup/right side is a dedicated FILE_SOURCE with exactly one out edge.
+      const state = inputs.find(edge => edge.targetPort === sides[1])
+      if (nodes.get(state.source).kind !== 'FILE_SOURCE' || outgoing.get(state.source).length !== 1) return null
+    } else if (node.kind === 'UNION_ALL') {
+      if (inputs.length < 2 || inputs.length > 8) return null
+      if (inputs.map(edge => edge.targetPort).sort().some((port, index) => port !== `in${index}`)) return null
+    } else if (inputs.length !== 1) return null
     if (node.kind === 'JDBC_SINK' ? outgoing.get(node.id).length !== 0 : outgoing.get(node.id).length === 0) return null
-    if (node.kind === 'UNION_ALL' && inputs.map(edge => edge.targetPort).sort().some((port, index) => port !== `in${index}`)) return null
   }
   const remaining = new Map([...incoming].map(([id, entries]) => [id, entries.length]))
   const ready = [...nodes.keys()].filter(id => remaining.get(id) === 0).sort()

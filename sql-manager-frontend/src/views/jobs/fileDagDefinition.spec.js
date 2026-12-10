@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canEditDefinition, chainStepKinds, cloneJson, createFileDagDefinition, draftPayload, emptyDraft, fileDagOrder, parseFileDagJson, readDraft, validFileDagConfig } from './flowDefinition'
+import { canEditDefinition, chainStepKinds, cloneJson, createFileDagDefinition, draftPayload, emptyDraft, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, isFileDagDefinition, parseFileDagJson, readDraft, validFileDagConfig } from './flowDefinition'
 
 const edge = (id, source, target, targetPort = 'in') => ({ id, source, sourcePort: 'out', target, targetPort })
 function definition() {
@@ -120,5 +120,271 @@ describe('bounded file DAG lossless draft contract', () => {
     expect(parseFileDagJson(JSON.stringify(value))).toEqual(value)
     expect(validFileDagConfig('FILTER', { predicate: { op: 'EQ', field: 'id', value: value.value } })).toBe(true)
     expect(() => parseFileDagJson('{')).toThrow()
+  })
+})
+const dagSource = name => ({ assetId: `asset-${name}`, format: 'NDJSON', fields: [{ name: 'id', type: 'INT64', nullable: false }] })
+const dagSink = () => ({ dataSourceId: 3, schema: 'public', table: 'rows' })
+const dagLookup = () => ({ match: [{ main: 'id', lookup: 'uid' }], project: [{ lookup: 'name', as: 'user_name' }], onMissing: 'FAIL' })
+const dagJoin = () => ({ type: 'INNER', keys: [{ left: 'id', right: 'uid' }] })
+const dagSides = kind => kind === 'LOOKUP' ? ['main', 'lookup'] : ['left', 'right']
+const dagTransform = kind => kind === 'LOOKUP'
+  ? { id: 'lk', kind, config: dagLookup() } : { id: 'jn', kind, config: dagJoin() }
+/** Minimal legal v3/v4 graph: read_a -> main/left, read_b -> lookup/right, operator -> sink. */
+function dagOperatorGraph(kind) {
+  const transform = dagTransform(kind)
+  const [streamed, state] = dagSides(kind)
+  return {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'read_a', kind: 'FILE_SOURCE', config: dagSource('a') },
+      { id: 'read_b', kind: 'FILE_SOURCE', config: dagSource('b') },
+      transform,
+      { id: 'sink', kind: 'JDBC_SINK', config: dagSink() }
+    ],
+    edges: [
+      edge('a_out', 'read_a', transform.id, streamed),
+      edge('b_out', 'read_b', transform.id, state),
+      edge('op_out', transform.id, 'sink')
+    ]
+  }
+}
+const dagNodeOf = (graph, id) => graph.nodes.find(node => node.id === id)
+
+describe('file DAG capability detection and LOOKUP/JOIN topology', () => {
+  it.each(['LOOKUP', 'JOIN'])('routes a %s graph into the file DAG contract without UNION_ALL', kind => {
+    const graph = dagOperatorGraph(kind)
+    expect(isFileDagDefinition(graph)).toBe(true)
+    expect(canEditDefinition(graph)).toBe(true)
+    expect(fileDagOrder(graph)).toEqual(['read_a', 'read_b', kind === 'LOOKUP' ? 'lk' : 'jn', 'sink'])
+    // Both new kinds are part of the edited node-kind surface, and neither replaces UNION_ALL.
+    expect(fileDagNodeKinds).toEqual(expect.arrayContaining(['UNION_ALL', 'LOOKUP', 'JOIN']))
+    expect(fileDagNodeKinds).not.toContain('ASSERT')
+  })
+
+  it('keeps a protocol-2 transform chain outside the file DAG contract', () => {
+    const graph = {
+      protocolVersion: 2,
+      nodes: [
+        { id: 'read_a', kind: 'FILE_SOURCE', config: dagSource('a') },
+        { id: 'm1', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+        { id: 'm2', kind: 'FILTER', config: { predicate: { op: 'IS_NOT_NULL', field: 'id' } } },
+        { id: 'sink', kind: 'JDBC_SINK', config: dagSink() }
+      ],
+      edges: [edge('m1_in', 'read_a', 'm1'), edge('m2_in', 'm1', 'm2'), edge('sink_in', 'm2', 'sink')]
+    }
+    expect(isFileDagDefinition(graph)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+
+  it('does not route a UNION_ALL-free graph without LOOKUP or JOIN into the DAG contract', () => {
+    const graph = {
+      protocolVersion: 2,
+      nodes: [
+        { id: 'read_a', kind: 'FILE_SOURCE', config: dagSource('a') },
+        { id: 'm1', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+        { id: 'm2', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+        { id: 'sink', kind: 'JDBC_SINK', config: dagSink() }
+      ],
+      edges: [edge('m1_in', 'read_a', 'm1'), edge('m2_in', 'm1', 'm2'), edge('sink_in', 'm2', 'sink')]
+    }
+    expect(isFileDagDefinition(graph)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+})
+
+describe('validFileDagConfig LOOKUP contract', () => {
+  it.each(Object.entries({
+    'one match key and one projection': dagLookup(),
+    'the optional key repeating match[].main': { ...dagLookup(), key: ['id'] },
+    'four match keys with sixteen projections': {
+      match: [{ main: 'a', lookup: 'x' }, { main: 'b', lookup: 'y' }, { main: 'c', lookup: 'z' }, { main: 'd', lookup: 'w' }],
+      project: Array.from({ length: 16 }, (_, index) => ({ lookup: `value_${index}`, as: `alias_${index}` })),
+      onMissing: 'NULL'
+    },
+    'the lower budget bounds': { ...dagLookup(), maxRows: 1, maxBufferBytes: 1024 },
+    'the upper budget bounds': { ...dagLookup(), maxRows: 100000, maxBufferBytes: 67108864 },
+    'non-ASCII identifiers without controls': { match: [{ main: '名称', lookup: 'uid' }], project: [{ lookup: '名字', as: '输出名' }], onMissing: 'FAIL' }
+  }))('accepts %s', (_label, config) => {
+    expect(validFileDagConfig('LOOKUP', config)).toBe(true)
+  })
+
+  it.each(Object.entries({
+    'a missing match list': {},
+    'an unknown key': { ...dagLookup(), maxOutputRows: 10 },
+    'an empty match list': { ...dagLookup(), match: [] },
+    'five match keys': { ...dagLookup(), match: Array.from({ length: 5 }, (_, index) => ({ main: `m${index}`, lookup: `l${index}` })) },
+    'a duplicate main name': { ...dagLookup(), match: [{ main: 'id', lookup: 'uid' }, { main: 'id', lookup: 'other' }] },
+    'a duplicate lookup name': { ...dagLookup(), match: [{ main: 'id', lookup: 'uid' }, { main: 'other', lookup: 'uid' }] },
+    'a match row with an extra key': { ...dagLookup(), match: [{ main: 'id', lookup: 'uid', type: 'INT64' }] },
+    'a blank main name': { ...dagLookup(), match: [{ main: '   ', lookup: 'uid' }] },
+    'a control character in a lookup name': { ...dagLookup(), match: [{ main: 'id', lookup: `u${String.fromCharCode(0)}id` }] },
+    'a name longer than 128 characters': { ...dagLookup(), match: [{ main: 'i'.repeat(129), lookup: 'uid' }] },
+    'a key that disagrees with match[].main': { ...dagLookup(), key: ['uid'] },
+    'a key with the wrong length': { ...dagLookup(), key: [] },
+    'a key that is not an array': { ...dagLookup(), key: 'id' },
+    'an empty project list': { ...dagLookup(), project: [] },
+    'seventeen projections': { ...dagLookup(), project: Array.from({ length: 17 }, (_, index) => ({ lookup: `value_${index}`, as: `alias_${index}` })) },
+    'a duplicate projection source': { ...dagLookup(), project: [{ lookup: 'name', as: 'a' }, { lookup: 'name', as: 'b' }] },
+    'a duplicate projection alias': { ...dagLookup(), project: [{ lookup: 'name', as: 'a' }, { lookup: 'level', as: 'a' }] },
+    'a projection row with an unknown key': { ...dagLookup(), project: [{ lookup: 'name', target: 'a' }] },
+    'a missing onMissing': { match: [{ main: 'id', lookup: 'uid' }], project: [{ lookup: 'name', as: 'user_name' }] },
+    'an unknown onMissing': { ...dagLookup(), onMissing: 'DROP' },
+    'a zero maxRows': { ...dagLookup(), maxRows: 0 },
+    'a maxRows above the bound': { ...dagLookup(), maxRows: 100001 },
+    'a fractional maxRows': { ...dagLookup(), maxRows: 1.5 },
+    'a maxBufferBytes below the bound': { ...dagLookup(), maxBufferBytes: 1023 },
+    'a maxBufferBytes above the bound': { ...dagLookup(), maxBufferBytes: 67108865 }
+  }))('rejects %s', (_label, config) => {
+    expect(validFileDagConfig('LOOKUP', config)).toBe(false)
+  })
+})
+
+describe('validFileDagConfig JOIN contract', () => {
+  it.each(Object.entries({
+    'the contract example': { type: 'LEFT', keys: [{ left: 'id', right: 'uid' }], project: [{ right: 'name', as: 'user_name' }], maxOutputRows: 10000, maxBufferBytes: 8388608, maxFanoutPerKey: 100 },
+    'an absent optional projection': dagJoin(),
+    'four keys with sixteen projections': {
+      type: 'LEFT',
+      keys: [{ left: 'a', right: 'v' }, { left: 'b', right: 'w' }, { left: 'c', right: 'x' }, { left: 'd', right: 'y' }],
+      project: Array.from({ length: 16 }, (_, index) => ({ right: `field_${index}`, as: `alias_${index}` }))
+    },
+    'the lower budget bounds': { ...dagJoin(), maxOutputRows: 1, maxBufferBytes: 1024, maxFanoutPerKey: 1 },
+    'the upper budget bounds': { ...dagJoin(), maxOutputRows: 100000, maxBufferBytes: 67108864, maxFanoutPerKey: 1000 }
+  }))('accepts %s', (_label, config) => {
+    expect(validFileDagConfig('JOIN', config)).toBe(true)
+  })
+
+  it.each(Object.entries({
+    'a missing type and keys': {},
+    'an unknown key': { ...dagJoin(), maxRows: 10 },
+    'a missing type': { keys: [{ left: 'id', right: 'uid' }] },
+    'an unsupported join type': { ...dagJoin(), type: 'FULL' },
+    'a lowercase join type': { ...dagJoin(), type: 'inner' },
+    'an empty key list': { ...dagJoin(), keys: [] },
+    'five equality keys': { ...dagJoin(), keys: Array.from({ length: 5 }, (_, index) => ({ left: `l${index}`, right: `r${index}` })) },
+    'a duplicate left name': { ...dagJoin(), keys: [{ left: 'id', right: 'uid' }, { left: 'id', right: 'other' }] },
+    'a duplicate right name': { ...dagJoin(), keys: [{ left: 'id', right: 'uid' }, { left: 'other', right: 'uid' }] },
+    'a key row with an extra key': { ...dagJoin(), keys: [{ left: 'id', right: 'uid', type: 'INT64' }] },
+    'a blank right name': { ...dagJoin(), keys: [{ left: 'id', right: ' ' }] },
+    'a surrogate in a left name': { ...dagJoin(), keys: [{ left: String.fromCharCode(0xd800), right: 'uid' }] },
+    'an explicitly empty projection list': { ...dagJoin(), project: [] },
+    'seventeen projections': { ...dagJoin(), project: Array.from({ length: 17 }, (_, index) => ({ right: `field_${index}`, as: `alias_${index}` })) },
+    'a duplicate projection source': { ...dagJoin(), project: [{ right: 'name', as: 'a' }, { right: 'name', as: 'b' }] },
+    'a duplicate projection alias': { ...dagJoin(), project: [{ right: 'name', as: 'a' }, { right: 'level', as: 'a' }] },
+    'a zero maxOutputRows': { ...dagJoin(), maxOutputRows: 0 },
+    'a maxOutputRows above the bound': { ...dagJoin(), maxOutputRows: 100001 },
+    'a maxBufferBytes below the bound': { ...dagJoin(), maxBufferBytes: 1023 },
+    'a maxBufferBytes above the bound': { ...dagJoin(), maxBufferBytes: 67108865 },
+    'a zero maxFanoutPerKey': { ...dagJoin(), maxFanoutPerKey: 0 },
+    'a maxFanoutPerKey above the bound': { ...dagJoin(), maxFanoutPerKey: 1001 }
+  }))('rejects %s', (_label, config) => {
+    expect(validFileDagConfig('JOIN', config)).toBe(false)
+  })
+})
+
+describe('fileDagOrder LOOKUP/JOIN ports and state sources', () => {
+  it.each([
+    ['a lookup edge on a plain input port', 'LOOKUP', graph => { graph.edges[0].targetPort = 'in' }],
+    ['a lookup edge on the union port family', 'LOOKUP', graph => { graph.edges[0].targetPort = 'in0' }],
+    ['a lookup edge on the join left port', 'LOOKUP', graph => { graph.edges[0].targetPort = 'left' }],
+    ['two lookup edges on one port', 'LOOKUP', graph => { graph.edges[1].targetPort = 'main' }],
+    ['a third lookup input', 'LOOKUP', graph => {
+      graph.nodes.push({ id: 'read_c', kind: 'FILE_SOURCE', config: dagSource('c') })
+      graph.edges.push(edge('c_out', 'read_c', 'lk', 'lookup'))
+    }],
+    ['a join edge on the lookup port', 'JOIN', graph => { graph.edges[0].targetPort = 'lookup' }],
+    ['a join edge on a plain input port', 'JOIN', graph => { graph.edges[0].targetPort = 'in' }],
+    ['two join edges on the right port', 'JOIN', graph => { graph.edges[0].targetPort = 'right' }],
+    ['a lookup node without its main input', 'LOOKUP', graph => { graph.edges.shift() }],
+    ['a join node without its right input', 'JOIN', graph => { graph.edges.splice(1, 1) }]
+  ])('rejects %s', (_label, kind, mutate) => {
+    const graph = dagOperatorGraph(kind)
+    mutate(graph)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+
+  it('requires the lookup side to be a dedicated FILE_SOURCE with a single out edge', () => {
+    const graph = dagOperatorGraph('LOOKUP')
+    graph.nodes.push({ id: 'm', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } })
+    graph.edges = [
+      edge('a_out', 'read_a', 'lk', 'main'),
+      edge('b_to_m', 'read_b', 'm'),
+      edge('m_to_lk', 'm', 'lk', 'lookup'),
+      edge('lk_out', 'lk', 'sink')
+    ]
+    expect(canEditDefinition(graph)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+
+  it('rejects a state source that feeds more than one port', () => {
+    const graph = dagOperatorGraph('LOOKUP')
+    graph.nodes.push({ id: 'lk2', kind: 'LOOKUP', config: dagLookup() })
+    graph.edges = [
+      edge('a_out', 'read_a', 'lk', 'main'),
+      edge('b_out', 'read_b', 'lk', 'lookup'),
+      edge('lk_to_lk2', 'lk', 'lk2', 'main'),
+      edge('b_second', 'read_b', 'lk2', 'lookup'),
+      edge('lk2_out', 'lk2', 'sink')
+    ]
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+
+  it('accepts one dedicated state source per LOOKUP state port', () => {
+    const graph = dagOperatorGraph('LOOKUP')
+    graph.nodes.push({ id: 'lk2', kind: 'LOOKUP', config: dagLookup() })
+    graph.nodes.push({ id: 'read_c', kind: 'FILE_SOURCE', config: dagSource('c') })
+    graph.edges = [
+      edge('a_out', 'read_a', 'lk', 'main'),
+      edge('b_out', 'read_b', 'lk', 'lookup'),
+      edge('lk_to_lk2', 'lk', 'lk2', 'main'),
+      edge('c_out', 'read_c', 'lk2', 'lookup'),
+      edge('lk2_out', 'lk2', 'sink')
+    ]
+    expect(fileDagOrder(graph)).toEqual(['read_a', 'read_b', 'lk', 'read_c', 'lk2', 'sink'])
+  })
+
+  it('rejects blank names instead of accepting an unfilled draft graph', () => {
+    const graph = dagOperatorGraph('LOOKUP')
+    dagNodeOf(graph, 'lk').config.match = [{ main: '', lookup: '' }]
+    expect(validFileDagConfig('LOOKUP', dagNodeOf(graph, 'lk').config)).toBe(false)
+    expect(fileDagOrder(graph)).toBeNull()
+  })
+})
+
+describe('minimal LOOKUP/JOIN draft factory', () => {
+  it('returns structurally valid drafts that only need wiring', () => {
+    const lookup = emptyFileDagConfig('LOOKUP')
+    const join = emptyFileDagConfig('JOIN')
+    expect(lookup).toEqual(expect.objectContaining({ onMissing: 'FAIL' }))
+    expect(lookup.match).toHaveLength(1)
+    expect(lookup.project).toHaveLength(1)
+    expect(join.type).toBe('INNER')
+    expect(join.keys).toHaveLength(1)
+    // The absent JOIN projection is the contract default: every right-side field under its own name.
+    expect(join).not.toHaveProperty('project')
+    expect(validFileDagConfig('LOOKUP', lookup)).toBe(true)
+    expect(validFileDagConfig('JOIN', join)).toBe(true)
+    expect(emptyFileDagConfig('MAP')).toBeNull()
+  })
+
+  it.each(['LOOKUP', 'JOIN'])('wires a fresh %s draft into a legal graph', kind => {
+    const graph = dagOperatorGraph(kind)
+    dagNodeOf(graph, kind === 'LOOKUP' ? 'lk' : 'jn').config = emptyFileDagConfig(kind)
+    expect(fileDagOrder(graph)).not.toBeNull()
+    expect(draftPayload(readDraft({ name: kind, definition: graph })).definition).toEqual(graph)
+  })
+
+  it('preserves an explicit LOOKUP key and a JOIN projection through read/save', () => {
+    const lookup = dagOperatorGraph('LOOKUP')
+    dagNodeOf(lookup, 'lk').config.key = ['id']
+    const join = dagOperatorGraph('JOIN')
+    dagNodeOf(join, 'jn').config.project = [{ right: 'name', as: 'user_name' }]
+    for (const graph of [lookup, join]) {
+      const original = cloneJson(graph)
+      const draft = readDraft({ name: 'operators', definition: graph })
+      expect(draft.dag.enabled).toBe(true)
+      expect(draftPayload(draft).definition).toEqual(original)
+      expect(draft.dag.definition).not.toBe(graph)
+    }
   })
 })
