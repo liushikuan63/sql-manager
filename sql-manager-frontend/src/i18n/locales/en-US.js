@@ -284,7 +284,7 @@ export default {
       sourcesLoading: 'Loading target data sources…',
       sourcesHint: 'Showing {count} of {total}. Search by name when the first 100 results do not include your target.',
       currentSource: 'Current data source (ID {id})',
-      hint: 'Protocol 2: 1–8 file sources, explicit UNION_ALL, MAP / FILTER / TYPE_CAST / NULL_POLICY / STRING branches, LOOKUP / JOIN nodes and one JDBC sink; at most 32 nodes and 64 edges. Editing never starts a run.',
+      hint: 'Protocol 2: 1–8 file sources, explicit UNION_ALL, MAP / FILTER / TYPE_CAST / NULL_POLICY / STRING branches, LOOKUP / JOIN / SUBFLOW nodes and one JDBC sink; at most 32 nodes and 64 edges. Editing never starts a run.',
       diagram: 'File DAG nodes and connections',
       nodes: 'Node configuration',
       nodeKind: 'New node type',
@@ -332,7 +332,18 @@ export default {
       maxRows: 'Materialized row limit (1–100000)',
       maxBufferBytes: 'Materialized byte limit (1024–67108864)',
       maxOutputRows: 'Cumulative output row limit (1–100000)',
-      maxFanoutPerKey: 'Maximum matches per key (1–1000)'
+      maxFanoutPerKey: 'Maximum matches per key (1–1000)',
+      subflowHint: 'SUBFLOW inlines one published flow version at compile time: it needs exactly one in-port edge and at least one out edge, is never a source or a sink, and references only a published versionNo (draft and latest are rejected). inputMap renames the incoming outer fields to the inner source fields in order; outputMap renames the inner sink fields back to the outer fields in order. Fields outside the maps are dropped, and preflight rejects an unpublished or stale reference.',
+      subflowFlowId: 'Referenced flow ID (published)',
+      subflowVersionNo: 'Referenced published version number',
+      subflowInputMap: 'Input mapping (outer → inner, 1–256)',
+      subflowOutputMap: 'Output mapping (inner → outer, 1–256)',
+      subflowOuter: 'Outer field name',
+      subflowInner: 'Inner field name',
+      addSubflowInput: 'Add input mapping row',
+      removeSubflowInput: 'Remove input mapping row',
+      addSubflowOutput: 'Add output mapping row',
+      removeSubflowOutput: 'Remove output mapping row'
     },
     chain: {
       enabled: 'Enable bounded transform chain',

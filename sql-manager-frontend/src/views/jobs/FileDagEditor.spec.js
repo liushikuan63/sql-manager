@@ -5,7 +5,7 @@ import { defineComponent, h, nextTick, reactive } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import FileDagEditor from './FileDagEditor.vue'
-import { cloneJson, createFileDagDefinition, emptyDraft, emptyFileDagConfig } from './flowDefinition'
+import { cloneJson, createFileDagDefinition, emptyDraft, emptyFileDagConfig, validSubflowConfig } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
@@ -391,7 +391,7 @@ describe('file DAG editor LOOKUP and JOIN nodes', () => {
   it('adds and removes LOOKUP and JOIN from the contract draft', async () => {
     render()
     expect(wrapper.get('[data-testid="dag-new-kind"]').findAll('option').map(option => option.text()))
-      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'UNION_ALL', 'LOOKUP', 'JOIN'])
+      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW'])
     await wrapper.get('[data-testid="dag-new-kind"]').setValue('LOOKUP')
     await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
     await flushPromises()
@@ -572,6 +572,143 @@ describe('file DAG editor LOOKUP and JOIN nodes', () => {
       await wrapper.get('[data-testid="dag-join-project-as-0"]').setValue('user_name')
       await wrapper.get('[data-testid="dag-join-project-remove-0"]').trigger('click')
       await wrapper.get('[data-testid="dag-join-type"]').setValue('LEFT')
+    } finally {
+      error.mockRestore()
+      warn.mockRestore()
+    }
+    expect(messages).toEqual([])
+  })
+})
+
+/** Minimal legal v5 graph: read_a -> SUBFLOW -> MAP -> sink, with no UNION_ALL anywhere. */
+const subflowConfig = () => ({
+  flowId: '0b6b6e2f-5b8c-4a45-9d5b-4f5c9d5f7c11',
+  versionNo: 3,
+  inputMap: [{ outer: 'id', inner: 'uid' }],
+  outputMap: [{ inner: 'uid', outer: 'id' }]
+})
+function subflowDefinition(config = subflowConfig()) {
+  return {
+    protocolVersion: 2,
+    nodes: [
+      { id: 'read_a', kind: 'FILE_SOURCE', config: { assetId: 'asset-a', format: 'CSV', fields: [{ name: 'id', type: 'INT64', nullable: false }] } },
+      { id: 'sf', kind: 'SUBFLOW', config },
+      { id: 'm', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'id' }] } },
+      { id: 'sink', kind: 'JDBC_SINK', config: { dataSourceId: 3, schema: 'public', table: 'rows' } }
+    ],
+    edges: [
+      { id: 'a_out', source: 'read_a', sourcePort: 'out', target: 'sf', targetPort: 'in' },
+      { id: 'sf_out', source: 'sf', sourcePort: 'out', target: 'm', targetPort: 'in' },
+      { id: 'm_out', source: 'm', sourcePort: 'out', target: 'sink', targetPort: 'in' }
+    ]
+  }
+}
+
+describe('file DAG editor SUBFLOW node', () => {
+  it('offers SUBFLOW as an addable kind and adds it from the contract draft', async () => {
+    render()
+    expect(wrapper.get('[data-testid="dag-new-kind"]').findAll('option').map(option => option.text())).toContain('SUBFLOW')
+    await wrapper.get('[data-testid="dag-new-kind"]').setValue('SUBFLOW')
+    await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
+    await flushPromises()
+    const added = wrapper.props('definition').nodes.at(-1)
+    expect(added).toMatchObject({ id: 'subflow_1', kind: 'SUBFLOW' })
+    expect(added.config).toEqual(emptyFileDagConfig('SUBFLOW'))
+    expect(added.config.flowId).toBe('')
+    expect(wrapper.get('[data-testid="dag-subflow-hint"]').text()).toContain('versionNo')
+    // The draft is not publishable yet, but the node is real and deletable like LOOKUP/JOIN.
+    expect(wrapper.get('[data-testid="dag-remove-node"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-remove-node"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.props('definition').nodes.some(node => node.id === 'subflow_1')).toBe(false)
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+  })
+
+  it('shows and edits the referenced flowId and versionNo', async () => {
+    render(subflowDefinition())
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue('sf')
+    const config = () => wrapper.props('definition').nodes.find(node => node.id === 'sf').config
+    expect(wrapper.get('[data-testid="dag-subflow-flow-id"]').element.value).toBe('0b6b6e2f-5b8c-4a45-9d5b-4f5c9d5f7c11')
+    expect(wrapper.get('[data-testid="dag-subflow-version-no"]').element.value).toBe('3')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    await wrapper.get('[data-testid="dag-subflow-flow-id"]').setValue('other_flow-2')
+    expect(config().flowId).toBe('other_flow-2')
+    await wrapper.get('[data-testid="dag-subflow-version-no"]').setValue('7')
+    expect(config().versionNo).toBe(7)
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    // An unpublished/blank reference is a draft: it stays editable but blocks save and preflight.
+    await wrapper.get('[data-testid="dag-subflow-flow-id"]').setValue('')
+    expect(config().flowId).toBe('')
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-subflow-version-no"]').setValue('0')
+    expect(config().versionNo).toBe(0)
+    expect(validSubflowConfig(config())).toBe(false)
+  })
+
+  it('edits both mapping row lists and enforces the 1..256 row bounds', async () => {
+    render(subflowDefinition())
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue('sf')
+    const config = () => wrapper.props('definition').nodes.find(node => node.id === 'sf').config
+    expect(wrapper.get('[data-testid="dag-subflow-input-outer-0"]').element.value).toBe('id')
+    expect(wrapper.get('[data-testid="dag-subflow-input-inner-0"]').element.value).toBe('uid')
+    expect(wrapper.get('[data-testid="dag-subflow-output-inner-0"]').element.value).toBe('uid')
+    expect(wrapper.get('[data-testid="dag-subflow-output-outer-0"]').element.value).toBe('id')
+    await wrapper.get('[data-testid="dag-subflow-input-outer-0"]').setValue('source_id')
+    await wrapper.get('[data-testid="dag-subflow-input-inner-0"]').setValue('inner_id')
+    expect(config().inputMap).toEqual([{ outer: 'source_id', inner: 'inner_id' }])
+    await wrapper.get('[data-testid="dag-subflow-output-inner-0"]').setValue('inner_out')
+    await wrapper.get('[data-testid="dag-subflow-output-outer-0"]').setValue('target_out')
+    expect(config().outputMap).toEqual([{ inner: 'inner_out', outer: 'target_out' }])
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    // The single row of each map is the contract minimum and cannot be deleted.
+    expect(wrapper.get('[data-testid="dag-subflow-input-remove-0"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="dag-subflow-output-remove-0"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="dag-subflow-input-add"]').trigger('click')
+    expect(config().inputMap).toHaveLength(2)
+    expect(config().inputMap[1]).toEqual({ outer: '', inner: '' })
+    expect(wrapper.emitted('validity').at(-1)).toEqual([false])
+    await wrapper.get('[data-testid="dag-subflow-input-remove-1"]').trigger('click')
+    await wrapper.get('[data-testid="dag-subflow-output-add"]').trigger('click')
+    expect(config().outputMap).toHaveLength(2)
+    expect(config().outputMap[1]).toEqual({ inner: '', outer: '' })
+    await wrapper.get('[data-testid="dag-subflow-output-remove-1"]').trigger('click')
+    expect(config().outputMap).toHaveLength(1)
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+  })
+
+  it('labels every SUBFLOW control for assistive technology', async () => {
+    render(subflowDefinition())
+    await wrapper.get('[data-testid="dag-selected-node"]').setValue('sf')
+    const panel = wrapper.get('.dag-node-panel')
+    const controls = panel.findAll('.dag-block input, .dag-input-grid input, .dag-input-grid select')
+    expect(controls.length).toBeGreaterThan(0)
+    for (const control of controls) expect(control.attributes('aria-label')).toBeTruthy()
+    for (const button of panel.findAll('.dag-block button')) expect(button.attributes('aria-label')).toBeTruthy()
+    expect(panel.findAll('[data-testid^="dag-subflow-"]').length).toBeGreaterThan(0)
+  })
+
+  it('adds and edits SUBFLOW without console errors or warnings', async () => {
+    const messages = []
+    const error = vi.spyOn(console, 'error').mockImplementation((...args) => messages.push(args))
+    const warn = vi.spyOn(console, 'warn').mockImplementation((...args) => messages.push(args))
+    try {
+      render()
+      await wrapper.get('[data-testid="dag-new-kind"]').setValue('SUBFLOW')
+      await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="dag-subflow-flow-id"]').setValue('published_flow')
+      await wrapper.get('[data-testid="dag-subflow-input-outer-0"]').setValue('id')
+      await wrapper.get('[data-testid="dag-subflow-input-add"]').trigger('click')
+      await wrapper.get('[data-testid="dag-subflow-input-inner-1"]').setValue('name')
+      await wrapper.get('[data-testid="dag-subflow-output-add"]').trigger('click')
+      await wrapper.get('[data-testid="dag-subflow-output-outer-1"]').setValue('name')
+      await wrapper.get('[data-testid="dag-subflow-input-remove-1"]').trigger('click')
+      wrapper.unmount()
+      wrapper = null
+      render(subflowDefinition())
+      await wrapper.get('[data-testid="dag-selected-node"]').setValue('sf')
+      await wrapper.get('[data-testid="dag-subflow-version-no"]').setValue('4')
     } finally {
       error.mockRestore()
       warn.mockRestore()
