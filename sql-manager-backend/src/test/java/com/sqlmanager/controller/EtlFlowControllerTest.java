@@ -7,6 +7,7 @@ import com.sqlmanager.config.RoleAuthorizationInterceptor;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlFlowStore;
+import com.sqlmanager.service.etl.EtlFlowStore.ReleaseSource;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
 import com.sqlmanager.service.etl.EtlEnvironment;
@@ -38,6 +39,7 @@ class EtlFlowControllerTest {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String FLOW = "10000000-0000-0000-0000-000000000001";
     private static final String VERSION = "20000000-0000-0000-0000-000000000001";
+    private static final String RELEASE = "40000000-0000-0000-0000-000000000001";
     private static final String CREATE = "{\"name\":\"Flow A\",\"description\":\"sample\","
             + "\"definition\":{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}}";
     private EtlFlowStore store;
@@ -516,6 +518,149 @@ class EtlFlowControllerTest {
                     .contentType(MediaType.APPLICATION_JSON).content("{}")).andExpect(status().isForbidden());
         }
         verifyNoInteractions(store, compiler, dataSources);
+    }
+
+    @Test
+    void promotionDiffIsReadOnlyAndReadableByViewer() throws Exception {
+        ObjectNode definition = (ObjectNode) JSON.readTree("{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}");
+        when(store.getFlow(FLOW)).thenReturn(Collections.singletonMap("id", FLOW));
+        ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 1);
+        snapshot.set("definition", definition);
+        Map<String, Object> version = new LinkedHashMap<>();
+        version.put("id", VERSION); version.put("versionNo", 3L);
+        version.put("snapshotHash", String.join("", Collections.nCopies(64, "a")));
+        version.put("snapshot", snapshot);
+        when(store.latestVersion(FLOW)).thenReturn(version);
+        when(store.definitionHash(any(JsonNode.class))).thenReturn(String.join("", Collections.nCopies(64, "b")));
+        String body = "{\"source\":{\"format\":\"SQL_MANAGER_ETL_FLOW\",\"formatVersion\":1,\"name\":\"Flow A\","
+                + "\"definition\":{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}},"
+                + "\"targetFlowId\":\"" + FLOW + "\",\"limit\":200}";
+        http.perform(post("/etl/flows/promotion/diff").requestAttr("role", "VIEWER").requestAttr("userId", 8L)
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.identical").value(true))
+                .andExpect(jsonPath("$.data.changes").isEmpty())
+                .andExpect(jsonPath("$.data.target.versionId").value(VERSION))
+                .andExpect(jsonPath("$.data.target.versionNo").value(3));
+        verify(store).latestVersion(FLOW);
+        verify(store, never()).release(anyLong(), anyString(), anyLong(), anyString(), any(), anyString());
+        verify(store, never()).rollbackRelease(anyLong(), anyString(), anyString(), anyLong(), anyString());
+        verify(store, never()).create(anyLong(), anyString(), anyString(), anyString(), any());
+        verifyNoInteractions(compiler);
+
+        when(store.getVersion(FLOW, VERSION)).thenReturn(version);
+        String explicitTarget = body.replace("\"limit\":200",
+                "\"targetVersionId\":\"" + VERSION + "\",\"limit\":200");
+        http.perform(post("/etl/flows/promotion/diff").requestAttr("role", "VIEWER")
+                        .contentType(MediaType.APPLICATION_JSON).content(explicitTarget))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.identical").value(true));
+        verify(store).getVersion(FLOW, VERSION);
+    }
+
+    @Test
+    void promotionDiffRejectsInvalidSourceAndTargetMismatch() throws Exception {
+        String invalidSource = "{\"source\":{\"format\":\"WRONG\",\"formatVersion\":1,\"name\":\"Flow A\","
+                + "\"definition\":{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}},"
+                + "\"targetFlowId\":\"" + FLOW + "\"}";
+        http.perform(operator(post("/etl/flows/promotion/diff")).content(invalidSource))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value("ETL_PROMOTION_INVALID"));
+        http.perform(operator(post("/etl/flows/promotion/diff"))
+                        .content("{\"source\":{\"format\":\"SQL_MANAGER_ETL_FLOW\",\"formatVersion\":1,\"name\":\"F\","
+                                + "\"definition\":{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}},\"targetFlowId\":\""
+                                + FLOW + "\",\"limit\":0}"))
+                .andExpect(status().isUnprocessableEntity())
+                .andExpect(jsonPath("$.message").value("ETL_PROMOTION_INVALID"));
+        verifyNoInteractions(store);
+
+        when(store.getFlow(FLOW)).thenReturn(Collections.singletonMap("id", FLOW));
+        when(store.latestVersion(FLOW)).thenReturn(null);
+        String valid = "{\"source\":{\"format\":\"SQL_MANAGER_ETL_FLOW\",\"formatVersion\":1,\"name\":\"Flow A\","
+                + "\"definition\":{\"protocolVersion\":1,\"nodes\":[],\"edges\":[]}},"
+                + "\"targetFlowId\":\"" + FLOW + "\"}";
+        http.perform(operator(post("/etl/flows/promotion/diff")).content(valid))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("ETL_PROMOTION_TARGET_MISMATCH"));
+
+        when(store.latestVersion(FLOW)).thenThrow(new EtlFlowException("ETL_NOT_FOUND", 404));
+        http.perform(operator(post("/etl/flows/promotion/diff")).content(valid))
+                .andExpect(status().isNotFound())
+                .andExpect(jsonPath("$.message").value("ETL_NOT_FOUND"));
+
+        reset(store);
+        when(store.getFlow(FLOW)).thenReturn(Collections.singletonMap("id", FLOW));
+        when(store.getVersion(FLOW, VERSION)).thenThrow(new EtlFlowException("ETL_NOT_FOUND", 404));
+        String foreign = valid.replace("\"targetFlowId\":\"" + FLOW + "\"",
+                "\"targetFlowId\":\"" + FLOW + "\",\"targetVersionId\":\"" + VERSION + "\"");
+        http.perform(operator(post("/etl/flows/promotion/diff")).content(foreign))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("ETL_PROMOTION_TARGET_MISMATCH"));
+    }
+
+    @Test
+    void releaseAndRollbackRoutesReturn201And200WithTrustedActorAndKey() throws Exception {
+        Map<String, Object> release = new LinkedHashMap<>();
+        release.put("id", RELEASE); release.put("releaseNo", 1L); release.put("action", "RELEASE");
+        when(store.release(eq(7L), eq(FLOW), eq(3L), eq(VERSION), any(ReleaseSource.class), eq("release-key")))
+                .thenReturn(release);
+        String releaseBody = "{\"expectedRevision\":3,\"versionId\":\"" + VERSION + "\","
+                + "\"source\":{\"kind\":\"GIT\",\"ref\":\"refs/tags/v1\",\"commit\":\"cccccccccccccccccccccccccccccccccccccccc\"}}";
+        http.perform(operator(post("/etl/flows/" + FLOW + "/releases"))
+                        .header("Idempotency-Key", "release-key").content(releaseBody))
+                .andExpect(status().isCreated()).andExpect(jsonPath("$.data.id").value(RELEASE))
+                .andExpect(jsonPath("$.data.releaseNo").value(1));
+        verify(store).release(eq(7L), eq(FLOW), eq(3L), eq(VERSION), any(ReleaseSource.class), eq("release-key"));
+
+        Map<String, Object> rollback = new LinkedHashMap<>();
+        rollback.put("id", "50000000-0000-0000-0000-000000000001"); rollback.put("action", "ROLLBACK");
+        when(store.rollbackRelease(7L, FLOW, RELEASE, 3L, "rollback-key")).thenReturn(rollback);
+        http.perform(operator(post("/etl/flows/" + FLOW + "/releases/" + RELEASE + "/rollback"))
+                        .header("Idempotency-Key", "rollback-key").content("{\"expectedRevision\":3}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.action").value("ROLLBACK"));
+        verify(store).rollbackRelease(7L, FLOW, RELEASE, 3L, "rollback-key");
+    }
+
+    @Test
+    void releaseLedgerIsViewerReadableButWritesAreOperatorOnly() throws Exception {
+        Map<String, Object> page = new LinkedHashMap<>();
+        page.put("page", 1); page.put("pageSize", 20); page.put("total", 0L);
+        page.put("records", Collections.emptyList()); page.put("currentReleaseId", null);
+        when(store.listReleases(FLOW, 1, 20)).thenReturn(page);
+        http.perform(get("/etl/flows/" + FLOW + "/releases").requestAttr("role", "VIEWER"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.total").value(0))
+                .andExpect(jsonPath("$.data.currentReleaseId").value(org.hamcrest.Matchers.nullValue()));
+        verify(store).listReleases(FLOW, 1, 20);
+
+        http.perform(post("/etl/flows/" + FLOW + "/releases").requestAttr("role", "VIEWER")
+                        .header("Idempotency-Key", "viewer").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"expectedRevision\":3,\"versionId\":\"" + VERSION + "\"}"))
+                .andExpect(status().isForbidden());
+        http.perform(post("/etl/flows/" + FLOW + "/releases/" + RELEASE + "/rollback")
+                        .requestAttr("role", "VIEWER").header("Idempotency-Key", "viewer")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"expectedRevision\":3}"))
+                .andExpect(status().isForbidden());
+        verify(store, never()).release(anyLong(), anyString(), anyLong(), anyString(), any(), anyString());
+        verify(store, never()).rollbackRelease(anyLong(), anyString(), anyString(), anyLong(), anyString());
+    }
+
+    @Test
+    void releaseAndRollbackRequireIdempotencyKeyAndBoundedPagination() throws Exception {
+        String releaseBody = "{\"expectedRevision\":3,\"versionId\":\"" + VERSION + "\"}";
+        http.perform(operator(post("/etl/flows/" + FLOW + "/releases")).content(releaseBody))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("ETL_IDEMPOTENCY_KEY_REQUIRED"));
+        http.perform(operator(post("/etl/flows/" + FLOW + "/releases/" + RELEASE + "/rollback"))
+                        .content("{\"expectedRevision\":3}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("ETL_IDEMPOTENCY_KEY_REQUIRED"));
+        for (String query : new String[]{"page=0", "pageSize=101"}) {
+            http.perform(get("/etl/flows/" + FLOW + "/releases?" + query).requestAttr("role", "VIEWER"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.message").value("ETL_INVALID_PAGINATION"));
+        }
+        verify(store, never()).release(anyLong(), anyString(), anyLong(), anyString(), any(), anyString());
+        verify(store, never()).rollbackRelease(anyLong(), anyString(), anyString(), anyLong(), anyString());
+        verifyNoInteractions(compiler);
     }
 
     private static MockHttpServletRequestBuilder operator(MockHttpServletRequestBuilder request) {

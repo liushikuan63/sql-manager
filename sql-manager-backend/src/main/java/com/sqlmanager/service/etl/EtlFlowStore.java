@@ -68,6 +68,7 @@ public class EtlFlowStore {
     private static final String FLOW_COLUMNS = "id,name,description,revision,definition_hash,create_by,update_by,create_time,update_time";
     private static final String VERSION_COLUMNS = "id,flow_id,version_no,draft_revision,protocol_version,snapshot_hash,create_by,create_time,environment_code,bindings_hash";
     private static final String VERSION_DETAIL_COLUMNS = VERSION_COLUMNS + ",bindings_json";
+    private static final String RELEASE_COLUMNS = "id,flow_id,release_no,version_id,version_no,snapshot_hash,definition_hash,protocol_version,source_kind,source_ref,source_commit,source_export_hash,action,previous_release_id,rollback_target_release_id,create_by,create_time";
     private static final String RUN_COLUMNS = "id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time,start_time,end_time";
     private static final String STEP_COLUMNS = "id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time";
 
@@ -209,6 +210,23 @@ public class EtlFlowStore {
         return safely(() -> transaction(() -> version(flow, version, true)));
     }
 
+    /** Latest immutable published version by version_no, never by wall-clock time. Null when none. */
+    public Map<String, Object> latestVersion(String flowId) {
+        final String id = identifier(flowId);
+        return safely(() -> transaction(() -> {
+            requireFlow(id);
+            List<String> latest = jdbc.query("SELECT id FROM t_etl_flow_version WHERE flow_id=? ORDER BY version_no DESC,id DESC LIMIT 1",
+                    (row, index) -> row.getString(1), id);
+            return latest.isEmpty() ? null : version(id, latest.get(0), true);
+        }));
+    }
+
+    /** Canonical definition hash shared by promotion diff and release records. */
+    public String definitionHash(JsonNode definition) {
+        if (definition == null || !definition.isObject()) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return contentHash(definition, JsonScope.DEFINITION);
+    }
+
     /** Receives an isolated locked draft only on first publication; replay never calls the compiler. */
     public Map<String, Object> publish(long actorId, String flowId, long expectedRevision, String idempotencyKey, Function<JsonNode, JsonNode> snapshotFactory) {
         return publish(actorId, flowId, expectedRevision, idempotencyKey, null, snapshotFactory);
@@ -255,6 +273,118 @@ public class EtlFlowStore {
                     versionId, id, previous + 1L, expectedRevision, frozen.get("protocolVersion").intValue(),
                     encoded, sha256(encoded), actorId, now(), environmentCode, bindingsJson, bindingsHash);
             return version(id, versionId, false);
+        });
+    }
+
+    /**
+     * EXP-08C append-only release record. The row freezes the concrete published version identity;
+     * no draft revision is modified. release_no is computed as MAX+1 after locking the flow row, so
+     * concurrent publishers of one flow serialize and never duplicate a ledger sequence number.
+     */
+    public Map<String, Object> release(long actorId, String flowId, long expectedRevision, String versionId,
+                                       ReleaseSource source, String idempotencyKey) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        final String version = identifier(versionId);
+        positive(expectedRevision);
+        final ReleaseSource releaseSource = source == null ? ReleaseSource.manual() : source;
+        ObjectNode request = json.createObjectNode().put("expectedRevision", expectedRevision).put("versionId", version);
+        request.set("source", releaseSource.describe());
+        final String requestHash = contentHash(request);
+        return idempotent(actorId, "RELEASE:" + id, idempotencyKey, requestHash, "ETL_RELEASE_CONFLICT", () -> {
+            Map<String, Object> draft;
+            try { draft = flow(id, true); }
+            catch (EtlFlowException missing) {
+                if ("ETL_NOT_FOUND".equals(missing.getCode())) { throw error("ETL_RELEASE_NOT_FOUND", 404); }
+                throw missing;
+            }
+            if (number(draft, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
+            Map<String, Object> published;
+            try { published = version(id, version, true); }
+            catch (EtlFlowException missing) {
+                if ("ETL_NOT_FOUND".equals(missing.getCode())) { throw error("ETL_RELEASE_NOT_FOUND", 404); }
+                throw missing;
+            }
+            String snapshotHash = (String) published.get("snapshotHash");
+            if (!id.equals(published.get("flowId"))) { throw error("ETL_RELEASE_VERSION_MISMATCH", 409); }
+            if (snapshotHash == null || !snapshotHash.matches("[0-9a-f]{64}")) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+            JsonNode snapshot = (JsonNode) published.get("snapshot");
+            if (snapshot == null || !snapshot.path("definition").isObject()) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+            Map<String, Object> current = latestRelease(id);
+            if (current != null && version.equals(current.get("versionId"))) { throw error("ETL_RELEASE_CONFLICT", 409); }
+            long releaseNo = nextReleaseNo(id);
+            String releaseId = uuid();
+            String definitionHash = contentHash(snapshot.path("definition"), JsonScope.DEFINITION);
+            jdbc.update("INSERT INTO t_etl_flow_release (id,flow_id,release_no,version_id,version_no,snapshot_hash,definition_hash,protocol_version,source_kind,source_ref,source_commit,source_export_hash,action,previous_release_id,rollback_target_release_id,create_by,create_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    releaseId, id, releaseNo, version, number(published, "versionNo"), snapshotHash, definitionHash,
+                    number(published, "protocolVersion"), releaseSource.kind, releaseSource.ref, releaseSource.commit,
+                    releaseSource.exportHash, "RELEASE", current == null ? null : current.get("id"), null, actorId, now());
+            return releaseRecord(id, releaseId);
+        });
+    }
+
+    /** Stable release_no DESC pagination plus the current (largest release_no) record identity. */
+    public Map<String, Object> listReleases(String flowId, int page, int pageSize) {
+        final String id = identifier(flowId);
+        long offset = pageOffset(page, pageSize);
+        return safely(() -> transaction(() -> {
+            requireFlow(id);
+            Long total = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow_release WHERE flow_id=?", Long.class, id);
+            List<Map<String, Object>> records = jdbc.query("SELECT " + RELEASE_COLUMNS
+                            + " FROM t_etl_flow_release WHERE flow_id=? ORDER BY release_no DESC LIMIT ? OFFSET ?",
+                    RELEASE_ROW, id, pageSize, offset);
+            List<String> current = jdbc.query("SELECT id FROM t_etl_flow_release WHERE flow_id=? ORDER BY release_no DESC LIMIT 1",
+                    (row, index) -> row.getString(1), id);
+            Map<String, Object> result = page(page, pageSize, total, records);
+            result.put("currentReleaseId", current.isEmpty() ? null : current.get(0));
+            return result;
+        }));
+    }
+
+    /**
+     * Record-level rollback: append one ROLLBACK row that copies the target RELEASE identity and
+     * points the current release pointer at it. No existing flow/version/run/release row is updated
+     * or deleted; in-flight runs keep their frozen versionId.
+     */
+    public Map<String, Object> rollbackRelease(long actorId, String flowId, String releaseId, long expectedRevision,
+                                               String idempotencyKey) {
+        actor(actorId);
+        final String id = identifier(flowId);
+        final String targetId = identifier(releaseId);
+        positive(expectedRevision);
+        final String requestHash = contentHash(json.createObjectNode()
+                .put("expectedRevision", expectedRevision).put("targetReleaseId", targetId));
+        return idempotent(actorId, "ROLLBACK:" + id, idempotencyKey, requestHash, "ETL_ROLLBACK_CONFLICT", () -> {
+            Map<String, Object> draft;
+            try { draft = flow(id, true); }
+            catch (EtlFlowException missing) {
+                if ("ETL_NOT_FOUND".equals(missing.getCode())) { throw error("ETL_RELEASE_NOT_FOUND", 404); }
+                throw missing;
+            }
+            if (number(draft, "revision") != expectedRevision) { throw error("ETL_REVISION_CONFLICT", 409); }
+            Map<String, Object> target = releaseRecord(id, targetId);
+            if (!"RELEASE".equals(target.get("action"))) { throw error("ETL_RELEASE_INVALID", 422); }
+            Map<String, Object> current = latestRelease(id);
+            if (current == null) { throw error("ETL_RELEASE_NOT_FOUND", 404); }
+            if (targetId.equals(current.get("id"))) { throw error("ETL_RELEASE_CONFLICT", 409); }
+            if ("ROLLBACK".equals(current.get("action")) && targetId.equals(current.get("rollbackTargetReleaseId"))) {
+                throw error("ETL_ROLLBACK_CONFLICT", 409);
+            }
+            // Defensive re-read of the immutable version: copied identity must still be self-consistent.
+            Map<String, Object> targetVersion = version(id, (String) target.get("versionId"), true);
+            if (!id.equals(targetVersion.get("flowId"))) { throw error("ETL_RELEASE_VERSION_MISMATCH", 409); }
+            if (number(target, "versionNo") != number(targetVersion, "versionNo")
+                    || !Objects.equals(target.get("snapshotHash"), targetVersion.get("snapshotHash"))
+                    || number(target, "protocolVersion") != number(targetVersion, "protocolVersion")) {
+                throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            long releaseNo = nextReleaseNo(id);
+            String newId = uuid();
+            jdbc.update("INSERT INTO t_etl_flow_release (id,flow_id,release_no,version_id,version_no,snapshot_hash,definition_hash,protocol_version,source_kind,source_ref,source_commit,source_export_hash,action,previous_release_id,rollback_target_release_id,create_by,create_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    newId, id, releaseNo, target.get("versionId"), number(target, "versionNo"), target.get("snapshotHash"),
+                    target.get("definitionHash"), number(target, "protocolVersion"), "MANUAL", null, null, null,
+                    "ROLLBACK", current.get("id"), targetId, actorId, now());
+            return releaseRecord(id, newId);
         });
     }
 
@@ -1110,6 +1240,26 @@ public class EtlFlowStore {
         return rows.get(0);
     }
 
+    private Map<String, Object> releaseRecord(String flow, String id) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + RELEASE_COLUMNS + " FROM t_etl_flow_release WHERE flow_id=? AND id=?",
+                RELEASE_ROW, flow, id);
+        if (rows.isEmpty()) { throw error("ETL_RELEASE_NOT_FOUND", 404); }
+        return rows.get(0);
+    }
+
+    private Map<String, Object> latestRelease(String flow) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT " + RELEASE_COLUMNS
+                        + " FROM t_etl_flow_release WHERE flow_id=? ORDER BY release_no DESC LIMIT 1",
+                RELEASE_ROW, flow);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private long nextReleaseNo(String flow) {
+        Long previous = jdbc.queryForObject("SELECT COALESCE(MAX(release_no),0) FROM t_etl_flow_release WHERE flow_id=?", Long.class, flow);
+        if (previous == null || previous == Long.MAX_VALUE) { throw error("ETL_STORE_UNAVAILABLE", 503); }
+        return previous + 1L;
+    }
+
     private Map<String, Object> run(String id, boolean forUpdate) {
         List<Map<String, Object>> rows = jdbc.query("SELECT " + RUN_COLUMNS + " FROM t_etl_run WHERE id=?" + (forUpdate ? " FOR UPDATE" : ""), RUN_ROW, id);
         if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
@@ -1430,6 +1580,16 @@ public class EtlFlowStore {
         result.put("_bindingsJson", row.getString("bindings_json"));
         return result;
     };
+    private static final RowMapper<Map<String, Object>> RELEASE_ROW = (row, index) -> map(
+            "id", row.getString("id"), "flowId", row.getString("flow_id"), "releaseNo", row.getLong("release_no"),
+            "versionId", row.getString("version_id"), "versionNo", row.getLong("version_no"),
+            "snapshotHash", row.getString("snapshot_hash"), "definitionHash", row.getString("definition_hash"),
+            "protocolVersion", row.getLong("protocol_version"), "sourceKind", row.getString("source_kind"),
+            "sourceRef", row.getString("source_ref"), "sourceCommit", row.getString("source_commit"),
+            "sourceExportHash", row.getString("source_export_hash"), "action", row.getString("action"),
+            "previousReleaseId", row.getString("previous_release_id"),
+            "rollbackTargetReleaseId", row.getString("rollback_target_release_id"),
+            "createBy", row.getLong("create_by"), "createTime", time(row, "create_time"));
     private static final RowMapper<Map<String, Object>> RUN_ROW = (row, index) -> map(
             "id", row.getString("id"), "flowId", row.getString("flow_id"), "versionId", row.getString("version_id"),
             "versionNo", row.getLong("version_no"), "protocolVersion", row.getLong("protocol_version"), "snapshotHash", row.getString("snapshot_hash"),
@@ -1443,6 +1603,79 @@ public class EtlFlowStore {
         final Set<String> targets;
         final Map<String, String> nodes;
         Snapshot(Set<String> targets, Map<String, String> nodes) { this.targets = targets; this.nodes = nodes; }
+    }
+
+    /** Immutable release source reference supplied by the HTTP layer. */
+    public static final class ReleaseSource {
+        final String kind;
+        final String ref;
+        final String commit;
+        final String exportHash;
+
+        private ReleaseSource(String kind, String ref, String commit, String exportHash) {
+            this.kind = kind;
+            this.ref = ref;
+            this.commit = commit;
+            this.exportHash = exportHash;
+        }
+
+        public static ReleaseSource manual() { return new ReleaseSource("MANUAL", null, null, null); }
+
+        public static ReleaseSource git(String ref, String commit) { return git(ref, commit, null); }
+
+        public static ReleaseSource git(String ref, String commit, String exportHash) {
+            return validated("GIT", ref, commit, exportHash);
+        }
+
+        public static ReleaseSource upload(String exportHash) { return validated("UPLOAD", null, null, exportHash); }
+
+        /** Strict whitelist/field-combination validation; every failure maps to ETL_RELEASE_INVALID. */
+        public static ReleaseSource parse(JsonNode source) {
+            if (source == null || source.isNull()) { return manual(); }
+            if (!source.isObject()) { throw error("ETL_RELEASE_INVALID", 422); }
+            try { EtlGraphContract.fields(source, "kind", "ref", "commit", "exportHash"); }
+            catch (EtlGraphContract.ContractException invalid) { throw error("ETL_RELEASE_INVALID", 422); }
+            String kind = optional(source, "kind", 64);
+            if (kind == null) { kind = "MANUAL"; }
+            return validated(kind, optional(source, "ref", 200), optional(source, "commit", 64), optional(source, "exportHash", 64));
+        }
+
+        private static ReleaseSource validated(String kind, String ref, String commit, String exportHash) {
+            if (!"GIT".equals(kind) && !"UPLOAD".equals(kind) && !"MANUAL".equals(kind)) {
+                throw error("ETL_RELEASE_INVALID", 422);
+            }
+            String normalizedRef = blankToNull(ref);
+            String normalizedCommit = blankToNull(commit);
+            String normalizedExport = blankToNull(exportHash);
+            if (normalizedRef != null && normalizedRef.length() > 200) { throw error("ETL_RELEASE_INVALID", 422); }
+            if (normalizedCommit != null && !normalizedCommit.matches("[0-9a-fA-F]{7,64}")) { throw error("ETL_RELEASE_INVALID", 422); }
+            if (normalizedExport != null && !normalizedExport.matches("[0-9a-fA-F]{64}")) { throw error("ETL_RELEASE_INVALID", 422); }
+            if ("GIT".equals(kind) && (normalizedRef == null || normalizedCommit == null)) {
+                throw error("ETL_RELEASE_INVALID", 422);
+            }
+            if ("UPLOAD".equals(kind) && normalizedExport == null) { throw error("ETL_RELEASE_INVALID", 422); }
+            if ("MANUAL".equals(kind) && (normalizedRef != null || normalizedCommit != null || normalizedExport != null)) {
+                throw error("ETL_RELEASE_INVALID", 422);
+            }
+            return new ReleaseSource(kind, normalizedRef,
+                    normalizedCommit == null ? null : normalizedCommit.toLowerCase(Locale.ROOT),
+                    normalizedExport == null ? null : normalizedExport.toLowerCase(Locale.ROOT));
+        }
+
+        private static String optional(JsonNode source, String field, int maximum) {
+            JsonNode value = source.get(field);
+            if (value == null || value.isNull()) { return null; }
+            if (!value.isTextual() || value.textValue().trim().isEmpty() || value.textValue().length() > maximum) {
+                throw error("ETL_RELEASE_INVALID", 422);
+            }
+            return value.textValue();
+        }
+
+        private static String blankToNull(String value) { return value == null || value.trim().isEmpty() ? null : value; }
+
+        ObjectNode describe() {
+            return JsonNodeFactory.instance.objectNode().put("kind", kind).put("ref", ref).put("commit", commit).put("exportHash", exportHash);
+        }
     }
 
     /** Resolved parameter identity supplied by the HTTP layer; already schema-checked and hashed. */
