@@ -732,6 +732,23 @@
               </template>
             </dl>
             <RunNodeDiagnostics v-if="kind === 'runs'" :diagnostics="details.runs.nodeDiagnostics" />
+            <section v-if="kind === 'runs' && resolvedRunParameters" class="run-parameters" data-testid="run-parameters">
+              <h3>{{ t('jobs.runParameters.resolved') }}</h3>
+              <div class="jobs-table-scroll" role="region" :aria-label="t('jobs.runParameters.resolved')" tabindex="0">
+                <table class="run-parameter-table">
+                  <thead><tr><th scope="col">{{ t('jobs.runParameters.name') }}</th><th scope="col">{{ t('jobs.runParameters.value') }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="entry in resolvedRunParameters" :key="entry.name">
+                      <th scope="row">{{ entry.name }}</th>
+                      <td><code>{{ entry.display }}</code></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <p v-if="details.runs.parametersHash" class="field-hint">
+                {{ t('jobs.runParameters.hash') }}: <code>{{ details.runs.parametersHash.slice(0, 12) }}</code>
+              </p>
+            </section>
             <section v-if="kind === 'runs' && details.runs.steps?.length" class="run-steps">
               <h3>{{ t('jobs.workspace.steps') }}</h3>
               <div class="history-table-scroll" role="region" :aria-label="t('jobs.workspace.steps')" tabindex="0">
@@ -763,6 +780,38 @@
         </el-card>
       </template>
     </template>
+
+    <el-dialog v-model="runParameterDialog.open" :title="t('jobs.runParameters.title')" width="min(560px, 92vw)"
+      data-testid="run-parameter-dialog" append-to-body destroy-on-close>
+      <p class="field-hint">{{ t('jobs.runParameters.hint') }}</p>
+      <p v-if="!runParameterDialog.schema.length" class="field-hint">{{ t('jobs.runParameters.empty') }}</p>
+      <div v-else class="run-parameter-form">
+        <div v-for="parameter in runParameterDialog.schema" :key="parameter.name" class="run-parameter-field">
+          <label :for="`run-parameter-${parameter.name}`">
+            {{ parameter.name }}
+            <span class="field-hint">{{ t(`jobs.runParameters.types.${parameter.type}`) }}</span>
+            <span v-if="parameter.required === true" class="field-hint">*</span>
+            <span v-else class="field-hint">{{ t('jobs.runParameters.optional') }}</span>
+          </label>
+          <select v-if="parameter.type === 'BOOLEAN'" :id="`run-parameter-${parameter.name}`"
+            :value="runParameterValue(parameter)" @change="setRunParameterValue(parameter, $event.target.value)">
+            <option value="">{{ t('jobs.runParameters.optional') }}</option>
+            <option value="true">true</option>
+            <option value="false">false</option>
+          </select>
+          <input v-else :id="`run-parameter-${parameter.name}`" type="text" autocomplete="off"
+            :value="runParameterValue(parameter)" @input="setRunParameterValue(parameter, $event.target.value)" />
+          <p v-if="runParameterError(parameter.name)" role="alert" class="inline-error">
+            {{ t(`jobs.runParameters.error.${runParameterError(parameter.name)}`) }}
+          </p>
+        </div>
+      </div>
+      <template #footer>
+        <el-button native-type="button" @click="closeRunParameterDialog">{{ t('common.cancel') }}</el-button>
+        <el-button native-type="button" type="primary" data-testid="submit-run-parameters"
+          :disabled="!runParameterValidation.ok" @click="submitRunParameters">{{ t('jobs.runParameters.submit') }}</el-button>
+      </template>
+    </el-dialog>
   </section>
 </template>
 
@@ -781,7 +830,7 @@ import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -932,6 +981,8 @@ const details = reactive({ versions: null, runs: null })
 const detailLoading = reactive({ versions: false, runs: false })
 const detailErrors = reactive({ versions: '', runs: '' })
 const runtimeRun = shallowRef(null)
+const runParameterDialog = reactive({ open: false, version: null, schema: [], inputs: {}, explicit: {} })
+const parameterSchemas = new Map()
 const runtimeReconciled = ref(false)
 const runtimeRefreshing = ref(false)
 const runtimeError = ref('')
@@ -2364,14 +2415,138 @@ async function runVersion(version) {
     || (version.flowId && version.flowId !== flow.value.id)) return
   operationError.value = ''
   noticeMessage.value = null
+  // The published definition decides whether this version needs typed run parameters. It is read
+  // only from the version detail the operator already opened: starting a run must never add a
+  // request that could change the captured body, race an in-flight submission, or hang on a slow
+  // read. Without a loaded schema the legacy body is submitted unchanged, and the server's
+  // parameter error (if any) is surfaced verbatim below.
+  const target = { id: version.id, versionNo: version.versionNo }
+  const schema = versionParameterSchema(target.id)
+  if (schema.length) {
+    openRunParameterDialog(target, schema)
+    return
+  }
+  await startRunWithParameters(target, undefined)
+}
+
+/** Schema of an already-loaded version detail; never issues its own request. */
+function versionParameterSchema(versionId) {
+  const declared = details.versions?.id === versionId
+    ? details.versions?.snapshot?.definition?.parameters
+    : parameterSchemas.get(versionId)
+  return Array.isArray(declared) ? cloneJson(declared) : []
+}
+
+/** Remember the declaration whenever a version detail is opened, so the run button can reuse it. */
+function rememberParameterSchema(version) {
+  const declared = version?.snapshot?.definition?.parameters
+  if (version?.id && Array.isArray(declared) && declared.length) parameterSchemas.set(version.id, cloneJson(declared))
+}
+
+function openRunParameterDialog(version, schema) {
+  // A declared default (including an explicit null or empty string) counts as explicit.
+  const inputs = {}
+  const explicit = {}
+  for (const parameter of schema) {
+    if (!Object.prototype.hasOwnProperty.call(parameter, 'default')) continue
+    inputs[parameter.name] = parameter.default === null ? null : String(parameter.default)
+    explicit[parameter.name] = true
+  }
+  runParameterDialog.version = version
+  runParameterDialog.schema = schema
+  runParameterDialog.inputs = inputs
+  runParameterDialog.explicit = explicit
+  runParameterDialog.open = true
+}
+
+function closeRunParameterDialog() {
+  runParameterDialog.open = false
+  runParameterDialog.version = null
+  runParameterDialog.schema = []
+  runParameterDialog.inputs = {}
+  runParameterDialog.explicit = {}
+}
+
+function runParameterValue(parameter) {
+  const raw = runParameterDialog.inputs[parameter.name]
+  if (raw === null || raw === undefined) return ''
+  return raw
+}
+
+function setRunParameterValue(parameter, value) {
+  // Typing always marks the field explicit so "" and "0" are real values, not "absent".
+  runParameterDialog.inputs = { ...runParameterDialog.inputs, [parameter.name]: value }
+  runParameterDialog.explicit = { ...runParameterDialog.explicit, [parameter.name]: true }
+}
+
+/**
+ * Overrides only. A field the operator never touched falls back to the declared default on the
+ * server; an explicitly emptied or nulled field is submitted as a real ""/null value.
+ */
+function runParameterOverrides() {
+  const overrides = {}
+  for (const parameter of runParameterDialog.schema) {
+    if (!runParameterDialog.explicit[parameter.name]) continue
+    const raw = runParameterDialog.inputs[parameter.name]
+    if (raw === null) { overrides[parameter.name] = null; continue }
+    overrides[parameter.name] = parameter.type === 'BOOLEAN' ? raw === 'true' : raw
+  }
+  return overrides
+}
+
+const runParameterValidation = computed(() => validateRunParameters(runParameterDialog.schema, runParameterOverrides()))
+
+function runParameterError(name) {
+  const found = runParameterValidation.value.errors.find(item => item.name === name)
+  return found ? found.code : ''
+}
+
+async function submitRunParameters() {
+  if (!runParameterValidation.value.ok || !runParameterDialog.version) return
+  const version = runParameterDialog.version
+  const parameters = runParameterValidation.value.values
+  closeRunParameterDialog()
+  await startRunWithParameters(version, parameters)
+}
+
+async function startRunWithParameters(version, parameters) {
+  operationError.value = ''
+  noticeMessage.value = null
   try {
+    const body = parameters ? { versionId: version.id, parameters } : { versionId: version.id }
     pendingOperation.value = { kind: 'run', flowId: flow.value.id, versionNo: version.versionNo,
-      key: idempotencyKey(), body: immutableBody({ versionId: version.id }) }
+      key: idempotencyKey(), body: immutableBody(body) }
     detailRequest.versions++; detailRequest.runs++
     detailLoading.versions = detailLoading.runs = false
   } catch (error) { operationError.value = diagnosticText(error, t('common.operationFailed')); return }
   await submitPending()
 }
+
+/**
+ * Read-only projection of the parameters frozen on the run. Declaration order comes from the
+ * published version schema; without one the keys fall back to name order. An empty string and a
+ * null stay visually distinct.
+ */
+const resolvedRunParameters = computed(() => {
+  const values = details.runs?.parameters
+  if (!values || typeof values !== 'object' || Array.isArray(values)) return null
+  const declared = details.versions?.snapshot?.definition?.parameters
+  const order = Array.isArray(declared) ? declared.map(parameter => parameter.name) : []
+  const names = Object.keys(values).sort((left, right) => {
+    const a = order.indexOf(left)
+    const b = order.indexOf(right)
+    if (a < 0 && b < 0) return left.localeCompare(right)
+    if (a < 0) return 1
+    if (b < 0) return -1
+    return a - b
+  })
+  const entries = names.map(name => {
+    const value = values[name]
+    const display = value === null ? 'null' : typeof value === 'boolean' ? String(value) : value === '' ? '""' : String(value)
+    return { name, display }
+  })
+  return entries.length ? entries : null
+})
 function assertRun(result, id, flowId, versionId) {
   if (typeof result?.id !== 'string' || (id && result.id !== id) || result.flowId !== flowId
     || typeof result.status !== 'string' || (versionId && result.versionId !== versionId)) throw new Error(t('jobs.invalidResponse'))
@@ -2563,6 +2738,7 @@ async function loadDetail(kind, id) {
     if (result?.id !== id || (result.flowId && result.flowId !== flowId)) throw new Error(t('jobs.invalidResponse'))
     if (kind === 'runs') assertRun(result, id, flowId, runtimeRun.value?.id === id ? runtimeRun.value.versionId : null)
     details[kind] = result
+    if (kind === 'versions') rememberParameterSchema(result)
     if (kind === 'runs') {
       updateRunRow(result)
       if (runtimeRun.value?.id === id) {
