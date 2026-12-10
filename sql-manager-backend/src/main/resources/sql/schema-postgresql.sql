@@ -494,3 +494,24 @@ CREATE TABLE IF NOT EXISTS t_etl_schema_diff (
     create_time TIMESTAMP NOT NULL,
     CONSTRAINT uk_etl_schema_diff UNIQUE(candidate_version_id, node_id, node_role)
 );
+
+-- EXP-14B: one static field dependency of a published version, derived from its frozen plan.
+-- Version-scoped: run_id stays NULL because the edge set is plan metadata, not execution fact.
+-- An unresolvable plan stores one NONE marker row instead of an empty set. Existing v6 databases
+-- must create this table manually (the schema ledger intentionally stays at 6).
+CREATE TABLE IF NOT EXISTS t_etl_lineage_edge (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    version_id VARCHAR(36) NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    run_id VARCHAR(36) NULL,
+    execution_generation BIGINT NULL,
+    from_node VARCHAR(128) NOT NULL,
+    from_field VARCHAR(128) NOT NULL,
+    to_node VARCHAR(128) NOT NULL,
+    to_field VARCHAR(128) NOT NULL,
+    edge_kind VARCHAR(16) NOT NULL,
+    collection_state VARCHAR(24) NOT NULL,
+    policy_version VARCHAR(32) NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_lineage_edge UNIQUE(version_id, from_node, from_field, to_node, to_field, edge_kind)
+);

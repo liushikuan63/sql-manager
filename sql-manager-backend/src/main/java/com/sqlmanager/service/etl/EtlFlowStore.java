@@ -304,10 +304,12 @@ public class EtlFlowStore {
             }
             String versionId = uuid();
             Timestamp created = now();
+            String snapshotHash = sha256(encoded);
             jdbc.update("INSERT INTO t_etl_flow_version (id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time,environment_code,bindings_json,bindings_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                     versionId, id, previous + 1L, expectedRevision, frozen.get("protocolVersion").intValue(),
-                    encoded, sha256(encoded), actorId, created, environmentCode, bindingsJson, bindingsHash);
+                    encoded, snapshotHash, actorId, created, environmentCode, bindingsJson, bindingsHash);
             persistSchema(id, versionId, expectedRevision, baseline, candidateSchemas, diff, created);
+            persistLineage(id, versionId, snapshotHash, frozen, created);
             Map<String, Object> published = version(id, versionId, false);
             published.put("schemaDiff", summaryNode(diff.verdict, diff.changeCount()));
             return published;
@@ -392,6 +394,134 @@ public class EtlFlowStore {
         summary.put("verdict", verdict);
         summary.put("changeCount", changes);
         return summary;
+    }
+
+    /**
+     * EXP-14B: the version's field lineage is derived once, inside this publication transaction, from
+     * the very snapshot being frozen, so the edges and the version can never disagree. An
+     * unresolvable plan persists one {@code NONE} marker row instead of an empty set: a later read
+     * then reports {@code UNAVAILABLE}/{@code PLAN_UNRESOLVABLE} and can never present "no edges" as
+     * "no lineage". The marker is not a field edge, so no query can return it as a dependency.
+     */
+    private void persistLineage(String flow, String versionId, String snapshotHash, JsonNode snapshot, Timestamp created) {
+        EtlLineage.Result lineage = EtlLineage.derive(snapshot);
+        if (lineage.isUnavailable()) {
+            jdbc.update("INSERT INTO t_etl_lineage_edge (id,version_id,snapshot_hash,run_id,execution_generation,from_node,from_field,to_node,to_field,edge_kind,collection_state,policy_version,create_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    uuid(), versionId, snapshotHash, null, null, EtlLineage.MARKER_FIELD, EtlLineage.MARKER_FIELD,
+                    EtlLineage.MARKER_FIELD, EtlLineage.MARKER_FIELD, EtlLineage.NONE, EtlLineage.UNAVAILABLE,
+                    EtlLineage.POLICY_VERSION, created);
+            return;
+        }
+        for (EtlLineage.Edge edge : lineage.edges) {
+            jdbc.update("INSERT INTO t_etl_lineage_edge (id,version_id,snapshot_hash,run_id,execution_generation,from_node,from_field,to_node,to_field,edge_kind,collection_state,policy_version,create_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    uuid(), versionId, snapshotHash, null, null, edge.fromNode, edge.fromField, edge.toNode,
+                    edge.toField, edge.kind, EtlLineage.STATIC_DERIVED, EtlLineage.POLICY_VERSION, created);
+        }
+    }
+
+    /**
+     * EXP-14B read-only lineage of one published version. An absent {@code versionId} selects the
+     * flow's latest version by {@code version_no}, never by wall clock. The read is a separate
+     * read-only transaction: no run, step or lock row is touched and a failure changes no state.
+     */
+    public Map<String, Object> flowLineage(String flowId, String versionId, EtlLineageStore.Query query) {
+        final String id = identifier(flowId);
+        final String requested = versionId == null ? null : identifier(versionId);
+        if (query == null) { throw error("ETL_LINEAGE_INVALID_QUERY", 400); }
+        return safely(() -> readOnlyTransaction(() -> {
+            requireFlow(id);
+            Map<String, Object> published;
+            if (requested != null) {
+                published = version(id, requested, true);
+            } else {
+                List<String> latest = jdbc.query(
+                        "SELECT id FROM t_etl_flow_version WHERE flow_id=? ORDER BY version_no DESC,id DESC LIMIT 1",
+                        (row, index) -> row.getString(1), id);
+                if (latest.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
+                published = version(id, latest.get(0), true);
+            }
+            return lineageView(id, published, query, null);
+        }));
+    }
+
+    /**
+     * EXP-14B read-only lineage of one run. The run's own frozen version identity is checked against
+     * the version row before any edge is returned, so a run can never display another version's
+     * lineage. Lineage is plan metadata: it is never commit evidence, so {@code committed} stays
+     * false even for a {@code SUCCEEDED} run.
+     */
+    public Map<String, Object> runLineage(String runId, EtlLineageStore.Query query) {
+        final String id = identifier(runId);
+        if (query == null) { throw error("ETL_LINEAGE_INVALID_QUERY", 400); }
+        return safely(() -> readOnlyTransaction(() -> {
+            Map<String, Object> current = run(id, false);
+            String hash = (String) current.get("snapshotHash");
+            if (hash == null || !hash.matches("[0-9a-f]{64}")) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
+            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+            // Same triple comparison as the owning snapshot: hash, version number and protocol.
+            if (!hash.equals(published.get("snapshotHash"))
+                    || number(current, "versionNo") != number(published, "versionNo")
+                    || number(current, "protocolVersion") != number(published, "protocolVersion")) {
+                throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            return lineageView((String) current.get("flowId"), published, query, current);
+        }));
+    }
+
+    /**
+     * Persisted edge set of one version, verified against that version's hash. A row whose hash or
+     * collection state disagrees is corruption, not a smaller graph: it is
+     * {@code ETL_LINEAGE_UNAVAILABLE} rather than a silently filtered answer.
+     */
+    private Map<String, Object> lineageView(String flow, Map<String, Object> published,
+                                            EtlLineageStore.Query query, Map<String, Object> run) {
+        String versionId = (String) published.get("id");
+        String hash = (String) published.get("snapshotHash");
+        if (versionId == null || hash == null || !hash.matches("[0-9a-f]{64}")) {
+            throw error("ETL_SNAPSHOT_CORRUPT", 503);
+        }
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT from_node,from_field,to_node,to_field,edge_kind,collection_state,snapshot_hash"
+                        + " FROM t_etl_lineage_edge WHERE version_id=? ORDER BY from_node,from_field,to_node,to_field,edge_kind",
+                (row, index) -> map("fromNode", row.getString(1), "fromField", row.getString(2),
+                        "toNode", row.getString(3), "toField", row.getString(4), "kind", row.getString(5),
+                        "state", row.getString(6), "hash", row.getString(7)), versionId);
+        List<EtlLineage.Edge> edges = new ArrayList<>();
+        boolean marker = false;
+        for (Map<String, Object> row : rows) {
+            if (!hash.equals(row.get("hash"))) { throw error("ETL_LINEAGE_UNAVAILABLE", 503); }
+            String kind = (String) row.get("kind");
+            String state = (String) row.get("state");
+            if (EtlLineage.NONE.equals(kind)) {
+                if (!EtlLineage.UNAVAILABLE.equals(state) || marker) { throw error("ETL_LINEAGE_UNAVAILABLE", 503); }
+                marker = true;
+                continue;
+            }
+            if (!EtlLineage.STATIC_DERIVED.equals(state)
+                    || !(EtlLineage.PASSTHROUGH.equals(kind) || EtlLineage.MAP.equals(kind)
+                    || EtlLineage.CAST.equals(kind) || EtlLineage.DERIVED.equals(kind))) {
+                throw error("ETL_LINEAGE_UNAVAILABLE", 503);
+            }
+            edges.add(new EtlLineage.Edge((String) row.get("fromNode"), (String) row.get("fromField"),
+                    (String) row.get("toNode"), (String) row.get("toField"), kind));
+        }
+        // Three explicit states: recorded edges, a recorded unresolvable plan, and no rows at all
+        // (a version published before EXP-14B). None of them is ever reported as an empty graph.
+        String state = rows.isEmpty() ? EtlLineage.UNAVAILABLE
+                : marker ? EtlLineage.UNAVAILABLE : EtlLineage.STATIC_DERIVED;
+        String reason = rows.isEmpty() ? EtlLineage.REASON_NOT_RECORDED
+                : marker ? EtlLineage.REASON_PLAN_UNRESOLVABLE : null;
+        EtlLineageStore.Page page = EtlLineageStore.page(edges, query);
+        Map<String, Object> body = EtlLineageStore.response(flow, versionId, published.get("versionNo"), hash,
+                state, reason, edges.size(), query, page);
+        if (run != null) {
+            body.put("runId", run.get("id"));
+            body.put("executionGeneration", run.get("executionGeneration"));
+            body.put("runStatus", run.get("status"));
+            // Plan metadata is never commit evidence, whatever the run's own terminal state is.
+            body.put("committed", false);
+        }
+        return body;
     }
 
     /**
