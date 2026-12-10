@@ -153,6 +153,25 @@ class EtlScheduleServiceTest {
     }
 
     @Test
+    void capacityAndRuntimeUnavailableAlsoStayPendingWithAttempts() {
+        for (String code : new String[]{"ETL_WORKER_CAPACITY", "ETL_RUNTIME_UNAVAILABLE"}) {
+            clock.set("2026-12-10T09:00:00Z");
+            ScheduleFixture fixture = schedule("unavailable-" + code, "0 0 10 * * *", "UTC", "SKIP", 10, null);
+            doThrow(new EtlFlowException(code, 503)).when(runs)
+                    .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+            clock.set("2026-12-10T10:00:01Z");
+            service.scanOnce();
+            Map<String, Object> slot = jdbc.queryForMap(
+                    "SELECT status,attempts,next_attempt_at,last_error FROM t_etl_schedule_slot WHERE schedule_id=?",
+                    fixture.scheduleId);
+            assertEquals("PENDING", slot.get("STATUS"));
+            assertEquals(1, ((Number) slot.get("ATTEMPTS")).intValue());
+            assertEquals(code, slot.get("LAST_ERROR"));
+            assertNotNull(slot.get("NEXT_ATTEMPT_AT"));
+        }
+    }
+
+    @Test
     void targetBusyKeepsPendingWithBackoffAndReusesTheSameKey() {
         ScheduleFixture fixture = schedule("busy", "0 0 10 * * *", "UTC", "SKIP", 10, null);
         when(runs.createRun(anyLong(), anyString(), anyString(), anyString(), any()))
