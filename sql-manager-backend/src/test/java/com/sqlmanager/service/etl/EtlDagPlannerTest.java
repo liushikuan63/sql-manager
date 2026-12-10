@@ -1,6 +1,7 @@
 package com.sqlmanager.service.etl;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
@@ -11,6 +12,7 @@ import org.junit.jupiter.api.TestFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -245,6 +247,39 @@ class EtlDagPlannerTest {
                 assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(changed));
             }
         }
+    }
+
+    @Test void subflowSnapshotCarriesInlineGraphAndFrozenRefs() {
+        Map<String, ObjectNode> flows = new HashMap<String, ObjectNode>();
+        flows.put(EtlSubflowContractTest.innerFlowId(), EtlSubflowContractTest.innerChain());
+        EtlSubflowContract.Resolver resolver = (flowId, versionNo) -> flows.containsKey(flowId) && versionNo == 3L
+                ? new EtlSubflowContract.Resolved(flows.get(flowId).deepCopy(), EtlSubflowContractTest.hash('a')) : null;
+        ObjectNode graph = EtlSubflowContractTest.outerGraph();
+        ObjectNode compiled = EtlDagPlanner.compile(graph, resolver);
+        assertNotNull(compiled.get("expandedDefinition"));
+        assertNotNull(compiled.get("subflowRefs"));
+        // The legacy six-key plan shape is unchanged; the inline keys sit beside steps/outputFields.
+        assertEquals(new java.util.HashSet<>(Arrays.asList("steps", "outputFields", "expandedDefinition", "subflowRefs")),
+                new java.util.HashSet<>(fieldNames(compiled)));
+        // plan.steps is the expanded topology and never contains the SUBFLOW node itself.
+        for (JsonNode step : compiled.get("steps")) {
+            assertNotEquals("sub", step.get("nodeId").asText());
+            assertNotEquals("SUBFLOW", step.get("kind").asText());
+        }
+    }
+
+    @Test void subflowSnapshotRoundTripsAndRejectsTamperedInlineGraph() {
+        Map<String, ObjectNode> flows = new HashMap<String, ObjectNode>();
+        flows.put(EtlSubflowContractTest.innerFlowId(), EtlSubflowContractTest.innerChain());
+        EtlSubflowContract.Resolver resolver = (flowId, versionNo) -> flows.containsKey(flowId) && versionNo == 3L
+                ? new EtlSubflowContract.Resolved(flows.get(flowId).deepCopy(), EtlSubflowContractTest.hash('a')) : null;
+        ObjectNode snapshot = EtlSubflowContractTest.snapshot(EtlSubflowContractTest.outerGraph(), resolver);
+        assertEquals(8, snapshot.size());
+        assertDoesNotThrow(() -> EtlDagPlanner.validateSnapshot(snapshot, resolver));
+
+        ObjectNode tampered = snapshot.deepCopy();
+        ((ArrayNode) tampered.at("/expandedDefinition/nodes")).remove(0);
+        assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(tampered, resolver));
     }
 
     private static ObjectNode lookupGraph() {

@@ -116,7 +116,9 @@ final class EtlNodeDiagnostics {
     }
 
     private static Map<String, String> identities(JsonNode snapshot) {
-        JsonNode nodes = snapshot.path("definition").path("nodes");
+        // EXP-11C: a v5 run is keyed by the inlined nodes, never by the SUBFLOW node itself.
+        JsonNode nodes = EtlDagPlanner.SUBFLOW_CAPABILITY.equals(snapshot.path("capabilityVersion").asText())
+                ? snapshot.path("expandedDefinition").path("nodes") : snapshot.path("definition").path("nodes");
         if (!nodes.isArray() || nodes.size() < 1 || nodes.size() > MAX_NODES) throw invalid();
         Map<String, String> identities = new TreeMap<>();
         for (JsonNode node : nodes) {

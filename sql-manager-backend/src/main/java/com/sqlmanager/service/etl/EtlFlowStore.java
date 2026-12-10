@@ -1337,11 +1337,18 @@ public class EtlFlowStore {
         if (node.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
             try {
                 if (EtlRejectSnapshotContract.supports(node.path("capabilityVersion").asText())) EtlRejectSnapshotContract.validateSnapshot(node);
-                else if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) EtlDagPlanner.validateSnapshot(node);
+                else if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) {
+                    EtlDagPlanner.validateSnapshot(node, this::resolveSubflow);
+                }
                 else if (EtlFileOutputContract.supports(node.path("capabilityVersion").asText())) EtlFileOutputContract.validateSnapshot(node);
                 else EtlChainPlanner.validateSnapshot(node);
             }
-            catch (EtlGraphContract.ContractException unsafe) { throw error(code, status); }
+            catch (EtlGraphContract.ContractException unsafe) {
+                // A stale frozen reference is a 409 state conflict, not a corrupt snapshot.
+                if ("ETL_SUBFLOW_STALE".equals(unsafe.getCode())) { throw error("ETL_SUBFLOW_STALE", 409); }
+                if ("ETL_SUBFLOW_INVALID".equals(unsafe.getCode())) { throw error("ETL_SUBFLOW_INVALID", 422); }
+                throw error(code, status);
+            }
         } else if (EtlJdbcCompiler.httpJdbcCapability(node.path("capabilityVersion").asText())) {
             try { EtlHttpSourceContract.validateP1Snapshot(node); }
             catch (EtlGraphContract.ContractException unsafe) { throw error(code, status); }
@@ -1351,7 +1358,9 @@ public class EtlFlowStore {
             if (!key.isTextual() || !key.textValue().matches("[0-9a-fA-F]{64}")) { throw error(code, status); }
             targets.add(key.textValue().toLowerCase(Locale.ROOT));
         }
-        JsonNode nodes = node.path("definition").path("nodes");
+        // EXP-11C: a v5 run and its step rows are keyed by the inlined nodes, never by the SUBFLOW node.
+        JsonNode nodes = EtlDagPlanner.SUBFLOW_CAPABILITY.equals(node.path("capabilityVersion").asText())
+                ? node.path("expandedDefinition").path("nodes") : node.path("definition").path("nodes");
         if (!nodes.isArray() || nodes.size() == 0 || nodes.size() > MAX_NODES) { throw error(code, status); }
         Map<String, String> identities = new LinkedHashMap<>();
         for (JsonNode step : nodes) {
@@ -1362,6 +1371,32 @@ public class EtlFlowStore {
                     || identities.put(id.textValue(), kind.textValue()) != null) { throw error(code, status); }
         }
         return new Snapshot(targets, identities);
+    }
+
+    /**
+     * EXP-11C section 3.2: re-read one referenced published version. The row must exist, its recorded
+     * hash must still match its snapshot text, and a missing or inconsistent row is staleness (409).
+     */
+    public EtlSubflowContract.Resolved resolveSubflow(String flowId, long versionNo) {
+        if (flowId == null || versionNo < 1L) { throw error("ETL_SUBFLOW_INVALID", 422); }
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT snapshot_json,snapshot_hash,version_no FROM t_etl_flow_version WHERE flow_id=? AND version_no=?",
+                (row, index) -> map("encoded", row.getString(1), "hash", row.getString(2), "versionNo", row.getLong(3)),
+                flowId.toLowerCase(Locale.ROOT), versionNo);
+        if (rows.isEmpty()) return null;
+        Map<String, Object> row = rows.get(0);
+        String encoded = (String) row.get("encoded");
+        String hash = (String) row.get("hash");
+        if (encoded == null || hash == null || !hash.matches("[0-9a-f]{64}")
+                || !hash.equals(sha256(encoded)) || number(row, "versionNo") != versionNo) {
+            throw error("ETL_SUBFLOW_STALE", 409);
+        }
+        JsonNode snapshot;
+        try { snapshot = parse(encoded); }
+        catch (RuntimeException unsafe) { throw error("ETL_SUBFLOW_STALE", 409); }
+        JsonNode definition = snapshot.path("definition");
+        if (!definition.isObject()) { throw error("ETL_SUBFLOW_STALE", 409); }
+        return new EtlSubflowContract.Resolved(definition.deepCopy(), hash);
     }
 
     private String definitionText(JsonNode definition) {
