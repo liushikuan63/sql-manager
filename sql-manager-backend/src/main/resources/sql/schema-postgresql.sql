@@ -286,6 +286,29 @@ CREATE TABLE IF NOT EXISTS t_etl_flow_version (
     CONSTRAINT uk_etl_version_revision UNIQUE(flow_id, draft_revision)
 );
 
+-- EXP-08C: append-only release/rollback ledger. Application code only INSERTs; existing v6
+-- databases must create this table manually (schema ledger intentionally stays at 6).
+CREATE TABLE IF NOT EXISTS t_etl_flow_release (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    flow_id VARCHAR(36) NOT NULL,
+    release_no BIGINT NOT NULL,
+    version_id VARCHAR(36) NOT NULL,
+    version_no BIGINT NOT NULL,
+    snapshot_hash VARCHAR(64) NOT NULL,
+    definition_hash VARCHAR(64) NOT NULL,
+    protocol_version INT NOT NULL,
+    source_kind VARCHAR(64) NOT NULL,
+    source_ref VARCHAR(200) NULL,
+    source_commit VARCHAR(64) NULL,
+    source_export_hash VARCHAR(64) NULL,
+    action VARCHAR(64) NOT NULL,
+    previous_release_id VARCHAR(36) NULL,
+    rollback_target_release_id VARCHAR(36) NULL,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_release_no UNIQUE(flow_id, release_no)
+);
+
 CREATE TABLE IF NOT EXISTS t_etl_run (
     id VARCHAR(36) NOT NULL PRIMARY KEY,
     flow_id VARCHAR(36) NOT NULL,

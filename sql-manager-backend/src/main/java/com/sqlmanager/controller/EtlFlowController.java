@@ -3,11 +3,14 @@ package com.sqlmanager.controller;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.etl.EtlFlowException;
 import com.sqlmanager.service.etl.EtlFlowStore;
+import com.sqlmanager.service.etl.EtlFlowStore.ReleaseSource;
 import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlJdbcCompiler;
+import com.sqlmanager.service.etl.EtlPromotionDiff;
 import com.sqlmanager.service.etl.EtlEnvironment;
 import com.sqlmanager.service.etl.EtlEnvironmentBinding;
 import com.sqlmanager.service.etl.EtlEnvironmentProvider;
@@ -200,6 +203,110 @@ public class EtlFlowController {
     public Result<?> version(@PathVariable String flowId, @PathVariable String versionId) {
         gate.assertReady();
         return Result.success(store.getVersion(flowId, versionId));
+    }
+
+    /** Read-only promotion diff: source envelope vs one published target version; never persists. */
+    @RequireRoles({"ADMIN", "DBA", "VIEWER"})
+    @PostMapping(value = "/flows/promotion/diff", consumes = "application/json")
+    public Result<?> promotionDiff(HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream(), EtlGraphContract.MAX_IMPORT_JSON_BYTES);
+        JsonNode definition;
+        String targetFlowId;
+        String targetVersionId;
+        int limit;
+        try {
+            EtlGraphContract.fields(body, "source", "targetFlowId", "targetVersionId", "limit");
+            JsonNode source = body.get("source");
+            if (source == null || !source.isObject()) { throw new EtlFlowException("ETL_PROMOTION_INVALID", 422); }
+            EtlGraphContract.fields(source, "format", "formatVersion", "name", "description", "definition");
+            if (!"SQL_MANAGER_ETL_FLOW".equals(EtlGraphContract.text(source, "format", 32, false))
+                    || EtlGraphContract.integer(source, "formatVersion", 1, 1) != 1L) {
+                throw new EtlFlowException("ETL_PROMOTION_INVALID", 422);
+            }
+            EtlGraphContract.text(source, "name", 120, false);
+            if (source.has("description")) { EtlGraphContract.text(source, "description", 2000, true); }
+            definition = draft((ObjectNode) source);
+            targetFlowId = EtlGraphContract.text(body, "targetFlowId", 36, false);
+            targetVersionId = body.has("targetVersionId") && !body.get("targetVersionId").isNull()
+                    ? EtlGraphContract.text(body, "targetVersionId", 36, false) : null;
+            limit = body.has("limit") ? (int) EtlGraphContract.integer(body, "limit", 1, EtlPromotionDiff.MAX_LIMIT)
+                    : EtlPromotionDiff.DEFAULT_LIMIT;
+        } catch (EtlGraphContract.ContractException | EtlFlowException invalid) {
+            if (invalid instanceof EtlFlowException && "ETL_PROMOTION_INVALID".equals(((EtlFlowException) invalid).getCode())) {
+                throw (EtlFlowException) invalid;
+            }
+            throw new EtlFlowException("ETL_PROMOTION_INVALID", 422);
+        }
+        Map<String, Object> targetVersion;
+        store.getFlow(targetFlowId);
+        if (targetVersionId == null) {
+            targetVersion = store.latestVersion(targetFlowId);
+            if (targetVersion == null) { throw new EtlFlowException("ETL_PROMOTION_TARGET_MISMATCH", 409); }
+        } else {
+            try {
+                targetVersion = store.getVersion(targetFlowId, targetVersionId);
+            } catch (EtlFlowException missing) {
+                if ("ETL_NOT_FOUND".equals(missing.getCode())) {
+                    throw new EtlFlowException("ETL_PROMOTION_TARGET_MISMATCH", 409);
+                }
+                throw missing;
+            }
+        }
+        JsonNode snapshot = targetVersion.get("snapshot") instanceof JsonNode ? (JsonNode) targetVersion.get("snapshot") : null;
+        if (snapshot == null || !snapshot.path("definition").isObject()) {
+            throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
+        }
+        JsonNode targetDefinition = snapshot.path("definition");
+        Map<String, Object> comparison = EtlPromotionDiff.compare(definition, targetDefinition, limit);
+        Map<String, Object> target = new LinkedHashMap<>();
+        target.put("flowId", targetFlowId);
+        target.put("versionId", targetVersion.get("id"));
+        target.put("versionNo", targetVersion.get("versionNo"));
+        target.put("snapshotHash", targetVersion.get("snapshotHash"));
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("identical", comparison.get("identical"));
+        response.put("changes", comparison.get("changes"));
+        response.put("truncated", comparison.get("truncated"));
+        response.put("sourceHash", store.definitionHash(definition));
+        response.put("targetHash", store.definitionHash(targetDefinition));
+        response.put("target", target);
+        return Result.success(response);
+    }
+
+    /** Append an immutable RELEASE record for an already published version. */
+    @PostMapping(value = "/flows/{flowId}/releases", consumes = "application/json")
+    public ResponseEntity<Result<?>> createRelease(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        try { EtlGraphContract.fields(body, "expectedRevision", "versionId", "source"); }
+        catch (EtlGraphContract.ContractException invalid) { throw new EtlFlowException("ETL_RELEASE_INVALID", 422); }
+        long revision = revision(body);
+        String versionId;
+        try { versionId = EtlGraphContract.text(body, "versionId", 36, false); }
+        catch (EtlGraphContract.ContractException invalid) { throw new EtlFlowException("ETL_RELEASE_INVALID", 422); }
+        ReleaseSource source = ReleaseSource.parse(body.get("source"));
+        return ResponseEntity.status(201).body(Result.success(
+                store.release(actor(request), flowId, revision, versionId, source, key(request))));
+    }
+
+    /** Newest-first immutable release ledger with the current release pointer. */
+    @GetMapping("/flows/{flowId}/releases")
+    public Result<?> releases(@PathVariable String flowId, @RequestParam(defaultValue = "1") int page,
+                              @RequestParam(defaultValue = "20") int pageSize) {
+        gate.assertReady();
+        pagination(page, pageSize);
+        return Result.success(store.listReleases(flowId, page, pageSize));
+    }
+
+    /** Record-level rollback: append a ROLLBACK row; historical versions and runs stay untouched. */
+    @PostMapping(value = "/flows/{flowId}/releases/{releaseId}/rollback", consumes = "application/json")
+    public Result<?> rollbackRelease(@PathVariable String flowId, @PathVariable String releaseId,
+                                     HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode body = body(request);
+        EtlGraphContract.fields(body, "expectedRevision");
+        return Result.success(store.rollbackRelease(actor(request), flowId, releaseId, revision(body), key(request)));
     }
 
     /** Read-only re-resolution of a frozen definition; the stored version is never modified. */
