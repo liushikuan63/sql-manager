@@ -4035,8 +4035,7 @@ describe('advanced chain designer', () => {
 })
 
 
-describe('formal REJECT configuration and independent run panel wiring', () => {
-  function exactRejectFlow() {
+describe('formal REJECT configuration and independent run panel wiring', () => {  function exactRejectFlow() {
     const result = savedFileOutputFlow()
     const [source, , , sink] = result.definition.nodes
     sink.config.format = 'NDJSON'
@@ -4098,5 +4097,110 @@ describe('formal REJECT configuration and independent run panel wiring', () => {
     await nextTick()
     expect(panel.props('active')).toBe(false)
     expect(vm.artifactRecords).toEqual([])
+  })
+})
+
+describe('stateful operator configuration', () => {
+  /** A FILE_SOURCE → MAP → JDBC_SINK chain: the only topology that accepts SORT/DEDUP/GROUP_BY. */
+  function statefulFlow() {
+    const flow = savedChainFlow()
+    flow.definition.nodes[0].config.fields.push({ name: 'amount', type: 'DECIMAL', nullable: true, precision: 20, scale: 4 })
+    flow.definition.nodes[1].config.mappings.push({ source: 'amount', target: 'total' }, { source: 'label', target: 'title' })
+    return flow
+  }
+  const lastStep = vm => vm.form.chain.steps.at(-1)
+
+  it('adds each of the three steps, edits a value and saves the exact config', async () => {
+    api.getFlow.mockResolvedValue(statefulFlow())
+    const vm = await render()
+    expect(vm.allowedChainStepKinds).toEqual(expect.arrayContaining(['SORT', 'DEDUP', 'GROUP_BY']))
+
+    vm.addChainStep('SORT')
+    let index = vm.form.chain.steps.length - 1
+    const sortId = lastStep(vm).id
+    vm.updateSortKey(index, 0, 'direction', 'DESC')
+    vm.addSortKey(index)
+    vm.updateSortKey(index, 1, 'field', 'title')
+    expect(vm.chainDraftError).toBe('')
+
+    vm.addChainStep('DEDUP')
+    index = vm.form.chain.steps.length - 1
+    const dedupId = lastStep(vm).id
+    vm.addDedupKey(index)
+    vm.updateDedupKey(index, 1, 'total')
+    vm.updateStatefulBudget(index, 'maxRows', 42)
+
+    vm.addChainStep('GROUP_BY')
+    index = vm.form.chain.steps.length - 1
+    const groupId = lastStep(vm).id
+    vm.addGroupByField(index)
+    vm.updateGroupByField(index, 0, 'title')
+    vm.addAggregate(index)
+    vm.updateAggregate(index, 1, 'function', 'SUM')
+    vm.updateAggregate(index, 1, 'field', 'total')
+    expect(vm.chainDraftError).toBe('')
+
+    await vm.saveDraft()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    const body = api.saveFlowDraft.mock.calls[0][1]
+    expect(body.definition.nodes.map(node => node.kind)).toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'SORT', 'DEDUP', 'GROUP_BY', 'JDBC_SINK'])
+    const node = id => body.definition.nodes.find(item => item.id === id)
+    expect(node(sortId)).toEqual({ id: sortId, kind: 'SORT', config: {
+      keys: [{ field: 'order_id', direction: 'DESC', nulls: 'LAST' }, { field: 'title', direction: 'ASC', nulls: 'LAST' }],
+      maxRows: 10000, maxBufferBytes: 8388608
+    } })
+    expect(node(dedupId)).toEqual({ id: dedupId, kind: 'DEDUP', config: {
+      keys: ['order_id', 'total'], keep: 'FIRST', maxRows: 42, maxBufferBytes: 8388608
+    } })
+    expect(node(groupId)).toEqual({ id: groupId, kind: 'GROUP_BY', config: {
+      groupBy: ['title'], aggregates: [{ name: 'row_count', function: 'COUNT' }, { name: 'row_count_2', function: 'SUM', field: 'total' }],
+      maxGroups: 10000, maxStateBytes: 8388608
+    } })
+  })
+
+  it.each([
+    ['SORT', config => { config.keys[0].field = '' }],
+    ['DEDUP', config => { config.keep = 'LAST' }],
+    ['GROUP_BY', config => { config.aggregates[0] = { name: 'total', function: 'SUM', field: 'title' } }]
+  ])('blocks save, preflight and publish for an invalid %s config', async (kind, mutate) => {
+    api.getFlow.mockResolvedValue(statefulFlow())
+    const vm = await render()
+    vm.addChainStep(kind)
+    mutate(lastStep(vm).config)
+    expect(vm.chainDraftError).not.toBe('')
+    await vm.saveDraft(); await vm.preflight(); await vm.publish()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('does not offer the stateful kinds for a file sink', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render()
+    vm.changeSinkKind('FILE_SINK')
+    expect(vm.allowedChainStepKinds).not.toEqual(expect.arrayContaining(['SORT', 'DEDUP', 'GROUP_BY']))
+    vm.addChainStep('SORT')
+    expect(vm.form.chain.steps.map(step => step.kind)).toEqual(['MAP', 'FILTER'])
+  })
+
+  it('reads a saved stateful chain back into editable steps', async () => {
+    const flow = statefulFlow()
+    const sink = flow.definition.nodes.at(-1)
+    flow.definition.nodes.splice(-1, 0,
+      { id: 'sort_step', kind: 'SORT', config: { keys: [{ field: 'order_id', direction: 'ASC', nulls: 'LAST' }], maxRows: 10, maxBufferBytes: 1024 } },
+      { id: 'group_step', kind: 'GROUP_BY', config: { groupBy: ['title'], aggregates: [{ name: 'cnt', function: 'COUNT' }], maxGroups: 5, maxStateBytes: 2048 } })
+    flow.definition.edges = [
+      { id: 'edge_1', source: 'source', sourcePort: 'out', target: 'map_first', targetPort: 'in' },
+      { id: 'edge_2', source: 'map_first', sourcePort: 'out', target: 'filter_second', targetPort: 'in' },
+      { id: 'edge_3', source: 'filter_second', sourcePort: 'out', target: 'sort_step', targetPort: 'in' },
+      { id: 'edge_4', source: 'sort_step', sourcePort: 'out', target: 'group_step', targetPort: 'in' },
+      { id: 'edge_5', source: 'group_step', sourcePort: 'out', target: sink.id, targetPort: 'in' }
+    ]
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.supported).toBe(true)
+    expect(vm.form.chain.steps.map(step => step.kind)).toEqual(['MAP', 'FILTER', 'SORT', 'GROUP_BY'])
+    expect(vm.chainDraftError).toBe('')
+    expect(vm.chainOutputFields.map(field => field.name)).toEqual(['title', 'cnt'])
   })
 })
