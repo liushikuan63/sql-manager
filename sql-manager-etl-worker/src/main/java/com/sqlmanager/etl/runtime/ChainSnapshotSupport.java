@@ -18,26 +18,39 @@ final class ChainSnapshotSupport {
     private ChainSnapshotSupport() { }
 
     record Graph(Map<String, JsonNode> nodes, JsonNode source, JsonNode sink, List<String> stepIds,
-                 boolean qualityEnabled) { }
+                 boolean qualityEnabled, boolean statefulEnabled) { }
 
     static boolean fileChain(String capability) {
         capability = QualityCapability.baseCapability(capability);
         return "file-chain-v1".equals(capability) || "file-chain-v2".equals(capability)
-                || "file-chain-v3".equals(capability) || "file-chain-v4".equals(capability);
+                || "file-chain-v3".equals(capability) || "file-chain-v4".equals(capability)
+                || "file-chain-v5".equals(capability);
     }
 
     static boolean httpChain(String capability) {
         capability = HttpRetryContract.baseCapability(capability);
-        return "http-chain-v1".equals(capability) || "http-chain-v2".equals(capability) || "http-chain-v3".equals(capability);
+        return "http-chain-v1".equals(capability) || "http-chain-v2".equals(capability)
+                || "http-chain-v3".equals(capability) || "http-chain-v4".equals(capability);
     }
 
     static boolean jdbcChain(String capability) {
         capability = QualityCapability.baseCapability(capability);
-        return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability) || "jdbc-chain-v3".equals(capability);
+        return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability)
+                || "jdbc-chain-v3".equals(capability) || "jdbc-chain-v4".equals(capability);
+    }
+
+    /**
+     * The only capabilities that admit SORT / DEDUP / GROUP_BY. The capability and the graph must
+     * agree exactly: a stateful capability requires at least one such node, an older one rejects it.
+     */
+    static boolean stateful(String capability) {
+        String base = HttpRetryContract.baseCapability(capability);
+        return "file-chain-v5".equals(base) || "http-chain-v4".equals(base) || "jdbc-chain-v4".equals(base);
     }
 
     static boolean advanced(String capability) {
-        return Set.of("file-chain-v4", "http-chain-v3", "jdbc-chain-v3", "file-output-v5", "file-output-v6",
+        return Set.of("file-chain-v4", "file-chain-v5", "http-chain-v3", "http-chain-v4",
+                "jdbc-chain-v3", "jdbc-chain-v4", "file-output-v5", "file-output-v6",
                 "http-file-output-v5", "http-file-output-v6", "jdbc-file-output-v5", "jdbc-file-output-v6",
                 "file-output-v9", "http-file-output-v9", "jdbc-file-output-v9").contains(HttpRetryContract.baseCapability(capability));
     }
@@ -77,7 +90,10 @@ final class ChainSnapshotSupport {
         JsonNode source = null;
         JsonNode sink = null;
         boolean fileJdbcChain = "FILE_SOURCE".equals(sourceKind) && "JDBC_SINK".equals(sinkKind);
+        // A stateful capability inherits every earlier operator but requires its own buffered node
+        // instead of the v4 advanced-operator requirement.
         boolean advanced = advanced(capability);
+        boolean requiresAdvanced = advanced && !stateful(capability);
         boolean extended = "JDBC_SINK".equals(sinkKind) && ("HTTP_SOURCE".equals(sourceKind) && "http-chain-v2".equals(HttpRetryContract.baseCapability(capability))
                 || "JDBC_SOURCE".equals(sourceKind) && "jdbc-chain-v2".equals(capability))
                 || "FILE_SINK".equals(sinkKind) && ("JDBC_SOURCE".equals(sourceKind) && JdbcFileOutputSnapshotPlan.valueTransforms(capability)
@@ -85,9 +101,11 @@ final class ChainSnapshotSupport {
         boolean stringEnabled = ("file-chain-v2".equals(capability) || "file-chain-v3".equals(capability))
                 && fileJdbcChain || extended || advanced;
         boolean numberEnabled = "file-chain-v3".equals(capability) && fileJdbcChain || extended || advanced;
+        boolean statefulEnabled = stateful(capability) && "JDBC_SINK".equals(sinkKind);
         boolean hasString = false;
         boolean hasNumber = false;
         boolean hasAdvanced = false;
+        boolean hasStateful = false;
         for (JsonNode node : WorkerJson.array(definition, "nodes", 3, 18)) {
             WorkerJson.fields(node, "id", "kind", "config");
             String id = SnapshotPlan.nodeId(node, "id");
@@ -154,12 +172,18 @@ final class ChainSnapshotSupport {
                 hasNumber = true;
             } else if (advanced && Set.of("TEXT", "DATE", "ASSERT").contains(kind)) {
                 hasAdvanced = true;
+            } else if (Set.of("SORT", "DEDUP", "GROUP_BY").contains(kind)) {
+                // FILE_SINK graphs and every older capability must reject these operators outright.
+                if (!statefulEnabled) throw WorkerJson.invalid();
+                hasStateful = true;
             } else if (!Set.of("MAP", "FILTER", "TYPE_CAST", "NULL_POLICY").contains(kind)) {
                 throw WorkerJson.invalid();
             }
         }
         if (source == null || sink == null
-                || advanced != hasAdvanced
+                || statefulEnabled != hasStateful
+                // The stateful capability inherits the advanced operator set without requiring one.
+                || requiresAdvanced && !hasAdvanced
                 || extended && !advanced && !hasString && !hasNumber
                 || "file-chain-v2".equals(capability) && !hasString
                 || "file-chain-v3".equals(capability) && !hasNumber
@@ -192,7 +216,8 @@ final class ChainSnapshotSupport {
             current = following;
         }
         if (!visited.add(current) || visited.size() != nodes.size() || ordered.isEmpty() || ordered.size() > 16) throw WorkerJson.invalid();
-        return new Graph(Map.copyOf(nodes), source, sink, List.copyOf(ordered), QualityCapability.enabled(capability));
+        return new Graph(Map.copyOf(nodes), source, sink, List.copyOf(ordered), QualityCapability.enabled(capability),
+                statefulEnabled);
     }
 
     static TransformChain transform(Graph graph, JsonNode plan, ArrayNode sourceFields) throws IOException {
@@ -207,7 +232,9 @@ final class ChainSnapshotSupport {
                     || !stage.get("config").equals(step.get("config"))) throw WorkerJson.invalid();
         }
         int maxValueBytes = (int) SnapshotPlan.optionalInteger(graph.sink().get("config"), "maxValueBytes", 65_536, 1024, 1_048_576);
-        TransformChain transform = graph.qualityEnabled() ? TransformChain.compileQuality(sourceFields, steps, maxValueBytes)
+        TransformChain transform = graph.statefulEnabled()
+                ? TransformChain.compileQuality(sourceFields, steps, maxValueBytes, true)
+                : graph.qualityEnabled() ? TransformChain.compileQuality(sourceFields, steps, maxValueBytes)
                 : TransformChain.compile(sourceFields, steps, maxValueBytes);
         ArrayNode outputFields = WorkerJson.array(plan, "outputFields", 1, 256);
         if (!transform.outputFields().equals(outputFields)) throw WorkerJson.invalid();

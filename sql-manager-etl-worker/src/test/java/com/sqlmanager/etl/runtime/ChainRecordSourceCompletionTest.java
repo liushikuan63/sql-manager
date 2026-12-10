@@ -39,12 +39,25 @@ class ChainRecordSourceCompletionTest {
                 public void close() { events.add("close"); }
             };
             ChainRecordSource source = ChainRecordSource.route(raw,
-                    (row, sink) -> sink.accept(row), () -> events.add("finish"), HOOKS, System.nanoTime(), 10);
+                    (row, sink) -> sink.accept(row), finish -> events.add("finish"), HOOKS, System.nanoTime(), 10);
             source.read(row -> events.add("row"));
             source.close(); source.close();
             assertEquals(empty ? List.of("eof", "finish", "close") : List.of("row", "eof", "finish", "close"), events);
             assertThrows(IllegalStateException.class, () -> source.read(row -> fail("Single-use input")));
         }
+    }
+
+    @Test void completionCanFlushBufferedRowsThroughTheSameGatedConsumer() throws Exception {
+        List<String> events = new ArrayList<>();
+        RecordSource raw = new RecordSource() {
+            public void read(RowConsumer consumer) { events.add("eof"); }
+            public void close() { events.add("close"); }
+        };
+        ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
+                consumer -> { consumer.accept(ROW); events.add("flushed"); }, HOOKS, System.nanoTime(), 10);
+        source.read(row -> events.add("row"));
+        source.close();
+        assertEquals(List.of("eof", "row", "flushed", "close"), events);
     }
 
     @Test void readFailureNeverRunsCompletionEvenAfterSuccessfulCleanup() throws Exception {
@@ -55,7 +68,7 @@ class ChainRecordSourceCompletionTest {
             public void close() { closes.incrementAndGet(); }
         };
         try (ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
-                finishes::incrementAndGet, HOOKS, System.nanoTime(), 10)) {
+                consumer -> finishes.incrementAndGet(), HOOKS, System.nanoTime(), 10)) {
             assertSame(marker, assertThrows(IOException.class, () -> source.read(row -> { })));
         }
         assertEquals(0, finishes.get()); assertEquals(1, closes.get());
@@ -71,7 +84,7 @@ class ChainRecordSourceCompletionTest {
                 public void close() { closes.incrementAndGet(); }
             };
             try (ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
-                    finishes::incrementAndGet, HOOKS, System.nanoTime(), 10)) {
+                    consumer -> finishes.incrementAndGet(), HOOKS, System.nanoTime(), 10)) {
                 assertSame(marker, assertThrows(Exception.class, () -> source.read(row -> { throw marker; })));
             }
             assertEquals(0, finishes.get()); assertEquals(1, closes.get());
@@ -85,7 +98,7 @@ class ChainRecordSourceCompletionTest {
             public void close() { closes.incrementAndGet(); }
         };
         ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
-                finishes::incrementAndGet, HOOKS, System.nanoTime(), 10);
+                consumer -> finishes.incrementAndGet(), HOOKS, System.nanoTime(), 10);
         try {
             assertEquals(FailureCode.CANCELLED,
                     assertThrows(ExecutionHooks.Halt.class, () -> source.read(row -> fail("Empty"))).code());
@@ -102,7 +115,7 @@ class ChainRecordSourceCompletionTest {
                 public void close() { closes.incrementAndGet(); }
             };
             ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
-                    finishes::incrementAndGet, HOOKS, System.nanoTime() - (expired ? 2_000_000_000L : 0), 1);
+                    consumer -> finishes.incrementAndGet(), HOOKS, System.nanoTime() - (expired ? 2_000_000_000L : 0), 1);
             if (expired) {
                 assertThrows(SQLTimeoutException.class, () -> source.read(row -> fail("Expired")));
                 assertThrows(SQLTimeoutException.class, source::close);
@@ -119,7 +132,7 @@ class ChainRecordSourceCompletionTest {
             public void close() { closes.incrementAndGet(); }
         };
         ChainRecordSource source = ChainRecordSource.route(raw, (row, sink) -> sink.accept(row),
-                () -> { finishes.incrementAndGet(); throw marker; }, HOOKS, System.nanoTime(), 10);
+                consumer -> { finishes.incrementAndGet(); throw marker; }, HOOKS, System.nanoTime(), 10);
         assertSame(marker, assertThrows(IllegalArgumentException.class, () -> source.read(row -> fail("Empty"))));
         source.close(); source.close();
         assertSame(marker, assertThrows(IllegalArgumentException.class, () -> source.read(row -> fail("Single-use"))));

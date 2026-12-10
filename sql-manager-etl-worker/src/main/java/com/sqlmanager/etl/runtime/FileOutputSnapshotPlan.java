@@ -216,14 +216,13 @@ final class FileOutputSnapshotPlan {
         return ChainRecordSource.route(checked, (row, consumer) -> {
             metrics.readRows = Math.addExact(metrics.readRows, 1);
             if (httpInput == null) RecordSnapshotSupport.checkRow(sourceSchema, sourceFields, row, "FILE_FIELD_LIMIT");
-            TypedRecord transformed = execution.apply(row);
-            if (transformed != null) {
+            execution.accept(row, transformed -> {
                 RecordSnapshotSupport.checkRow(outputSchema, outputFields, transformed, "FILE_FIELD_LIMIT");
                 long valueBytes = TransformChain.check(outputSchema, outputFields, transformed, maxValueBytes);
                 metrics.valueBytes = Math.addExact(metrics.valueBytes, valueBytes);
                 consumer.accept(transformed);
                 metrics.outputRows = Math.addExact(metrics.outputRows, 1);
-            }
+            });
         }, execution::finish, hooks, startedNanos, timeoutSeconds);
     }
 

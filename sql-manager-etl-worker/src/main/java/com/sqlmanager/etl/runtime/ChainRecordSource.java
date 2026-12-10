@@ -16,11 +16,13 @@ final class ChainRecordSource implements RecordSource {
     private final RecordSource source;
     @FunctionalInterface
     interface Routing { void accept(TypedRecord row, RowConsumer consumer) throws Exception; }
+    /** Completion runs only after normal EOF, inside the same failure/cancellation gate. */
     @FunctionalInterface
-    interface Completion { void finish() throws Exception; }
+    interface Completion { void finish(RowConsumer consumer) throws Exception; }
 
     private final Routing routing;
     private final Completion completion;
+    private final Runnable release;
     private final ExecutionHooks hooks;
     private final long startedNanos;
     private final long timeoutNanos;
@@ -48,31 +50,31 @@ final class ChainRecordSource implements RecordSource {
 
     private ChainRecordSource(RecordSource source, TransformChain.Execution execution, ExecutionHooks hooks,
                               long startedNanos, int timeoutSeconds) {
-        this(source, execution == null ? null : (row, consumer) -> {
-            TypedRecord transformed = execution.apply(row);
-            if (transformed != null) consumer.accept(transformed);
-        }, execution == null ? null : execution::finish, hooks, startedNanos, timeoutSeconds);
+        this(source, execution == null ? null : execution::accept,
+                execution == null ? null : execution::finish, execution == null ? null : execution::discard,
+                hooks, startedNanos, timeoutSeconds);
     }
 
     static ChainRecordSource route(RecordSource source, Routing routing, ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
-        return route(source, routing, () -> { }, hooks, startedNanos, timeoutSeconds);
+        return route(source, routing, consumer -> { }, hooks, startedNanos, timeoutSeconds);
     }
 
     static ChainRecordSource route(RecordSource source, Routing routing, Completion completion,
                                    ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
         // Completion belongs to normal EOF, behind the same failure/cancellation gate as routing.
         // Closing or abandoning a partial input must never evaluate a final quality denominator.
-        return new ChainRecordSource(source, routing, completion, hooks, startedNanos, timeoutSeconds);
+        return new ChainRecordSource(source, routing, completion, null, hooks, startedNanos, timeoutSeconds);
     }
 
-    private ChainRecordSource(RecordSource source, Routing routing, Completion completion, ExecutionHooks hooks,
-                              long startedNanos, int timeoutSeconds) {
+    private ChainRecordSource(RecordSource source, Routing routing, Completion completion, Runnable release,
+                              ExecutionHooks hooks, long startedNanos, int timeoutSeconds) {
         if (source == null || routing == null || completion == null || hooks == null || timeoutSeconds < 1) {
             throw new IllegalArgumentException("CHAIN_SOURCE_ARGUMENT");
         }
         this.source = source;
         this.routing = routing;
         this.completion = completion;
+        this.release = release;
         this.hooks = hooks;
         this.startedNanos = startedNanos;
         this.timeoutNanos = timeoutSeconds * 1_000_000_000L;
@@ -95,7 +97,18 @@ final class ChainRecordSource implements RecordSource {
             synchronized (gate) {
                 if (firstFailure != null) raise(firstFailure);
             }
-            completion.finish();
+            // Buffered stages flush here, still before the executor can reach its commit boundary.
+            completion.finish(transformed -> {
+                synchronized (gate) {
+                    if (firstFailure != null) raise(firstFailure);
+                    if (!reading || closing || closed || Thread.currentThread() != reader) throw state();
+                }
+                checkpoint();
+                consumer.accept(transformed);
+                synchronized (gate) {
+                    if (firstFailure != null) raise(firstFailure);
+                }
+            });
             checkpoint();
         } catch (Throwable failure) {
             remember(failure);
@@ -181,6 +194,8 @@ final class ChainRecordSource implements RecordSource {
                 closed = true;
             }
         }
+        // A closed or abandoned run must release every buffered row without emitting it.
+        if (release != null) release.run();
         synchronized (gate) {
             Throwable failure = closeProblem();
             if (failure != null) raise(failure);

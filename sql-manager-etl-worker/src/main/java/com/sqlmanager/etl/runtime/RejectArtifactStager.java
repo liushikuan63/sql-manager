@@ -26,11 +26,8 @@ final class RejectArtifactStager {
             boolean[] thresholdExceeded = {false};
             // Only this exact completion callback can classify a threshold failure as complete input.
             // A source/sink exception with the same text never earns that classification.
-            try (ChainRecordSource source = ChainRecordSource.route(raw, (row, consumer) -> {
-                TypedRecord result = execution.apply(row);
-                if (result != null) consumer.accept(result);
-            }, () -> {
-                try { execution.finish(); }
+            try (ChainRecordSource source = ChainRecordSource.route(raw, execution::accept, consumer -> {
+                try { execution.finish(consumer); }
                 catch (IllegalArgumentException threshold) {
                     if (!"QUALITY_THRESHOLD_EXCEEDED".equals(threshold.getMessage())) throw threshold;
                     thresholdExceeded[0] = true;

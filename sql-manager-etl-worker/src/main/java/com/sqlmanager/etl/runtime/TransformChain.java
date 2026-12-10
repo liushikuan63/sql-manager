@@ -4,7 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.file.TextValueCodec;
+import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.FailureCode;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
+import com.sqlmanager.etl.connector.jdbc.RecordSource;
+import com.sqlmanager.etl.connector.jdbc.StateLimitExceeded;
 import com.sqlmanager.etl.core.FieldDefinition;
 import com.sqlmanager.etl.core.RecordSchema;
 import com.sqlmanager.etl.core.TypedRecord;
@@ -22,19 +26,25 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 
 /** Immutable, bounded, independently schema-checked operators. No serialized schema is trusted. */
 final class TransformChain {
     private static final String INVALID = "TRANSFORM_INVALID";
     private static final String VALUE_INVALID = "TRANSFORM_VALUE_INVALID";
+    private static final String STATE_PIPELINE_REQUIRED = "STATE_PIPELINE_REQUIRED";
+    private static final int MAX_SORT_ROWS = 100_000;
+    private static final int MAX_STATE_BYTES = 67_108_864;
     private final List<RecordSnapshotSupport.FieldSpec> sourceSpecs;
     private final RecordSchema sourceSchema;
     private final List<BoundStage> stages;
     private final ArrayNode outputFields;
     private final int maxValueBytes;
+    private final boolean stateful;
 
     private TransformChain(List<RecordSnapshotSupport.FieldSpec> sourceSpecs, List<BoundStage> stages, int maxValueBytes) {
         this.sourceSpecs = List.copyOf(sourceSpecs);
@@ -42,19 +52,32 @@ final class TransformChain {
         this.stages = List.copyOf(stages);
         this.outputFields = declarations(stages.getLast().stage().specs());
         this.maxValueBytes = maxValueBytes;
+        this.stateful = stages.stream().anyMatch(bound -> bound.stage().stateful() != null);
     }
 
     /** Internal quality entry; snapshot admission remains gated by an explicit future capability. */
     static TransformChain compileQuality(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes) throws IOException {
-        return compile(sourceFields, steps, maxValueBytes, true);
+        return compile(sourceFields, steps, maxValueBytes, true, false);
+    }
+
+    /** Quality plus buffered operators (SORT / DEDUP / GROUP_BY); only the stateful capability admits this. */
+    static TransformChain compileQuality(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes,
+                                         boolean statefulEnabled) throws IOException {
+        return compile(sourceFields, steps, maxValueBytes, true, statefulEnabled);
     }
 
     static TransformChain compile(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes) throws IOException {
-        return compile(sourceFields, steps, maxValueBytes, false);
+        return compile(sourceFields, steps, maxValueBytes, false, false);
+    }
+
+    /** Row-by-row capabilities stay state-free; only the stateful capability may compile buffered stages. */
+    static TransformChain compile(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes,
+                                  boolean statefulEnabled) throws IOException {
+        return compile(sourceFields, steps, maxValueBytes, false, statefulEnabled);
     }
 
     private static TransformChain compile(ArrayNode sourceFields, ArrayNode steps, int maxValueBytes,
-                                          boolean qualityEnabled) throws IOException {
+                                          boolean qualityEnabled, boolean statefulEnabled) throws IOException {
         try {
             if (maxValueBytes < 1 || steps == null || steps.isEmpty() || steps.size() > 16) throw invalid();
             List<RecordSnapshotSupport.FieldSpec> source = fields(sourceFields);
@@ -78,6 +101,18 @@ final class TransformChain {
                     case "TEXT" -> text(current, config, maxValueBytes);
                     case "DATE" -> date(current, config);
                     case "ASSERT" -> assertion(current, config, maxValueBytes, qualityEnabled);
+                    case "SORT" -> {
+                        if (!statefulEnabled) throw invalid();
+                        yield sort(current, config, maxValueBytes);
+                    }
+                    case "DEDUP" -> {
+                        if (!statefulEnabled) throw invalid();
+                        yield dedup(current, config, maxValueBytes);
+                    }
+                    case "GROUP_BY" -> {
+                        if (!statefulEnabled) throw invalid();
+                        yield groupBy(current, config, maxValueBytes);
+                    }
                     default -> throw invalid();
                 };
                 if (!stage.specs().equals(fields(WorkerJson.array(step, "outputFields", 1, 256)))) throw invalid();
@@ -95,15 +130,20 @@ final class TransformChain {
     RecordSchema outputSchema() { return stages.getLast().stage().schema(); }
     List<RecordSnapshotSupport.FieldSpec> outputSpecs() { return stages.getLast().stage().specs(); }
 
+    /** True when at least one stage retains rows across the input stream. */
+    boolean stateful() { return stateful; }
+
     void registerMetrics(NodeMetrics metrics) {
         for (BoundStage stage : stages) metrics.register(stage.nodeId(), stage.kind());
     }
 
+    /** Row-by-row entry. A buffered chain must never be evaluated one row at a time. */
     TypedRecord apply(TypedRecord row) throws Exception {
         return apply(row, null);
     }
 
     TypedRecord apply(TypedRecord row, NodeMetrics metrics) throws Exception {
+        if (stateful) throw statePipelineRequired();
         if (stages.stream().anyMatch(bound -> bound.stage().assertion() != null)) throw valueInvalid();
         return apply(row, metrics, null);
     }
@@ -115,29 +155,30 @@ final class TransformChain {
             check(sourceSchema, sourceSpecs, row, maxValueBytes);
             TypedRecord current = row;
             for (int index = 0; index < stages.size(); index++) {
-                BoundStage bound = stages.get(index);
-                Stage stage = bound.stage();
-                if (stage.assertion() != null) {
-                    current = execution.assertRow(index, bound, current);
-                    if (current == null) return null;
-                    continue;
-                }
-                try {
-                    current = stage.operator().apply(current);
-                    if (current != null) check(stage.schema(), stage.specs(), current, maxValueBytes);
-                } catch (RuntimeException rejected) {
-                    if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
-                            new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
-                                    rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
-                                    rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
-                    throw valueInvalid();
-                }
-                if (metrics != null) metrics.record(bound.nodeId(), current == null
-                        ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
+                current = applyStage(index, stages.get(index), current, metrics, execution);
                 if (current == null) return null;
             }
             return current;
         } catch (RuntimeException rejected) {
+            throw valueInvalid();
+        }
+    }
+
+    private TypedRecord applyStage(int index, BoundStage bound, TypedRecord current, NodeMetrics metrics,
+                                   Execution execution) throws Exception {
+        Stage stage = bound.stage();
+        if (stage.assertion() != null) return execution.assertRow(index, bound, current);
+        try {
+            TypedRecord next = stage.operator().apply(current);
+            if (next != null) check(stage.schema(), stage.specs(), next, maxValueBytes);
+            if (metrics != null) metrics.record(bound.nodeId(), next == null
+                    ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
+            return next;
+        } catch (RuntimeException rejected) {
+            if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
+                    new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                            rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
+                            rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
             throw valueInvalid();
         }
     }
@@ -168,18 +209,137 @@ final class TransformChain {
         private final Rejections rejections;
         private final long[] inputs = new long[stages.size()];
         private final long[] failures = new long[stages.size()];
+        private final List<StageState> states = new ArrayList<>(stages.size());
         private boolean finished, failed;
 
         private Execution(NodeMetrics metrics, Rejections rejections) {
             this.metrics = metrics;
             this.rejections = rejections;
+            for (BoundStage bound : stages) {
+                states.add(bound.stage().stateful() == null ? null : bound.stage().stateful().create());
+            }
             if (metrics != null) registerMetrics(metrics);
         }
 
         TypedRecord apply(TypedRecord row) throws Exception {
             if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
+            if (stateful) throw statePipelineRequired();
             try { return TransformChain.this.apply(row, metrics, this); }
-            catch (Exception | Error failure) { failed = true; throw failure; }
+            catch (Exception | Error failure) { failed = true; discard(); throw failure; }
+        }
+
+        /**
+         * Cross-record entry. Buffering stages retain rows and emit nothing here; every row that
+         * reaches the end of the chain is handed to {@code out} immediately.
+         */
+        void accept(TypedRecord row, RecordSource.RowConsumer out) throws Exception {
+            if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
+            try {
+                if (metrics != null) registerMetrics(metrics);
+                check(sourceSchema, sourceSpecs, row, maxValueBytes);
+                push(0, row, out);
+            } catch (Exception | Error failure) {
+                failed = true;
+                discard();
+                throw failure;
+            }
+        }
+
+        /**
+         * Flushes buffering stages in chain order, then applies the quality threshold gate.
+         * Interruption is honoured before any buffered row is emitted, so a cancelled run can
+         * never produce a partial sorted/deduplicated/aggregated prefix.
+         */
+        void finish(RecordSource.RowConsumer out) throws Exception {
+            if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
+            try {
+                for (int index = 0; index < stages.size(); index++) {
+                    StageState state = states.get(index);
+                    if (state == null) continue;
+                    if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                    BoundStage bound = stages.get(index);
+                    Stage stage = bound.stage();
+                    int following = index + 1;
+                    Flush flushed = state.flush(row -> {
+                        check(stage.schema(), stage.specs(), row, maxValueBytes);
+                        push(following, row, out);
+                    });
+                    // A global aggregate over zero input emits one synthetic row with no input row;
+                    // no observation is manufactured for a denominator that never existed.
+                    if (metrics != null && flushed.accepted() > 0) {
+                        metrics.complete(bound.nodeId(), NodeMetrics.Outcome.OUTPUT, flushed.emitted(), null);
+                        if (flushed.dropped() > 0) {
+                            metrics.complete(bound.nodeId(), NodeMetrics.Outcome.DROPPED, flushed.dropped(), null);
+                        }
+                    }
+                }
+                // Every node uses its own full input denominator, including FALSE and UNKNOWN rows.
+                for (int index = 0; index < stages.size(); index++) {
+                    BoundStage bound = stages.get(index);
+                    AssertionRule rule = bound.stage().assertion();
+                    if (rule != null && rule.policy().exceeded(inputs[index], failures[index])) {
+                        if (metrics != null) metrics.log(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                                bound.nodeId(), 0, rule.fieldIndex());
+                        throw new IllegalArgumentException("QUALITY_THRESHOLD_EXCEEDED");
+                    }
+                }
+                finished = true;
+            } catch (Exception | Error failure) {
+                failed = true;
+                discard();
+                throw failure;
+            }
+        }
+
+        /** Row-by-row completion for chains that never buffer; a buffered chain cannot use it. */
+        void finish() {
+            if (stateful) throw statePipelineRequired();
+            try {
+                finish(out -> { throw statePipelineRequired(); });
+            } catch (RuntimeException | Error failure) {
+                throw failure;
+            } catch (Exception impossible) {
+                throw statePipelineRequired();
+            }
+        }
+
+        /** Releases every buffer without emitting. Repeated calls are harmless. */
+        void discard() {
+            for (StageState state : states) if (state != null) state.release();
+        }
+
+        private void push(int index, TypedRecord row, RecordSource.RowConsumer out) throws Exception {
+            if (index == stages.size()) {
+                out.accept(row);
+                return;
+            }
+            BoundStage bound = stages.get(index);
+            Stage stage = bound.stage();
+            if (stage.assertion() != null) {
+                TypedRecord next = assertRow(index, bound, row);
+                if (next != null) push(index + 1, next, out);
+                return;
+            }
+            if (stage.stateful() != null) {
+                // Budget breaches are STATE_LIMIT_EXCEEDED, never a silent drop or a partial output.
+                if (metrics != null) metrics.input(bound.nodeId(), 1);
+                states.get(index).accept(row);
+                return;
+            }
+            TypedRecord next;
+            try {
+                next = stage.operator().apply(row);
+                if (next != null) check(stage.schema(), stage.specs(), next, maxValueBytes);
+            } catch (RuntimeException rejected) {
+                if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
+                        new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                                rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
+                                rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
+                throw valueInvalid();
+            }
+            if (metrics != null) metrics.record(bound.nodeId(), next == null
+                    ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
+            if (next != null) push(index + 1, next, out);
         }
 
         private TypedRecord assertRow(int index, BoundStage bound, TypedRecord row) throws Exception {
@@ -220,26 +380,160 @@ final class TransformChain {
                 default -> throw new IllegalStateException("QUALITY_STATE_INVALID");
             }
         }
-
-        void finish() {
-            if (finished || failed) throw new IllegalStateException("QUALITY_STATE_INVALID");
-            finished = true;
-            // Every node uses its own full input denominator, including FALSE and UNKNOWN rows.
-            for (int index = 0; index < stages.size(); index++) {
-                BoundStage bound = stages.get(index);
-                AssertionRule rule = bound.stage().assertion();
-                if (rule != null && rule.policy().exceeded(inputs[index], failures[index])) {
-                    if (metrics != null) metrics.log(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
-                            bound.nodeId(), 0, rule.fieldIndex());
-                    throw new IllegalArgumentException("QUALITY_THRESHOLD_EXCEEDED");
-                }
-            }
-        }
     }
 
     private static List<RecordSnapshotSupport.FieldSpec> fields(ArrayNode declarations) throws IOException {
         if (declarations == null || declarations.isEmpty() || declarations.size() > 256) throw invalid();
         return RecordSnapshotSupport.fields(declarations);
+    }
+
+    // ---------------------------------------------------------------- buffered operators
+
+    private static Stage sort(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
+        // maxRows and maxBufferBytes are optional; keys is not.
+        WorkerJson.allowed(config, "keys", "maxRows", "maxBufferBytes");
+        RecordSchema schema = RecordSnapshotSupport.schema(input);
+        List<KeySpec> keys = sortKeys(input, WorkerJson.array(config, "keys", 1, 8), schema);
+        int maxRows = (int) SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, MAX_SORT_ROWS);
+        long maxBytes = SnapshotPlan.optionalInteger(config, "maxBufferBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        return new Stage(schema, input, null, null,
+                (StateFactory) () -> new SortState(schema, keys, maxRows, maxBytes, budget));
+    }
+
+    private static Stage dedup(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
+        WorkerJson.allowed(config, "keys", "keep", "maxRows", "maxBufferBytes");
+        RecordSchema schema = RecordSnapshotSupport.schema(input);
+        List<String> keys = identifiers(WorkerJson.array(config, "keys", 1, 8), schema);
+        // Only FIRST is admitted in this batch; LAST would need a different retention contract.
+        if (!"FIRST".equals(WorkerJson.text(config, "keep", 16, false))) throw invalid();
+        int maxRows = (int) SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, MAX_SORT_ROWS);
+        long maxBytes = SnapshotPlan.optionalInteger(config, "maxBufferBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        List<RecordSnapshotSupport.FieldSpec> keySpecs = new ArrayList<>(keys.size());
+        for (String key : keys) keySpecs.add(input.get(schema.indexOf(key)));
+        return new Stage(schema, input, null, null,
+                (StateFactory) () -> new DedupState(keySpecs, maxRows, maxBytes, budget));
+    }
+
+    private static Stage groupBy(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
+        WorkerJson.allowed(config, "groupBy", "aggregates", "maxGroups", "maxStateBytes");
+        RecordSchema schema = RecordSnapshotSupport.schema(input);
+        List<String> groupNames = identifiers(WorkerJson.array(config, "groupBy", 0, 8), schema);
+        ArrayNode declarations = WorkerJson.array(config, "aggregates", 1, 16);
+        int maxGroups = (int) SnapshotPlan.optionalInteger(config, "maxGroups", 10_000, 1, MAX_SORT_ROWS);
+        long maxBytes = SnapshotPlan.optionalInteger(config, "maxStateBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        Set<String> used = new HashSet<>(groupNames);
+        List<Aggregate> aggregates = new ArrayList<>(declarations.size());
+        List<RecordSnapshotSupport.FieldSpec> output = new ArrayList<>(groupNames.size() + declarations.size());
+        for (String name : groupNames) output.add(input.get(schema.indexOf(name)));
+        for (JsonNode declaration : declarations) {
+            String name = WorkerJson.identifier(declaration, "name", false);
+            if (!used.add(name)) throw invalid();
+            String function = WorkerJson.text(declaration, "function", 16, false);
+            switch (function) {
+                case "COUNT" -> {
+                    if (declaration.has("field")) {
+                        WorkerJson.fields(declaration, "name", "function", "field");
+                        String field = WorkerJson.identifier(declaration, "field", false);
+                        aggregates.add(Aggregate.count(name, schema.indexOf(field)));
+                    } else {
+                        WorkerJson.fields(declaration, "name", "function");
+                        aggregates.add(Aggregate.count(name, -1));
+                    }
+                    output.add(new RecordSnapshotSupport.FieldSpec(
+                            new FieldDefinition(name, ValueType.INT64, false), 0, -1));
+                }
+                case "SUM" -> {
+                    WorkerJson.fields(declaration, "name", "function", "field");
+                    int index = schema.indexOf(WorkerJson.identifier(declaration, "field", false));
+                    RecordSnapshotSupport.FieldSpec source = input.get(index);
+                    ValueType type = source.field().type();
+                    if (type == ValueType.INT64) {
+                        aggregates.add(Aggregate.sum(name, index, ValueType.INT64, -1));
+                        output.add(new RecordSnapshotSupport.FieldSpec(
+                                new FieldDefinition(name, ValueType.INT64, true), 0, -1));
+                    } else if (type == ValueType.DECIMAL) {
+                        int scale = source.field().scale();
+                        aggregates.add(Aggregate.sum(name, index, ValueType.DECIMAL, scale));
+                        output.add(new RecordSnapshotSupport.FieldSpec(
+                                new FieldDefinition(name, ValueType.DECIMAL, true, 38, scale), 0, -1));
+                    } else throw invalid();
+                }
+                case "MIN", "MAX" -> {
+                    WorkerJson.fields(declaration, "name", "function", "field");
+                    int index = schema.indexOf(WorkerJson.identifier(declaration, "field", false));
+                    RecordSnapshotSupport.FieldSpec source = input.get(index);
+                    ValueType type = source.field().type();
+                    if (type == ValueType.BINARY) throw invalid();
+                    boolean min = "MIN".equals(function);
+                    aggregates.add(min ? Aggregate.min(name, index, type) : Aggregate.max(name, index, type));
+                    FieldDefinition from = source.field();
+                    output.add(new RecordSnapshotSupport.FieldSpec(new FieldDefinition(name, type, true,
+                            from.precision(), from.scale()), source.maxLength(), source.fractionalSecondPrecision()));
+                }
+                default -> throw invalid();
+            }
+        }
+        RecordSchema result = RecordSnapshotSupport.schema(output);
+        return new Stage(result, output, null, null,
+                (StateFactory) () -> new GroupState(schema, groupNames, aggregates, result,
+                        maxGroups, maxBytes, budget));    }
+
+    private static List<KeySpec> sortKeys(List<RecordSnapshotSupport.FieldSpec> input, ArrayNode declarations,
+                                          RecordSchema schema) throws IOException {
+        Set<String> names = new HashSet<>();
+        List<KeySpec> keys = new ArrayList<>(declarations.size());
+        for (JsonNode declaration : declarations) {
+            WorkerJson.fields(declaration, "field", "direction", "nulls");
+            String name = WorkerJson.identifier(declaration, "field", false);
+            if (!names.add(name)) throw invalid();
+            int index = schema.indexOf(name);
+            if (input.get(index).field().type() == ValueType.BINARY) throw invalid();
+            boolean descending = switch (WorkerJson.text(declaration, "direction", 16, false)) {
+                case "ASC" -> false;
+                case "DESC" -> true;
+                default -> throw invalid();
+            };
+            boolean nullsFirst = switch (WorkerJson.text(declaration, "nulls", 16, false)) {
+                case "FIRST" -> true;
+                case "LAST" -> false;
+                default -> throw invalid();
+            };
+            keys.add(new KeySpec(index, descending, nullsFirst));
+        }
+        return List.copyOf(keys);
+    }
+
+    private static List<String> identifiers(ArrayNode declarations, RecordSchema schema) throws IOException {
+        Set<String> names = new HashSet<>();
+        List<String> result = new ArrayList<>(declarations.size());
+        for (JsonNode declaration : declarations) {
+            if (!declaration.isTextual()) throw invalid();
+            String name = declaration.textValue();
+            if (name.isEmpty() || name.length() > 128) throw invalid();
+            for (int i = 0; i < name.length(); i++) {
+                if (Character.isISOControl(name.charAt(i)) || Character.isSurrogate(name.charAt(i))) throw invalid();
+            }
+            if (!names.add(name)) throw invalid();
+            schema.indexOf(name);
+            result.add(name);
+        }
+        return List.copyOf(result);
+    }
+
+    /** Ordered key comparison: NULL placement is independent of direction, as in SQL. */
+    private static int compareKeys(List<KeySpec> keys, RecordSchema schema, TypedRecord left, TypedRecord right) {
+        for (KeySpec key : keys) {
+            Object a = left.get(key.index());
+            Object b = right.get(key.index());
+            if (a == null || b == null) {
+                if (a == b) continue;
+                // Nulls do not follow direction: FIRST stays first for ASC and DESC.
+                return a == null ? (key.nullsFirst() ? -1 : 1) : (key.nullsFirst() ? 1 : -1);
+            }
+            int comparison = compare(schema.field(key.index()).type(), a, b);
+            if (comparison != 0) return key.descending() ? -comparison : comparison;
+        }
+        return 0;
     }
 
     private static Stage map(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
@@ -805,6 +1099,352 @@ final class TransformChain {
         return magnitude + (value.signum() < 0 ? 1 : 0);
     }
 
+    /** Buffered row accounting reported to the node metrics once, at flush. */
+    record Flush(long accepted, long emitted, long dropped) { }
+
+    /** One single-use buffered accumulator per execution; never shared between runs. */
+    private interface StageState {
+        void accept(TypedRecord row) throws Exception;
+        Flush flush(RecordSource.RowConsumer out) throws Exception;
+        void release();
+    }
+
+    @FunctionalInterface
+    private interface StateFactory {
+        StageState create();
+    }
+
+    private record KeySpec(int index, boolean descending, boolean nullsFirst) { }
+
+    /** Bounded, stable multi-key sort. Rows are retained until flush; nothing is truncated. */
+    private static final class SortState implements StageState {
+        private final List<KeySpec> keys;
+        private final int maxRows;
+        private final long maxBytes;
+        private final int valueBudget;
+        private final RecordSchema schema;
+        private final List<TypedRecord> rows = new ArrayList<>();
+        private long bytes;
+
+        SortState(RecordSchema schema, List<KeySpec> keys, int maxRows, long maxBytes, int valueBudget) {
+            this.schema = schema;
+            this.keys = keys;
+            this.maxRows = maxRows;
+            this.maxBytes = maxBytes;
+            this.valueBudget = valueBudget;
+        }
+
+        @Override public void accept(TypedRecord row) throws Exception {
+            if (rows.size() == maxRows) throw new StateLimitExceeded();
+            long size = 0;
+            for (int i = 0; i < row.size(); i++) size += valueBytes(row.get(i), valueBudget);
+            if (bytes + size > maxBytes) throw new StateLimitExceeded();
+            bytes += size;
+            rows.add(row);
+        }
+
+        @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
+            int size = rows.size();
+            // List.sort is stable; the original index is a second, explicit stability guard.
+            List<Integer> order = new ArrayList<>(size);
+            for (int i = 0; i < size; i++) order.add(i);
+            order.sort((left, right) -> {
+                int comparison = compareKeys(keys, schema, rows.get(left), rows.get(right));
+                return comparison != 0 ? comparison : Integer.compare(left, right);
+            });
+            for (int i = 0; i < size; i++) {
+                if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                out.accept(rows.get(order.get(i)));
+            }
+            release();
+            return new Flush(size, size, 0);
+        }
+
+        @Override public void release() {
+            rows.clear();
+            bytes = 0;
+        }
+    }
+
+    /** Exact-key FIRST deduplication. Later duplicates are dropped, the first row is emitted verbatim. */
+    private static final class DedupState implements StageState {
+        private final List<RecordSnapshotSupport.FieldSpec> keys;
+        private final int maxRows;
+        private final long maxBytes;
+        private final int valueBudget;
+        private final Map<Key, TypedRecord> retained = new LinkedHashMap<>();
+        private long bytes;
+        private long accepted;
+        private long dropped;
+
+        DedupState(List<RecordSnapshotSupport.FieldSpec> keys, int maxRows, long maxBytes, int valueBudget) {
+            this.keys = keys;
+            this.maxRows = maxRows;
+            this.maxBytes = maxBytes;
+            this.valueBudget = valueBudget;
+        }
+
+        @Override public void accept(TypedRecord row) throws Exception {
+            if (accepted == maxRows) throw new StateLimitExceeded();
+            accepted++;
+            Key key = Key.of(keys, row);
+            if (retained.containsKey(key)) {
+                dropped++;
+                return;
+            }
+            long size = 0;
+            for (int i = 0; i < row.size(); i++) size += valueBytes(row.get(i), valueBudget);
+            if (bytes + size > maxBytes) throw new StateLimitExceeded();
+            bytes += size;
+            retained.put(key, row);
+        }
+
+        @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
+            long emitted = 0;
+            for (TypedRecord row : retained.values()) {
+                if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                out.accept(row);
+                emitted++;
+            }
+            Flush result = new Flush(accepted, emitted, dropped);
+            release();
+            return result;
+        }
+
+        @Override public void release() {
+            retained.clear();
+            bytes = 0;
+        }
+    }
+
+    /** Exact GROUP BY with COUNT/SUM/MIN/MAX; no partial group can escape before flush. */
+    private static final class GroupState implements StageState {
+        private final List<String> groupNames;
+        private final int[] groupIndexes;
+        private final List<Aggregate> aggregates;
+        private final RecordSchema outputSchema;
+        private final int maxGroups;
+        private final long maxBytes;
+        private final int valueBudget;
+        private final Map<Key, Accumulator> groups = new LinkedHashMap<>();
+        private long bytes;
+        private long accepted;
+
+        GroupState(RecordSchema inputSchema, List<String> groupNames, List<Aggregate> aggregates,
+                   RecordSchema outputSchema, int maxGroups, long maxBytes, int valueBudget) {
+            this.groupNames = groupNames;
+            // Group keys are read from the INPUT row, so resolve them against the input schema.
+            this.groupIndexes = groupNames.stream().mapToInt(inputSchema::indexOf).toArray();
+            this.aggregates = aggregates;
+            this.outputSchema = outputSchema;
+            this.maxGroups = maxGroups;
+            this.maxBytes = maxBytes;
+            this.valueBudget = valueBudget;
+        }
+
+        @Override public void accept(TypedRecord row) throws Exception {
+            accepted++;
+            Key key = Key.at(groupIndexes, row);
+            Accumulator accumulator = groups.get(key);
+            if (accumulator == null) {
+                if (groups.size() == maxGroups) throw new StateLimitExceeded();
+                long size = 0;
+                for (int index : groupIndexes) size += valueBytes(row.get(index), valueBudget);
+                size += 8L * aggregates.size();
+                if (bytes + size > maxBytes) throw new StateLimitExceeded();
+                bytes += size;
+                accumulator = new Accumulator(row, groupIndexes, aggregates);
+                groups.put(key, accumulator);
+            }
+            accumulator.add(row);
+        }
+
+        @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
+            long emitted = 0;
+            if (groups.isEmpty()) {
+                // A global aggregate over zero input is the one and only synthetic output row.
+                if (groupNames.isEmpty()) {
+                    List<Object> values = new ArrayList<>(aggregates.size());
+                    for (Aggregate aggregate : aggregates) values.add(aggregate.emptyResult());
+                    out.accept(new TypedRecord(outputSchema, values));
+                    emitted = 1;
+                }
+            } else {
+                for (Accumulator accumulator : groups.values()) {
+                    if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                    out.accept(accumulator.row());
+                    emitted++;
+                }
+            }
+            Flush result = new Flush(accepted, emitted, Math.max(0, accepted - emitted));
+            release();
+            return result;
+        }
+
+        @Override public void release() {
+            groups.clear();
+            bytes = 0;
+        }
+
+        private final class Accumulator {
+            private final List<Object> groupValues;
+            private final long[] counts;
+            private final boolean[] present;
+            private final long[] intSums;
+            private final BigDecimal[] decimalSums;
+            private final Object[] extremes;
+            private long rows;
+
+            Accumulator(TypedRecord first, int[] indexes, List<Aggregate> aggregates) {
+                groupValues = new ArrayList<>(indexes.length);
+                for (int index : indexes) groupValues.add(first.get(index));
+                counts = new long[aggregates.size()];
+                present = new boolean[aggregates.size()];
+                intSums = new long[aggregates.size()];
+                decimalSums = new BigDecimal[aggregates.size()];
+                extremes = new Object[aggregates.size()];
+            }
+
+            void add(TypedRecord row) {
+                if (rows == Long.MAX_VALUE) throw new IllegalStateException(VALUE_INVALID);
+                rows++;
+                for (int i = 0; i < aggregates.size(); i++) {
+                    Aggregate aggregate = aggregates.get(i);
+                    if (aggregate.fieldIndex() < 0) {
+                        counts[i]++; // COUNT(*) counts every row of the group, including all-NULL rows.
+                        continue;
+                    }
+                    Object value = row.get(aggregate.fieldIndex());
+                    if (value == null) continue;
+                    counts[i]++;
+                    present[i] = true;
+                    switch (aggregate.function()) {
+                        case COUNT -> { }
+                        case SUM -> {
+                            if (value instanceof Long integer) {
+                                // Overflow is a data error, never a silent wrap-around.
+                                try { intSums[i] = Math.addExact(intSums[i], integer); }
+                                catch (ArithmeticException overflow) { throw valueInvalid(); }
+                            } else {
+                                BigDecimal current = decimalSums[i];
+                                decimalSums[i] = current == null ? (BigDecimal) value : current.add((BigDecimal) value);
+                            }
+                        }
+                        case MIN -> {
+                            if (extremes[i] == null
+                                    || compare(aggregate.type(), value, extremes[i]) < 0) extremes[i] = value;
+                        }
+                        case MAX -> {
+                            if (extremes[i] == null
+                                    || compare(aggregate.type(), value, extremes[i]) > 0) extremes[i] = value;
+                        }
+                    }
+                }
+            }
+
+            TypedRecord row() {
+                List<Object> values = new ArrayList<>(groupValues.size() + aggregates.size());
+                values.addAll(groupValues);
+                for (int i = 0; i < aggregates.size(); i++) {
+                    Aggregate aggregate = aggregates.get(i);
+                    values.add(switch (aggregate.function()) {
+                        case COUNT -> counts[i];
+                        case SUM -> present[i] ? (aggregate.integralSum()
+                                ? (Object) intSums[i] : decimalSum(i, aggregate.decimalScale())) : null;
+                        case MIN, MAX -> extremes[i];
+                    });
+                }
+                return new TypedRecord(outputSchema, values);
+            }
+
+            private BigDecimal decimalSum(int index, int scale) {
+                BigDecimal sum = decimalSums[index] == null ? BigDecimal.ZERO : decimalSums[index];
+                BigDecimal scaled = sum.setScale(scale, RoundingMode.UNNECESSARY);
+                if (scaled.precision() > 38) throw valueInvalid();
+                return scaled;
+            }
+        }
+    }
+
+    /** Equivalence class for DEDUP keys and GROUP BY groups. */
+    private static final class Key {
+        private final Object[] values;
+
+        private Key(Object[] values) { this.values = values; }
+
+        static Key of(List<RecordSnapshotSupport.FieldSpec> specs, TypedRecord row) {
+            Object[] values = new Object[specs.size()];
+            for (int i = 0; i < values.length; i++) {
+                Object value = row.get(specs.get(i).field().name());
+                values[i] = value instanceof BigDecimal decimal && decimal.signum() == 0
+                        ? BigDecimal.ZERO : value;
+            }
+            return new Key(values);
+        }
+
+        static Key at(int[] indexes, TypedRecord row) {
+            Object[] values = new Object[indexes.length];
+            for (int i = 0; i < values.length; i++) {
+                Object value = row.get(indexes[i]);
+                values[i] = value instanceof BigDecimal decimal && decimal.signum() == 0
+                        ? BigDecimal.ZERO : value;
+            }
+            return new Key(values);
+        }
+
+        @Override public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof Key key) || key.values.length != values.length) return false;
+            for (int i = 0; i < values.length; i++) {
+                Object left = values[i], right = key.values[i];
+                if (left == null || right == null) {
+                    if (left != right) return false;
+                } else if (left instanceof byte[] a) {
+                    if (!(right instanceof byte[] b) || !Arrays.equals(a, b)) return false;
+                } else if (left instanceof BigDecimal decimal) {
+                    // DECIMAL key equivalence is numeric: 1.0 and 1.00 are the same group.
+                    if (!(right instanceof BigDecimal other2) || decimal.compareTo(other2) != 0) return false;
+                } else if (!left.equals(right)) return false;
+            }
+            return true;
+        }
+
+        @Override public int hashCode() {
+            int result = 1;
+            for (Object value : values) {
+                result = 31 * result + (value == null ? 0 : value instanceof byte[] bytes ? Arrays.hashCode(bytes)
+                        : value instanceof BigDecimal decimal ? decimal.stripTrailingZeros().hashCode()
+                        : value.hashCode());
+            }
+            return result;
+        }
+    }
+
+    private record Aggregate(String name, Function function, int fieldIndex, ValueType type, int decimalScale) {
+        enum Function { COUNT, SUM, MIN, MAX }
+
+        static Aggregate count(String name, int fieldIndex) {
+            return new Aggregate(name, Function.COUNT, fieldIndex, ValueType.INT64, -1);
+        }
+
+        static Aggregate sum(String name, int fieldIndex, ValueType type, int scale) {
+            return new Aggregate(name, Function.SUM, fieldIndex, type, scale);
+        }
+
+        static Aggregate min(String name, int fieldIndex, ValueType type) {
+            return new Aggregate(name, Function.MIN, fieldIndex, type, -1);
+        }
+
+        static Aggregate max(String name, int fieldIndex, ValueType type) {
+            return new Aggregate(name, Function.MAX, fieldIndex, type, -1);
+        }
+
+        boolean integralSum() { return function == Function.SUM && type == ValueType.INT64; }
+
+        /** Result of an aggregate over zero input rows: COUNT is 0, everything else is NULL. */
+        Object emptyResult() { return function == Function.COUNT ? (Object) 0L : null; }
+    }
+
     private static ArrayNode declarations(List<RecordSnapshotSupport.FieldSpec> specs) {
         ArrayNode result = WorkerJson.JSON.createArrayNode();
         for (RecordSnapshotSupport.FieldSpec spec : specs) {
@@ -826,10 +1466,14 @@ final class TransformChain {
     private enum Truth { TRUE, FALSE, UNKNOWN }
     private record AssertionRule(Predicate predicate, AssertionQualityPolicy policy, Integer fieldIndex) { }
     private record Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
-                         AssertionRule assertion) {
+                         AssertionRule assertion, StateFactory stateful) {
         private Stage { specs = List.copyOf(specs); }
         private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator) {
-            this(schema, specs, operator, null);
+            this(schema, specs, operator, null, null);
+        }
+        private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
+                      AssertionRule assertion) {
+            this(schema, specs, operator, assertion, null);
         }
     }
     private record BoundStage(String nodeId, String kind, Stage stage) { }
@@ -845,4 +1489,7 @@ final class TransformChain {
     }
     private static IOException invalid() { return new IOException(INVALID); }
     private static IllegalArgumentException valueInvalid() { return new IllegalArgumentException(VALUE_INVALID); }
+    private static IllegalStateException statePipelineRequired() {
+        return new IllegalStateException(STATE_PIPELINE_REQUIRED);
+    }
 }

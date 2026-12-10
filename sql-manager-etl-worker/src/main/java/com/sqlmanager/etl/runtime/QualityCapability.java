@@ -11,7 +11,8 @@ final class QualityCapability {
     private static final Map<String, String> BASES;
     static {
         Map<String, String> bases = new LinkedHashMap<>();
-        for (String base : new String[]{"file-chain-v4", "http-chain-v3", "jdbc-chain-v3",
+        for (String base : new String[]{"file-chain-v4", "file-chain-v5", "http-chain-v3", "http-chain-v4",
+                "jdbc-chain-v3", "jdbc-chain-v4",
                 "file-output-v5", "file-output-v6", "file-output-v9",
                 "http-file-output-v5", "http-file-output-v6", "http-file-output-v9",
                 "jdbc-file-output-v5", "jdbc-file-output-v6", "jdbc-file-output-v9"}) {

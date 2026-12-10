@@ -16,10 +16,11 @@ final class NodeMetrics {
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = Set.of("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE",
             "FILE_SINK", "JDBC_SINK", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
-            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL");
+            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL", "SORT", "DEDUP", "GROUP_BY");
 
     enum Outcome { OUTPUT, DROPPED, REJECTED }
-    enum ErrorCode { TRANSFORM_VALUE_INVALID, SOURCE_READ_FAILED, SINK_WRITE_FAILED, CANCELLED, TIMEOUT }
+    enum ErrorCode { TRANSFORM_VALUE_INVALID, SOURCE_READ_FAILED, SINK_WRITE_FAILED, CANCELLED, TIMEOUT,
+        STATE_LIMIT_EXCEEDED }
 
     record ErrorDetail(ErrorCode code, Integer ruleIndex, Integer fieldIndex) {
         ErrorDetail {
