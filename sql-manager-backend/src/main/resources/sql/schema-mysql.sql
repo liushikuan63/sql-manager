@@ -576,3 +576,38 @@ CREATE TABLE IF NOT EXISTS t_etl_run_reconcile (
     create_time DATETIME NOT NULL,
     CONSTRAINT uk_etl_run_reconcile UNIQUE(run_id, execution_generation)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- ============================================================
+-- EXP-15A: 项目成员归属表（v7）
+-- MySQL 5.7 不执行 CHECK 约束；应用启动门禁每次按字节精确扫描 role/deleted/revision 值域。
+-- ============================================================
+CREATE TABLE IF NOT EXISTS t_project_member (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    project_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    role VARCHAR(16) NOT NULL,
+    revision BIGINT NOT NULL,
+    create_by BIGINT NOT NULL,
+    update_by BIGINT NOT NULL,
+    create_time DATETIME NOT NULL,
+    update_time DATETIME NOT NULL,
+    deleted TINYINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_project_member_pair (project_id, user_id),
+    KEY idx_project_member_active (project_id, deleted)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- v7: idempotency ledger for member writes (one row per project/actor/key, replay returns the recorded result)
+CREATE TABLE IF NOT EXISTS t_project_member_request (
+    id BIGINT NOT NULL AUTO_INCREMENT,
+    project_id BIGINT NOT NULL,
+    actor_id BIGINT NOT NULL,
+    idempotency_key VARCHAR(64) NOT NULL,
+    request_hash VARCHAR(64) NOT NULL,
+    member_id BIGINT DEFAULT NULL,
+    result_revision BIGINT DEFAULT NULL,
+    result_json TEXT DEFAULT NULL,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_project_member_request (project_id, actor_id, idempotency_key)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

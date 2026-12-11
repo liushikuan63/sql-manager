@@ -12,6 +12,8 @@ import org.springframework.web.bind.annotation.*;
 import com.sqlmanager.service.validation.ValidationJobService;
 import com.sqlmanager.service.validation.ValidationReportView;
 
+import java.util.Map;
+
 /**
  * 数据校验报告控制器
  */
@@ -31,7 +33,7 @@ public class ValidationController {
 
     @ApiOperation("获取校验报告")
     @GetMapping("/{taskId}")
-    public Result<ValidationReportView> getReport(@PathVariable Long taskId) {
+    public Result<?> getReport(@PathVariable Long taskId) {
         ValidationReport report = reportMapper.selectOne(
                 new LambdaQueryWrapper<ValidationReport>()
                         .eq(ValidationReport::getTaskId, taskId)
@@ -39,19 +41,25 @@ public class ValidationController {
                         // 管理库时间精度可能只有秒；同秒报告仍须返回最后插入的执行结果。
                         .orderByDesc(ValidationReport::getId)
                         .last("LIMIT 1"));
-        return Result.success(report == null ? null : jobs.view(report));
+        ValidationReportView view = report == null ? null : jobs.view(report);
+        // EXP-15A: a VIEWER member reads counters only, never diff detail/scope/diagnostics.
+        return com.sqlmanager.common.security.ProjectViewPolicy.minimalView()
+                ? Result.success(view == null ? null : ValidationReportMinimal.of(view))
+                : Result.success(view);
     }
 
     @GetMapping("/reports/{reportId}")
     public Result<?> getReportById(@PathVariable Long reportId) {
         ValidationReportView report = jobs.detail(reportId);
-        return report == null ? Result.localizedFail(404, "校验报告不存在", "validation.reportNotFound") : Result.success(report);
+        if (report == null) return Result.localizedFail(404, "校验报告不存在", "validation.reportNotFound");
+        return Result.success(com.sqlmanager.common.security.ProjectViewPolicy.minimalView()
+                ? ValidationReportMinimal.of(report) : report);
     }
 
     @GetMapping("/tasks/{taskId}/reports")
     public Result<?> history(@PathVariable Long taskId, @RequestParam(defaultValue = "1") int page,
                              @RequestParam(defaultValue = "20") int size) {
-        return Result.success(jobs.history(taskId, page, size));
+        return Result.success(minimalHistory(taskId, page, size));
     }
 
     @PostMapping("/reports/{reportId}/cancel")
@@ -59,6 +67,22 @@ public class ValidationController {
 
     @ApiOperation("差异修复")
     @PostMapping("/{reportId}/repair")
+    private Object minimalHistory(Long taskId, int page, int size) {
+        Map<String, Object> data = jobs.history(taskId, page, size);
+        if (!com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) return data;
+        for (Map.Entry<String, Object> entry : data.entrySet()) {
+            Object value = entry.getValue();
+            if (!(value instanceof java.util.List)) continue;
+            java.util.List<Object> minimal = new java.util.ArrayList<>();
+            for (Object item : (java.util.List<?>) value) {
+                minimal.add(item instanceof ValidationReportView
+                        ? ValidationReportMinimal.of((ValidationReportView) item) : item);
+            }
+            entry.setValue(minimal);
+        }
+        return data;
+    }
+
     public Result<?> repair(@PathVariable Long reportId) {
         ValidationReport report = reportMapper.selectById(reportId);
         if (report == null) {

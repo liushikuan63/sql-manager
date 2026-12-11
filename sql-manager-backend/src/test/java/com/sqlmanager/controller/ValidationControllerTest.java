@@ -106,14 +106,16 @@ class ValidationControllerTest {
                 assertEquals(1, persistentMapper.insert(failed));
                 ReflectionTestUtils.setField(controller, "reportMapper", persistentMapper);
 
-                Result<com.sqlmanager.service.validation.ValidationReportView> response = controller.getReport(11L);
+                Result<?> response = controller.getReport(11L);
+                com.sqlmanager.service.validation.ValidationReportView data =
+                        (com.sqlmanager.service.validation.ValidationReportView) response.getData();
 
                 assertEquals(0, response.getCode());
-                assertEquals(failed.getId(), response.getData().getId());
-                assertEquals(Integer.valueOf(3), response.getData().getResult());
-                assertNull(response.getData().getSrcCount());
-                assertNull(response.getData().getDestCount());
-                assertNull(response.getData().getDiffCount());
+                assertEquals(failed.getId(), data.getId());
+                assertEquals(Integer.valueOf(3), data.getResult());
+                assertNull(data.getSrcCount());
+                assertNull(data.getDestCount());
+                assertNull(data.getDiffCount());
             }
         }
     }

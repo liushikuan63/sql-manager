@@ -21,6 +21,9 @@ public class WebMvcConfig implements WebMvcConfigurer {
     private RoleAuthorizationInterceptor roleAuthorizationInterceptor;
 
     @Autowired
+    private ProjectAclInterceptor projectAclInterceptor;
+
+    @Autowired
     private AllowedOrigins allowedOrigins;
 
     /**
@@ -45,6 +48,10 @@ public class WebMvcConfig implements WebMvcConfigurer {
                 .addPathPatterns("/**")
                 .excludePathPatterns(PublicEndpointPaths.mvcExclusionPatterns());
         registry.addInterceptor(roleAuthorizationInterceptor)
+                .addPathPatterns("/**")
+                .excludePathPatterns(PublicEndpointPaths.mvcExclusionPatterns());
+        // EXP-15A: project-scoped authorization runs before any controller or JDBC work.
+        registry.addInterceptor(projectAclInterceptor)
                 .addPathPatterns("/**")
                 .excludePathPatterns(PublicEndpointPaths.mvcExclusionPatterns());
     }

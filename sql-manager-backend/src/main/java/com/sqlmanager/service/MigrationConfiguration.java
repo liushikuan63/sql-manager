@@ -11,6 +11,8 @@ import java.util.List;
 @Data
 public class MigrationConfiguration {
     private int version = 1;
+    /** Null for a new-project draft (ADMIN/DBA only); set to bind a preflight to an existing project. */
+    private Long projectId;
     private Project project;
     private List<Task> tasks = new ArrayList<>();
 

@@ -41,7 +41,7 @@ class ManagementSchemaV5BinaryIT {
             InvocationTargetException refusal = assertThrows(InvocationTargetException.class,
                     () -> previous.getMethod("prepareSqlInitialization").invoke(old));
             assertTrue(refusal.getCause() instanceof IllegalStateException);
-            assertEquals(6,ManagementSchemaV6Test.version(jdbc)); assertEquals(ledger,jdbc.queryForList("SELECT * FROM t_management_schema_version"));
+            assertEquals(7,ManagementSchemaV6Test.version(jdbc)); assertEquals(ledger,jdbc.queryForList("SELECT * FROM t_management_schema_version"));
             assertEquals(columns,jdbc.queryForList("SELECT table_name,column_name,data_type,is_nullable FROM information_schema.columns WHERE table_schema='PUBLIC' ORDER BY table_name,ordinal_position"));
             assertEquals(summary,jdbc.queryForList("SELECT * FROM t_etl_run_result"));
             assertEquals(diagnostics,jdbc.queryForList("SELECT * FROM t_etl_run_diagnostics"));

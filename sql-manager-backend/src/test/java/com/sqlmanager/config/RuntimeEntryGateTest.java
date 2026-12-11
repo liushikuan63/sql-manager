@@ -24,8 +24,8 @@ class RuntimeEntryGateTest {
         for (String action : new String[]{"start", "resume", "retry", "reset", "clone", "cancel"}) {
             assertThrows(IllegalStateException.class, () -> controller.action(1L, action));
         }
-        assertThrows(IllegalStateException.class, () -> controller.batchAction(Collections.emptyMap()));
-        assertThrows(IllegalStateException.class, () -> controller.executeAll(1L));
+        assertThrows(IllegalStateException.class, () -> controller.batchAction(Collections.emptyMap(), 1L, "ADMIN"));
+        assertThrows(IllegalStateException.class, () -> controller.executeAll(1L, 1L, "ADMIN"));
         assertThrows(IllegalStateException.class, controller::autoResumePendingTasks);
         verifyNoInteractions(tasks);
     }

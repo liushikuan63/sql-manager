@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.common.security.ProjectViewPolicy;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
@@ -74,6 +75,9 @@ public class ProjectController {
     @Autowired
     private ValidationRepairGuard repairGuard;
 
+    @Autowired
+    private com.sqlmanager.service.ProjectMemberService projectMemberService;
+
     /** 任务未显式指定 batchSize 时的默认批次大小（行），application.yml migration.default-batch-size 可配 */
     @Value("${migration.default-batch-size:10000}")
     private int defaultBatchSize;
@@ -85,6 +89,13 @@ public class ProjectController {
                           @RequestParam(defaultValue = "10") Integer size) {
         Page<MigrationProject> pageObj = new Page<>(page, size);
         LambdaQueryWrapper<MigrationProject> wrapper = new LambdaQueryWrapper<>();
+        // EXP-15A: a non-ADMIN caller only lists projects where an active membership row exists.
+        Long listingUser = ProjectViewPolicy.userId();
+        String listingRole = ProjectViewPolicy.globalRole();
+        if (listingUser != null && listingRole != null && !"ADMIN".equals(listingRole)) {
+            wrapper.inSql(MigrationProject::getId,
+                    "SELECT project_id FROM t_project_member WHERE user_id=" + listingUser + " AND deleted=0");
+        }
         if (name != null && !name.isEmpty()) {
             wrapper.like(MigrationProject::getName, name);
         }
@@ -93,14 +104,18 @@ public class ProjectController {
 
         // 为每个项目附加任务统计信息
         java.util.List<java.util.Map<String, Object>> records = new java.util.ArrayList<>();
+        // EXP-15A: a global VIEWER never receives source ids or schema names, only the summary.
+        boolean minimalList = "VIEWER".equals(ProjectViewPolicy.globalRole());
         for (MigrationProject p : result.getRecords()) {
             java.util.Map<String, Object> record = new java.util.HashMap<>();
             record.put("id", p.getId());
             record.put("name", p.getName());
-            record.put("srcSourceId", p.getSrcSourceId());
-            record.put("destSourceId", p.getDestSourceId());
-            record.put("srcSchema", p.getSrcSchema());
-            record.put("destSchema", p.getDestSchema());
+            if (!minimalList) {
+                record.put("srcSourceId", p.getSrcSourceId());
+                record.put("destSourceId", p.getDestSourceId());
+                record.put("srcSchema", p.getSrcSchema());
+                record.put("destSchema", p.getDestSchema());
+            }
             record.put("status", p.getStatus());
             record.put("conflictStrategy", p.getConflictStrategy());
             record.put("createTableStrategy", p.getCreateTableStrategy());
@@ -141,8 +156,12 @@ public class ProjectController {
 
     @ApiOperation("获取项目详情")
     @GetMapping("/{id}")
-    public Result<MigrationProject> detail(@PathVariable Long id) {
-        return Result.success(projectMapper.selectById(id));
+    public Result<?> detail(@PathVariable Long id) {
+        MigrationProject project = projectMapper.selectById(id);
+        if (project == null) return Result.localizedFail(404, "项目不存在或无权访问", "project.notFound");
+        // EXP-15A: a VIEWER member never receives source ids, schema names or diagnostics.
+        return Result.success(ProjectViewPolicy.minimalView()
+                ? ProjectViewPolicy.projectSummary(project) : project);
     }
 
     @ApiOperation("创建迁移项目")
@@ -173,6 +192,8 @@ public class ProjectController {
             project.setCreateBy(userId);
             project.setStatus(1);
             projectMapper.insert(project);
+            // EXP-15A: the creator becomes the initial OWNER in the same transaction.
+            projectMemberService.insertInitialOwner(project.getId(), userId, project.getCreateTime(), project.getUpdateTime());
             return Result.success(project);
         }
     }
@@ -632,7 +653,15 @@ public class ProjectController {
                 + "WHEN 5 THEN 5 WHEN 6 THEN 6 WHEN 3 THEN 7 ELSE 8 END ASC, id ASC");
 
         Page<MigrationTask> result = taskMapper.selectPage(pageParam, wrapper);
-        return Result.success(result);
+        if (!ProjectViewPolicy.minimalView()) return Result.success(result);
+        java.util.List<java.util.Map<String, Object>> records = new java.util.ArrayList<>();
+        for (MigrationTask task : result.getRecords()) records.add(ProjectViewPolicy.taskSummary(task));
+        java.util.Map<String, Object> minimal = new java.util.LinkedHashMap<>();
+        minimal.put("records", records);
+        minimal.put("total", result.getTotal());
+        minimal.put("size", result.getSize());
+        minimal.put("current", result.getCurrent());
+        return Result.success(minimal);
     }
 
     @ApiOperation("预览目标DDL")
