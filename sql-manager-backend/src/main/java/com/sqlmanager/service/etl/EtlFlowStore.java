@@ -759,7 +759,13 @@ public class EtlFlowStore {
      */
     public Map<String, Object> supersede(long actorId, String runId, String versionId, JsonNode parameters,
                                          String relation, String idempotencyKey) {
+        return supersede(actorId, runId, versionId, parameters, relation, idempotencyKey, () -> { });
+    }
+
+    public Map<String, Object> supersede(long actorId, String runId, String versionId, JsonNode parameters,
+                                          String relation, String idempotencyKey, Runnable beforeMaterialize) {
         actor(actorId);
+        if (beforeMaterialize == null) throw error("ETL_INVALID_ARGUMENT", 400);
         final String original = identifier(runId);
         final String requestedVersion = identifier(versionId);
         if (!"RECOVERY_RERUN".equals(relation)) throw error("ETL_RUN_LINK_CONFLICT", 422);
@@ -804,7 +810,12 @@ public class EtlFlowStore {
                         linkId, original, generation, snapshotHash, relation, "PENDING", requestHash, actorId, now());
                 link = supersedeLink(original, generation);
             }
-            if ("MATERIALIZED".equals(link.get("status"))) return link;
+            if ("MATERIALIZED".equals(link.get("status"))) {
+                Map<String, Object> replay = new LinkedHashMap<>(link);
+                Map<String, Object> materializedRun = run((String) link.get("newRunId"), false);
+                replay.put("newRunStatus", materializedRun.get("status"));
+                return replay;
+            }
             if (!"PENDING".equals(link.get("status"))) throw error("ETL_STORE_UNAVAILABLE", 503);
             // The durable intent already owns this generation. Its lock may be gone after a
             // terminal settlement; materialization no longer depends on UNKNOWN status.
@@ -820,6 +831,9 @@ public class EtlFlowStore {
             if (!("SUCCEEDED".equals(current.get("status")) || "FAILED".equals(current.get("status"))
                     || "CANCELLED".equals(current.get("status")))) throw error("ETL_RUN_LINK_CONFLICT", 409);
 
+            try { beforeMaterialize.run(); }
+            catch (EtlFlowException safeFailure) { throw safeFailure; }
+            catch (RuntimeException unsafeFailure) { throw error("ETL_RUN_ADMISSION_FAILED", 503); }
             Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
             Timestamp created = now();
             String newRunId = uuid();

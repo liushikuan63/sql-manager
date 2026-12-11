@@ -84,6 +84,39 @@ class EtlRunServiceTest {
     }
 
     @Test
+    void supersedeReplayReportsRecoveredFailedRunWithoutRescheduling() throws Exception {
+        Fixture fixture = new Fixture();
+        try {
+            fixture.service.recoverUnfinishedRuns();
+            Map<String, Object> original = run("FAILED", "hash");
+            original.put("versionId", VERSION);
+            ObjectNode inherited = fixture.json.createObjectNode().put("window", "2026-12-01");
+            original.put("parameters", inherited);
+            when(fixture.store.getRun("original")).thenReturn(original);
+            Map<String, Object> materialized = new HashMap<>();
+            materialized.put("id", "link-id");
+            materialized.put("runId", "original");
+            materialized.put("newRunId", RUN);
+            materialized.put("status", "MATERIALIZED");
+            when(fixture.store.supersede(eq(7L), eq("original"), eq(VERSION), any(), eq("RECOVERY_RERUN"), eq("key"), any(Runnable.class)))
+                    .thenReturn(materialized);
+            fixture.state.set(run("FAILED", "hash"));
+            Map<String, Object> materializedRun = new HashMap<>(fixture.state.get());
+            when(fixture.store.getRun(RUN)).thenReturn(materializedRun);
+            Map<String, Object> result = fixture.service.supersede(7L, "original", VERSION, null, "RECOVERY_RERUN", "key");
+            assertEquals("MATERIALIZED", result.get("status"));
+            assertEquals(RUN, result.get("newRunId"));
+            assertEquals("FAILED", result.get("newRunStatus"));
+            verify(fixture.store).supersede(eq(7L), eq("original"), eq(VERSION),
+                    argThat(values -> values != null && "2026-12-01".equals(values.path("window").asText())),
+                    eq("RECOVERY_RERUN"), eq("key"), any(Runnable.class));
+            verify(fixture.store, never()).transitionRun(eq(RUN), anyLong(), anyString(), eq("STARTING"), any());
+        } finally {
+            fixture.service.close();
+        }
+    }
+
+    @Test
     void recoveredRuntimeCanStillCancelAQueuedRunWithoutAWrite() throws Exception {
         Fixture fixture = new Fixture();
         try {

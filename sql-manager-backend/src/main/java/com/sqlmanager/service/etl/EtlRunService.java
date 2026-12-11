@@ -187,25 +187,27 @@ public class EtlRunService {
         ObjectNode resolved = EtlParameterContract.resolve(snapshot.get("definition"), overrides);
         EtlFlowStore.ResolvedParameters parameters = resolved == null ? null
                 : new EtlFlowStore.ResolvedParameters(resolved, EtlParameterContract.hash(resolved));
-        Map<String, Object> accepted = admission.admitRun(() -> store.createRun(actorId, flowId, versionId, idempotencyKey,
-                parameters, () -> {
-            admission.checkNewRun();
-            if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
-                if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
-                rejected.checkReady(snapshot);
-            }
-            installation();
-            if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
-                    || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
-                    || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {
-                httpBootstrap(snapshot);
-            }
-            if (EtlFileOutputContract.supports(snapshot.path("capabilityVersion").asText())) {
-                artifacts.checkReady(snapshot);
-            }
-            if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
-        }));
-        return scheduleAccepted(accepted);
+        return admission.admitRun(() -> {
+            Map<String, Object> accepted = store.createRun(actorId, flowId, versionId, idempotencyKey,
+                    parameters, () -> {
+                admission.checkNewRun();
+                if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+                    if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
+                    rejected.checkReady(snapshot);
+                }
+                installation();
+                if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
+                        || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
+                        || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {
+                    httpBootstrap(snapshot);
+                }
+                if (EtlFileOutputContract.supports(snapshot.path("capabilityVersion").asText())) {
+                    artifacts.checkReady(snapshot);
+                }
+                if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
+            });
+            return scheduleAccepted(accepted);
+        });
     }
 
     /**
@@ -275,14 +277,16 @@ public class EtlRunService {
         Map<String, Object> original = store.getRun(runId);
         if (!Objects.equals(versionId, original.get("versionId"))) throw failure("ETL_RUN_LINK_CONFLICT", 422);
         Map<String, Object> result = admission.admitRun(() -> {
-            admission.checkNewRun();
-            // Ensure the executor can accept the run before the Store commits MATERIALIZED. Queue
-            // saturation must not leave a durable successful link to a run that is never scheduled.
-            if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
             JsonNode overrides = parameters == null ? (JsonNode) original.get("parameters") : parameters;
-            Map<String, Object> accepted = store.supersede(actorId, runId, versionId, overrides, relation, idempotencyKey);
+            Map<String, Object> accepted = store.supersede(actorId, runId, versionId, overrides, relation, idempotencyKey, () -> {
+                admission.checkNewRun();
+                if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
+            });
             if ("MATERIALIZED".equals(accepted.get("status")) && accepted.get("newRunId") != null) {
-                scheduleAccepted(store.getRun((String) accepted.get("newRunId")));
+                Map<String, Object> current = store.getRun((String) accepted.get("newRunId"));
+                accepted = new LinkedHashMap<>(accepted);
+                accepted.put("newRunStatus", current.get("status"));
+                scheduleAccepted(current);
             }
             return accepted;
         });
