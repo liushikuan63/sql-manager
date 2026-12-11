@@ -2,6 +2,7 @@ package com.sqlmanager.common.exception;
 
 import com.sqlmanager.common.i18n.I18nMessageService;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.common.security.ProjectAccessException;
 import com.sqlmanager.service.validation.ValidationRepairException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +38,13 @@ public class GlobalExceptionHandler {
     public Result<?> handleValidationRepair(ValidationRepairException error) {
         return Result.localizedFail(error.getStatus(),
                 text(error.getMessageKey(), "修复记录需要核对，暂不能执行此操作"), error.getMessageKey());
+    }
+
+    /** EXP-15A: project ACL denials keep a same-shape 404/403/409 and a stable message key. */
+    @ExceptionHandler(ProjectAccessException.class)
+    public Result<?> handleProjectAccess(ProjectAccessException error) {
+        return Result.localizedFail(error.getStatus(),
+                text(error.getMessageKey(), error.getMessage()), error.getMessageKey());
     }
 
     /** 业务异常：直接透传错误码与文案 */

@@ -4,9 +4,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.sql.init.SqlDataSourceScriptDatabaseInitializer;
 import org.springframework.boot.autoconfigure.sql.init.SqlInitializationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.sql.init.DatabaseInitializationMode;
 import org.springframework.boot.sql.init.DatabaseInitializationSettings;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.util.StringUtils;
 
 import javax.sql.DataSource;
@@ -14,8 +17,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 
-/** Selects management-database SQL scripts after validating the configured platform. */
+/** Selects and stages the management-database SQL scripts after validating the configured platform. */
 @Configuration
 @EnableConfigurationProperties(SqlInitializationProperties.class)
 public class ManagementDatabaseConfiguration {
@@ -30,9 +34,11 @@ public class ManagementDatabaseConfiguration {
     }
 
     /**
-     * Replaces Boot's default initializer so script selection and MyBatis use the
-     * same validated platform. SQL_SCHEMA_LOCATIONS and SQL_DATA_LOCATIONS remain
-     * available as explicit, deployment-owned overrides.
+     * Replaces Boot's default initializer so the management schema can be executed in an explicit
+     * order: read-only preflight, base schema, v7 member schema, v7 backfill/gate/CAS, then the
+     * deployment data scripts. A deployment-supplied schema override is refused because it could
+     * bypass the owner preflight or the member DDL stage; data overrides stay supported because they
+     * only seed business data after the ledger has been verified.
      */
     @Bean
     public SqlDataSourceScriptDatabaseInitializer managementDatabaseScriptInitializer(
@@ -44,16 +50,44 @@ public class ManagementDatabaseConfiguration {
             RuntimeExecutionGate executionGate,
             @Value("${app.management-database.schema-locations:}") String schemaLocations,
             @Value("${app.management-database.data-locations:}") String dataLocations) {
+        if (StringUtils.hasText(schemaLocations)) {
+            throw new IllegalStateException("APP_SCHEMA schema override is not supported for the staged management"
+                    + " schema initialization; remove APP_MANAGEMENT_DATABASE_SCHEMA_LOCATIONS and keep the platform"
+                    + " schema plus its v7 member DDL.");
+        }
+        // spring.sql.init.schema-locations would be silently dropped by the assignment below, so refuse it too.
+        if (properties.getSchemaLocations() != null
+                && properties.getSchemaLocations().stream().anyMatch(StringUtils::hasText)) {
+            throw new IllegalStateException("spring.sql.init.schema-locations is not supported for the staged"
+                    + " management schema initialization; remove SQL_SCHEMA_LOCATIONS and keep the platform schema"
+                    + " plus its v7 member DDL.");
+        }
         DatabaseInitializationSettings settings = SqlDataSourceScriptDatabaseInitializer.getSettings(properties);
-        settings.setSchemaLocations(selectLocations(schemaLocations, platform.getSchemaLocation()));
+        settings.setSchemaLocations(selectLocations("", platform.getSchemaLocation()));
         settings.setDataLocations(selectLocations(dataLocations, platform.getDataLocation()));
+        AtomicReference<ResourceLoader> resourceLoader = new AtomicReference<>(new DefaultResourceLoader());
         return new SqlDataSourceScriptDatabaseInitializer(dataSource, settings) {
+            @Override
+            public void setResourceLoader(ResourceLoader loader) {
+                super.setResourceLoader(loader);
+                if (loader != null) resourceLoader.set(loader);
+            }
+
             @Override
             public boolean initializeDatabase() {
                 try {
                     guard.start();
                     schemaManager.prepareSqlInitialization();
-                    boolean initialized = super.initializeDatabase();
+                    boolean initialized = false;
+                    if (settings.getMode() != DatabaseInitializationMode.NEVER) {
+                        ManagementSqlScripts scripts = new ManagementSqlScripts(dataSource, resourceLoader.get(),
+                                settings.isContinueOnError(), settings.getSeparator(), settings.getEncoding());
+                        initialized |= scripts.run(settings.getSchemaLocations());
+                        initialized |= scripts.run(settings.getDataLocations());
+                        // The ledger marker is written only after deployment data scripts ran, so a seeded
+                        // project also receives its initial OWNER row inside the same staged step.
+                        schemaManager.finishStagedInitialization();
+                    }
                     executionGate.assertOwnershipHeld();
                     executionGate.complete(RuntimeExecutionGate.Stage.SQL_INITIALIZED);
                     return initialized;

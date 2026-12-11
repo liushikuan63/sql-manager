@@ -174,11 +174,12 @@ class MigrationPreflightServiceTest {
     @Test
     void preflightDetailsFollowTheRequestLanguageAndDoNotChangeThePlanIdentity() {
         MigrationPreflightController controller = new MigrationPreflightController(service, mock(MigrationCreationService.class),
+                new MigrationProjectScope(new ProjectAccessService(null), null),
                 new I18nMessageService(new I18nConfig().messageSource()));
         LocaleContextHolder.setLocale(Locale.US);
-        MigrationPreflightService.Report english = (MigrationPreflightService.Report) controller.preflight(configuration()).getData();
+        MigrationPreflightService.Report english = (MigrationPreflightService.Report) controller.preflight(configuration(), 7L, "ADMIN").getData();
         LocaleContextHolder.setLocale(Locale.SIMPLIFIED_CHINESE);
-        MigrationPreflightService.Report chinese = (MigrationPreflightService.Report) controller.preflight(configuration()).getData();
+        MigrationPreflightService.Report chinese = (MigrationPreflightService.Report) controller.preflight(configuration(), 7L, "ADMIN").getData();
 
         assertEquals(chinese.getPlanHash(), english.getPlanHash());
         assertEquals("Source and target connections were established.", english.getChecks().stream()

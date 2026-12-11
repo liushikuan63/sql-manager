@@ -37,11 +37,16 @@ public class MigrationCreationService {
         this.transaction.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
     }
 
-    public Map<String, Object> create(Request request, Long userId) {
+    public Map<String, Object> create(Request request, Long userId, String globalRole) {
+        if (!"ADMIN".equals(globalRole) && !"DBA".equals(globalRole))
+            throw MigrationPreflightService.problem(403, "project.forbidden", "仅 ADMIN/DBA 可以创建项目");
         if (request == null || userId == null || request.getIdempotencyKey() == null
                 || !request.getIdempotencyKey().matches("[A-Za-z0-9_-]{16,64}")
                 || request.getExpectedHash() == null || !request.getExpectedHash().matches("[0-9a-f]{64}"))
             throw MigrationPreflightService.problem(400, "m3.invalidRequest", "缺少有效的预检摘要或创建幂等键");
+        if (request.getConfiguration() == null || request.getConfiguration().getProjectId() != null)
+            throw MigrationPreflightService.problem(400, "m3.projectIdNotAllowed", "创建项目请求只能新建项目，不能携带 projectId");
+        requireActiveActor(userId);
         MigrationConfiguration configuration = preflight.normalize(request.getConfiguration());
         String requestHash = preflight.hash(Arrays.asList(configuration, request.getExpectedHash()));
         Map<String, Object> existing = replay(userId, request.getIdempotencyKey(), requestHash, configuration.getTasks().size());
@@ -70,6 +75,7 @@ public class MigrationCreationService {
                     MigrationConfiguration normalized = checked.getConfiguration();
                     MigrationProject project = normalized.getProject().entity(userId);
                     if (projects.insert(project) != 1 || project.getId() == null) throw new IllegalStateException("Project insertion not confirmed");
+                    initialOwner(project.getId(), userId, project.getCreateTime(), project.getUpdateTime());
                     for (MigrationConfiguration.Task task : normalized.getTasks()) {
                         MigrationTask entity = task.entity(project.getId());
                         if (tasks.insert(entity) != 1 || entity.getId() == null) throw new IllegalStateException("Task insertion not confirmed");
@@ -88,6 +94,7 @@ public class MigrationCreationService {
     }
 
     private Map<String, Object> replay(Long userId, String key, String hash, int count) {
+        requireActiveActor(userId);
         List<Map<String, Object>> records = jdbc.queryForList("SELECT request_hash,project_id FROM t_migration_creation WHERE user_id=? AND idempotency_key=?", userId, key);
         if (records.isEmpty()) return null;
         Map<String, Object> row = records.get(0);
@@ -98,6 +105,25 @@ public class MigrationCreationService {
         Long id = ((Number) projectId).longValue();
         if (projects.selectById(id) == null) throw MigrationPreflightService.problem(410, "m3.projectDeleted", "该创建申请对应的项目已被删除");
         return result(id, count, true);
+    }
+
+    /** The creating operator must still be a valid, enabled user; replay re-checks this too. */
+    private void requireActiveActor(Long userId) {
+        Integer active = jdbc.queryForObject(
+                "SELECT COUNT(*) FROM t_sys_user WHERE id=? AND deleted=0 AND status=1", Integer.class, userId);
+        if (active == null || active == 0)
+            throw MigrationPreflightService.problem(403, "m3.actorInactive", "当前用户无效或已被禁用");
+    }
+
+    /** The creator becomes the initial OWNER in the same transaction as the project and its tasks. */
+    private void initialOwner(Long projectId, Long userId, java.time.LocalDateTime createTime,
+                              java.time.LocalDateTime updateTime) {
+        java.time.LocalDateTime created = createTime == null ? java.time.LocalDateTime.now() : createTime;
+        java.time.LocalDateTime updated = updateTime == null ? created : updateTime;
+        if (jdbc.update("INSERT INTO t_project_member(project_id,user_id,role,revision,create_by,update_by,"
+                + "create_time,update_time,deleted) VALUES(?,?,'OWNER',1,?,?,?,?,0)",
+                projectId, userId, userId, userId, created, updated) != 1)
+            throw new IllegalStateException("Initial owner insertion not confirmed");
     }
 
     private Map<String, Object> result(Long id, int count, boolean replayed) {

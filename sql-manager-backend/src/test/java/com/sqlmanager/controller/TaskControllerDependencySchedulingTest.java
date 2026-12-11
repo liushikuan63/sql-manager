@@ -683,7 +683,7 @@ class TaskControllerDependencySchedulingTest {
         params.put("taskIds", Collections.singletonList(1));
         params.put("action", "start");
 
-        Result<?> result = controller.batchAction(params);
+        Result<?> result = controller.batchAction(params, 1L, "ADMIN");
 
         assertEquals(409, result.getCode());
         assertEquals("task.dependencyPlan.inspectFailed", result.getMessageKey());
@@ -769,6 +769,7 @@ class TaskControllerDependencySchedulingTest {
                 .thenThrow(new java.sql.SQLException("metadata offline"));
 
         TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
+        ReflectionTestUtils.setField(controller, "projectAccess", new com.sqlmanager.service.ProjectAccessService(null));
         ReflectionTestUtils.setField(controller, "taskMapper", taskMapper);
         ReflectionTestUtils.setField(controller, "projectMapper", projectMapper);
         ReflectionTestUtils.setField(controller, "dataSourceMapper", dataSourceMapper);

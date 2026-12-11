@@ -24,8 +24,8 @@ class ManagementSchemaReleaseTest {
         manager.validateAndRecord();
         JdbcTemplate jdbc = new JdbcTemplate(ds);
 
-        assertEquals(6, ManagementSchemaManager.CURRENT_VERSION);
-        assertEquals(6, jdbc.queryForObject(
+        assertEquals(7, ManagementSchemaManager.CURRENT_VERSION);
+        assertEquals(7, jdbc.queryForObject(
                 "SELECT schema_version FROM t_management_schema_version", Integer.class));
         assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM information_schema.tables"
                 + " WHERE table_schema='PUBLIC' AND table_name='T_ETL_FLOW_RELEASE'", Integer.class));
@@ -50,7 +50,7 @@ class ManagementSchemaReleaseTest {
 
         ManagementSchemaV5Test.manager(ds, false).prepareSqlInitialization();
         ManagementSchemaV5Test.manager(ds, false).prepareSqlInitialization();
-        assertEquals(6, new JdbcTemplate(ds).queryForObject(
+        assertEquals(7, new JdbcTemplate(ds).queryForObject(
                 "SELECT schema_version FROM t_management_schema_version", Integer.class));
     }
 

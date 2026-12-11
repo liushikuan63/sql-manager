@@ -207,7 +207,7 @@ class EtlNotifyOutboxTest {
     }
 
     @Test
-    void allThreeDialectsDeclareTheOutboxContractAndTheLedgerStaysAtSix() throws Exception {
+    void allThreeDialectsDeclareTheOutboxContractAndTheLedgerIsAtLeastSix() throws Exception {
         String[] columns = {"t_etl_notify_outbox", "run_id", "execution_generation", "snapshot_hash",
                 "event_type", "dedupe_key", "payload_json", "status", "attempts", "next_attempt_at",
                 "last_error", "uk_etl_notify_outbox", "unique(dedupe_key)"};
@@ -217,7 +217,8 @@ class EtlNotifyOutboxTest {
         }
         Field version = ManagementSchemaManager.class.getDeclaredField("CURRENT_VERSION");
         version.setAccessible(true);
-        assertEquals(6, version.getInt(null));
+        // Hard pin: the outbox contract belongs to schema 6 and the current release is schema 7.
+        assertEquals(7, version.getInt(null));
     }
 
     // ------------------------------------------------------------------------ fixtures

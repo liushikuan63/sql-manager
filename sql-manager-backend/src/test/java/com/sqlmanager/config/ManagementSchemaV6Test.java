@@ -16,8 +16,8 @@ class ManagementSchemaV6Test {
         manager.prepareSqlInitialization(); ManagementSchemaV5Test.script(ds); manager.validateAndRecord();
         JdbcTemplate jdbc = new JdbcTemplate(ds);
         assertTrue(table(jdbc), "schema6 must create independent reject observation storage");
-        assertEquals(6, version(jdbc));
-        assertEquals(6, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
+        assertEquals(7, version(jdbc));
+        assertEquals(7, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM " + TABLE, Integer.class));
         ManagementSchemaV5Test.manager(ds, false).prepareSqlInitialization();
     }
@@ -36,7 +36,7 @@ class ManagementSchemaV6Test {
         assertThrows(IllegalStateException.class, () -> ManagementSchemaV5Test.manager(ds, false).prepareSqlInitialization());
         ManagementSchemaManager resumed = ManagementSchemaV5Test.manager(ds, true);
         resumed.prepareSqlInitialization(); ManagementSchemaV5Test.script(ds); resumed.validateAndRecord();
-        assertEquals(6, version(jdbc)); assertEquals(summary, jdbc.queryForList("SELECT * FROM t_etl_run_result"));
+        assertEquals(7, version(jdbc)); assertEquals(summary, jdbc.queryForList("SELECT * FROM t_etl_run_result"));
         assertEquals(diagnostics, jdbc.queryForList("SELECT * FROM t_etl_run_diagnostics"));
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM " + TABLE, Integer.class));
         ManagementSchemaManager reopened = ManagementSchemaV5Test.manager(ds, false);

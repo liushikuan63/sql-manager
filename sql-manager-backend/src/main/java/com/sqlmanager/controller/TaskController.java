@@ -82,6 +82,9 @@ public class TaskController {
     private MigrationTaskMapper taskMapper;
 
     @Autowired
+    private com.sqlmanager.service.ProjectAccessService projectAccess;
+
+    @Autowired
     private com.sqlmanager.service.TaskPhaseService taskPhases;
 
     @Autowired
@@ -1876,10 +1879,29 @@ public class TaskController {
     public Result<Map<String, Object>> phases(@PathVariable Long taskId) {
         MigrationTask task = taskMapper.selectById(taskId);
         if (task == null) return Result.fail(404, "任务不存在");
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("executionGeneration", task.getExecutionGeneration());
+            minimal.put("phases", minimalPhases(taskPhases.view(taskId, task.getExecutionGeneration())));
+            return Result.success(minimal);
+        }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("taskId", taskId); data.put("executionGeneration", task.getExecutionGeneration());
         data.put("phases", taskPhases.view(taskId, task.getExecutionGeneration()));
         return Result.success(data);
+    }
+
+    private static List<Map<String, Object>> minimalPhases(List<Map<String, Object>> phases) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> phase : phases) {
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("phase", phase.get("phase"));
+            summary.put("status", phase.get("status"));
+            summary.put("updatedAt", phase.get("updatedAt"));
+            result.add(summary);
+        }
+        return result;
     }
 
     @GetMapping("/{taskId}/diagnostics")
@@ -2009,6 +2031,15 @@ public class TaskController {
         if (task == null) {
             return Result.fail(404, "任务不存在");
         }
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("hasCheckpoint", task.getLastPkValue() != null);
+            minimal.put("migratedRows", task.getMigratedRows());
+            minimal.put("totalRows", task.getTotalRows());
+            minimal.put("isRunning", runningContexts.containsKey(taskId));
+            return Result.success(minimal);
+        }
 
         Map<String, Object> data = new HashMap<>();
         data.put("taskId", task.getId());
@@ -2067,6 +2098,16 @@ public class TaskController {
             data.put("failureArgs", task.getFailureArgs());
         }
 
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            data.remove("lastPkValue");
+            data.remove("checkpointTime");
+            data.remove("lastError");
+            data.remove("failureCode");
+            data.remove("failureArgs");
+            data.remove("errorRows");
+            data.remove("currentBatch");
+            data.remove("lastBatchSpeed");
+        }
         return Result.success(data);
     }
 
@@ -2080,6 +2121,15 @@ public class TaskController {
         if (task == null) {
             return Result.fail(404, "任务不存在");
         }
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("hasCheckpoint", task.getLastPkValue() != null);
+            minimal.put("migratedRows", task.getMigratedRows());
+            minimal.put("totalRows", task.getTotalRows());
+            minimal.put("isRunning", runningContexts.containsKey(taskId));
+            return Result.success(minimal);
+        }
 
         Map<String, Object> data = new HashMap<>();
         data.put("taskId", taskId);
@@ -2091,6 +2141,10 @@ public class TaskController {
 
         // 判断是否正在运行
         data.put("isRunning", runningContexts.containsKey(taskId));
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            data.remove("lastPkValue");
+            data.remove("checkpointTime");
+        }
 
         return Result.success(data);
     }
@@ -3353,7 +3407,9 @@ public class TaskController {
      */
     @ApiOperation("批量任务操作（启动/暂停/取消）")
     @PostMapping("/batch-action")
-    public Result<?> batchAction(@RequestBody Map<String, Object> params) {
+    public Result<?> batchAction(@RequestBody Map<String, Object> params,
+                                 @RequestAttribute("userId") Long userId,
+                                 @RequestAttribute("role") String globalRole) {
         executionGate.assertReady();
         @SuppressWarnings("unchecked")
         List<Number> taskIdNums = (List<Number>) params.get("taskIds");
@@ -3364,6 +3420,10 @@ public class TaskController {
         if (action == null || action.isEmpty()) {
             return Result.fail(400, "请指定操作类型");
         }
+        List<Long> requestedTaskIds = new ArrayList<>();
+        for (Number taskId : taskIdNums) requestedTaskIds.add(taskId.longValue());
+        boolean ownerOnly = "cancel".equals(action);
+        projectAccess.requireTaskBatch(requestedTaskIds, userId, globalRole, ownerOnly);
 
         int successCount = 0;
         int skipCount = 0;
@@ -3469,8 +3529,11 @@ public class TaskController {
      */
     @ApiOperation("一键执行项目下所有待执行任务")
     @PostMapping("/project/{projectId}/execute-all")
-    public Result<?> executeAll(@PathVariable Long projectId) {
+    public Result<?> executeAll(@PathVariable Long projectId,
+                                @RequestAttribute("userId") Long userId,
+                                @RequestAttribute("role") String globalRole) {
         executionGate.assertReady();
+        projectAccess.requireWrite(projectId, userId, globalRole);
         List<MigrationTask> pendingTasks = taskMapper.selectList(
                 new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<MigrationTask>()
                         .eq(MigrationTask::getProjectId, projectId)

@@ -167,7 +167,7 @@ class TaskControllerFilterSafetyTest {
         params.put("action", "start");
         params.put("taskIds", Arrays.asList(fixture.task.getId(), invalid.getId()));
 
-        Result<?> result = fixture.controller.batchAction(params);
+        Result<?> result = fixture.controller.batchAction(params, 1L, "ADMIN");
 
         assertFilterRejected(result, fixture, 1);
         assertEquals(1, invalid.getStatus());
@@ -178,7 +178,7 @@ class TaskControllerFilterSafetyTest {
         Fixture fixture = new Fixture("ORACLE", 3, "state = 'READY'");
         fixture.task.setStatus(1);
 
-        Result<?> result = fixture.controller.executeAll(fixture.task.getProjectId());
+        Result<?> result = fixture.controller.executeAll(fixture.task.getProjectId(), 1L, "ADMIN");
 
         assertFilterRejected(result, fixture, 1);
     }
@@ -248,6 +248,7 @@ class TaskControllerFilterSafetyTest {
             DataSourceMapper sources = mock(DataSourceMapper.class);
             when(sources.selectById(601L)).thenReturn(source);
             when(sources.selectById(602L)).thenReturn(target);
+            ReflectionTestUtils.setField(controller, "projectAccess", mock(com.sqlmanager.service.ProjectAccessService.class));
             ReflectionTestUtils.setField(controller, "taskMapper", tasks);
             ReflectionTestUtils.setField(controller, "projectMapper", projects);
             ReflectionTestUtils.setField(controller, "dataSourceMapper", sources);
