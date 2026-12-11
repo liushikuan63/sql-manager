@@ -129,6 +129,45 @@ class EtlRunControllerTest {
                 .andExpect(status().isConflict()).andExpect(jsonPath("$.message").value("ETL_IDEMPOTENCY_CONFLICT"));
     }
 
+    @Test void supersedeReturnsPendingConflictDataAndMaterializedAccepted() throws Exception {
+        Map<String, Object> pending = new LinkedHashMap<>();
+        pending.put("id", "link-1");
+        pending.put("status", "PENDING");
+        when(runs.supersede(7L, RUN, VERSION, null, "RECOVERY_RERUN", "supersede-1")).thenReturn(pending);
+        http.perform(operator(post("/etl/runs/" + RUN + "/supersede")).header("Idempotency-Key", "supersede-1")
+                        .content("{\"versionId\":\"" + VERSION + "\",\"relation\":\"RECOVERY_RERUN\"}"))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.messageKey").value("etl.error.ETL_TARGET_RESERVED_BY_UNKNOWN"))
+                .andExpect(jsonPath("$.data.linkId").value("link-1"))
+                .andExpect(jsonPath("$.data.status").value("PENDING"));
+
+        Map<String, Object> materialized = new LinkedHashMap<>();
+        materialized.put("id", "link-1");
+        materialized.put("newRunId", NEW_RUN);
+        materialized.put("relation", "RECOVERY_RERUN");
+        materialized.put("status", "MATERIALIZED");
+        when(runs.supersede(7L, RUN, VERSION, null, "RECOVERY_RERUN", "supersede-2")).thenReturn(materialized);
+        http.perform(operator(post("/etl/runs/" + RUN + "/supersede")).header("Idempotency-Key", "supersede-2")
+                        .content("{\"versionId\":\"" + VERSION + "\",\"relation\":\"RECOVERY_RERUN\"}"))
+                .andExpect(status().isAccepted())
+                .andExpect(jsonPath("$.data.newRunId").value(NEW_RUN))
+                .andExpect(jsonPath("$.data.status").value("MATERIALIZED"));
+    }
+
+    @Test void supersedeRejectsViewerInvalidBodyAndMissingKey() throws Exception {
+        http.perform(post("/etl/runs/" + RUN + "/supersede").requestAttr("role", "VIEWER").requestAttr("userId", 7L)
+                        .contentType(MediaType.APPLICATION_JSON).header("Idempotency-Key", "one")
+                        .content("{\"versionId\":\"" + VERSION + "\",\"relation\":\"RECOVERY_RERUN\"}"))
+                .andExpect(status().isForbidden());
+        http.perform(operator(post("/etl/runs/" + RUN + "/supersede")).content("{}"))
+                .andExpect(status().isBadRequest());
+        http.perform(operator(post("/etl/runs/" + RUN + "/supersede")).header("Idempotency-Key", "one")
+                        .content("{\"versionId\":\"" + VERSION + "\",\"relation\":\"RECOVERY_RERUN\",\"unexpected\":true}"))
+
+                .andExpect(status().isUnprocessableEntity());
+        verifyNoInteractions(runs);
+    }
+
     @Test void rerunRequiresAnOperatorAnIdempotencyKeyAndAnEmptyBody() throws Exception {
         when(runs.rerun(7L, RUN, "rerun-1")).thenReturn(rerun());
         http.perform(operator(post("/etl/runs/" + RUN + "/rerun")).header("Idempotency-Key", "rerun-1").content("{}"))

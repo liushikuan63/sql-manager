@@ -458,6 +458,21 @@ CREATE TABLE IF NOT EXISTS t_etl_run_rerun (
     create_time TIMESTAMP NOT NULL
 );
 
+-- EXP-16C: durable supersede intent for an unresolved target reservation.
+CREATE TABLE IF NOT EXISTS t_etl_run_link (
+    id VARCHAR(36) NOT NULL PRIMARY KEY,
+    superseded_run_id VARCHAR(36) NOT NULL,
+    superseded_generation BIGINT NOT NULL,
+    superseded_snapshot_hash VARCHAR(64) NOT NULL,
+    new_run_id VARCHAR(36) NULL,
+    relation VARCHAR(32) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    request_hash VARCHAR(64) NOT NULL,
+    create_by BIGINT NOT NULL,
+    create_time TIMESTAMP NOT NULL,
+    CONSTRAINT uk_etl_run_link UNIQUE(superseded_run_id, superseded_generation)
+);
+
 -- Actual execution facts only. Legacy tasks intentionally have no fabricated phase rows.
 CREATE TABLE IF NOT EXISTS t_migration_task_phase (
     task_id BIGINT NOT NULL,

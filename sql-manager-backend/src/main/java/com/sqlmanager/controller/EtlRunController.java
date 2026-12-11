@@ -30,6 +30,8 @@ import org.springframework.web.bind.annotation.RestController;
 import javax.servlet.http.HttpServletRequest;
 import java.io.IOException;
 import java.util.Enumeration;
+import java.util.Map;
+import java.util.LinkedHashMap;
 
 @RestController
 @RequestMapping("/etl")
@@ -90,6 +92,26 @@ public class EtlRunController {
             EtlGraphContract.fields(EtlGraphContract.readObject(request.getInputStream()));
         }
         return ResponseEntity.status(202).body(Result.success(runs.rerun(actor, runId, idempotencyKey)));
+    }
+
+    @PostMapping(value = "/runs/{runId}/supersede", consumes = "application/json")
+    public ResponseEntity<Result<?>> supersede(@PathVariable String runId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actorId = actor(request);
+        String idempotencyKey = key(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "versionId", "relation", EtlParameterContract.FIELD);
+        String versionId = EtlGraphContract.text(body, "versionId", 36, false);
+        String relation = EtlGraphContract.text(body, "relation", 32, false);
+        JsonNode parameters = body.has(EtlParameterContract.FIELD) ? body.get(EtlParameterContract.FIELD) : null;
+        Map<String, Object> result = runs.supersede(actorId, runId, versionId, parameters, relation, idempotencyKey);
+        if ("PENDING".equals(result.get("status"))) {
+            ObjectNode data = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode()
+                    .put("linkId", String.valueOf(result.get("id"))).put("status", "PENDING");
+            return ResponseEntity.status(409).body(new Result<>(409, "原运行仍占用目标。", data,
+                    "etl.error.ETL_TARGET_RESERVED_BY_UNKNOWN"));
+        }
+        return ResponseEntity.status(202).body(Result.success(result));
     }
 
     /** EXP-13C: read-only checkpoint of one source node; 404 when the node never committed. */

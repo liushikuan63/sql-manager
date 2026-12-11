@@ -187,42 +187,32 @@ public class EtlRunService {
         ObjectNode resolved = EtlParameterContract.resolve(snapshot.get("definition"), overrides);
         EtlFlowStore.ResolvedParameters parameters = resolved == null ? null
                 : new EtlFlowStore.ResolvedParameters(resolved, EtlParameterContract.hash(resolved));
-        Map<String, Object> accepted = admission.admitRun(() -> store.createRun(actorId, flowId, versionId, idempotencyKey,
-                parameters, () -> {
-            admission.checkNewRun();
-            if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
-                if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
-                rejected.checkReady(snapshot);
-            }
-            installation();
-            if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
-                    || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
-                    || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {
-                httpBootstrap(snapshot);
-            }
-            if (EtlFileOutputContract.supports(snapshot.path("capabilityVersion").asText())) {
-                artifacts.checkReady(snapshot);
-            }
-            if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
-        }));
-        String id = (String) accepted.get("id");
-        Map<String, Object> current = store.getRun(id);
-        if (!"QUEUED".equals(current.get("status"))) return accepted;
-        Execution execution = new Execution(id);
-        if (active.putIfAbsent(id, execution) == null) {
-            try {
-                workers.execute(() -> execute(execution));
-            } catch (RejectedExecutionException rejected) {
-                active.remove(id, execution);
-                failBeforeStart(id);
-                throw failure("ETL_WORKER_CAPACITY", 503);
-            }
-        }
-        return accepted;
+        return admission.admitRun(() -> {
+            Map<String, Object> accepted = store.createRun(actorId, flowId, versionId, idempotencyKey,
+                    parameters, () -> {
+                admission.checkNewRun();
+                if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+                    if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
+                    rejected.checkReady(snapshot);
+                }
+                installation();
+                if (EtlJdbcCompiler.httpJdbcCapability(snapshot.path("capabilityVersion").asText())
+                        || EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
+                        || EtlFileOutputContract.httpSource(snapshot.path("capabilityVersion").asText())) {
+                    httpBootstrap(snapshot);
+                }
+                if (EtlFileOutputContract.supports(snapshot.path("capabilityVersion").asText())) {
+                    artifacts.checkReady(snapshot);
+                }
+                if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
+            });
+            return scheduleAccepted(accepted);
+        });
     }
 
     /**
      * EXP-12B rerun: a new run through the existing admission path, bound to the original run's
+
      * frozen version, snapshot hash and parameter hash. The link row is written only after createRun
      * committed; a failed link cancels the new run instead of leaving an unbound run behind.
      */
@@ -277,6 +267,49 @@ public class EtlRunService {
         Map<String, Object> result = new LinkedHashMap<>(accepted);
         result.put("rerunOfRunId", runId);
         return result;
+    }
+
+    /** EXP-16C: durable UNKNOWN recovery link; run creation and link CAS are owned by EtlFlowStore. */
+    public Map<String, Object> supersede(long actorId, String runId, String versionId, JsonNode parameters,
+                                         String relation, String idempotencyKey) {
+        if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
+        gate.assertReady();
+        Map<String, Object> original = store.getRun(runId);
+        if (!Objects.equals(versionId, original.get("versionId"))) throw failure("ETL_RUN_LINK_CONFLICT", 422);
+        Map<String, Object> result = admission.admitRun(() -> {
+            JsonNode overrides = parameters == null ? (JsonNode) original.get("parameters") : parameters;
+            Map<String, Object> accepted = store.supersede(actorId, runId, versionId, overrides, relation, idempotencyKey, () -> {
+                admission.checkNewRun();
+                if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
+            });
+            if ("MATERIALIZED".equals(accepted.get("status")) && accepted.get("newRunId") != null) {
+                Map<String, Object> current = store.getRun((String) accepted.get("newRunId"));
+                accepted = new LinkedHashMap<>(accepted);
+                accepted.put("newRunStatus", current.get("status"));
+                scheduleAccepted(current);
+            }
+            return accepted;
+        });
+        return result;
+    }
+
+    private Map<String, Object> scheduleAccepted(Map<String, Object> accepted) {
+        String id = (String) accepted.get("newRunId");
+        if (id == null) id = (String) accepted.get("id");
+        if (id == null) throw failure("ETL_STORE_UNAVAILABLE", 503);
+        Map<String, Object> current = store.getRun(id);
+        if (!"QUEUED".equals(current.get("status"))) return accepted;
+        Execution execution = new Execution(id);
+        if (active.putIfAbsent(id, execution) == null) {
+            try {
+                workers.execute(() -> execute(execution));
+            } catch (RejectedExecutionException rejected) {
+                active.remove(id, execution);
+                failBeforeStart(id);
+                throw failure("ETL_WORKER_CAPACITY", 503);
+            }
+        }
+        return accepted;
     }
 
     /** Independent parameter identity read; values are the exact frozen texts, never re-derived. */
