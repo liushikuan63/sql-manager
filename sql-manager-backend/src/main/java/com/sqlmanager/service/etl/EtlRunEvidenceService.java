@@ -50,6 +50,8 @@ public class EtlRunEvidenceService {
                 "SUCCEEDED", "FAILED", "CANCELLED").contains(run.get("status"))) {
             throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
         }
+        JsonNode sinks = snapshot.path("plan").path("sinks");
+        if (sinks.isArray() && sinks.size() > 1) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
         JsonNode sink = snapshot.path("plan").path("sink");
         String targetKey = sink.path("tableIdentity").asText();
         int maxRows = snapshot.path("plan").path("budgets").path("maxRows").asInt(10_000);
@@ -84,6 +86,7 @@ public class EtlRunEvidenceService {
     private static ObjectNode view(Map<String, Object> row) {
         ObjectNode out = JsonNodeFactory.instance.objectNode();
         out.put("phase", String.valueOf(row.get("phase")));
+        if (row.get("id") != null) out.put("id", String.valueOf(row.get("id")));
         out.put("adapter", String.valueOf(row.get("adapter")));
         out.put("verdictClass", String.valueOf(row.get("verdictClass")));
         out.set("observation", row.get("observation") instanceof JsonNode

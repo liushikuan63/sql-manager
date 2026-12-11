@@ -76,6 +76,26 @@ class EtlRunSessionTest {
         verify(store).transitionRun(RUN, 2L, "COMMITTING", "SUCCEEDED", EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED);
     }
 
+    @Test void permitPersistenceFailureDeniesMAY_WRITEWithoutWritingAckBytes() throws Exception {
+        when(store.getRun(RUN)).thenReturn(run());
+        EtlFlowException persistence = new EtlFlowException("ETL_STORE_UNAVAILABLE", 503);
+        doThrow(persistence).when(store).recordWritePermit(RUN, 2L);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        assertThrows(IOException.class, () -> session.exchange(input(event(1, "MAY_WRITE")), output));
+        assertTrue(output.toString("UTF-8").contains("\"decision\":\"ADMISSION_DENIED\""));
+        assertFalse(output.toString("UTF-8").contains("\"decision\":\"ACKNOWLEDGED\""));
+        verify(store).recordWritePermit(RUN, 2L);
+    }
+
+    @Test void permitIsDurablyRecordedBeforeMayWriteAckBytes() throws Exception {
+        List<String> events = new ArrayList<>();
+        doAnswer(call -> { events.add("permit"); return null; }).when(store).recordWritePermit(RUN, 2L);
+        EventOutput output = new EventOutput(events);
+        session.exchange(input(event(1, "MAY_WRITE"), result(2, "FAILED", "ADMISSION_DENIED", "NOT_STARTED")), output);
+        assertEquals("permit", events.get(0));
+        assertTrue(events.get(1).contains("\"decision\":\"ACKNOWLEDGED\""));
+    }
+
     @Test void commitRequiresDurableIntentAndAnotherLeaseCheckBeforeSuccess() throws Exception {
         ByteArrayOutputStream ack = new ByteArrayOutputStream();
         session.exchange(input(event(1, "MAY_WRITE"), event(2, "BEFORE_COMMIT"), event(3, "MAY_WRITE"),
@@ -87,6 +107,7 @@ class EtlRunSessionTest {
         ordered.verify(store).transitionRun(RUN, 2L, "RUNNING", "COMMITTING", EtlFlowStore.OutcomeEvidence.NONE);
         ordered.verify(store).transitionRun(RUN, 2L, "COMMITTING", "SUCCEEDED", EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED);
         assertEquals(5, ack.toString("UTF-8").split("\n").length);
+        verify(store, times(2)).recordWritePermit(RUN, 2L);
     }
 
     @Test

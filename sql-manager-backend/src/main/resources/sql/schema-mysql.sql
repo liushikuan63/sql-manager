@@ -538,3 +538,26 @@ CREATE TABLE IF NOT EXISTS t_etl_run_evidence (
     create_time DATETIME NOT NULL,
     CONSTRAINT uk_etl_run_evidence UNIQUE(run_id, execution_generation, phase)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+-- EXP-16B: durable write permit and immutable UNKNOWN reconciliation audit. Management ledger stays at 6.
+CREATE TABLE IF NOT EXISTS t_etl_run_permit (
+    run_id VARCHAR(36) NOT NULL,
+    execution_generation BIGINT NOT NULL,
+    permit_delivered BOOLEAN NOT NULL,
+    create_time DATETIME NOT NULL,
+    update_time DATETIME NOT NULL,
+    PRIMARY KEY (run_id, execution_generation)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS t_etl_run_reconcile (
+    id VARCHAR(64) NOT NULL PRIMARY KEY,
+    run_id VARCHAR(36) NOT NULL,
+    execution_generation BIGINT NOT NULL,
+    evidence_id VARCHAR(64) NOT NULL,
+    decision VARCHAR(32) NOT NULL,
+    from_status VARCHAR(32) NOT NULL,
+    to_status VARCHAR(32) NOT NULL,
+    actor_id BIGINT NOT NULL,
+    create_time DATETIME NOT NULL,
+    CONSTRAINT uk_etl_run_reconcile UNIQUE(run_id, execution_generation)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;

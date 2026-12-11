@@ -74,7 +74,9 @@ class EtlRunEvidenceStoreTest {
         Map<String, Object> replay = store.observe(7L, "key-3", RUN, 1L, HASH, TARGET,
                 "BASELINE", "COUNT_PK_DIGEST", "OBSERVED", OBSERVATION);
         assertEquals(first.get("observationHash"), replay.get("observationHash"));
-        assertEquals(1, store.list(RUN).size());
+        assertTrue(String.valueOf(first.get("id")).length() > 0);
+        assertEquals(first.get("id"), replay.get("id"));
+        assertEquals("OBSERVED", store.list(RUN).get(0).get("verdictClass"));
     }
 
     @Test

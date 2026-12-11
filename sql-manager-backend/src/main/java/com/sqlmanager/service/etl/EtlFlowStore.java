@@ -53,7 +53,8 @@ import java.util.function.Supplier;
 @Service
 public class EtlFlowStore {
     /** Evidence is supplied by the trusted supervisor, never inferred from a missing worker reply. */
-    public enum OutcomeEvidence { NONE, COMMIT_CONFIRMED, PRE_COMMIT_ROLLBACK_CONFIRMED, NO_WRITE_ATTEMPT_CONFIRMED }
+    public enum OutcomeEvidence { NONE, COMMIT_CONFIRMED, PRE_COMMIT_ROLLBACK_CONFIRMED, NO_WRITE_ATTEMPT_CONFIRMED,
+        TARGET_COMMIT_CONFIRMED, TARGET_NO_WRITE_CONFIRMED }
 
     private static final int MAX_DEFINITION_BYTES = 1048576;
     private static final int MAX_SNAPSHOT_BYTES = 2097152;
@@ -1356,10 +1357,157 @@ public class EtlFlowStore {
     }
 
     /**
-     * Trusted backend-only persistence primitive, NOT an HTTP/manual unlock API. Evidence must come
-     * from the real executor. Steps mirror the durable run phase atomically; no execution is implied.
-     * Claiming QUEUED -> STARTING increments the fence; there is no retry/requeue transition.
+     * Durable monotonic MAY_WRITE permit. The unique run/generation row is never cleared: the first
+     * insert records permission may have reached the worker, and all later calls are replays.
      */
+    public void recordWritePermit(String runId, long generation) {
+        final String id = identifier(runId);
+        positive(generation);
+        safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (number(current, "executionGeneration") != generation
+                    || !Arrays.asList("STARTING", "RUNNING", "COMMITTING").contains(current.get("status"))) {
+                throw error("ETL_STATE_CONFLICT", 409);
+            }
+            Long existing = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_permit WHERE run_id=? AND execution_generation=?",
+                    Long.class, id, generation);
+            if (existing != null && existing > 0L) return null;
+            Timestamp timestamp = now();
+            jdbc.update("INSERT INTO t_etl_run_permit (run_id,execution_generation,permit_delivered,create_time,update_time) VALUES(?,?,?,?,?)",
+                    id, generation, true, timestamp, timestamp);
+            return null;
+        }));
+    }
+
+    public boolean permitDelivered(String runId, long generation) {
+        final String id = identifier(runId);
+        positive(generation);
+        return safely(() -> transaction(() -> {
+            Long count = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_permit WHERE run_id=? AND execution_generation=? AND permit_delivered=?",
+                    Long.class, id, generation, true);
+            return count != null && count > 0L;
+        }));
+    }
+
+    /** Evidence-constrained reconciliation. This never rewrites execution result or UNKNOWN history. */
+    public Map<String, Object> reconcileRun(long actorId, String runId, long expectedGeneration,
+                                            String evidenceId, String decision, String idempotencyKey) {
+        actor(actorId);
+        final String id = identifier(runId);
+        positive(expectedGeneration);
+        final String evidence = text(evidenceId, 64, true);
+        if (!identifierText(evidence, 64)) throw error("ETL_EVIDENCE_INVALID", 422);
+        if (!"TARGET_COMMIT_CONFIRMED".equals(decision) && !"TARGET_NO_WRITE_CONFIRMED".equals(decision)) {
+            throw error("ETL_EVIDENCE_INVALID", 422);
+        }
+        // Read immutable snapshot identity so the idempotency hash covers all contract inputs.
+        Map<String, Object> requestRun = getRun(id);
+        if (number(requestRun, "executionGeneration") != expectedGeneration) throw error("ETL_RECONCILE_CONFLICT", 409);
+        String snapshotHash = (String) requestRun.get("snapshotHash");
+        ObjectNode request = json.createObjectNode().put("runId", id).put("expectedGeneration", expectedGeneration)
+                .put("evidenceId", evidence).put("decision", decision).put("snapshotHash", snapshotHash);
+        String requestHash = contentHash(request);
+        try {
+            return idempotent(actorId, "RECONCILE:" + id, idempotencyKey, requestHash, "ETL_IDEMPOTENCY_CONFLICT", () -> {
+                Map<String, Object> current = run(id, true);
+                if (!"COMMIT_OUTCOME_UNKNOWN".equals(current.get("status"))
+                        || number(current, "executionGeneration") != expectedGeneration) throw error("ETL_RECONCILE_CONFLICT", 409);
+                if (!Objects.equals(snapshotHash, current.get("snapshotHash"))) throw error("ETL_RECONCILE_CONFLICT", 409);
+                Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+                if (!Objects.equals(snapshotHash, published.get("snapshotHash"))
+                        || number(current, "versionNo") != number(published, "versionNo")
+                        || number(current, "protocolVersion") != number(published, "protocolVersion")) {
+                    throw error("ETL_EVIDENCE_INVALID", 422);
+                }
+                JsonNode snapshotJson = (JsonNode) published.get("snapshot");
+                Snapshot snapshot = inspectSnapshot(snapshotJson, "ETL_SNAPSHOT_CORRUPT", 503);
+                if (snapshot.targets.size() > 1) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                validateStepsAndLocks(id, current, snapshot, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration);
+                List<Map<String, Object>> rows = jdbc.query("SELECT id,run_id,execution_generation,snapshot_hash,target_key,phase,adapter,verdict_class,observation_json,observation_hash "
+                                + "FROM t_etl_run_evidence WHERE run_id=? AND execution_generation=? ORDER BY phase",
+                        (row, index) -> map("id", row.getString(1), "runId", row.getString(2), "generation", row.getLong(3),
+                                "snapshotHash", row.getString(4), "targetKey", row.getString(5), "phase", row.getString(6),
+                                "adapter", row.getString(7), "verdict", row.getString(8), "observation", parse(row.getString(9)),
+                                "observationHash", row.getString(10)), id, expectedGeneration);
+                if (rows.size() != 2) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                Map<String, Object> baseline = null, recheck = null;
+                for (Map<String, Object> row : rows) {
+                    if (!id.equals(row.get("runId")) || number(row, "generation") != expectedGeneration
+                            || !Objects.equals(snapshotHash, row.get("snapshotHash"))) throw error("ETL_EVIDENCE_INVALID", 422);
+                    String target = (String) row.get("targetKey");
+                    if (target == null || !snapshot.targets.contains(target)) throw error("ETL_EVIDENCE_INVALID", 422);
+                    if (!"COUNT_PK_DIGEST".equals(row.get("adapter")) || !"OBSERVED".equals(row.get("verdict"))) {
+                        throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                    }
+                    JsonNode observation = (JsonNode) row.get("observation");
+                    String storedObservationHash = (String) row.get("observationHash");
+                    if (storedObservationHash == null || !storedObservationHash.equals(EtlWatermarkStore.hash(observation.toString()))) {
+                        throw error("ETL_EVIDENCE_INVALID", 422);
+                    }
+                    if (!observation.path("count").canConvertToLong() || !observation.path("pkDigest").isTextual()
+                            || !observation.path("pkDigest").asText().matches("[0-9a-f]{64}")) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                    if ("RECHECK".equals(row.get("phase"))) {
+                        java.time.Instant sampled;
+                        java.time.Instant unknownAt;
+                        try {
+                            sampled = java.time.Instant.parse(observation.path("sampledAt").asText());
+                            unknownAt = java.time.Instant.parse((String) current.get("updateTime"));
+                        } catch (RuntimeException invalid) { throw error("ETL_EVIDENCE_INVALID", 422); }
+                        java.time.Instant nowInstant = java.time.Instant.now();
+                        if (!sampled.isAfter(unknownAt) || sampled.isBefore(nowInstant.minusSeconds(900))
+                                || sampled.isAfter(nowInstant.plusSeconds(5))) throw error("ETL_EVIDENCE_STALE", 409);
+                        recheck = row;
+                    } else if ("BASELINE".equals(row.get("phase"))) baseline = row;
+                    else throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                }
+                if (recheck == null || !evidence.equals(recheck.get("id"))) throw error("ETL_EVIDENCE_INVALID", 422);
+                if (baseline == null || !Objects.equals(baseline.get("targetKey"), recheck.get("targetKey"))) {
+                    throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                }
+                JsonNode re = (JsonNode) recheck.get("observation");
+                boolean permit = permitDelivered(id, expectedGeneration);
+                List<ObjectNode> reject = Collections.emptyList();
+                if (EtlRejectSnapshotContract.supports(snapshotJson.path("capabilityVersion").asText())) {
+                    reject = rejectObservations(current, deriveRejectPlan(snapshotJson, id, expectedGeneration, snapshotHash));
+                }
+                if ("TARGET_NO_WRITE_CONFIRMED".equals(decision) && !reject.isEmpty()
+                        && !"NOT_PUBLISHED".equals(reject.get(0).path("status").asText())) {
+                    throw error("ETL_STATE_CONFLICT", 409);
+                }
+                if ("TARGET_COMMIT_CONFIRMED".equals(decision)) {
+                    if (!permit || baseline == null) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                    JsonNode base = (JsonNode) baseline.get("observation");
+                    if (re.path("count").asLong() <= base.path("count").asLong()) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                } else {
+                    if (permit || baseline == null) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                    JsonNode base = (JsonNode) baseline.get("observation");
+                    if (re.path("count").asLong() != base.path("count").asLong()
+                            || !Objects.equals(re.path("pkDigest").asText(), base.path("pkDigest").asText())) {
+                        throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
+                    }
+                    if (!reject.isEmpty() && !"NOT_PUBLISHED".equals(reject.get(0).path("status").asText())) {
+                        throw error("ETL_STATE_CONFLICT", 409);
+                    }
+                }
+                String next = "TARGET_COMMIT_CONFIRMED".equals(decision) ? "SUCCEEDED" : "FAILED";
+                Timestamp ended = now();
+                if (jdbc.update("UPDATE t_etl_run SET status=?,update_time=?,end_time=? WHERE id=? AND status=? AND execution_generation=?",
+                        next, ended, ended, id, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration) != 1) throw error("ETL_RECONCILE_CONFLICT", 409);
+                if (jdbc.update("UPDATE t_etl_step_run SET status=?,update_time=? WHERE run_id=? AND status=? AND execution_generation=?",
+                        next, ended, id, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration) != snapshot.nodes.size()) throw error("ETL_STATE_CONFLICT", 409);
+                if (jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?", id, expectedGeneration)
+                        != snapshot.targets.size()) throw error("ETL_STATE_CONFLICT", 409);
+                String auditId = uuid();
+                jdbc.update("INSERT INTO t_etl_run_reconcile (id,run_id,execution_generation,evidence_id,decision,from_status,to_status,actor_id,create_time) VALUES(?,?,?,?,?,?,?,?,?)",
+                        auditId, id, expectedGeneration, evidence, decision, "COMMIT_OUTCOME_UNKNOWN", next, actorId, ended);
+                return map("id", auditId, "runId", id, "fromStatus", "COMMIT_OUTCOME_UNKNOWN", "toStatus", next,
+                        "decision", decision, "evidenceId", evidence, "generation", expectedGeneration, "createTime", ended.toInstant().toString());
+            });
+        } catch (DataAccessException | TransactionException storageFailure) {
+            throw error("ETL_EVIDENCE_UNAVAILABLE", 503);
+        }
+    }
+
     public Map<String, Object> transitionRun(String runId, long expectedGeneration, String expectedStatus, String nextStatus, OutcomeEvidence evidence) {
         final String id = identifier(runId);
         positive(expectedGeneration);
@@ -1525,14 +1673,14 @@ public class EtlFlowStore {
 
     private Map<String, Object> idempotent(long actorId, String operation, String key, String requestHash, String conflictCode, Supplier<Map<String, Object>> write) {
         final String normalizedKey = text(key, 128, true);
-        if (!identifierText(normalizedKey, 128)) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        if (!identifierText(normalizedKey, 128)) throw error("ETL_INVALID_ARGUMENT", 400);
         final String keyHash = sha256(normalizedKey);
         ArrayNode identity = json.createArrayNode().add(actorId).add(operation).add(keyHash);
         final String requestId = sha256(identity.toString());
         try {
             return transaction(() -> {
                 Map<String, Object> replay = replay(requestId, requestHash);
-                if (replay != null) { return replay; }
+                if (replay != null) return replay;
                 jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time) VALUES(?,?,?,?,?,?,?)",
                         requestId, actorId, operation, keyHash, requestHash, "{}", now());
                 Map<String, Object> result = write.get();
@@ -1543,10 +1691,9 @@ public class EtlFlowStore {
                 return result;
             });
         } catch (DuplicateKeyException lostRace) {
-            // The failed transaction has ended; never issue SQL in a PostgreSQL-aborted transaction.
             return safely(() -> transaction(() -> {
                 Map<String, Object> replay = replay(requestId, requestHash);
-                if (replay != null) { return replay; }
+                if (replay != null) return replay;
                 throw error(conflictCode, 409);
             }));
         } catch (EtlFlowException safeFailure) {
@@ -1555,6 +1702,7 @@ public class EtlFlowStore {
             throw error("ETL_STORE_UNAVAILABLE", 503);
         }
     }
+
 
     private Map<String, Object> replay(String requestId, String requestHash) {
         List<Map<String, Object>> rows = jdbc.query("SELECT request_hash,response_json FROM t_etl_request WHERE id=?", (row, index) ->
@@ -2133,8 +2281,16 @@ public class EtlFlowStore {
             return preCommit && (evidence == OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED
                     || evidence == OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
         }
-        if ("SUCCEEDED".equals(to)) { return ("COMMITTING".equals(from) || "COMMIT_OUTCOME_UNKNOWN".equals(from)) && evidence == OutcomeEvidence.COMMIT_CONFIRMED; }
-        if (evidence != OutcomeEvidence.NONE) { return false; }
+        if ("FAILED".equals(to) && evidence == OutcomeEvidence.TARGET_NO_WRITE_CONFIRMED) {
+            return "COMMIT_OUTCOME_UNKNOWN".equals(from);
+        }
+        if ("SUCCEEDED".equals(to)) { return evidence == OutcomeEvidence.TARGET_COMMIT_CONFIRMED
+                ? "COMMIT_OUTCOME_UNKNOWN".equals(from)
+                : ("COMMITTING".equals(from) || "COMMIT_OUTCOME_UNKNOWN".equals(from)) && evidence == OutcomeEvidence.COMMIT_CONFIRMED; }
+        if ("FAILED".equals(to) || "CANCELLED".equals(to)) {
+            return preCommit && (evidence == OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED
+                    || evidence == OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
+        }
         if ("COMMIT_OUTCOME_UNKNOWN".equals(to)) { return preCommit || "COMMITTING".equals(from); }
         if ("CANCEL_REQUESTED".equals(to)) { return preCommit && !"CANCEL_REQUESTED".equals(from); }
         return ("QUEUED".equals(from) && "STARTING".equals(to)) || ("STARTING".equals(from) && "RUNNING".equals(to))

@@ -201,10 +201,15 @@ final class EtlRunSession {
                 if ("STARTING".equals(status)) transition(run, "RUNNING", EtlFlowStore.OutcomeEvidence.NONE);
                 store.checkExecutionLease(runId, generation, snapshotHash);
                 gate.assertReady();
-                return "ACKNOWLEDGED";
             } catch (RuntimeException denied) {
                 return gate.isReady() ? "ADMISSION_DENIED" : "LEASE_LOST";
             }
+            try {
+                store.recordWritePermit(runId, generation);
+            } catch (RuntimeException persistenceFailure) {
+                return "ADMISSION_DENIED";
+            }
+            return "ACKNOWLEDGED";
         }
         if ("REJECT_PUBLISH".equals(type)) {
             if (rejectPlan == null || !protocol.rejectArtifactSelected() || !writesPossible
