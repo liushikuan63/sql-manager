@@ -13,6 +13,7 @@ import com.sqlmanager.service.etl.EtlGraphContract;
 import com.sqlmanager.service.etl.EtlParameterContract;
 import com.sqlmanager.service.etl.EtlRunService;
 import com.sqlmanager.service.etl.EtlRunEvidenceService;
+import com.sqlmanager.service.etl.EtlFlowStore;
 import com.sqlmanager.service.etl.EtlRejectArtifactAccessService;
 import com.sqlmanager.config.RequireRoles;
 import org.springframework.core.io.InputStreamResource;
@@ -40,6 +41,7 @@ public class EtlRunController {
     private final EtlRejectArtifactAccessService rejectArtifacts;
     private EtlCheckpointService checkpoints;
     private EtlRunEvidenceService evidence;
+    private EtlFlowStore store;
 
     public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate,
                             EtlRejectArtifactAccessService rejectArtifacts) {
@@ -140,6 +142,23 @@ public class EtlRunController {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setFlowStore(EtlFlowStore value) { this.store = value; }
+
+    @PostMapping(value = "/runs/{runId}/reconcile", consumes = "application/json")
+    public Result<?> reconcile(@PathVariable String runId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        long actorId = actor(request);
+        String idempotencyKey = key(request);
+        ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
+        EtlGraphContract.fields(body, "evidenceId", "decision", "expectedGeneration");
+        String evidenceId = EtlGraphContract.text(body, "evidenceId", 64, false);
+        String decision = EtlGraphContract.text(body, "decision", 32, false);
+        long generation = EtlGraphContract.integer(body, "expectedGeneration", 1, Long.MAX_VALUE);
+        if (store == null) throw new EtlFlowException("ETL_EVIDENCE_UNAVAILABLE", 503);
+        return Result.success(store.reconcileRun(actorId, runId, generation, evidenceId, decision, idempotencyKey));
+    }
 
     private EtlRunEvidenceService evidenceService() {
         if (evidence == null) throw new EtlFlowException("ETL_EVIDENCE_UNAVAILABLE", 503);

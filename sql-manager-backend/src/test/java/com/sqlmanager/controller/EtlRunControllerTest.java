@@ -441,6 +441,28 @@ class EtlRunControllerTest {
         }
     }
 
+    @Test void reconcileEndpointRequiresOperatorKeyAndExactRequestFields() throws Exception {
+        com.sqlmanager.service.etl.EtlFlowStore flowStore = mock(com.sqlmanager.service.etl.EtlFlowStore.class);
+        EtlRunController controller = new EtlRunController(runs, artifacts, gate, rejectArtifacts);
+        controller.setFlowStore(flowStore);
+        http = MockMvcBuilders.standaloneSetup(controller).addInterceptors(new RoleAuthorizationInterceptor()).build();
+        String body = "{\"evidenceId\":\"" + repeat('a',64) + "\",\"decision\":\"TARGET_COMMIT_CONFIRMED\",\"expectedGeneration\":2}";
+        Map<String,Object> response = new LinkedHashMap<>(); response.put("id", "reconcile-1"); response.put("toStatus", "SUCCEEDED");
+        when(flowStore.reconcileRun(7L, RUN, 2L, repeat('a',64), "TARGET_COMMIT_CONFIRMED", "reconcile-1")).thenReturn(response);
+        http.perform(operator(post("/etl/runs/" + RUN + "/reconcile")).header("Idempotency-Key", "reconcile-1").content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.id").value("reconcile-1"));
+        http.perform(operator(post("/etl/runs/" + RUN + "/reconcile")).header("Idempotency-Key", "reconcile-2")
+                .content(body.substring(0, body.length()-1) + ",\"force\":true}"))
+                .andExpect(status().isUnprocessableEntity());
+        http.perform(post("/etl/runs/" + RUN + "/reconcile").requestAttr("role", "VIEWER").requestAttr("userId", 7L)
+                .header("Idempotency-Key", "reconcile-3").contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+        verify(flowStore).reconcileRun(7L, RUN, 2L, repeat('a',64), "TARGET_COMMIT_CONFIRMED", "reconcile-1");
+        verifyNoMoreInteractions(flowStore);
+    }
+
+    private static String repeat(char c, int count) { StringBuilder s=new StringBuilder(count); for(int i=0;i<count;i++) s.append(c); return s.toString(); }
+
     @Test void evidenceEndpointsRequireAnOperatorAndAnExplicitRecheck() throws Exception {
         EtlRunEvidenceService evidence = mock(EtlRunEvidenceService.class);
         ObjectNode view = JsonNodeFactory.instance.objectNode().put("runId", RUN);

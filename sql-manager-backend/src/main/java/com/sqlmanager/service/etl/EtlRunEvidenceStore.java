@@ -70,6 +70,7 @@ public class EtlRunEvidenceStore {
             if (replay != null) return replay;
             Map<String, Object> persisted = record(run, generation, snapshot, target, stage, selectedAdapter,
                     selectedVerdict, observationJson, observationHash);
+            persisted.put("id", EtlWatermarkStore.hash("evidence\u0000" + run + "\u0000" + generation + "\u0000" + stage));
             String requestId = requestId(actorId, idempotencyKey);
             String response;
             try {
@@ -87,11 +88,10 @@ public class EtlRunEvidenceStore {
 
     public List<Map<String, Object>> list(String runId) {
         final String run = text(runId, 36);
-        return safely(() -> jdbc.query("SELECT phase,adapter,verdict_class,observation_json,observation_hash,create_time,target_key"
-                        + " FROM t_etl_run_evidence WHERE run_id=?"
-                        + " ORDER BY CASE phase WHEN 'BASELINE' THEN 0 ELSE 1 END, create_time",
+        return safely(() -> jdbc.query("SELECT id,phase,adapter,verdict_class,observation_json,observation_hash,create_time,target_key "
+                        + "FROM t_etl_run_evidence WHERE run_id=? ORDER BY CASE phase WHEN 'BASELINE' THEN 0 ELSE 1 END, create_time",
                 (row, index) -> view(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                        row.getString(5), row.getTimestamp(6), row.getString(7)), run));
+                        row.getString(5), row.getString(6), row.getTimestamp(7), row.getString(8)), run));
     }
 
     private Map<String, Object> baselineRecord(String run, long generation, String snapshot, String target,
@@ -126,11 +126,13 @@ public class EtlRunEvidenceStore {
     }
 
     private Map<String, Object> existing(String runId, long generation, String phase) {
-        List<Map<String, Object>> rows = jdbc.query("SELECT phase,adapter,verdict_class,observation_json,"
+        List<Map<String, Object>> rows = jdbc.query("SELECT id,phase,adapter,verdict_class,observation_json,"
                         + "observation_hash,create_time,target_key FROM t_etl_run_evidence"
                         + " WHERE run_id=? AND execution_generation=? AND phase=?",
-                (row, index) -> view(row.getString(1), row.getString(2), row.getString(3), row.getString(4),
-                        row.getString(5), row.getTimestamp(6), row.getString(7)), runId, generation, phase);
+                (row, index) -> {
+                    return view(row.getString(1), row.getString(2), row.getString(3), row.getString(4), row.getString(5),
+                            row.getString(6), row.getTimestamp(7), row.getString(8));
+                }, runId, generation, phase);
         return rows.isEmpty() ? null : rows.get(0);
     }
 
@@ -150,6 +152,7 @@ public class EtlRunEvidenceStore {
             if (!result.isObject()) throw error("ETL_EVIDENCE_UNAVAILABLE", 503);
             Map<String, Object> replay = new LinkedHashMap<>();
             replay.put("phase", result.path("phase").asText());
+            replay.put("id", result.path("id").asText());
             replay.put("adapter", result.path("adapter").asText());
             replay.put("verdictClass", result.path("verdictClass").asText());
             replay.put("observation", result.get("observation"));
@@ -164,9 +167,10 @@ public class EtlRunEvidenceStore {
         }
     }
 
-    private Map<String, Object> view(String phase, String adapter, String verdict, String observationJson,
+    private Map<String, Object> view(String id, String phase, String adapter, String verdict, String observationJson,
                                      String observationHash, Timestamp createTime, String targetKey) {
         Map<String, Object> row = new LinkedHashMap<>();
+        row.put("id", id);
         row.put("phase", phase);
         row.put("adapter", adapter);
         row.put("verdictClass", verdict);

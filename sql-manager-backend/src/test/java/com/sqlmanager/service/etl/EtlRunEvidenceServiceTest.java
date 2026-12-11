@@ -44,6 +44,7 @@ class EtlRunEvidenceServiceTest {
         when(adapter.observe(any(), anyInt())).thenThrow(new EtlFlowException("ETL_EVIDENCE_UNAVAILABLE", 503));
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("phase", "BASELINE");
+        row.put("id", "evidence-row-1");
         when(evidence.observe(eq(0L), anyString(), eq(RUN), eq(7L), eq(HASH), eq(TARGET), eq("BASELINE"),
                 eq("COUNT_PK_DIGEST"), eq("UNAVAILABLE"), anyString())).thenReturn(row);
         assertEquals(row, service.observe(0L, "baseline-key", RUN, "BASELINE"));
@@ -70,6 +71,7 @@ class EtlRunEvidenceServiceTest {
         when(adapter.observe(any(), anyInt())).thenReturn(observation);
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("phase", "BASELINE");
+        row.put("id", "evidence-row-1");
         when(evidence.observe(eq(7L), anyString(), eq(RUN), eq(7L), eq(HASH), eq(TARGET), eq("BASELINE"),
                 eq("COUNT_PK_DIGEST"), eq("OBSERVED"), anyString())).thenReturn(row);
         assertEquals(row, service.observe(7L, "baseline-key", RUN, "BASELINE"));
@@ -85,6 +87,7 @@ class EtlRunEvidenceServiceTest {
     void theEvidenceViewCarriesTheRunHeaderAndRows() throws Exception {
         Map<String, Object> row = new LinkedHashMap<>();
         row.put("phase", "BASELINE");
+        row.put("id", "evidence-row-1");
         row.put("adapter", "COUNT_PK_DIGEST");
         row.put("verdictClass", "OBSERVED");
         row.put("observation", new ObjectMapper().readTree("{\"count\":2}"));
