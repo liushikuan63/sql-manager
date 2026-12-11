@@ -274,15 +274,18 @@ public class EtlRunService {
         gate.assertReady();
         Map<String, Object> original = store.getRun(runId);
         if (!Objects.equals(versionId, original.get("versionId"))) throw failure("ETL_RUN_LINK_CONFLICT", 422);
-        JsonNode inheritedParameters = parameters == null ? (JsonNode) original.get("parameters") : parameters;
         Map<String, Object> result = admission.admitRun(() -> {
             admission.checkNewRun();
-            return store.supersede(actorId, runId, versionId, inheritedParameters, relation, idempotencyKey);
+            // Ensure the executor can accept the run before the Store commits MATERIALIZED. Queue
+            // saturation must not leave a durable successful link to a run that is never scheduled.
+            if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
+            JsonNode overrides = parameters == null ? (JsonNode) original.get("parameters") : parameters;
+            Map<String, Object> accepted = store.supersede(actorId, runId, versionId, overrides, relation, idempotencyKey);
+            if ("MATERIALIZED".equals(accepted.get("status")) && accepted.get("newRunId") != null) {
+                scheduleAccepted(store.getRun((String) accepted.get("newRunId")));
+            }
+            return accepted;
         });
-        if ("MATERIALIZED".equals(result.get("status")) && result.get("newRunId") != null) {
-            Map<String, Object> newRun = store.getRun((String) result.get("newRunId"));
-            if (!active.containsKey((String) result.get("newRunId"))) scheduleAccepted(newRun);
-        }
         return result;
     }
 

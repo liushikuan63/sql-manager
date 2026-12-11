@@ -245,17 +245,24 @@ class EtlRunRerunTest {
     @Test
     void omittedParametersInheritOriginalFrozenValues() {
         String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
-        JsonNode oldParameters = (JsonNode) store.getRun(original).get("parameters");
-        String version = (String) store.getRun(original).get("versionId");
-        Map<String, Object> first = store.supersede(7L, original, version, oldParameters,
-                "RECOVERY_RERUN", "supersede-inherit");
+        Map<String, Object> oldRun = store.getRun(original);
+        JsonNode oldParameters = (JsonNode) oldRun.get("parameters");
+        String version = (String) oldRun.get("versionId");
+        whenAdmission();
+        Map<String, Object> first = service.supersede(7L, original, version, null, "RECOVERY_RERUN", "supersede-inherit");
         assertEquals("PENDING", first.get("status"));
         jdbc.update("UPDATE t_etl_run SET status='FAILED' WHERE id=?", original);
         jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=1", original);
-        Map<String, Object> materialized = store.supersede(7L, original, version, oldParameters,
+        Map<String, Object> materialized = service.supersede(7L, original, version, null,
                 "RECOVERY_RERUN", "supersede-inherit");
         assertEquals("MATERIALIZED", materialized.get("status"));
         assertEquals(oldParameters.toString(), store.getRun((String) materialized.get("newRunId")).get("parameters").toString());
+    }
+
+    private void whenAdmission() {
+        EtlAdmissionGuard admission = mock(EtlAdmissionGuard.class);
+        when(admission.admitRun(any())).thenAnswer(invocation -> ((Supplier<?>) invocation.getArgument(0)).get());
+        org.springframework.test.util.ReflectionTestUtils.setField(service, "admission", admission);
     }
 
     private String supersedeOutcome(CountDownLatch start, String original, String version,
