@@ -665,31 +665,32 @@ public class EtlFlowStore {
         }
         String requestHash = contentHash(request);
         final ResolvedParameters frozenParameters = parameters;
-        return idempotent(actorId, "CREATE_RUN:" + flow, idempotencyKey, requestHash, "ETL_TARGET_BUSY", () -> {
-            try { beforeNewRun.run(); }
-            catch (EtlFlowException safeFailure) { throw safeFailure; }
-            catch (RuntimeException unsafeFailure) { throw error("ETL_RUN_ADMISSION_FAILED", 503); }
-            Map<String, Object> published = version(flow, version, true);
-            Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
-            String runId = uuid();
-            Timestamp now = now();
-            jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    runId, flow, version, published.get("versionNo"), published.get("protocolVersion"),
-                    published.get("snapshotHash"),
-                    frozenParameters == null ? null : frozenParameters.values.toString(),
-                    frozenParameters == null ? null : frozenParameters.hash,
-                    "QUEUED", 1L, actorId, now, now);
-            // Stable acquisition order avoids cross-target deadlocks. A conflict rolls back ALL records.
-            for (String target : snapshot.targets) {
-                jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
-                        target, target, runId, 1L, now);
-            }
-            for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
-                jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
-                        uuid(), runId, node.getKey(), node.getValue(), "QUEUED", 1L, now, now);
-            }
-            return run(runId, false);
-        });
+        return idempotent(actorId, "CREATE_RUN:" + flow, idempotencyKey, requestHash, "ETL_TARGET_BUSY", () ->
+                insertRun(actorId, flow, version, frozenParameters, beforeNewRun));
+    }
+
+    private Map<String, Object> insertRun(long actorId, String flow, String version,
+                                         ResolvedParameters frozenParameters, Runnable beforeNewRun) {
+        try { beforeNewRun.run(); }
+        catch (EtlFlowException safeFailure) { throw safeFailure; }
+        catch (RuntimeException unsafeFailure) { throw error("ETL_RUN_ADMISSION_FAILED", 503); }
+        Map<String, Object> published = version(flow, version, true);
+        Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+        String runId = uuid();
+        Timestamp now = now();
+        jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                runId, flow, version, published.get("versionNo"), published.get("protocolVersion"),
+                published.get("snapshotHash"), frozenParameters == null ? null : frozenParameters.values.toString(),
+                frozenParameters == null ? null : frozenParameters.hash, "QUEUED", 1L, actorId, now, now);
+        for (String target : snapshot.targets) {
+            jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
+                    target, target, runId, 1L, now);
+        }
+        for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
+            jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
+                    uuid(), runId, node.getKey(), node.getValue(), "QUEUED", 1L, now, now);
+        }
+        return run(runId, false);
     }
 
     public Map<String, Object> listRuns(String flowId, int page, int pageSize) {
@@ -750,6 +751,111 @@ public class EtlFlowStore {
     public Map<String, Object> getRun(String runId) {
         final String id = identifier(runId);
         return safely(() -> transaction(() -> run(id, false)));
+    }
+
+    /**
+     * EXP-16C: durable UNKNOWN recovery link. PENDING and materialization share one transaction
+     * with run creation; a failed materialization rolls back only its attempted new-run writes.
+     */
+    public Map<String, Object> supersede(long actorId, String runId, String versionId, JsonNode parameters,
+                                         String relation, String idempotencyKey) {
+        actor(actorId);
+        final String original = identifier(runId);
+        final String requestedVersion = identifier(versionId);
+        if (!"RECOVERY_RERUN".equals(relation)) throw error("ETL_RUN_LINK_CONFLICT", 422);
+        final String key = text(idempotencyKey, 128, true);
+        if (!identifierText(key, 128)) throw error("ETL_INVALID_ARGUMENT", 400);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(original, true);
+            long generation = number(current, "executionGeneration");
+            String snapshotHash = (String) current.get("snapshotHash");
+            Map<String, Object> link = supersedeLink(original, generation);
+            boolean unknown = "COMMIT_OUTCOME_UNKNOWN".equals(current.get("status"));
+            boolean locked = !jdbc.queryForList("SELECT target_key FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?",
+                    String.class, original, generation).isEmpty();
+            if (!requestedVersion.equals(current.get("versionId"))) throw error("ETL_RUN_LINK_CONFLICT", 422);
+            Map<String, Object> published = version((String) current.get("flowId"), requestedVersion, true);
+            if (!Objects.equals(snapshotHash, published.get("snapshotHash"))) throw error("ETL_RUN_LINK_CONFLICT", 422);
+            if (link == null && (!unknown || !locked)) throw error("ETL_RUN_LINK_CONFLICT", 409);
+
+            ObjectNode resolved = EtlParameterContract.resolve(((JsonNode) published.get("snapshot")).get("definition"), parameters);
+            ObjectNode request = json.createObjectNode().put("runId", original).put("generation", generation)
+                    .put("snapshotHash", snapshotHash).put("versionId", requestedVersion).put("relation", relation);
+            if (resolved == null) request.putNull("parameters"); else request.set("parameters", resolved);
+            String requestHash = contentHash(request);
+            String operation = "SUPERSEDE:" + original;
+            String keyHash = sha256(key);
+            String requestId = sha256(json.createArrayNode().add(actorId).add(operation).add(keyHash).toString());
+            List<Map<String, Object>> requestRows = jdbc.query("SELECT request_hash FROM t_etl_request WHERE id=?",
+                    (row, index) -> map("requestHash", row.getString(1)), requestId);
+            boolean requestReplay = !requestRows.isEmpty();
+            if (requestReplay && !requestHash.equals(requestRows.get(0).get("requestHash"))) {
+                throw error("ETL_IDEMPOTENCY_CONFLICT", 409);
+            }
+            if (link != null && !requestReplay) throw error("ETL_RUN_LINK_CONFLICT", 409);
+            if (link != null && (!requestHash.equals(link.get("requestHash"))
+                    || !Objects.equals(snapshotHash, link.get("supersededSnapshotHash")))) {
+                throw error("ETL_RUN_LINK_CONFLICT", 409);
+            }
+            if (link == null) {
+                if (!unknown || !locked) throw error("ETL_RUN_LINK_CONFLICT", 409);
+                String linkId = uuid();
+                jdbc.update("INSERT INTO t_etl_run_link (id,superseded_run_id,superseded_generation,superseded_snapshot_hash,new_run_id,relation,status,request_hash,create_by,create_time) VALUES(?,?,?,?,NULL,?,?,?,?,?)",
+                        linkId, original, generation, snapshotHash, relation, "PENDING", requestHash, actorId, now());
+                link = supersedeLink(original, generation);
+            }
+            if ("MATERIALIZED".equals(link.get("status"))) return link;
+            if (!"PENDING".equals(link.get("status"))) throw error("ETL_STORE_UNAVAILABLE", 503);
+            // The durable intent already owns this generation. Its lock may be gone after a
+            // terminal settlement; materialization no longer depends on UNKNOWN status.
+            if (unknown || locked) {
+                if (!requestReplay) {
+                    jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time) VALUES(?,?,?,?,?,?,?)",
+                            requestId, actorId, operation, keyHash, requestHash, "{}", now());
+                }
+                Map<String, Object> pending = new LinkedHashMap<>(link);
+                pending.put("status", "PENDING");
+                return pending;
+            }
+            if (!("SUCCEEDED".equals(current.get("status")) || "FAILED".equals(current.get("status"))
+                    || "CANCELLED".equals(current.get("status")))) throw error("ETL_RUN_LINK_CONFLICT", 409);
+
+            Snapshot snapshot = inspectSnapshot((JsonNode) published.get("snapshot"), "ETL_SNAPSHOT_CORRUPT", 503);
+            Timestamp created = now();
+            String newRunId = uuid();
+            jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,parameters_json,parameters_hash,status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    newRunId, current.get("flowId"), requestedVersion, published.get("versionNo"), published.get("protocolVersion"), snapshotHash,
+                    resolved == null ? null : resolved.toString(), resolved == null ? null : EtlParameterContract.hash(resolved),
+                    "QUEUED", 1L, actorId, created, created);
+            for (String target : snapshot.targets) {
+                try {
+                    jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
+                            target, target, newRunId, 1L, created);
+                } catch (DuplicateKeyException busy) {
+                    throw error("ETL_TARGET_BUSY", 409);
+                }
+            }
+            for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
+                jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
+                        uuid(), newRunId, node.getKey(), node.getValue(), "QUEUED", 1L, created, created);
+            }
+            if (jdbc.update("UPDATE t_etl_run_link SET new_run_id=?,status='MATERIALIZED' WHERE id=? AND status='PENDING' AND request_hash=?",
+                    newRunId, link.get("id"), requestHash) != 1) throw error("ETL_RUN_LINK_CONFLICT", 409);
+            Map<String, Object> result = new LinkedHashMap<>(link);
+            result.put("newRunId", newRunId);
+            result.put("status", "MATERIALIZED");
+            result.put("createTime", created);
+            return result;
+        }));
+    }
+
+    private Map<String, Object> supersedeLink(String original, long generation) {
+        List<Map<String, Object>> rows = jdbc.query("SELECT id,superseded_run_id,superseded_generation,superseded_snapshot_hash,new_run_id,relation,status,request_hash,create_by,create_time FROM t_etl_run_link WHERE superseded_run_id=? AND superseded_generation=?",
+                (row, index) -> map("id", row.getString("id"), "supersededRunId", row.getString("superseded_run_id"),
+                        "supersededGeneration", row.getLong("superseded_generation"), "supersededSnapshotHash", row.getString("superseded_snapshot_hash"),
+                        "newRunId", row.getString("new_run_id"), "relation", row.getString("relation"), "status", row.getString("status"),
+                        "requestHash", row.getString("request_hash"), "createBy", row.getLong("create_by"), "createTime", row.getTimestamp("create_time")), original, generation);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     /**

@@ -24,6 +24,11 @@ import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -144,6 +149,125 @@ class EtlRunRerunTest {
         assertEquals(2L, count("t_etl_run_rerun"));
     }
 
+    @Test
+    void supersedePersistsPendingThenMaterializesExactlyOnceAfterReconcile() {
+        String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
+        ObjectNode values = json.createObjectNode().put("window", "2026-12-01");
+        Map<String, Object> pending = store.supersede(7L, original,
+                (String) store.getRun(original).get("versionId"), values, "RECOVERY_RERUN", "supersede-first");
+        assertEquals("PENDING", pending.get("status"));
+        assertEquals(1L, count("t_etl_run"));
+        assertEquals(1L, count("t_etl_run_link"));
+        assertEquals(1L, count("t_etl_target_lock"));
+
+        jdbc.update("UPDATE t_etl_run SET status='FAILED' WHERE id=?", original);
+        jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=1", original);
+        Map<String, Object> materialized = store.supersede(7L, original,
+                (String) store.getRun(original).get("versionId"), values, "RECOVERY_RERUN", "supersede-first");
+        assertEquals("MATERIALIZED", materialized.get("status"));
+        String newRun = (String) materialized.get("newRunId");
+        assertNotNull(newRun);
+        assertEquals("QUEUED", store.getRun(newRun).get("status"));
+        assertEquals("FAILED", store.getRun(original).get("status"));
+        assertEquals(2L, count("t_etl_run"));
+        assertEquals(1L, count("t_etl_run_link"));
+
+        Map<String, Object> replay = store.supersede(7L, original,
+                (String) store.getRun(original).get("versionId"), values, "RECOVERY_RERUN", "supersede-first");
+        assertEquals("MATERIALIZED", replay.get("status"));
+        assertEquals(newRun, replay.get("newRunId"));
+        assertEquals(2L, count("t_etl_run"));
+    }
+
+    @Test
+    void supersedeRejectsDifferentBodyAndDifferentIdempotencyKeyAfterPending() {
+        String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
+        String version = (String) store.getRun(original).get("versionId");
+        ObjectNode parameters = json.createObjectNode().put("window", "2026-12-01");
+        store.supersede(7L, original, version, parameters, "RECOVERY_RERUN", "supersede-first");
+        assertCode("ETL_IDEMPOTENCY_CONFLICT", 409, () -> store.supersede(7L, original, version,
+                json.createObjectNode().put("window", "2026-12-02"), "RECOVERY_RERUN", "supersede-first"));
+        assertCode("ETL_RUN_LINK_CONFLICT", 409, () -> store.supersede(7L, original, version,
+                parameters, "RECOVERY_RERUN", "supersede-second"));
+        assertEquals(1L, count("t_etl_run"));
+        assertEquals(1L, count("t_etl_run_link"));
+    }
+
+    @Test
+    void failedMaterializationRollsBackRunAndLinkRemainsPending() {
+        String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
+        String version = (String) store.getRun(original).get("versionId");
+        ObjectNode parameters = json.createObjectNode().put("window", "2026-12-01");
+        store.supersede(7L, original, version, parameters, "RECOVERY_RERUN", "supersede-first");
+        jdbc.update("UPDATE t_etl_run SET status='FAILED' WHERE id=?", original);
+        String target = jdbc.queryForObject("SELECT target_key FROM t_etl_target_lock WHERE run_id=?", String.class, original);
+        jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=1", original);
+        String blocker = UUID.randomUUID().toString();
+        String blockerLock = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,CURRENT_TIMESTAMP)",
+                blockerLock, target, blocker, 1L);
+
+        assertCode("ETL_TARGET_BUSY", 409, () -> store.supersede(7L, original, version,
+                parameters, "RECOVERY_RERUN", "supersede-first"));
+        assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run WHERE id=?", Long.class, original));
+        assertEquals(0L, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_step_run WHERE run_id<>?", Long.class, original));
+        assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=?", Long.class, blocker));
+        assertEquals("PENDING", jdbc.queryForObject("SELECT status FROM t_etl_run_link", String.class));
+        assertNull(jdbc.queryForObject("SELECT new_run_id FROM t_etl_run_link", String.class));
+        jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=?", blocker);
+        Map<String, Object> retry = store.supersede(7L, original, version, parameters, "RECOVERY_RERUN", "supersede-first");
+        assertEquals("MATERIALIZED", retry.get("status"));
+        assertEquals(2L, count("t_etl_run"));
+    }
+
+    @Test
+    void concurrentDifferentKeysProduceOnePendingLinkAndOneConflict() throws Exception {
+        String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
+        String version = (String) store.getRun(original).get("versionId");
+        ObjectNode parameters = json.createObjectNode().put("window", "2026-12-01");
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<String> first = pool.submit(() -> supersedeOutcome(start, original, version, parameters, "supersede-a"));
+            Future<String> second = pool.submit(() -> supersedeOutcome(start, original, version, parameters, "supersede-b"));
+            start.countDown();
+            String a = first.get(10, TimeUnit.SECONDS);
+            String b = second.get(10, TimeUnit.SECONDS);
+            assertTrue(("PENDING".equals(a) && "ETL_RUN_LINK_CONFLICT".equals(b))
+                    || ("ETL_RUN_LINK_CONFLICT".equals(a) && "PENDING".equals(b)));
+            assertEquals(1L, count("t_etl_run_link"));
+            assertEquals(1L, count("t_etl_run"));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void omittedParametersInheritOriginalFrozenValues() {
+        String original = originalRun("COMMIT_OUTCOME_UNKNOWN");
+        JsonNode oldParameters = (JsonNode) store.getRun(original).get("parameters");
+        String version = (String) store.getRun(original).get("versionId");
+        Map<String, Object> first = store.supersede(7L, original, version, oldParameters,
+                "RECOVERY_RERUN", "supersede-inherit");
+        assertEquals("PENDING", first.get("status"));
+        jdbc.update("UPDATE t_etl_run SET status='FAILED' WHERE id=?", original);
+        jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=? AND execution_generation=1", original);
+        Map<String, Object> materialized = store.supersede(7L, original, version, oldParameters,
+                "RECOVERY_RERUN", "supersede-inherit");
+        assertEquals("MATERIALIZED", materialized.get("status"));
+        assertEquals(oldParameters.toString(), store.getRun((String) materialized.get("newRunId")).get("parameters").toString());
+    }
+
+    private String supersedeOutcome(CountDownLatch start, String original, String version,
+                                    ObjectNode parameters, String key) throws Exception {
+        start.await();
+        try {
+            return (String) store.supersede(7L, original, version, parameters, "RECOVERY_RERUN", key).get("status");
+        } catch (EtlFlowException expected) {
+            return expected.getCode();
+        }
+    }
+
     // ------------------------------------------------------------------------ fixtures
 
     private String originalRun(String status) {
@@ -160,7 +284,9 @@ class EtlRunRerunTest {
         jdbc.update("UPDATE t_etl_run SET status=? WHERE id=?", status, run);
         // A settled run has released its target reservations; the fabricated terminal state must too,
         // otherwise the rerun's own admission would see a lock held by a finished run.
-        jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=?", run);
+        if (!"COMMIT_OUTCOME_UNKNOWN".equals(status)) {
+            jdbc.update("DELETE FROM t_etl_target_lock WHERE run_id=?", run);
+        }
         return run;
     }
 
