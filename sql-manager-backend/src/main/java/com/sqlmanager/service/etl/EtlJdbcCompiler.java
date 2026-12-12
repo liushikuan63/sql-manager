@@ -87,6 +87,7 @@ public class EtlJdbcCompiler {
     private static final ObjectMapper JSON = new ObjectMapper();
     private final DataSourceMapper dataSources;
     private final JdbcConnectionFactory connections;
+    private volatile com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
     private final RuntimeExecutionGate gate;
     private final EtlFileStore files;
     private final EtlHttpPolicy httpPolicy;
@@ -107,6 +108,11 @@ public class EtlJdbcCompiler {
         this.files = files;
         this.httpPolicy = httpPolicy;
         this.artifacts = artifacts;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setCredentialResolver(com.sqlmanager.common.security.DataSourceCredentialResolver value) {
+        this.credentialResolver = value;
     }
 
     public ObjectNode compile(JsonNode definition) {
@@ -520,6 +526,13 @@ public class EtlJdbcCompiler {
             throw failure(422, "ETL_CONNECTOR_UNAVAILABLE");
         }
         String configHash = configurationHash(dataSource);
+        if (credentialResolver != null) {
+            try {
+                credentialResolver.assertLegacySnapshotCredentialUnchanged(dataSource);
+            } catch (RuntimeException unproven) {
+                throw failure(409, "ETL_CONNECTION_CHANGED");
+            }
+        }
         String previous = references.put(id, configHash);
         if (previous != null && !previous.equals(configHash)) throw failure(409, "ETL_CONNECTION_CHANGED");
         try (Connection connection = connections.getConnection(dataSource)) {

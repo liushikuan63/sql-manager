@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.security.DataSourcePasswordCipher;
+import com.sqlmanager.common.security.DataSourceCredentialResolver;
 import com.sqlmanager.common.util.JdbcUtil;
 import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.entity.DataSource;
@@ -64,6 +65,7 @@ public class EtlRunService {
     private final EtlAdmissionGuard admission;
     private final DataSourceMapper dataSources;
     private final DataSourcePasswordCipher cipher;
+    private volatile com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
     private final RuntimeExecutionGate gate;
     private final ObjectMapper json;
     private final String javaExecutable;
@@ -126,6 +128,11 @@ public class EtlRunService {
         this.json = json;
         this.javaExecutable = javaExecutable;
         this.workerJar = workerJar;
+    }
+
+    @Autowired(required = false)
+    public void setDataSourceCredentialResolver(com.sqlmanager.common.security.DataSourceCredentialResolver value) {
+        this.credentialResolver = value;
     }
 
     /** EXP-13A: optional so existing tests that construct the service directly keep working. */
@@ -630,6 +637,11 @@ public class EtlRunService {
             }
             DataSource source = dataSources.selectById(id.longValue());
             if (source == null || Integer.valueOf(1).equals(source.getDeleted())) throw failure("ETL_CONNECTION_NOT_FOUND", 404);
+            try {
+                if (credentialResolver != null) credentialResolver.assertLegacySnapshotCredentialUnchanged(source);
+            } catch (RuntimeException unproven) {
+                throw failure("ETL_CONNECTION_CHANGED", 409);
+            }
             if (!EtlJdbcCompiler.configurationHash(source).equals(reference.path("configurationHash").asText())
                     || !("datasource:" + id.longValue()).equals(reference.path("credentialRef").asText())) {
                 throw failure("ETL_CONNECTION_CHANGED", 409);
@@ -637,7 +649,8 @@ public class EtlRunService {
             String dialect = source.getDbType() == null ? "" : source.getDbType().toUpperCase(Locale.ROOT);
             if (!"MYSQL".equals(dialect) && !"POSTGRESQL".equals(dialect)) throw failure("ETL_CONNECTOR_UNAVAILABLE", 422);
             try {
-                String password = cipher.decrypt(source.getPassword());
+                String password = credentialResolver == null
+                        ? cipher.decrypt(source.getPassword()) : credentialResolver.password(source);
                 connections.addObject().put("id", id.longValue())
                         .put("url", JdbcUtil.buildJdbcUrl(dialect, source.getHost(), source.getPort(), source.getDbName()))
                         .put("username", source.getUsername() == null ? "" : source.getUsername())

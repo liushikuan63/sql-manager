@@ -69,6 +69,7 @@ public class EtlPreviewService {
     private final EtlHttpPolicy httpPolicy;
     private final DataSourceMapper dataSources;
     private final DataSourcePasswordCipher cipher;
+    private volatile com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
     private final RuntimeExecutionGate gate;
     private final String javaExecutable;
     private final String workerJar;
@@ -107,6 +108,7 @@ public class EtlPreviewService {
         this.httpPolicy = httpPolicy;
         this.dataSources = dataSources;
         this.cipher = cipher;
+        this.credentialResolver = null;
         this.gate = gate;
         this.javaExecutable = javaExecutable;
         this.workerJar = workerJar;
@@ -120,6 +122,11 @@ public class EtlPreviewService {
                 return pb.start();
             }
         };
+    }
+
+    @Autowired(required = false)
+    public void setCredentialResolver(com.sqlmanager.common.security.DataSourceCredentialResolver value) {
+        this.credentialResolver = value;
     }
 
     public ObjectNode createPreview(long actorId, String flowId, long expectedRevision, String nodeId,
@@ -352,6 +359,11 @@ public class EtlPreviewService {
             if (ds == null || Integer.valueOf(1).equals(ds.getDeleted())) {
                 throw new EtlFlowException("ETL_CONNECTION_NOT_FOUND", 404);
             }
+            try {
+                if (credentialResolver != null) credentialResolver.assertLegacySnapshotCredentialUnchanged(ds);
+            } catch (RuntimeException unproven) {
+                throw new EtlFlowException("ETL_CONNECTION_CHANGED", 409);
+            }
             if (!EtlJdbcCompiler.configurationHash(ds).equals(ref.path("configurationHash").asText())) {
                 throw new EtlFlowException("ETL_CONNECTION_CHANGED", 409);
             }
@@ -360,7 +372,8 @@ public class EtlPreviewService {
                 throw new EtlFlowException("ETL_CONNECTOR_UNAVAILABLE", 422);
             }
             try {
-                String password = cipher.decrypt(ds.getPassword());
+                String password = credentialResolver == null
+                        ? cipher.decrypt(ds.getPassword()) : credentialResolver.password(ds);
                 credentials.addObject()
                         .put("id", dsId)
                         .put("url", JdbcUtil.buildJdbcUrl(dialect, ds.getHost(), ds.getPort(), ds.getDbName()))

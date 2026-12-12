@@ -192,8 +192,9 @@ public class RuntimeManagementConfiguration {
 
     @Bean
     public ManagementSchemaManager managementSchemaManager(DataSource dataSource, RuntimeExecutionGate gate,
-            @Value("${app.schema-migration.enabled:false}") boolean migrate) {
-        return new ManagementSchemaManager(dataSource, gate, migrate);
+            @Value("${app.schema-migration.enabled:false}") boolean migrate,
+            @Value("${app.security.schema8-compatible-read:false}") boolean schema8CompatibleRead) {
+        return new ManagementSchemaManager(dataSource, gate, migrate, schema8CompatibleRead);
     }
 
     static final class OwnershipDataSource extends DelegatingDataSource implements AutoCloseable {

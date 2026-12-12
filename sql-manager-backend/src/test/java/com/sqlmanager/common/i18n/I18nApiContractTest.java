@@ -24,6 +24,25 @@ class I18nApiContractTest {
     }
 
     @Test
+    void versionedDatasourceGuardsHaveLocalizedMessagesInBothLanguages() {
+        I18nConfig config = new I18nConfig();
+        String[] keys = {"datasource.credentialVersionRequired", "datasource.credentialVersionTestUnsupported",
+                "datasource.credentialVersionCopyUnsupported", "datasource.credentialVersionMetadataUnsupported"};
+        for (String key : keys) {
+            for (Locale locale : new Locale[]{Locale.US, Locale.SIMPLIFIED_CHINESE}) {
+                LocaleContextHolder.setLocale(locale);
+                Result<?> result = Result.localizedFail(409, key, key);
+                new ResultLocalizationAdvice(new I18nMessageService(config.messageSource()))
+                        .beforeBodyWrite(result, null, null, null, null, null);
+                assertEquals(key, result.getMessageKey());
+                org.junit.jupiter.api.Assertions.assertNotEquals(key, result.getMessage());
+                if (Locale.US.equals(locale)) org.junit.jupiter.api.Assertions.assertFalse(result.getMessage().matches("(?s).*[\\u4e00-\\u9fff].*"));
+                else org.junit.jupiter.api.Assertions.assertTrue(result.getMessage().matches("(?s).*[\\u4e00-\\u9fff].*"));
+            }
+        }
+    }
+
+    @Test
     void artifactAccessErrorsHaveActualChineseAndEnglishMessagesAndStableKeys() {
         I18nConfig config = new I18nConfig();
         String[] codes = {"ETL_AUTH_REQUIRED", "ETL_ARTIFACT_FORBIDDEN", "ETL_ARTIFACT_UNAVAILABLE",

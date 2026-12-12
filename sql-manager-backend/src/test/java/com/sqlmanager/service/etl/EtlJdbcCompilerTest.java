@@ -76,6 +76,12 @@ class EtlJdbcCompilerTest {
     }
 
     @Test
+    void configurationHashRemainsStableForThePreS1SnapshotIdentity() {
+        DataSource source = dataSource(1L);
+        assertEquals("204027557e0bceb1a63925f4b286bbcd46e99255722f2e85abf282c3056c98d5", EtlJdbcCompiler.configurationHash(source));
+    }
+
+    @Test
     void freezesMetadataIdentityReferencesAndMappingWithoutCredentials() {
         ObjectNode snapshot = compiler.compile(graph());
         assertEquals(1, snapshot.path("protocolVersion").asInt());

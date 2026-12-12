@@ -91,6 +91,10 @@ app:
   security:
     allowed-origins: ${APP_ALLOWED_ORIGINS:http://localhost:3010}
     data-source-encryption-key: ${DATA_SOURCE_ENCRYPTION_KEY:}
+    # This compat build may read schema-8 datasource credential versions, but never writes v2 credentials.
+    schema8-compatible-read: ${APP_SCHEMA8_COMPATIBLE_READ:false}
+    # JSON object keyed by keyId; values are external secrets, never logged.
+    secret-encryption-keys-json: ${APP_SECRET_ENCRYPTION_KEYS_JSON:{}}
     login-rate-limit-max-attempts: ${LOGIN_RATE_LIMIT_MAX_ATTEMPTS:10}
     login-rate-limit-window-seconds: ${LOGIN_RATE_LIMIT_WINDOW_SECONDS:60}
     login-rate-limit-max-keys: ${LOGIN_RATE_LIMIT_MAX_KEYS:10000}

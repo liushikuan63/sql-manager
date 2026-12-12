@@ -52,6 +52,9 @@ public class DataSourceController {
     private JdbcConnectionFactory jdbcConnectionFactory;
 
     @Autowired
+    private com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
+
+    @Autowired(required = false)
     private DataSourcePasswordCipher passwordCipher;
 
     @Autowired
@@ -129,7 +132,18 @@ public class DataSourceController {
         }
     }
 
+    Result<?> updateLockedForTest(Long id, DataSource existing, DataSource dataSource) {
+        return updateLocked(id, existing, dataSource);
+    }
+
     private Result<?> updateLocked(Long id, DataSource existing, DataSource dataSource) {
+        if (credentialResolver != null && credentialResolver.isVersioned(id)) {
+            String requested = dataSource.getPassword();
+            boolean attemptsCredentialWrite = requested != null && !requested.isEmpty() && !"******".equals(requested);
+            if (attemptsCredentialWrite || passwordCipher != null && !passwordCipher.isEncrypted(existing.getPassword())) {
+                return Result.localizedFail(409, "该数据源凭据已进入版本管理，请使用凭据迁移入口", "datasource.credentialVersionRequired");
+            }
+        }
         // 在密码仍为明文或脱敏占位时校验输入；加密后的密文长度不能按明文规则校验。
         DataSourceInputValidator.validate(dataSource, false);
         if (dataSource.getCharset() == null || dataSource.getCharset().trim().isEmpty()) {
@@ -245,6 +259,9 @@ public class DataSourceController {
         DataSource ds = dataSourceMapper.selectById(id);
         if (ds == null) {
             return Result.fail(404, "数据源不存在");
+        }
+        if (credentialResolver != null && credentialResolver.isVersioned(id)) {
+            return Result.localizedFail(409, "已版本化数据源元数据暂不支持读取", "datasource.credentialVersionMetadataUnsupported");
         }
         boolean catalogBased = "MYSQL".equalsIgnoreCase(ds.getDbType());
         if (!catalogBased && !"POSTGRESQL".equalsIgnoreCase(ds.getDbType())) {
@@ -401,26 +418,20 @@ public class DataSourceController {
                                               @RequestParam String schema,
                                               @RequestParam String table) {
         DataSource ds = dataSourceMapper.selectById(id);
-        if (ds == null) {
-            return Result.fail(404, "数据源不存在");
+        if (ds == null) return Result.fail(404, "数据源不存在");
+        if (credentialResolver != null && credentialResolver.isVersioned(id)) {
+            return Result.localizedFail(409, "已版本化数据源元数据暂不支持读取", "datasource.credentialVersionMetadataUnsupported");
         }
         List<String> timeFields = new ArrayList<>();
-        java.sql.Connection conn = null;
-        try {
-            conn = jdbcConnectionFactory.getConnection(ds);
+        try (Connection conn = jdbcConnectionFactory.getConnection(ds)) {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
             for (ColumnMeta col : extractor.extractColumns(conn, schema, table)) {
-                if (isTimeLikeColumn(col)) {
-                    timeFields.add(col.getColumnName());
-                }
+                if (isTimeLikeColumn(col)) timeFields.add(col.getColumnName());
             }
             return Result.success(timeFields);
-        } catch (Exception e) {
-            log.warn("获取时间字段失败（降级为空列表，前端可手输字段名）: sourceId={}, schema={}, table={}, {}",
-                    id, schema, table, e.getMessage());
+        } catch (Exception failure) {
+            log.warn("获取时间字段失败: sourceId={}", id);
             return Result.success(timeFields);
-        } finally {
-            try { if (conn != null) conn.close(); } catch (Exception ignore) { }
         }
     }
 
@@ -443,6 +454,9 @@ public class DataSourceController {
     @ApiOperation("测试数据源连接（提交完整连接信息，用于新增/编辑对话框）")
     @PostMapping("/test")
     public Result<?> testConnection(@RequestBody DataSource dataSource) {
+        if (credentialResolver != null && dataSource.getId() != null && credentialResolver.isVersioned(dataSource.getId())) {
+            return Result.localizedFail(409, "已版本化数据源不可使用临时凭据测试", "datasource.credentialVersionTestUnsupported");
+        }
         try {
             String password = dataSource.getPassword();
             // 编辑模式下密码为空或脱敏值时，必须使用存储记录的完整连接信息。
@@ -480,17 +494,15 @@ public class DataSourceController {
     @PostMapping("/{id}/test")
     public Result<?> testConnectionById(@PathVariable Long id) {
         DataSource ds = dataSourceMapper.selectById(id);
-        if (ds == null) {
-            return Result.fail(404, "数据源不存在");
+        if (credentialResolver != null && credentialResolver.isVersioned(id)) {
+            return Result.localizedFail(409, "已版本化数据源测试连接请走精确版本读取入口", "datasource.credentialVersionTestUnsupported");
         }
         try {
-            try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
-                // 创建连接即完成认证。
-            }
+            try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) { }
             return Result.success("连接成功");
-        } catch (Exception e) {
-            log.warn("连接测试失败: sourceId={}, {}", id, e.getMessage());
-            return Result.fail(500, "连接失败，请检查网络地址和凭据");
+        } catch (Exception failure) {
+            log.warn("连接测试失败: sourceId={}, {}", id, failure.getMessage());
+            return Result.fail(500, "连接失败，请检查数据源连接和凭据");
         }
     }
 
@@ -500,6 +512,10 @@ public class DataSourceController {
         DataSource src = dataSourceMapper.selectById(id);
         if (src == null) {
             return Result.fail(404, "数据源不存在");
+        }
+        // S1 does not migrate datasource copy flows; refuse rather than copying the legacy column.
+        if (credentialResolver != null && credentialResolver.isVersioned(id)) {
+            return Result.localizedFail(409, "已版本化数据源暂不支持复制", "datasource.credentialVersionCopyUnsupported");
         }
         // 生成不重复的名称：原名称_copy，若冲突则追加数字后缀
         String baseName = src.getName() + "_copy";
@@ -544,6 +560,9 @@ public class DataSourceController {
         if (ds == null) {
             return Result.fail(404, "数据源不存在");
         }
+        if (credentialResolver != null && credentialResolver.isVersioned(sourceId)) {
+            return Result.localizedFail(409, "已版本化数据源读取请走精确版本凭据路径", "datasource.credentialVersionMetadataUnsupported");
+        }
         try {
             try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
                 List<String> schemas = new java.util.ArrayList<>();
@@ -572,6 +591,9 @@ public class DataSourceController {
         DataSource ds = dataSourceMapper.selectById(sourceId);
         if (ds == null) {
             return Result.fail(404, "数据源不存在");
+        }
+        if (credentialResolver != null && credentialResolver.isVersioned(sourceId)) {
+            return Result.localizedFail(409, "已版本化数据源读取请走精确版本凭据路径", "datasource.credentialVersionMetadataUnsupported");
         }
         try {
             try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
