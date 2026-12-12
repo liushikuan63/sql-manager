@@ -45,6 +45,43 @@ class DataSourceCredentialReadServiceTest {
     }
 
     @Test
+    void pointerOneReadsTheSameLegacyCiphertextThroughLegacyCipher() {
+        JdbcDataSource dataSource = database();
+        installV8CompatTables(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(KEY);
+        String stored = cipher.encrypt("version-one-plaintext");
+        jdbc.update("INSERT INTO t_data_source(id,name,db_type,host,port,db_name,username,password,create_by,charset,deleted,current_credential_version_no)"
+                        + " VALUES(45,'source-45','MYSQL','localhost',3306,'db','user',?,1,'utf8mb4',0,1)", stored);
+        jdbc.update("INSERT INTO t_data_source_credential_version(datasource_id,version_no,key_id,cipher_text,credential_digest,digest_algorithm,created_by,created_at)"
+                + " VALUES(45,1,'legacy-v1',?,'digest','HMAC-SHA-256-v1',1,CURRENT_TIMESTAMP)", stored);
+        DataSource source = datasource(45L);
+        source.setPassword(stored);
+
+        com.sqlmanager.common.security.DataSourceCredentialResolver resolver =
+                new com.sqlmanager.common.security.DataSourceCredentialResolver(cipher);
+        resolver.setVersionedCredentialReader(new DataSourceCredentialReadService(jdbc, cipher));
+        assertEquals("version-one-plaintext", resolver.password(source));
+    }
+
+    @Test
+    void pointerOneRejectsVersionRowThatDoesNotMatchLegacyCiphertext() {
+        JdbcDataSource dataSource = database();
+        installV8CompatTables(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        source(jdbc, 46L);
+        jdbc.update("UPDATE t_data_source SET current_credential_version_no=1 WHERE id=46");
+        jdbc.update("INSERT INTO t_data_source_credential_version(datasource_id,version_no,key_id,cipher_text,credential_digest,digest_algorithm,created_by,created_at)"
+                + " VALUES(46,1,'legacy-v1','different-v1:opaque','digest','HMAC-SHA-256-v1',1,CURRENT_TIMESTAMP)");
+        DataSource source = datasource(46L);
+
+        com.sqlmanager.common.security.DataSourceCredentialResolver resolver =
+                new com.sqlmanager.common.security.DataSourceCredentialResolver(new DataSourcePasswordCipher(KEY));
+        resolver.setVersionedCredentialReader(new DataSourceCredentialReadService(jdbc, new DataSourcePasswordCipher(KEY)));
+        assertThrows(IllegalStateException.class, () -> resolver.password(source));
+    }
+
+    @Test
     void danglingPointerFailsClosedInsteadOfFallingBackToLegacyCipherOrPlaintext() {
         JdbcDataSource dataSource = database();
         installV8CompatTables(dataSource);

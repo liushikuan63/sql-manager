@@ -120,7 +120,8 @@ class ManagementSchemaManagerTest {
     void compatibleRuntimeRejectsMissingCredentialTableAndDanglingPointer() throws Exception {
         JdbcDataSource missing = database();
         script(missing);
-        // A v8 ledger alone is insufficient: its unique compat-read table must be present and exact.
+        org.springframework.jdbc.core.JdbcTemplate missingJdbc = new org.springframework.jdbc.core.JdbcTemplate(missing);
+        missingJdbc.execute("ALTER TABLE t_data_source ADD current_credential_version_no BIGINT NULL");
         ledger8(missing);
         assertThrows(IllegalStateException.class,
                 () -> new ManagementSchemaManager(missing, mock(RuntimeExecutionGate.class), false, true)
