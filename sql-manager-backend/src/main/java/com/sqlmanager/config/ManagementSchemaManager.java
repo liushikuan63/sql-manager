@@ -22,6 +22,11 @@ import java.util.Objects;
 /** Explicit compatibility ledger. Legacy adoption is an upgrade, never CREATE IF NOT EXISTS success. */
 public class ManagementSchemaManager {
     static final int CURRENT_VERSION = 7;
+    /** Runtime schema capability is independent from the database schema marker. */
+    static final int CURRENT_RUNTIME_VERSION = 7;
+    /** This binary may read schema-8 datasource credential versions in read-only compatibility mode. */
+    static final boolean SUPPORTS_SCHEMA_8_COMPAT = true;
+    private static final int MAX_COMPATIBLE_SCHEMA_VERSION = 8;
     static final int PREVIOUS_VERSION = 6;
     private static final String VERSION_TABLE = "t_management_schema_version";
     private static final String MEMBER_TABLE = "t_project_member";
@@ -52,19 +57,26 @@ public class ManagementSchemaManager {
         v7Required(MEMBER_REQUEST_TABLE, "id,project_id,actor_id,idempotency_key,request_hash,member_id,result_revision,result_json,create_time");
     }
 
-    enum Branch { FRESH, UPGRADE, CURRENT }
+    enum Branch { FRESH, UPGRADE, CURRENT, COMPATIBLE }
 
     private final DataSource dataSource;
     private final RuntimeExecutionGate gate;
     private final boolean migrationEnabled;
+    private final boolean schema8CredentialCompatibilityEnabled;
     private boolean preflightCompleted;
     private Integer preflightVersion;
     private Branch preflightBranch;
 
     public ManagementSchemaManager(DataSource dataSource, RuntimeExecutionGate gate, boolean migrationEnabled) {
+        this(dataSource, gate, migrationEnabled, false);
+    }
+
+    public ManagementSchemaManager(DataSource dataSource, RuntimeExecutionGate gate, boolean migrationEnabled,
+                                  boolean schema8CredentialCompatibilityEnabled) {
         this.dataSource = dataSource;
         this.gate = gate;
         this.migrationEnabled = migrationEnabled;
+        this.schema8CredentialCompatibilityEnabled = schema8CredentialCompatibilityEnabled;
     }
 
     /** Read-only classification that must run before any business SQL script executes. */
@@ -75,7 +87,14 @@ public class ManagementSchemaManager {
         try (Connection connection = dataSource.getConnection()) {
             Integer version = readVersion(connection);
             boolean anyBusinessTable = anyBusinessTable(connection);
-            if (version != null && version == CURRENT_VERSION) {
+            if (version != null && version == 8) {
+                if (!SUPPORTS_SCHEMA_8_COMPAT || !schema8CredentialCompatibilityEnabled
+                        || !isCompatibleRuntime(connection)) {
+                    throw new SQLException("schema v8 requires schema8-compatible-read=true in a v7-compatible runtime");
+                }
+                validateV7CompatSchema8(connection);
+                preflightBranch = Branch.COMPATIBLE;
+            } else if (version != null && version == CURRENT_VERSION) {
                 validateCurrent(connection);
                 preflightBranch = Branch.CURRENT;
             } else if (version == null && !anyBusinessTable) {
@@ -150,7 +169,14 @@ public class ManagementSchemaManager {
                 throw new SQLException("schema preflight must complete before validation/recording");
             }
             Integer version = readVersion(connection);
-            if (version != null && version == CURRENT_VERSION) {
+            if (version != null && version == 8 && SUPPORTS_SCHEMA_8_COMPAT) {
+                if (!schema8CredentialCompatibilityEnabled) {
+                    throw new SQLException("schema8-compatible-read is disabled for this runtime");
+                }
+                validateV7CompatSchema8(connection);
+                return;
+            }
+        if (version != null && version == CURRENT_VERSION) {
                 validateCurrent(connection);
                 return;
             }
@@ -207,17 +233,79 @@ public class ManagementSchemaManager {
         return false;
     }
 
+    private boolean isCompatibleRuntime(Connection connection) throws SQLException {
+        if (!schema8CredentialCompatibilityEnabled) {
+            throw new SQLException("schema8-compatible-read is disabled for this runtime");
+        }
+        try (PreparedStatement statement = connection.prepareStatement("SELECT minimum_runtime_version FROM "
+                + VERSION_TABLE + " WHERE scope='management' AND schema_version=8");
+             ResultSet rows = statement.executeQuery()) {
+            if (!rows.next()) return false;
+            int minimum = rows.getInt(1);
+            return !rows.wasNull() && minimum == CURRENT_RUNTIME_VERSION && !rows.next();
+        }
+    }
+
+    private void validateV7CompatSchema8(Connection connection) throws SQLException {
+        validateBase(connection);
+        validateV7(connection);
+        Map<String, Column> sourceColumns = columns(connection, "t_data_source");
+        Column pointer = sourceColumns.get("current_credential_version_no");
+        if (pointer == null || pointer.type != Types.BIGINT || pointer.nullable != DatabaseMetaData.columnNullable) {
+            throw new SQLException("datasource credential pointer column mismatch");
+        }
+        String versionTable = "t_data_source_credential_version";
+        if (!tableExists(connection, versionTable)) {
+            throw new SQLException("required v8 datasource credential compatibility table missing");
+        }
+        Map<String, Column> versions = columns(connection, versionTable);
+        for (String name : new String[]{"datasource_id", "version_no", "key_id", "cipher_text",
+                "credential_digest", "digest_algorithm", "created_by", "created_at"}) {
+            if (!versions.containsKey(name)) throw new SQLException("datasource credential version structure mismatch: " + name);
+        }
+        requireType(versions, "datasource_id", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0);
+        requireType(versions, "version_no", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0);
+        requireType(versions, "key_id", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 32);
+        Column cipher = versions.get("cipher_text");
+        if (cipher == null || cipher.nullable != DatabaseMetaData.columnNoNulls
+                || (cipher.type != Types.CLOB && cipher.type != Types.LONGVARCHAR
+                && cipher.type != Types.LONGNVARCHAR
+                && !((cipher.type == Types.VARCHAR || cipher.type == Types.NVARCHAR) && cipher.size >= 4096))) {
+            throw new SQLException("datasource credential cipher_text column mismatch");
+        }
+        requireType(versions, "credential_digest", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 64);
+        requireType(versions, "digest_algorithm", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 32);
+        requireType(versions, "created_by", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0);
+        requireType(versions, "created_at", Types.TIMESTAMP, DatabaseMetaData.columnNoNulls, 0);
+        validatePrimaryKey(connection, versionTable);
+        requireUnique(connection, versionTable, "datasource_id,version_no");
+        try (Statement statement = connection.createStatement();
+             ResultSet rows = statement.executeQuery("SELECT d.id FROM t_data_source d"
+                     + " LEFT JOIN " + versionTable + " v"
+                     + " ON v.datasource_id=d.id AND v.version_no=d.current_credential_version_no"
+                     + " WHERE d.current_credential_version_no IS NOT NULL AND v.datasource_id IS NULL")) {
+            if (rows.next()) throw new SQLException("datasource credential pointer is dangling");
+        }
+    }
     private static Integer readVersion(Connection connection) throws SQLException {
         if (!tableExists(connection, VERSION_TABLE)) return null;
         try (Statement statement = connection.createStatement();
              ResultSet rows = statement.executeQuery("SELECT scope,schema_version,minimum_runtime_version,validated_at FROM " + VERSION_TABLE)) {
             if (!rows.next() || !"management".equals(rows.getString(1))) throw new SQLException("malformed schema ledger");
             int version = rows.getInt(2);
-            if (rows.wasNull() || version < 0 || version > CURRENT_VERSION) throw new SQLException("unsupported schema version");
+            if (rows.wasNull() || version < 0 || version > MAX_COMPATIBLE_SCHEMA_VERSION) {
+                throw new SQLException("unsupported schema version");
+            }
             int minimum = rows.getInt(3);
-            if (rows.wasNull() || minimum < 0 || minimum > CURRENT_VERSION || minimum > version
-                    || minimum != version || rows.getTimestamp(4) == null || rows.next()) {
+            if (rows.wasNull() || rows.getTimestamp(4) == null || rows.next()) {
                 throw new SQLException("incompatible schema ledger");
+            }
+            if (version <= CURRENT_VERSION) {
+                if (minimum != version) throw new SQLException("incompatible schema ledger");
+            } else if (version == 8 && SUPPORTS_SCHEMA_8_COMPAT) {
+                if (minimum != 7) throw new SQLException("incompatible schema ledger");
+            } else {
+                throw new SQLException("unsupported schema version");
             }
             return version;
         }
@@ -798,7 +886,8 @@ public class ManagementSchemaManager {
         }
         String expected = "t_migration_task_phase".equals(table) ? "task_id,execution_generation,phase_code"
                 : "t_migration_creation".equals(table) ? "user_id,idempotency_key"
-                : "t_migration_shard_ckpt".equals(table) ? "task_id,shard_no" : "id";
+                : "t_migration_shard_ckpt".equals(table) ? "task_id,shard_no"
+                : "t_data_source_credential_version".equals(table) ? "datasource_id,version_no" : "id";
         if (!expected.equals(String.join(",", key.values()))) throw new SQLException("management primary key mismatch");
     }
 

@@ -82,11 +82,17 @@ public class ManagementDatabaseConfiguration {
                     if (settings.getMode() != DatabaseInitializationMode.NEVER) {
                         ManagementSqlScripts scripts = new ManagementSqlScripts(dataSource, resourceLoader.get(),
                                 settings.isContinueOnError(), settings.getSeparator(), settings.getEncoding());
-                        initialized |= scripts.run(settings.getSchemaLocations());
-                        initialized |= scripts.run(settings.getDataLocations());
-                        // The ledger marker is written only after deployment data scripts ran, so a seeded
-                        // project also receives its initial OWNER row inside the same staged step.
-                        schemaManager.finishStagedInitialization();
+                        if (schemaManager.branch() == ManagementSchemaManager.Branch.COMPATIBLE) {
+                            // The v7-compatible runtime must never re-run the v7 baseline or deployment data
+                            // against a database whose ledger already records schema 8.
+                            schemaManager.finishStagedInitialization();
+                        } else {
+                            initialized |= scripts.run(settings.getSchemaLocations());
+                            initialized |= scripts.run(settings.getDataLocations());
+                            // The ledger marker is written only after deployment data scripts ran, so a seeded
+                            // project also receives its initial OWNER row inside the same staged step.
+                            schemaManager.finishStagedInitialization();
+                        }
                     }
                     executionGate.assertOwnershipHeld();
                     executionGate.complete(RuntimeExecutionGate.Stage.SQL_INITIALIZED);
