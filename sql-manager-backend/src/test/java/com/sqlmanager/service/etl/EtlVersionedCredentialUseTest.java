@@ -31,6 +31,29 @@ class EtlVersionedCredentialUseTest {
     private static final String V2 = "v2:test-key:oKGio6SlpqeoqaqrgXcQSSClL88DFvSkaAikF28UfLSbqD2AXbzQXocNXg";
     private static final String EXPECTED = "golden-password";
 
+    void previewVersionOneLegacyPointerUsesLegacyCipherSuccessfully() {
+        JdbcDataSource database = database();
+        JdbcTemplate jdbc = versionedSchema(database, 42L);
+        DataSource source = source(42L, "legacy-row-version-1");
+        DataSourceMapper sources = mock(DataSourceMapper.class);
+        when(sources.selectById(42L)).thenReturn(source);
+        DataSourcePasswordCipher cipher = cipher();
+        EtlPreviewService preview = new EtlPreviewService(null, null, null, new EtlHttpPolicy(""),
+                sources, cipher, TestExecutionGate.ready(), "", "", command -> new RecordingWorker());
+        preview.setCredentialResolver(resolver(jdbc, database, cipher));
+        jdbc.update("UPDATE t_data_source SET password=?,current_credential_version_no=1 WHERE id=42",
+                source.getPassword());
+
+        ObjectNode budgets = json().createObjectNode().put("maxReadRows", 200).put("maxSampleRows", 20)
+                .put("maxValueBytes", 16384).put("maxSampleTotalBytes", 131072)
+                .put("maxHttpPages", 2).put("timeoutSeconds", 10);
+        EtlPreviewCompiler.CompiledPreview compiled = new EtlPreviewCompiler.CompiledPreview(
+                snapshot(source), "jdbc-preview-v1", "JDBC", "node-1", budgets,
+                json().createArrayNode(), Collections.emptyMap());
+        ObjectNode start = ReflectionTestUtils.invokeMethod(preview, "buildStartFrame", "preview", compiled, "nonce");
+        assertEquals("legacy-row-version-1", start.path("connections").get(0).path("password").asText());
+    }
+
     @Test
     void previewRejectsLegacySnapshotAfterCredentialVersionRotation() {
         JdbcDataSource database = database();
@@ -43,6 +66,7 @@ class EtlVersionedCredentialUseTest {
                 sources, cipher, TestExecutionGate.ready(), "", "", command -> new RecordingWorker());
         preview.setCredentialResolver(resolver(jdbc, database, cipher));
 
+        jdbc.update("UPDATE t_data_source SET password='legacy-row-version-1' WHERE id=42");
         jdbc.update("UPDATE t_data_source SET current_credential_version_no=3 WHERE id=42");
         ObjectNode snapshot = snapshot(source);
         ObjectNode budgets = json().createObjectNode().put("maxReadRows", 200).put("maxSampleRows", 20)
@@ -71,6 +95,7 @@ class EtlVersionedCredentialUseTest {
         run.put("id", "run-42"); run.put("flowId", "flow-1"); run.put("versionId", "version-1");
         run.put("snapshotHash", "snapshot-hash"); run.put("executionGeneration", 1L);
 
+        jdbc.update("UPDATE t_data_source SET password='legacy-row-version-1' WHERE id=42");
         jdbc.update("UPDATE t_data_source SET current_credential_version_no=3 WHERE id=42");
         org.junit.jupiter.api.Assertions.assertThrows(EtlFlowException.class,
                 () -> ReflectionTestUtils.invokeMethod(runs, "start", run, snapshot(source), "nonce"));
