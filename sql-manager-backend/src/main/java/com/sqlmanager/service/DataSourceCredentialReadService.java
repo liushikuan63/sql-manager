@@ -75,6 +75,7 @@ public class DataSourceCredentialReadService {
                     + " WHERE datasource_id=? AND version_no=1 AND cipher_text=?", Integer.class,
                     source.getId(), source.getPassword());
             if (exactLegacy == null || exactLegacy != 1) throw new IllegalStateException("legacy source credential differs from version one");
+            return cipher.decrypt(source.getPassword());
         }
         List<DataSourceCredentialVersion> rows = jdbc.query("SELECT datasource_id,version_no,key_id,cipher_text,"
                         + "credential_digest,digest_algorithm,created_by,created_at FROM t_data_source_credential_version"
