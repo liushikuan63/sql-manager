@@ -35,7 +35,7 @@ public class AlertCenterController {
     }
 
     @PostMapping("/channels")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Map<String, Object>> saveChannel(@RequestBody Map<String, Object> body,
                                                    HttpServletRequest request) {
         try {
@@ -50,14 +50,14 @@ public class AlertCenterController {
     }
 
     @DeleteMapping("/channels/{id}")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Void> deleteChannel(@PathVariable String id) {
         alertCenterService.deleteChannel(id);
         return Result.success(null);
     }
 
     @PostMapping("/channels/{id}/test")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Map<String, Object>> testChannel(
             @PathVariable String id,
             @RequestBody(required = false) Map<String, Object> body) {
@@ -75,7 +75,7 @@ public class AlertCenterController {
     }
 
     @PostMapping("/rules")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Map<String, Object>> saveRule(@RequestBody Map<String, Object> body) {
         try {
             return Result.success(alertCenterService.saveRule(body));
@@ -85,7 +85,7 @@ public class AlertCenterController {
     }
 
     @DeleteMapping("/rules/{id}")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Void> deleteRule(@PathVariable String id) {
         alertCenterService.deleteRule(id);
         return Result.success(null);

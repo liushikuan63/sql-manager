@@ -55,7 +55,9 @@ final class OutboundSinkExecutor {
 
     static boolean isOutboundKind(String kind) {
         return "KAFKA_SINK".equals(kind) || "RABBITMQ_SINK".equals(kind)
-                || "ROCKETMQ_SINK".equals(kind) || "HTTP_SINK".equals(kind);
+                || "ROCKETMQ_SINK".equals(kind) || "HTTP_SINK".equals(kind)
+                || "ELASTICSEARCH_SINK".equals(kind) || "REDIS_SINK".equals(kind)
+                || "OBJECT_STORAGE_SINK".equals(kind);
     }
 
     ExecutionResult execute(String nodeId, String sinkKind, JsonNode config, RecordSchema schema,
@@ -74,6 +76,10 @@ final class OutboundSinkExecutor {
             }
         }
         final int resolvedKeyIndex = keyIndex;
+        boolean isObjectStorage = "OBJECT_STORAGE_SINK".equals(sinkKind);
+        boolean hasBatchPlaceholder = isObjectStorage && config.path("uri").asText("").contains("{batch}");
+        final long maxSingleObjectBytes = 16L * 1024L * 1024L;
+        int[] batchNo = {0};
         List<OutboundTransport.Message> buffer = new ArrayList<>(batchSize);
         long[] readRows = {0L};
         long[] sentRows = {0L};
@@ -90,9 +96,15 @@ final class OutboundSinkExecutor {
                 String key = resolvedKeyIndex >= 0 && row.get(resolvedKeyIndex) != null
                         ? String.valueOf(row.get(resolvedKeyIndex)) : null;
                 valueBytes[0] += payload.getBytes(StandardCharsets.UTF_8).length;
+                if (isObjectStorage && !hasBatchPlaceholder && valueBytes[0] > maxSingleObjectBytes) {
+                    throw new RecordSource.LimitExceeded(FailureCode.VALUE_LIMIT_EXCEEDED);
+                }
                 buffer.add(new OutboundTransport.Message(key, payload));
-                if (buffer.size() >= batchSize) {
-                    transport.sendBatch(sinkKind, config, List.copyOf(buffer));
+                if (buffer.size() >= batchSize && (!isObjectStorage || hasBatchPlaceholder)) {
+                    JsonNode batchConfig = hasBatchPlaceholder
+                            ? withResolvedBatchUri(config, ++batchNo[0])
+                            : config;
+                    transport.sendBatch(sinkKind, batchConfig, List.copyOf(buffer));
                     sentRows[0] += buffer.size();
                     if (metrics != null) metrics.record(nodeId, NodeMetrics.Outcome.OUTPUT, buffer.size(), null);
                     buffer.clear();
@@ -100,7 +112,10 @@ final class OutboundSinkExecutor {
             });
             if (!buffer.isEmpty()) {
                 hooks.checkMayWrite();
-                transport.sendBatch(sinkKind, config, List.copyOf(buffer));
+                JsonNode batchConfig = hasBatchPlaceholder
+                        ? withResolvedBatchUri(config, ++batchNo[0])
+                        : config;
+                transport.sendBatch(sinkKind, batchConfig, List.copyOf(buffer));
                 sentRows[0] += buffer.size();
                 if (metrics != null) metrics.record(nodeId, NodeMetrics.Outcome.OUTPUT, buffer.size(), null);
                 buffer.clear();
@@ -155,9 +170,96 @@ final class OutboundSinkExecutor {
             case "KAFKA_SINK" -> sendKafka(config, batch);
             case "RABBITMQ_SINK" -> sendRabbitMq(config, batch);
             case "ROCKETMQ_SINK" -> sendRocketMq(config, batch);
+            case "ELASTICSEARCH_SINK" -> sendElasticsearch(config, batch);
+            case "REDIS_SINK" -> sendRedis(config, batch);
+            case "OBJECT_STORAGE_SINK" -> sendObjectStorage(config, batch);
             default -> throw new IOException("UNSUPPORTED_OUTBOUND_SINK: " + sinkKind);
         }
     };
+
+    @SuppressWarnings("unchecked")
+    private static List<Map<String, Object>> toDocList(List<OutboundTransport.Message> batch) throws IOException {
+        List<Map<String, Object>> docs = new ArrayList<>(batch.size());
+        for (OutboundTransport.Message msg : batch) {
+            docs.add(WorkerJson.JSON.readValue(msg.payload(), java.util.LinkedHashMap.class));
+        }
+        return docs;
+    }
+
+    private static String resolveAuthHeader(JsonNode config) {
+        JsonNode headers = config.path("headers");
+        if (headers.isObject()) {
+            java.util.Iterator<Map.Entry<String, JsonNode>> fields = headers.fields();
+            while (fields.hasNext()) {
+                Map.Entry<String, JsonNode> entry = fields.next();
+                if ("authorization".equalsIgnoreCase(entry.getKey()) && entry.getValue().isTextual()) {
+                    String val = entry.getValue().asText("").trim();
+                    if (!val.isEmpty()) {
+                        return val;
+                    }
+                }
+            }
+        }
+        String token = config.path("bearerToken").asText("").trim();
+        return token.isEmpty() ? "" : "Bearer " + token;
+    }
+
+    private static String extractBearerToken(JsonNode config) {
+        String authHeader = resolveAuthHeader(config);
+        if (authHeader.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return authHeader.substring(7).trim();
+        }
+        return authHeader;
+    }
+
+    private static void sendElasticsearch(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
+        String endpoint = config.path("endpointUrl").asText("");
+        String indexName = config.path("indexName").asText("dataforge");
+        String idField = config.path("idField").asText("");
+        String bearerToken = extractBearerToken(config);
+        com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeElasticsearchBulk(
+                endpoint, indexName, idField, toDocList(batch), bearerToken);
+    }
+
+    private static void sendRedis(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
+        String host = config.path("host").asText("127.0.0.1");
+        int port = config.path("port").asInt(6379);
+        String keyPrefix = config.path("keyPrefix").asText("");
+        String keyField = config.path("keyField").asText("id");
+        int ttlSeconds = config.path("ttlSeconds").asInt(0);
+        List<Map<String, Object>> docs = toDocList(batch);
+        int written = com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeRedisBatch(
+                host, port, keyPrefix, keyField, ttlSeconds, docs);
+        if (written != docs.size()) {
+            throw new IOException("REDIS_SINK skipped " + (docs.size() - written)
+                    + " rows with null keyField '" + keyField + "'");
+        }
+    }
+
+    private static JsonNode withResolvedBatchUri(JsonNode config, int batchNumber) {
+        ObjectNode copy = config.isObject() ? ((ObjectNode) config).deepCopy() : WorkerJson.JSON.createObjectNode();
+        String uri = copy.path("uri").asText("");
+        copy.put("uri", uri.replace("{batch}", String.valueOf(batchNumber)));
+        return copy;
+    }
+
+    private static void sendObjectStorage(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
+        String targetUri = config.path("uri").asText("");
+        com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.StorageLocation loc =
+                com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.parseUri(targetUri);
+        if (loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTP
+                && loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTPS) {
+            throw new IOException("OBJECT_STORAGE_SINK only permits http:// or https:// endpoints; local paths are forbidden");
+        }
+        StringBuilder ndjson = new StringBuilder();
+        for (OutboundTransport.Message msg : batch) {
+            ndjson.append(msg.payload()).append('\n');
+        }
+        byte[] payload = ndjson.toString().getBytes(StandardCharsets.UTF_8);
+        String authHeader = resolveAuthHeader(config);
+        com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.putObject(
+                targetUri, payload, "application/x-ndjson", authHeader);
+    }
 
     private static void sendHttp(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
         String url = config.path("url").asText("");

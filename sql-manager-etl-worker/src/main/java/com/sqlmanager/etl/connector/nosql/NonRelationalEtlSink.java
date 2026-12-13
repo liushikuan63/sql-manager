@@ -66,9 +66,33 @@ public final class NonRelationalEtlSink {
             os.write(ndjson.toString().getBytes(StandardCharsets.UTF_8));
         }
         int code = conn.getResponseCode();
-        conn.disconnect();
+        StringBuilder respBody = new StringBuilder();
+        final int maxResponseChars = 1024 * 1024;
+        try (java.io.InputStream is = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()) {
+            if (is != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int read;
+                    while ((read = reader.read(buf)) != -1) {
+                        int remaining = maxResponseChars - respBody.length();
+                        if (remaining <= 0) {
+                            break;
+                        }
+                        respBody.append(buf, 0, Math.min(read, remaining));
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect();
+        }
         if (code < 200 || code >= 300) {
             throw new IOException("Elasticsearch _bulk failed with HTTP " + code);
+        }
+        if (respBody.length() > 0) {
+            com.fasterxml.jackson.databind.JsonNode root = MAPPER.readTree(respBody.toString());
+            if (root != null && root.path("errors").asBoolean(false)) {
+                throw new IOException("Elasticsearch _bulk reported item errors");
+            }
         }
         return docs.size();
     }
@@ -87,8 +111,15 @@ public final class NonRelationalEtlSink {
             return 0;
         }
         com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHost(host, "Redis target");
+        for (Map<String, Object> rec : records) {
+            Object keyVal = rec == null ? null : rec.get(keyField);
+            if (keyVal == null || String.valueOf(keyVal).isEmpty()) {
+                throw new IOException("REDIS_SINK row missing non-empty keyField '" + keyField + "'");
+            }
+        }
         int written = 0;
-        try (Socket socket = new Socket(host, port)) {
+        try (Socket socket = new Socket()) {
+            socket.connect(new java.net.InetSocketAddress(host, port), 5000);
             socket.setSoTimeout(5000);
             OutputStream os = socket.getOutputStream();
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));

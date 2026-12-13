@@ -65,7 +65,10 @@ public final class HttpSourceV2Executor {
                 .build();
 
         List<Map<String, Object>> allRows = new ArrayList<>();
-        try (CloseableHttpClient client = HttpClients.custom().setDefaultRequestConfig(config).build()) {
+        try (CloseableHttpClient client = HttpClients.custom()
+                .disableRedirectHandling()
+                .setDefaultRequestConfig(config)
+                .build()) {
             int page = Math.max(0, spec.startPage());
             String cursor = null;
 
@@ -125,6 +128,7 @@ public final class HttpSourceV2Executor {
     }
 
     private String executeOnce(CloseableHttpClient client, RequestSpec spec, String url) throws IOException {
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHttpUrl(url, "HTTP_SOURCE_V2");
         boolean isPost = "POST".equalsIgnoreCase(spec.method());
         HttpUriRequestBase req = isPost ? new HttpPost(url) : new HttpGet(url);
         if (spec.headers() != null) {

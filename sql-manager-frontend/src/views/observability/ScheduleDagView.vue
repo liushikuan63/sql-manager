@@ -46,6 +46,44 @@
       <el-tab-pane :label="t('observability.prometheusTab')" name="prometheus">
         <pre class="prom-box">{{ prometheusText }}</pre>
       </el-tab-pane>
+
+      <el-tab-pane :label="t('observability.capabilitiesTab')" name="capabilities">
+        <div v-if="capabilities" class="capabilities-grid">
+          <el-card shadow="never">
+            <template #header>{{ t('observability.capVersion') }}: {{ capabilities.capabilityVersion }}</template>
+            <div class="cap-section">
+              <div class="cap-title">{{ t('observability.capFileFormats') }}</div>
+              <div class="cap-tags">
+                <el-tag v-for="fmt in capabilities.fileFormats || []" :key="fmt" size="small">{{ fmt }}</el-tag>
+              </div>
+            </div>
+            <div class="cap-section">
+              <div class="cap-title">{{ t('observability.capStorageSchemes') }}</div>
+              <div class="cap-tags">
+                <el-tag v-for="s in capabilities.storageSchemes || []" :key="s" size="small" type="success">{{ s }}</el-tag>
+              </div>
+            </div>
+            <div class="cap-section">
+              <div class="cap-title">{{ t('observability.capNonRelational') }}</div>
+              <div class="cap-tags">
+                <el-tag v-for="c in capabilities.nonRelationalConnectors || []" :key="c" size="small" type="warning">{{ c }}</el-tag>
+              </div>
+            </div>
+            <div class="cap-section">
+              <div class="cap-title">{{ t('observability.capEngineFeatures') }}</div>
+              <div class="cap-tags">
+                <el-tag size="small" :type="capabilities.externalSpill?.enabled ? 'success' : 'info'">
+                  {{ t('observability.capExternalSpill') }} ({{ (capabilities.externalSpill?.operators || []).join(', ') }})
+                </el-tag>
+                <el-tag size="small" :type="capabilities.rejectReplaySupported ? 'success' : 'info'">
+                  {{ t('observability.capRejectReplay') }}
+                </el-tag>
+              </div>
+            </div>
+          </el-card>
+        </div>
+        <el-empty v-else :description="t('observability.capUnavailable')" />
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
@@ -55,6 +93,7 @@ import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { VueFlow } from '@vue-flow/core'
 import { observabilityApi } from '@/api/observability'
+import { ecosystemApi } from '@/api/ecosystem'
 
 const { t } = useI18n()
 const activeTab = ref('dag')
@@ -62,15 +101,17 @@ const trends = reactive({ totalRuns: 0, succeededRuns: 0, failedRuns: 0, success
 const dagNodes = ref([])
 const dagEdges = ref([])
 const prometheusText = ref('')
+const capabilities = ref(null)
 const runIdInput = ref('')
 const logLines = ref([])
 let eventSource = null
 
 async function loadAll() {
-  const [trResult, dagResult, promResult] = await Promise.allSettled([
+  const [trResult, dagResult, promResult, capResult] = await Promise.allSettled([
     observabilityApi.getDashboardTrends(),
     observabilityApi.getScheduleDag(),
-    observabilityApi.getPrometheusMetrics()
+    observabilityApi.getPrometheusMetrics(),
+    ecosystemApi.getCapabilities()
   ])
   if (trResult.status === 'fulfilled') {
     const trRes = trResult.value
@@ -90,6 +131,10 @@ async function loadAll() {
   if (promResult.status === 'fulfilled') {
     const promRes = promResult.value
     prometheusText.value = typeof promRes === 'string' ? promRes : (promRes?.data || '')
+  }
+  if (capResult.status === 'fulfilled') {
+    const capRes = capResult.value
+    capabilities.value = capRes?.data || capRes || null
   }
 }
 
@@ -183,5 +228,22 @@ onBeforeUnmount(disconnectSse)
   overflow: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 12px;
+}
+.capabilities-grid {
+  padding: 4px 0;
+}
+.cap-section {
+  margin-bottom: 12px;
+}
+.cap-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: var(--el-text-color-regular);
+}
+.cap-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 </style>

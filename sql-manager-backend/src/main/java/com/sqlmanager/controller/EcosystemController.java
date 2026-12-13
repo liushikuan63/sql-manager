@@ -1,5 +1,6 @@
 package com.sqlmanager.controller;
 
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.service.ecosystem.EcosystemService;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -39,6 +40,7 @@ public class EcosystemController {
     }
 
     @PostMapping("/runs/{runId}/rejects/replay")
+    @RequireRoles({"ADMIN", "DBA"})
     @SuppressWarnings("unchecked")
     public Result<Map<String, Object>> replayRejects(
             @PathVariable("runId") String runId,

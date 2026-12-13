@@ -39,7 +39,7 @@ public class ObservabilityController {
     }
 
     @PostMapping("/runs/{runId}/logs")
-    @RequireRoles({"ADMIN", "OPERATOR"})
+    @RequireRoles({"ADMIN", "DBA"})
     public Result<Map<String, Object>> publishRunLog(
             @PathVariable String runId,
             @RequestBody Map<String, Object> body) {

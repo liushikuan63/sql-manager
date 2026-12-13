@@ -269,15 +269,24 @@ public class EtlScheduleService {
             }
             try {
                 Map<String, Object> accepted = runs.createRun(schedule.createBy, schedule.flowId, schedule.versionId,
-                        idempotencyKey, schedule.parameters);
+                        idempotencyKey, stripRetryPolicy(schedule.parameters));
                 Object runId = accepted == null ? null : accepted.get("id");
                 if (!(runId instanceof String) || ((String) runId).isEmpty()) {
                     throw new EtlFlowException("ETL_SCHEDULE_TRIGGER_FAILED", 503);
                 }
                 store.markTriggered(slot.id, (String) runId);
             } catch (EtlFlowException failure) {
-                if (RETRYABLE.contains(failure.getCode())) {
-                    int attempts = slot.attempts + 1;
+                boolean retryable = RETRYABLE.contains(failure.getCode());
+                int attempts = slot.attempts + 1;
+                EtlRetryPolicy customPolicy = extractRetryPolicy(schedule.parameters);
+                if (customPolicy != null) {
+                    if (customPolicy.shouldRetry(attempts, retryable)) {
+                        long delaySec = Math.max(1L, customPolicy.computeDelayMs(attempts) / 1000L);
+                        store.markRetry(slot.id, failure.getCode(), now.plusSeconds(delaySec));
+                    } else {
+                        store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
+                    }
+                } else if (retryable) {
                     store.markRetry(slot.id, failure.getCode(), now.plusSeconds(backoffSeconds(attempts)));
                 } else {
                     store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
@@ -368,9 +377,75 @@ public class EtlScheduleService {
         return occurrences;
     }
 
+    private static final EtlRetryPolicy DEFAULT_SCHEDULE_RETRY_POLICY = new EtlRetryPolicy(
+            EtlRetryPolicy.MAX_ALLOWED_RETRIES,
+            EtlRetryPolicy.BackoffMode.EXPONENTIAL,
+            5_000L,
+            300_000L,
+            true
+    );
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper RETRY_MAPPER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
+    private static com.fasterxml.jackson.databind.JsonNode stripRetryPolicy(
+            com.fasterxml.jackson.databind.JsonNode parameters) {
+        if (parameters == null || !parameters.isObject() || !parameters.has("retryPolicy")) {
+            return parameters;
+        }
+        com.fasterxml.jackson.databind.node.ObjectNode copy =
+                ((com.fasterxml.jackson.databind.node.ObjectNode) parameters).deepCopy();
+        copy.remove("retryPolicy");
+        return copy;
+    }
+
+    private static EtlRetryPolicy extractRetryPolicy(com.fasterxml.jackson.databind.JsonNode parameters) {
+        if (parameters == null || !parameters.isObject()) {
+            return null;
+        }
+        com.fasterxml.jackson.databind.JsonNode node = parameters.get("retryPolicy");
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        if (node.isTextual()) {
+            String rawJson = node.asText("").trim();
+            if (rawJson.isEmpty()) {
+                return null;
+            }
+            try {
+                node = RETRY_MAPPER.readTree(rawJson);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+        if (node == null || !node.isObject()) {
+            return null;
+        }
+        Map<String, Object> raw = new java.util.LinkedHashMap<>();
+        if (node.has("maxRetries") && node.get("maxRetries").isNumber()) {
+            raw.put("maxRetries", node.get("maxRetries").asInt());
+        }
+        if (node.has("backoffMode") && node.get("backoffMode").isTextual()) {
+            raw.put("backoffMode", node.get("backoffMode").asText());
+        }
+        if (node.has("initialDelayMs") && node.get("initialDelayMs").isNumber()) {
+            raw.put("initialDelayMs", node.get("initialDelayMs").asLong());
+        }
+        if (node.has("maxDelayMs") && node.get("maxDelayMs").isNumber()) {
+            raw.put("maxDelayMs", node.get("maxDelayMs").asLong());
+        }
+        if (node.has("retryableOnly") && node.get("retryableOnly").isBoolean()) {
+            raw.put("retryableOnly", node.get("retryableOnly").asBoolean());
+        }
+        try {
+            return EtlRetryPolicy.fromMap(raw);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
     private static long backoffSeconds(int attempts) {
-        int exponent = Math.min(Math.max(attempts - 1, 0), 6);
-        return Math.min(300L, 5L << exponent);
+        return Math.max(1L, DEFAULT_SCHEDULE_RETRY_POLICY.computeDelayMs(attempts) / 1000L);
     }
 
     private static LocalDateTime nextLocal(CronExpression cron, LocalDateTime after) {

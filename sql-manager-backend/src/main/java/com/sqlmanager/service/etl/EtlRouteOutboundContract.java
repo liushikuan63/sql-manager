@@ -28,12 +28,16 @@ final class EtlRouteOutboundContract {
     static final String RABBITMQ_SINK = "RABBITMQ_SINK";
     static final String ROCKETMQ_SINK = "ROCKETMQ_SINK";
     static final String HTTP_SINK = "HTTP_SINK";
+    static final String ELASTICSEARCH_SINK = "ELASTICSEARCH_SINK";
+    static final String REDIS_SINK = "REDIS_SINK";
+    static final String OBJECT_STORAGE_SINK = "OBJECT_STORAGE_SINK";
 
     static final int MAX_V7_SINKS = 8;
     static final int MAX_ROUTE_CASES = 8;
 
     static final Set<String> OUTBOUND_SINK_KINDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
-            KAFKA_SINK, RABBITMQ_SINK, ROCKETMQ_SINK, HTTP_SINK)));
+            KAFKA_SINK, RABBITMQ_SINK, ROCKETMQ_SINK, HTTP_SINK,
+            ELASTICSEARCH_SINK, REDIS_SINK, OBJECT_STORAGE_SINK)));
 
     private EtlRouteOutboundContract() { }
 
@@ -123,6 +127,15 @@ final class EtlRouteOutboundContract {
             case HTTP_SINK:
                 validateHttp(config);
                 return;
+            case ELASTICSEARCH_SINK:
+                validateElasticsearch(config);
+                return;
+            case REDIS_SINK:
+                validateRedis(config);
+                return;
+            case OBJECT_STORAGE_SINK:
+                validateObjectStorage(config);
+                return;
             default:
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");
         }
@@ -150,6 +163,10 @@ final class EtlRouteOutboundContract {
                 if (!config.has("method")) config.put("method", "POST");
                 if (!config.has("batchMode")) config.put("batchMode", "JSON_ARRAY");
                 if (!config.has("retryCount")) config.put("retryCount", 2);
+                break;
+            case REDIS_SINK:
+                if (!config.has("port")) config.put("port", 6379);
+                if (!config.has("ttlSeconds")) config.put("ttlSeconds", 0);
                 break;
             default:
                 break;
@@ -251,6 +268,56 @@ final class EtlRouteOutboundContract {
         validateCommonOutbound(config);
     }
 
+    private static void validateElasticsearch(JsonNode config) {
+        fields(config, "endpointUrl", "indexName", "idField", "headers", "secretRef",
+                "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        validateHttpSchemeUrl(text(config, "endpointUrl", 2048, false).trim());
+        String indexName = text(config, "indexName", 255, false).trim();
+        if (!indexName.matches("[A-Za-z0-9._-]+")) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        if (config.has("idField")) {
+            text(config, "idField", 128, true);
+        }
+        validateCommonOutbound(config);
+    }
+
+    private static void validateRedis(JsonNode config) {
+        fields(config, "host", "port", "keyPrefix", "keyField", "ttlSeconds", "headers", "secretRef",
+                "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String host = text(config, "host", 255, false).trim();
+        if (!host.matches("[A-Za-z0-9._:-]+")) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        optionalInteger(config, "port", 1, 65535);
+        if (config.has("keyPrefix")) {
+            text(config, "keyPrefix", 128, true);
+        }
+        text(config, "keyField", 128, false);
+        optionalInteger(config, "ttlSeconds", 0, 2592000);
+        validateCommonOutbound(config);
+    }
+
+    private static void validateObjectStorage(JsonNode config) {
+        fields(config, "uri", "headers", "secretRef",
+                "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String rawUri = text(config, "uri", 2048, false).trim();
+        validateHttpSchemeUrl(rawUri.replace("{batch}", "1"));
+        validateCommonOutbound(config);
+    }
+
+    private static void validateHttpSchemeUrl(String url) {
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if ((!"http".equals(scheme) && !"https".equals(scheme)) || uri.getHost() == null || uri.getHost().isEmpty()) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        } catch (IllegalArgumentException badUri) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+    }
+
     private static void validateCommonOutbound(JsonNode config) {
         if (config.has("secretRef")) {
             String secretRef = text(config, "secretRef", 128, true);
@@ -329,6 +396,18 @@ final class EtlRouteOutboundContract {
             case HTTP_SINK:
                 descriptor = "HTTP|" + config.path("method").asText("POST").toUpperCase(Locale.ROOT)
                         + "|" + config.path("url").asText("").trim();
+                break;
+            case ELASTICSEARCH_SINK:
+                descriptor = "ELASTICSEARCH|" + config.path("endpointUrl").asText("").trim()
+                        + "|" + config.path("indexName").asText("").trim();
+                break;
+            case REDIS_SINK:
+                descriptor = "REDIS|" + config.path("host").asText("").trim()
+                        + ":" + config.path("port").asInt(6379)
+                        + "|" + config.path("keyPrefix").asText("");
+                break;
+            case OBJECT_STORAGE_SINK:
+                descriptor = "OBJECT_STORAGE|" + config.path("uri").asText("").trim();
                 break;
             default:
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");

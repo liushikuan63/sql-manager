@@ -231,7 +231,8 @@ final class FileDagProgram {
                 case "ROUTE" -> {
                     if (!routeOutbound) throw WorkerJson.invalid();
                 }
-                case "KAFKA_SINK", "RABBITMQ_SINK", "ROCKETMQ_SINK", "HTTP_SINK" -> {
+                case "KAFKA_SINK", "RABBITMQ_SINK", "ROCKETMQ_SINK", "HTTP_SINK",
+                        "ELASTICSEARCH_SINK", "REDIS_SINK", "OBJECT_STORAGE_SINK" -> {
                     if (!routeOutbound) throw WorkerJson.invalid();
                     if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
                 }
