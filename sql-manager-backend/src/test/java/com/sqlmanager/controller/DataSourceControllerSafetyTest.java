@@ -7,19 +7,57 @@ import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
+import com.sqlmanager.service.validation.ValidationRepairException;
+import com.sqlmanager.service.validation.ValidationRepairGuard;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class DataSourceControllerSafetyTest {
+
+    @Test
+    void unresolvedRepairRejectsSourceUpdateBeforeCredentialsOrIdentityChange() {
+        DataSourceMapper sources = mock(DataSourceMapper.class);
+        MigrationProjectMapper projects = mock(MigrationProjectMapper.class);
+        DataSourcePasswordCipher cipher = mock(DataSourcePasswordCipher.class);
+        ValidationRepairGuard repairs = mock(ValidationRepairGuard.class);
+        when(sources.selectActiveByIdForUpdate(7L)).thenReturn(source("Primary", "db.internal", "v1:ciphertext", "utf8mb4"));
+        doThrow(new ValidationRepairException(409, "protected")).when(repairs).assertDataSourceSafe(7L);
+        DataSourceController controller = controller(sources, projects, cipher);
+        ReflectionTestUtils.setField(controller, "repairGuard", repairs);
+
+        ValidationRepairException rejected = assertThrows(ValidationRepairException.class,
+                () -> controller.update(7L, source("Renamed", "new-db.internal", "******", null)));
+
+        assertEquals(409, rejected.getStatus());
+        verify(sources, never()).updateById(any(DataSource.class));
+        verify(cipher, never()).encrypt(any());
+    }
+
+    @Test
+    void repairLookupFailureRejectsSourceDeletionEvenWhenNoLiveProjectReferencesRemain() {
+        DataSourceMapper sources = mock(DataSourceMapper.class);
+        ValidationRepairGuard repairs = mock(ValidationRepairGuard.class);
+        when(sources.selectActiveByIdForUpdate(7L)).thenReturn(source("Primary", "db.internal", "v1:ciphertext", "utf8mb4"));
+        doThrow(new ValidationRepairException(503, "unavailable")).when(repairs).assertDataSourceSafe(7L);
+        DataSourceController controller = controller(sources, mock(MigrationProjectMapper.class), mock(DataSourcePasswordCipher.class));
+        ReflectionTestUtils.setField(controller, "repairGuard", repairs);
+
+        ValidationRepairException rejected = assertThrows(ValidationRepairException.class, () -> controller.delete(7L));
+
+        assertEquals(503, rejected.getStatus());
+        verify(sources, never()).deleteById(any(java.io.Serializable.class));
+    }
 
     @Test
     void referencedDataSourceRejectsConnectionIdentityChanges() {
@@ -112,6 +150,7 @@ class DataSourceControllerSafetyTest {
         ReflectionTestUtils.setField(controller, "dataSourceMapper", dataSourceMapper);
         ReflectionTestUtils.setField(controller, "projectMapper", projectMapper);
         ReflectionTestUtils.setField(controller, "passwordCipher", passwordCipher);
+        ReflectionTestUtils.setField(controller, "repairGuard", mock(ValidationRepairGuard.class));
         return controller;
     }
 

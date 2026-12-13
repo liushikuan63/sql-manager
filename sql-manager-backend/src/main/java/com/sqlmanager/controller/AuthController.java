@@ -108,10 +108,18 @@ public class AuthController {
 
     @ApiOperation("获取当前用户信息")
     @GetMapping("/userinfo")
-    public Result<Map<String, Object>> getUserInfo(@RequestAttribute("userId") Long userId) {
+    public Result<Map<String, Object>> getUserInfo(@RequestAttribute("userId") Long userId,
+                                                  @RequestAttribute("role") String tokenRole) {
         SysUser user = userMapper.selectById(userId);
         if (user == null) {
             return failure(404, "auth.user.notFound", "用户不存在");
+        }
+        // A still-valid token must not restore a disabled or malformed operating identity.
+        if (!Integer.valueOf(1).equals(user.getStatus()) || !VALID_ROLES.contains(user.getRole())) {
+            return failure(401, "auth.user.unavailable", "账号不可用，请重新登录");
+        }
+        if (tokenRole != null && !tokenRole.equals(user.getRole())) {
+            return failure(401, "auth.user.changed", "账号角色已变化，请重新登录");
         }
         Map<String, Object> data = new HashMap<>();
         data.put("userId", user.getId());
@@ -119,6 +127,11 @@ public class AuthController {
         data.put("realName", user.getRealName());
         data.put("role", user.getRole());
         return Result.success(data);
+    }
+
+    /** Internal compatibility entry for callers without an HTTP token context. */
+    public Result<Map<String, Object>> getUserInfo(Long userId) {
+        return getUserInfo(userId, null);
     }
 
     @ApiOperation("创建一次性 WebSocket 握手票据")

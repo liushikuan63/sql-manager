@@ -25,6 +25,35 @@ class DataSourcePasswordCipherTest {
     }
 
     @Test
+    void decryptsIndependentSchema8DatasourceGoldenVectorAndRejectsWrongVersionBinding() {
+        java.util.Map<String, String> keys = java.util.Collections.singletonMap(
+                "test-key", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(
+                keyFor((byte) 9), keys, true, true);
+        String vector = "v2:test-key:oKGio6SlpqeoqaqrgXcQSSClL88DFvSkaAikF28UfLSbqD2AXbzQXocNXg";
+
+        assertEquals("golden-password", cipher.decryptVersion(vector, 42L, 3L));
+        assertThrows(IllegalStateException.class, () -> cipher.decryptVersion(vector, 42L, 4L));
+        assertThrows(IllegalStateException.class, () -> cipher.decryptVersion(vector, 43L, 3L));
+        assertThrows(IllegalStateException.class, () -> cipher.decrypt("v2:unknown:AAAA"),
+                "generic decrypt must never treat a versioned ciphertext as plaintext");
+    }
+
+    @Test
+    void unknownKeyMalformedV2AndCompatibilityDisabledFailClosed() {
+        java.util.Map<String, String> keys = java.util.Collections.singletonMap(
+                "test-key", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
+        DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(keyFor((byte) 9), keys, true, true);
+        assertThrows(IllegalStateException.class,
+                () -> cipher.decryptVersion("v2:unknown:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", 42L, 3L));
+        assertThrows(IllegalStateException.class,
+                () -> cipher.decryptVersion("v2:test-key:not-valid%%%", 42L, 3L));
+        DataSourcePasswordCipher disabled = new DataSourcePasswordCipher(keyFor((byte) 9));
+        assertThrows(IllegalStateException.class,
+                () -> disabled.decryptVersion("v2:test-key:AAAA", 42L, 3L));
+    }
+
+    @Test
     void preservesLegacyPlaintextUntilItIsResaved() {
         DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(keyFor((byte) 2));
 
@@ -41,7 +70,7 @@ class DataSourcePasswordCipherTest {
         assertThrows(IllegalStateException.class, () -> new DataSourcePasswordCipher("not-base64"));
     }
 
-    private String keyFor(byte seed) {
+    private static String keyFor(byte seed) {
         byte[] bytes = new byte[32];
         for (int i = 0; i < bytes.length; i++) {
             bytes[i] = (byte) (seed + i);

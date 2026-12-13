@@ -25,6 +25,24 @@ describe('i18n', () => {
     expect(flattenKeys(enUS).sort()).toEqual(flattenKeys(zhCN).sort())
   })
 
+  it('wizard filter guidance is localized and preserves the WHERE behavior', () => {
+    expect(zhCN.wizard.filterCondition).toBe('过滤条件')
+    expect(zhCN.wizard.filterHint).toContain('服务端会再次校验')
+    expect(zhCN.wizard.timeRangeHint).toContain('不限时间')
+    expect(zhCN.wizard.timeRangeHint).not.toContain('清空字段则整表迁移')
+    expect(zhCN.wizard.batchTimeIntro).toContain('仍会应用已配置的过滤条件')
+    expect(zhCN.wizard.timeFieldPlaceholder).toContain('留空=不限时间')
+    expect(zhCN.wizard.selectOrInput).toContain('不限时间')
+    expect(zhCN.wizard.batchTimePerformance).not.toContain('ROWID')
+    expect(enUS.wizard.filterCondition).toBe('Filter condition')
+    expect(enUS.wizard.filterHint).toContain('server validates again')
+    expect(enUS.wizard.timeRangeHint).toContain('any filter')
+    expect(enUS.wizard.batchTimeIntro).toContain('any configured filter still applies')
+    expect(enUS.wizard.timeFieldPlaceholder).toContain('empty removes the time limit')
+    expect(enUS.wizard.selectOrInput).toContain('No time limit')
+    expect(enUS.wizard.timePerformanceHint).toContain('depends on the database and primary key')
+  })
+
   it('可解析嵌套键并插值参数', () => {
     setLocale('zh-CN')
     expect(hasTranslation('task.dependencyPlan.targetRelationMissing')).toBe(true)

@@ -47,6 +47,19 @@ public class ProjectDependencyPlanner {
     public DependencyPlan inspect(Connection connection, String dbType,
                                   List<MigrationTask> projectTasks, Set<Long> selectedTaskIds)
             throws SQLException {
+        return inspect(connection, dbType, projectTasks, selectedTaskIds, false);
+    }
+
+    /** Reads structure-only foreign keys too, for explicit post-migration constraint installation. */
+    public DependencyPlan inspectConstraints(Connection connection, String dbType,
+                                             List<MigrationTask> projectTasks, Set<Long> selectedTaskIds)
+            throws SQLException {
+        return inspect(connection, dbType, projectTasks, selectedTaskIds, true);
+    }
+
+    private DependencyPlan inspect(Connection connection, String dbType,
+                                   List<MigrationTask> projectTasks, Set<Long> selectedTaskIds,
+                                   boolean constraintsOnly) throws SQLException {
         if (connection == null) {
             throw new SQLException("源数据库连接为空，无法分析表依赖");
         }
@@ -114,7 +127,7 @@ public class ProjectDependencyPlanner {
                     if (structureTask) {
                         structureRelatedTaskIds.add(child.getId());
                     }
-                    if (!dataChild) {
+                    if (!dataChild && !constraintsOnly) {
                         resolveUniqueParentTask(tasksByTable.get(parentKey),
                                 parentNamespace, parentTable);
                         continue;
@@ -157,7 +170,7 @@ public class ProjectDependencyPlanner {
                 if (!resolvedForChild.add(parentKey)) {
                     continue;
                 }
-                if (!coversFullSourceData(parent)) {
+                if (dataChild && !coversFullSourceData(parent)) {
                     partialParentTaskIds.add(parentTaskId);
                 }
                 prerequisites.get(child.getId()).add(parentTaskId);

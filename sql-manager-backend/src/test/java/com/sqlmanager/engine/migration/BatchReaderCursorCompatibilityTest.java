@@ -40,6 +40,29 @@ import static org.mockito.Mockito.when;
 class BatchReaderCursorCompatibilityTest {
 
     @Test
+    void mysqlTimestampReadsAnInstantAndRestoresOnlyExplicitOffsetCheckpoints() throws Exception {
+        ResultSet rows = mock(ResultSet.class);
+        Timestamp timestamp = Timestamp.from(Instant.parse("2026-11-07T12:30:00.123456Z"));
+        when(rows.getTimestamp(1)).thenReturn(timestamp);
+        MigrationContext.ColumnMapping mapping = MigrationContext.ColumnMapping.builder()
+                .srcColumnName("occurred_at").srcTypeName("TIMESTAMP(6)")
+                .srcJdbcType(Types.TIMESTAMP).build();
+        assertEquals(timestamp.toInstant().atOffset(ZoneOffset.UTC),
+                new BatchReader().readColumnValue(rows, 1, mapping, "MYSQL"));
+
+        MigrationContext context = MigrationContext.builder().srcDbType("MYSQL")
+                .primaryKeyColumns(Arrays.asList("occurred_at"))
+                .sourceTableMeta(TableMeta.builder().columns(Arrays.asList(ColumnMeta.builder()
+                        .columnName("occurred_at").jdbcType(Types.TIMESTAMP)
+                        .originalTypeName("TIMESTAMP(6)").build())).build()).build();
+        assertEquals(Arrays.asList(timestamp.toInstant().atOffset(ZoneOffset.UTC)),
+                bind("2026-11-07T12:30:00.123456Z", context));
+        InvocationTargetException legacy = assertThrows(InvocationTargetException.class,
+                () -> bind("2026-11-07 12:30:00.123456", context));
+        assertTrue(legacy.getCause() instanceof SQLException);
+    }
+
+    @Test
     void timeCursorV2RoundTripsNanosAndKeepsSameTimestampRowsDistinct() {
         Timestamp timestamp = Timestamp.from(Instant.ofEpochSecond(1_710_000_000L, 987_654_321));
         String first = BatchReader.formatTimeCursor(timestamp, "AAABbbAACAAABCDAAA");

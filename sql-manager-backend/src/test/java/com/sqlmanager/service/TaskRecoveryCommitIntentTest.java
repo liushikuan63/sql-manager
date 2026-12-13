@@ -290,7 +290,7 @@ class TaskRecoveryCommitIntentTest {
     private TaskRecoveryService service(MigrationTaskMapper taskMapper,
                                         MigrationShardCkptMapper shardMapper,
                                         WsEventEndpoint endpoint) {
-        TaskRecoveryService service = new TaskRecoveryService();
+        TaskRecoveryService service = com.sqlmanager.config.TestExecutionGate.wire(new TaskRecoveryService());
         ReflectionTestUtils.setField(service, "taskMapper", taskMapper);
         ReflectionTestUtils.setField(service, "shardCkptMapper", shardMapper);
         ReflectionTestUtils.setField(service, "wsEventEndpoint", endpoint);

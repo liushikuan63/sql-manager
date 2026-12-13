@@ -21,7 +21,7 @@
         </el-table-column>
         <el-table-column :label="t('common.operation')" width="120" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openEdit(row)">{{ t('common.edit') }}</el-button>
+            <el-button v-if="userStore.isAdmin" link type="primary" size="small" @click="openEdit(row)">{{ t('common.edit') }}</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -41,7 +41,7 @@
       <el-empty v-else-if="!loading && configList.length === 0" :description="t('config.empty')" />
     </el-card>
 
-    <el-dialog v-model="dialogVisible" :title="t('config.edit')" width="400px">
+    <el-dialog v-if="userStore.isAdmin" v-model="dialogVisible" :title="t('config.edit')" width="400px">
       <el-form :model="editForm" label-width="100px">
         <el-form-item :label="t('config.name')">{{ getConfigLabel(editForm) }}</el-form-item>
         <el-form-item :label="t('config.value')">
@@ -68,11 +68,13 @@
  */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 import { getConfigList, updateConfig } from '@/api/config'
 import { configLabel, configDescription, configOptionLabel } from '@/utils/configDisplay'
 
 const loading = ref(false)
+const userStore = useUserStore()
 const { t, te } = useI18n()
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
@@ -129,12 +131,14 @@ async function loadData() {
 
 /** 打开编辑弹窗：整行回填，含 options 原始 JSON（供 parsedOptions 解析） */
 function openEdit(row) {
+  if (!userStore.isAdmin) return
   Object.assign(editForm, { ...row })
   dialogVisible.value = true
 }
 
 /** 保存配置值：submitting 防重复点击，成功后刷新列表 */
 async function handleSave() {
+  if (!userStore.isAdmin) return
   submitting.value = true
   try {
     await updateConfig(editForm.configKey, editForm.configValue)

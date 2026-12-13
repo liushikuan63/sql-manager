@@ -154,7 +154,7 @@ CREATE TABLE "T_VALIDATION_REPORT" (
 CREATE INDEX "IDX_VR_TASK" ON "T_VALIDATION_REPORT" ("task_id");
 COMMENT ON TABLE "T_VALIDATION_REPORT" IS '数据校验报告表';
 COMMENT ON COLUMN "T_VALIDATION_REPORT"."check_type" IS '校验方式: 1=行数比对,2=主键哈希,3=抽样字段';
-COMMENT ON COLUMN "T_VALIDATION_REPORT"."result" IS '校验结论: 1=一致,2=不一致';
+COMMENT ON COLUMN "T_VALIDATION_REPORT"."result" IS '校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）';
 
 -- ============================================================
 -- 3.6 操作日志表

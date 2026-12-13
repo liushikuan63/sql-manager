@@ -23,6 +23,11 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 public class SqlManagerApplication {
 
     public static void main(String[] args) {
+        if (com.sqlmanager.config.ManagementGuardMaintenance.requested(args)) {
+            int exit = com.sqlmanager.config.ManagementGuardMaintenance.run(args, System.getenv(), System.out);
+            if (exit != 0) { System.exit(exit); }
+            return;
+        }
         SpringApplication.run(SqlManagerApplication.class, args);
     }
 }

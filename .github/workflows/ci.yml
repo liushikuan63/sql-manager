@@ -27,6 +27,64 @@ jobs:
           cache: maven
       - name: 编译、测试并打包
         run: mvn -B -ntp -f sql-manager-backend/pom.xml verify
+      - name: 配置 Node.js 20（生成制品清单）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 生成后端制品清单
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          node scripts/ci-artifact-manifest.mjs \
+            --module backend \
+            --output artifacts/backend-manifest.json \
+            --artifact sql-manager-backend/target/sql-manager-backend-*.jar \
+            --surefire sql-manager-backend/target/surefire-reports
+      - name: 上传后端制品与清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-artifacts
+          path: |
+            artifacts/backend-manifest.json
+            sql-manager-backend/target/sql-manager-backend-*.jar
+          if-no-files-found: error
+
+  etl-worker:
+    name: ETL worker 验证
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+      - name: 配置 Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+          cache-dependency-path: sql-manager-etl-worker/pom.xml
+      - name: 编译、测试并打包
+        run: mvn -B -ntp -f sql-manager-etl-worker/pom.xml verify
+      - name: 配置 Node.js 20（生成制品清单）
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: 生成 ETL worker 制品清单
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          node scripts/ci-artifact-manifest.mjs \
+            --module etl-worker \
+            --output artifacts/etl-worker-manifest.json \
+            --artifact sql-manager-etl-worker/target/sql-manager-etl-worker-*.jar \
+            --surefire sql-manager-etl-worker/target/surefire-reports
+      - name: 上传 ETL worker 制品与清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: etl-worker-artifacts
+          path: |
+            artifacts/etl-worker-manifest.json
+            sql-manager-etl-worker/target/sql-manager-etl-worker-*.jar
+          if-no-files-found: error
 
   frontend:
     name: 前端构建
@@ -49,9 +107,31 @@ jobs:
       - name: 单元测试（Vitest）
         working-directory: sql-manager-frontend
         run: npm test
+      - name: 检查词条与源码静态引用
+        working-directory: sql-manager-frontend
+        run: npm run check:i18n
       - name: 构建前端
         working-directory: sql-manager-frontend
         run: npm run build
+      - name: 生成前端制品清单
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          # `npm test` 仍只执行 `vitest run`，本流水线不为了 JSON 报告重复执行全量测试；
+          # 报告缺失时清单把 tests.vitest 记为 null（脚本会给出 WARN），不影响构建。
+          node scripts/ci-artifact-manifest.mjs \
+            --module frontend \
+            --output artifacts/frontend-manifest.json \
+            --artifact sql-manager-frontend/dist \
+            --vitest sql-manager-frontend/vitest-results.json
+      - name: 上传前端制品与清单
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-artifacts
+          path: |
+            artifacts/frontend-manifest.json
+            sql-manager-frontend/dist
+          if-no-files-found: error
 
   secret-scan:
     name: 秘密扫描

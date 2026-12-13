@@ -105,7 +105,7 @@ class TaskControllerOrphanQueuedScanTest {
     }
 
     private TaskController controllerWith(MigrationTaskMapper mapper) {
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         return controller;
     }

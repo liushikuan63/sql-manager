@@ -18,7 +18,7 @@
           <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
         </el-col>
         <el-col :span="10" style="text-align: right">
-          <el-button type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('datasource.add') }}</el-button>
+          <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('datasource.add') }}</el-button>
         </el-col>
       </el-row>
     </el-card>
@@ -27,9 +27,20 @@
       <el-table :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
         <el-table-column prop="name" :label="t('datasource.name')" min-width="120" />
-        <el-table-column prop="dbType" :label="t('datasource.type')" width="120">
+        <el-table-column prop="dbType" :label="t('datasource.type')" width="200">
           <template #default="{ row }">
             <el-tag size="small">{{ dbTypeLabel(row.dbType) }}</el-tag>
+            <el-tag
+              v-if="capabilityOf(row.dbType)"
+              size="small"
+              :type="capabilityOf(row.dbType).status === 'VERIFIED' ? 'success' : 'info'"
+              class="capability-tag"
+            >
+              {{ capabilityOf(row.dbType).level }} ·
+              {{ capabilityOf(row.dbType).status === 'VERIFIED'
+                ? t('database.capability.verified')
+                : t('database.capability.researched') }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column :label="t('datasource.connection')" min-width="200">
@@ -39,7 +50,7 @@
         </el-table-column>
         <el-table-column prop="username" :label="t('datasource.username')" width="120" />
         <el-table-column prop="createTime" :label="t('datasource.createdAt')" width="180" />
-        <el-table-column :label="t('common.operation')" width="310" fixed="right">
+        <el-table-column v-if="userStore.canOperate" :label="t('common.operation')" width="310" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" size="small" :loading="testingId === row.id" @click="testConn(row)">{{ t('datasource.test') }}</el-button>
             <el-button link type="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</el-button>
@@ -75,7 +86,7 @@
     </el-card>
 
     <!-- 新增/编辑对话框 -->
-    <el-dialog v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="520px" destroy-on-close>
+    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="520px" destroy-on-close>
       <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
         <el-form-item :label="t('datasource.name')" prop="name">
           <el-input v-model="editForm.name" :placeholder="t('datasource.namePlaceholder')" />
@@ -117,13 +128,15 @@
  */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 import { getSourceList, createSource, updateSource, deleteSource, testConnection, testConnectionById, copySource } from '@/api/datasource'
-import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel, DB_DEFAULT_PORTS } from '@/constants'
+import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel, dbCapability, DB_DEFAULT_PORTS } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 
 const loading = ref(false)
+const userStore = useUserStore()
 const { t } = useI18n()
 const dbTypeOptions = computed(() => getDbTypeOptions(t))
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
@@ -156,6 +169,10 @@ function dbTypeLabel(value) {
   return getDbTypeLabel(value, t)
 }
 
+function capabilityOf(value) {
+  return value ? dbCapability(value) : null
+}
+
 /** 数据库类型 → 默认端口映射（新增数据源时自动填充） */
 const defaultPorts = DB_DEFAULT_PORTS
 
@@ -172,6 +189,7 @@ function handleSearch() {
 }
 
 async function loadData() {
+  if (!userStore.canOperate) { tableData.value = []; total.value = 0; return }
   loading.value = true
   loadError.value = ''
   try {
@@ -189,6 +207,7 @@ async function loadData() {
 }
 
 function openDialog(row) {
+  if (!userStore.canOperate) return
   isEdit.value = !!row
   editId.value = row?.id || null
   if (row) {
@@ -200,8 +219,10 @@ function openDialog(row) {
 }
 
 async function handleSubmit() {
+  if (!userStore.canOperate) return
   const valid = await formRef.value.validate().catch(() => false)
   if (!valid) return
+  if (!userStore.canOperate) return
 
   submitting.value = true
   try {
@@ -223,11 +244,12 @@ async function handleSubmit() {
 
 /** 删除数据源（危险操作：二次确认后执行，取消静默） */
 async function handleDelete(row) {
+  if (!userStore.canOperate) return
   const confirmed = await confirmDanger(t('datasource.deleteConfirm', { name: row.name }), {
     title: t('datasource.deleteTitle'),
     confirmText: t('common.delete')
   })
-  if (!confirmed) return
+  if (!confirmed || !userStore.canOperate) return
   try {
     await deleteSource(row.id)
     ElMessage.success(t('common.deleted'))
@@ -240,8 +262,9 @@ async function handleDelete(row) {
 
 /** 对话框内测试连接：先校验表单，再调用接口 */
 async function handleTestConnection() {
+  if (!userStore.canOperate) return
   const valid = await formRef.value.validate().catch(() => false)
-  if (!valid) return
+  if (!valid || !userStore.canOperate) return
 
   dialogTesting.value = true
   try {
@@ -270,6 +293,7 @@ async function handleTestConnection() {
  * 复制数据源：后端从 DB 读取真实密码，自动生成不重复名称
  */
 async function handleCopy(row) {
+  if (!userStore.canOperate) return
   copyingId.value = row.id
   try {
     await copySource(row.id)
@@ -287,6 +311,7 @@ async function handleCopy(row) {
  * 调用 testConnectionById 接口，后端从 DB 读取真实密码，避免传递脱敏密码
  */
 async function testConn(row) {
+  if (!userStore.canOperate) return
   testingId.value = row.id
   try {
     await testConnectionById(row.id)
@@ -304,4 +329,5 @@ onMounted(() => { loadData() })
 <style scoped>
 .source-list { display: flex; flex-direction: column; gap: 16px; }
 .search-card :deep(.el-card__body) { padding-bottom: 0; }
+.capability-tag { margin-left: 4px; }
 </style>

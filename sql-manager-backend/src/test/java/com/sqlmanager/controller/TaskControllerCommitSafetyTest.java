@@ -15,6 +15,8 @@ import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.test.util.ReflectionTestUtils;
 import org.mockito.ArgumentCaptor;
 
@@ -25,6 +27,7 @@ import java.sql.SQLException;
 import java.sql.Savepoint;
 import java.sql.Statement;
 import java.util.Collections;
+import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -64,17 +67,26 @@ class TaskControllerCommitSafetyTest {
         verify(mapper, never()).updateById(any(MigrationTask.class));
     }
 
-    @Test
-    void retryRejectsCommitOutcomeUnknownWithoutClearingCheckpoint() {
+    @ParameterizedTest
+    @ValueSource(strings = {"commitPending", "commitOutcomeUnknown", "targetRowMismatch", "checkpointReconciliationRequired",
+            "task.commitPending", "task.commitOutcomeUnknown", "task.targetRowMismatch", "task.checkpointReconciliationRequired"})
+    void retryRejectsCommitOutcomeUnknownWithoutClearingCheckpoint(String code) {
         MigrationTaskMapper mapper = mock(MigrationTaskMapper.class);
-        when(mapper.selectById(42L)).thenReturn(commitOutcomeUnknownTask(42L));
+        MigrationTask task = commitOutcomeUnknownTask(42L);
+        task.setFailureCode(code);
+        when(mapper.selectById(42L)).thenReturn(task);
+        CheckpointManager checkpoints = mock(CheckpointManager.class);
+        when(checkpoints.resetFailedTaskForRetry(42L)).thenReturn(true);
         TaskController controller = controllerWith(mapper);
+        ReflectionTestUtils.setField(controller, "checkpointManager", checkpoints);
+        ReflectionTestUtils.setField(controller, "wsEventEndpoint", mock(com.sqlmanager.config.WsEventEndpoint.class));
 
         Result<?> result = controller.action(42L, "retry");
 
         assertEquals(409, result.getCode());
         assertEquals("task.commitReconciliation.retryRequired", result.getMessageKey());
         assertTrue(result.getMessage().contains("禁止重试"), result.getMessage());
+        verify(checkpoints, never()).resetFailedTaskForRetry(42L);
         verify(mapper, never()).update(any(), any());
         verify(mapper, never()).updateById(any(MigrationTask.class));
     }
@@ -137,7 +149,7 @@ class TaskControllerCommitSafetyTest {
 
     @Test
     void structureDdlCommitFailureIsUnknownAndDoesNotRollback() throws Exception {
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         Connection connection = mock(Connection.class);
         SQLException commitFailure = new SQLException("structure commit acknowledgement lost", "08006", 57);
         doThrow(commitFailure).when(connection).commit();
@@ -157,7 +169,7 @@ class TaskControllerCommitSafetyTest {
 
     @Test
     void indexCommitFailureIsUnknownAndDoesNotRollback() throws Exception {
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         Connection connection = mock(Connection.class);
         DDLGenerator generator = mock(DDLGenerator.class);
         Statement statement = mock(Statement.class);
@@ -188,7 +200,7 @@ class TaskControllerCommitSafetyTest {
 
     @Test
     void unknownCommitClosePathSkipsRollbackAndClosesCurrentAndInitialConnections() throws Exception {
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         Connection initialSource = mock(Connection.class);
         Connection initialTarget = mock(Connection.class);
         Connection currentSource = mock(Connection.class);
@@ -220,9 +232,12 @@ class TaskControllerCommitSafetyTest {
 
         LambdaUpdateWrapper<MigrationTask> update =
                 (LambdaUpdateWrapper<MigrationTask>) wrapperCaptor.getValue();
-        String where = update.getSqlSegment().replaceAll("\\s+", " ").toLowerCase();
+        String where = update.getSqlSegment().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
         assertTrue(where.contains("status"), where);
-        assertTrue(where.contains("failurecode"), where);
+        String failureColumn = TableInfoHelper.getTableInfo(MigrationTask.class).getFieldList().stream()
+                .filter(field -> "failureCode".equals(field.getProperty())).findFirst()
+                .orElseThrow(AssertionError::new).getColumn();
+        assertTrue(where.contains(failureColumn.toLowerCase(Locale.ROOT)), where);
         assertTrue(update.getParamNameValuePairs().containsValue(
                 CheckpointManager.COMMIT_PENDING_CODE), update.getParamNameValuePairs().toString());
         assertTrue(update.getParamNameValuePairs().containsValue(
@@ -231,7 +246,7 @@ class TaskControllerCommitSafetyTest {
     }
 
     private TaskController controllerWith(MigrationTaskMapper mapper) {
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         return controller;
     }

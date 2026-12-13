@@ -25,14 +25,15 @@ class DataInitializerTest {
         DataInitializer initializer = new DataInitializer();
         DataSource dataSource = mock(DataSource.class);
         when(dataSource.getConnection()).thenThrow(new SQLException("management unavailable"));
-        ReflectionTestUtils.setField(initializer, "dataSource", dataSource);
-        ReflectionTestUtils.setField(initializer, "schemaMigrationEnabled", true);
+        RuntimeExecutionGate gate = mock(RuntimeExecutionGate.class);
+        ReflectionTestUtils.setField(initializer, "executionGate", gate);
+        ReflectionTestUtils.setField(initializer, "schemaManager", new ManagementSchemaManager(dataSource, gate, true));
 
         IllegalStateException failure = assertThrows(IllegalStateException.class,
                 () -> initializer.run());
 
-        assertTrue(failure.getMessage().contains("数据库升级失败"), failure.getMessage());
-        assertTrue(failure.getCause() instanceof SQLException);
+        assertTrue(failure.getMessage().contains("Management schema validation"), failure.getMessage());
+        org.mockito.Mockito.verify(gate).failClosed("MANAGEMENT_DATA_INITIALIZATION_FAILED");
     }
 
     @Test

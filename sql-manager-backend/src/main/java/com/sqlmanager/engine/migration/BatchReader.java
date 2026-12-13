@@ -1,6 +1,9 @@
 package com.sqlmanager.engine.migration;
 
 import com.sqlmanager.common.util.SqlDialectUtil;
+import com.sqlmanager.common.util.JdbcTemporalValues;
+import com.sqlmanager.engine.validation.ValidationQueryScope;
+import com.sqlmanager.engine.validation.ValidationScopeException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.sql.*;
@@ -260,13 +263,9 @@ public class BatchReader {
         StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ");
         sql.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
 
-        String timeCond = buildTimeCondition(context);
-        boolean hasWhere = context.getWhereCondition() != null && !context.getWhereCondition().isEmpty();
-        if (hasWhere) {
-            sql.append(" WHERE ").append(context.getWhereCondition());
-        }
-        if (!timeCond.isEmpty()) {
-            sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
+        String predicate = sourcePredicate(context);
+        if (!predicate.isEmpty()) {
+            sql.append(" WHERE ").append(predicate);
         }
         try (Statement stmt = conn.createStatement()) {
             applyQueryTimeout(stmt, countTimeoutSeconds);
@@ -292,7 +291,7 @@ public class BatchReader {
      * @param lastPkValue 上一批位点（null 表示首批）
      * @return 可直接执行的分批查询 SQL
      */
-    private String buildReadSQL(MigrationContext context, Object lastPkValue) {
+    private String buildReadSQL(MigrationContext context, Object lastPkValue) throws SQLException {
         return buildReadSQL(context, lastPkValue, false);
     }
 
@@ -300,7 +299,7 @@ public class BatchReader {
      * v3.31：构建分批读取 SQL（主键游标/ROWID 游标/时间列游标）
      * @param timeCursor true=时间列游标（走时间索引范围扫描，仅迁移时间窗口内行）
      */
-    private String buildReadSQL(MigrationContext context, Object lastPkValue, boolean timeCursor) {
+    private String buildReadSQL(MigrationContext context, Object lastPkValue, boolean timeCursor) throws SQLException {
         if (timeCursor) {
             return buildTimeCursorReadSQL(context, lastPkValue);
         }
@@ -362,14 +361,9 @@ public class BatchReader {
             }
         }
 
-        // 用户自定义过滤条件
-        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
-            conditions.add("(" + context.getWhereCondition() + ")");
-        }
-        // v3.19 按时间范围迁移：追加到主键游标的 WHERE（与游标/自定义条件 AND 叠加）
-        String timeCond = buildTimeCondition(context);
-        if (!timeCond.isEmpty()) {
-            conditions.add(timeCond);
+        String predicate = sourcePredicate(context);
+        if (!predicate.isEmpty()) {
+            conditions.add(predicate);
         }
 
         StringBuilder inner = new StringBuilder("SELECT ");
@@ -408,7 +402,7 @@ public class BatchReader {
      * @param lastRowid   上一批末行 ROWID（null 表示首批）
      * @return 分批查询 SQL（结果集最后一列为 row_id__，为 rowid 游标位点）
      */
-    private String buildRowidReadSQL(MigrationContext context, Object lastRowid) {
+    private String buildRowidReadSQL(MigrationContext context, Object lastRowid) throws SQLException {
         List<String> columns = new ArrayList<>();
         for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
             columns.add(quoteIdentifier(mapping.getSrcColumnName(), context.getSrcDbType()));
@@ -420,12 +414,12 @@ public class BatchReader {
         inner.append(hint()); // v3.31：并行提示
         inner.append(columnList).append(", ROWID row_id__ FROM ");
         inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
-        String timeCond = buildTimeCondition(context);
+        String predicate = sourcePredicate(context);
         if (lastRowid != null) {
             inner.append(" WHERE ROWID > ?");
         }
-        if (!timeCond.isEmpty()) {
-            inner.append((lastRowid != null ? " AND " : " WHERE ")).append(timeCond);
+        if (!predicate.isEmpty()) {
+            inner.append((lastRowid != null ? " AND " : " WHERE ")).append(predicate);
         }
         inner.append(" ORDER BY ROWID");
 
@@ -442,7 +436,7 @@ public class BatchReader {
      * @param context    迁移上下文（须含非空 timeField）
      * @param lastCursor 上一批位点（null=首批；"TS|ts|rowid" 格式）
      */
-    private String buildTimeCursorReadSQL(MigrationContext context, Object lastCursor) {
+    private String buildTimeCursorReadSQL(MigrationContext context, Object lastCursor) throws SQLException {
         String timeCol = quoteIdentifier(context.getTimeField(), context.getSrcDbType());
         List<String> columns = new ArrayList<>();
         for (MigrationContext.ColumnMapping mapping : context.getColumnMappings()) {
@@ -451,8 +445,7 @@ public class BatchReader {
         String columnList = String.join(", ", columns);
         int limit = Math.max(context.effectiveReadBatchSize(), 1);
 
-        // 时间窗口条件（与 buildTimeCondition 同口径：timeField >= timeStart AND timeField <= timeEnd）
-        String windowCond = buildTimeCondition(context);
+        String predicate = sourcePredicate(context);
 
         // v3.31：索引提示——优先使用已探测到的时间列索引缩小扫描范围。
         // 索引本身不构成结果顺序契约（LOCAL 分区索引尤其不具备全局顺序），
@@ -467,10 +460,7 @@ public class BatchReader {
         inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType())).append(" t");
 
         List<String> conds = new ArrayList<>();
-        if (!windowCond.isEmpty()) conds.add(windowCond);
-        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
-            conds.add("(" + context.getWhereCondition() + ")");
-        }
+        if (!predicate.isEmpty()) conds.add(predicate);
         // 时间游标只在至少存在一个时间边界时启用；比较谓词已排除 NULL。保留显式条件，
         // 使断点依赖的非空约束在生成 SQL 中清晰可见。
         conds.add(timeCol + " IS NOT NULL");
@@ -539,7 +529,8 @@ public class BatchReader {
         }
 
         for (int i = 0; i < values.length; i++) {
-            ps.setObject(i + 1, values[i]);
+            JdbcTemporalValues.bind(ps, i + 1, values[i], context.getSrcDbType(),
+                    lookupPkColumnType(context, i).originalTypeName);
         }
     }
 
@@ -620,6 +611,11 @@ public class BatchReader {
         }
 
         String nativeType = normalizeNativeType(originalTypeName);
+        if (JdbcTemporalValues.isMySqlTimestamp(sourceDbType, originalTypeName)) {
+            // Older checkpoints encoded only session calendar fields. Their
+            // original time zone cannot be recovered after correcting JDBC URLs.
+            return restoreOffsetDateTime(value, originalTypeName);
+        }
         if (isPostgreSqlFamily(sourceDbType) && "UUID".equals(nativeType)) {
             try {
                 String candidate = value.trim();
@@ -793,6 +789,9 @@ public class BatchReader {
     Object readColumnValue(ResultSet resultSet, int columnIndex,
                            MigrationContext.ColumnMapping mapping, String sourceDbType)
             throws SQLException {
+        if (mapping != null && JdbcTemporalValues.isMySqlTimestamp(sourceDbType, mapping.getSrcTypeName())) {
+            return JdbcTemporalValues.read(resultSet, columnIndex, sourceDbType, mapping.getSrcTypeName());
+        }
         if (!isPostgreSqlFamily(sourceDbType) || mapping == null) {
             return resultSet.getObject(columnIndex);
         }
@@ -981,11 +980,8 @@ public class BatchReader {
         String quotedPk = quoteIdentifier(pkCol, context.getSrcDbType());
         StringBuilder sql = new StringBuilder("SELECT MIN(").append(quotedPk)
                 .append("), MAX(").append(quotedPk).append(") FROM ").append(table);
-        String where = context.getWhereCondition();
-        String timeCond = buildTimeCondition(context);
-        boolean hasWhere = where != null && !where.isEmpty();
-        if (hasWhere) sql.append(" WHERE ").append(where);
-        if (!timeCond.isEmpty()) sql.append(hasWhere ? " AND " : " WHERE ").append(timeCond);
+        String predicate = sourcePredicate(context);
+        if (!predicate.isEmpty()) sql.append(" WHERE ").append(predicate);
         try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql.toString())) {
             if (rs.next()) {
                 java.math.BigDecimal min = rs.getBigDecimal(1);
@@ -1029,11 +1025,8 @@ public class BatchReader {
         }
         conditions.add(pk + " <= ?");
         params.add(hi);
-        if (context.getWhereCondition() != null && !context.getWhereCondition().isEmpty()) {
-            conditions.add("(" + context.getWhereCondition() + ")");
-        }
-        String timeCond = buildTimeCondition(context);
-        if (!timeCond.isEmpty()) conditions.add(timeCond);
+        String predicate = sourcePredicate(context);
+        if (!predicate.isEmpty()) conditions.add(predicate);
 
         StringBuilder inner = new StringBuilder("SELECT ").append(columnList)
                 .append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
@@ -1072,16 +1065,13 @@ public class BatchReader {
         return new BatchResult(rows, rows.isEmpty() ? lastPk : newLastPk, hasMore);
     }
 
-    /**
-     * v3.19 构建时间范围过滤条件（结构化、安全）：时间列名须为合法标识符（仅字母/数字/下划线/$，防注入），
-     * timeStart/timeEnd 转义单引号后作为字面值内联（与现有 whereCondition 的内联策略一致）。
-     * 返回 "(timeField >= 'start' AND timeField <= 'end')"；无时间窗口或列名非法时返回空串。
-     * 兼容 DATE/TIMESTAMP/排序字符串等类型列；与主键游标/ROWID 游标的 WHERE 以 AND 叠加，不改变游标语义。
-     */
-    private String buildTimeCondition(MigrationContext context) {
-        // v3.23：委托统一方言工具（与行数预统计共用同一时间条件构建，避免口径漂移）
-        return SqlDialectUtil.buildTimeRangeCondition(
-                context.getTimeField(), context.getTimeStart(), context.getTimeEnd(), context.getSrcDbType());
+    static String sourcePredicate(MigrationContext context) throws SQLException {
+        try {
+            return ValidationQueryScope.sourcePredicate(context.getWhereCondition(), context.getTimeField(),
+                    context.getTimeStart(), context.getTimeEnd(), context.getSrcDbType());
+        } catch (ValidationScopeException unsupported) {
+            throw new SQLException("源端过滤范围不受支持，已拒绝数据迁移", unsupported);
+        }
     }
 
     static boolean hasTimeBoundary(MigrationContext context) {

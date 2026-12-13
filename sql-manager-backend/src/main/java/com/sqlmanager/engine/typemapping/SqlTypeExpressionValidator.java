@@ -259,6 +259,24 @@ public final class SqlTypeExpressionValidator {
                     return ValidationResult.invalid("destination NUMERIC exceeds precision or scale 1000");
                 }
                 break;
+            case "STARROCKS":
+                // StarRocks DECIMAL defaults to DECIMAL128: precision <= 38, scale <= precision.
+                if (precision > 38 || scale > precision) {
+                    return ValidationResult.invalid("StarRocks DECIMAL requires precision <= 38 and scale <= precision");
+                }
+                break;
+            case "DORIS":
+                // Doris DECIMALV3 allows precision <= 38 and scale <= precision.
+                if (precision > 38 || scale > precision) {
+                    return ValidationResult.invalid("Doris DECIMAL requires precision <= 38 and scale <= precision");
+                }
+                break;
+            case "HIVE":
+                // Verified on Hive 4.0.0: DECIMAL precision <= 38 and scale <= precision.
+                if (precision > 38 || scale > precision) {
+                    return ValidationResult.invalid("Hive DECIMAL requires precision <= 38 and scale <= precision");
+                }
+                break;
             default:
                 break;
         }
@@ -300,7 +318,8 @@ public final class SqlTypeExpressionValidator {
                     + " is not allowed for destination dialect " + database);
         }
 
-        boolean postgresqlFamily = "POSTGRESQL".equals(database) || "HIGHGO".equals(database);
+        boolean postgresqlFamily = "POSTGRESQL".equals(database) || "HIGHGO".equals(database)
+                || "KINGBASE".equals(database);
         boolean oracleFamily = "ORACLE".equals(database) || "DAMENG".equals(database);
         if ((VARYING_TYPE.matcher(normalized).matches()
                 || NATIONAL_CHARACTER_TYPE.matcher(normalized).matches()) && !postgresqlFamily) {
@@ -352,6 +371,9 @@ public final class SqlTypeExpressionValidator {
                 "BOOLEAN", "BIT", "VARBIT", "UUID", "XML", "JSON", "JSONB");
         allowlist.put("POSTGRESQL", postgresqlTypes);
         allowlist.put("HIGHGO", postgresqlTypes);
+        // DBX-01: KingbaseES is a PostgreSQL-kernel product; its Oracle-compatibility mode
+        // changes identifier casing and system catalog names, not the type vocabulary.
+        allowlist.put("KINGBASE", postgresqlTypes);
 
         allowlist.put("SQLSERVER", immutableSet(
                 "BIGINT", "INT", "INTEGER", "SMALLINT", "TINYINT", "BIT", "DECIMAL", "NUMERIC",
@@ -365,6 +387,36 @@ public final class SqlTypeExpressionValidator {
                 "RAW", "BLOB", "BFILE", "NUMBER", "DECIMAL", "NUMERIC", "INTEGER", "FLOAT",
                 "BINARY_FLOAT", "BINARY_DOUBLE", "DATE", "TIMESTAMP", "INTERVAL", "ROWID", "UROWID",
                 "XMLTYPE"));
+
+        // DBX-03: StarRocks and Doris share the MySQL type vocabulary but add OLAP-only types
+        // (STRING, LARGEINT, DECIMALV3). Listing them explicitly keeps fail-closed behaviour for
+        // anything not verified on a real instance.
+        Set<String> olapTypes = immutableSet(
+                "BIT", "BOOL", "BOOLEAN", "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT",
+                "LARGEINT", "DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC", "FLOAT", "DOUBLE",
+                "REAL", "DATE", "DATETIME", "TIMESTAMP", "CHAR", "VARCHAR", "STRING", "TEXT",
+                "JSON", "JSONB", "BINARY", "VARBINARY");
+        allowlist.put("STARROCKS", olapTypes);
+        allowlist.put("DORIS", olapTypes);
+
+        // DBX-04: Hive has no TEXT/BLOB/JSON/DATETIME; the verified vocabulary on 4.0.0 is the
+        // list below (SHOW CREATE TABLE round-trip for every entry). Types outside it must be
+        // mapped before validation instead of being sent to the server to fail.
+        allowlist.put("HIVE", immutableSet(
+                "TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC",
+                "STRING", "VARCHAR", "CHAR", "BOOLEAN", "DATE", "TIMESTAMP", "BINARY",
+                "TIMESTAMPLOCALTZ", "ARRAY", "MAP", "STRUCT"));
+
+        // DBX-05: Cassandra has no declared length or precision (varchar(64) and decimal(12,2)
+        // are parse errors) and no NOT NULL; the type vocabulary is the one below.
+        allowlist.put("CASSANDRA", immutableSet(
+                "TINYINT", "SMALLINT", "INT", "BIGINT", "VARINT", "DECIMAL", "FLOAT", "DOUBLE",
+                "BOOLEAN", "ASCII", "TEXT", "VARCHAR", "BLOB", "DATE", "TIME", "TIMESTAMP",
+                "UUID", "TIMEUUID", "INET", "COUNTER", "LIST", "SET", "MAP", "TUPLE", "FROZEN"));
+        // DBX-05: TDengine 3.3 has no DECIMAL/NOT NULL/COMMENT and no unsigned integers.
+        allowlist.put("TDENGINE", immutableSet(
+                "TINYINT", "SMALLINT", "INT", "BIGINT", "FLOAT", "DOUBLE", "BOOL", "BOOLEAN",
+                "VARCHAR", "NCHAR", "BINARY", "VARBINARY", "GEOMETRY", "TIMESTAMP", "JSON"));
 
         allowlist.put("DAMENG", immutableSet(
                 "BIT", "BOOLEAN", "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "DECIMAL",

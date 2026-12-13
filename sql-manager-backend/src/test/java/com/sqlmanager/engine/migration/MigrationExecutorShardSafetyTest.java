@@ -61,7 +61,7 @@ class MigrationExecutorShardSafetyTest {
                 .srcConnSupplier(() -> source)
                 .destConnSupplier(() -> target)
                 .build();
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         Long migrated = ReflectionTestUtils.invokeMethod(
@@ -85,7 +85,7 @@ class MigrationExecutorShardSafetyTest {
                     throw new IllegalStateException("target pool unavailable");
                 })
                 .build();
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         assertThrows(IllegalStateException.class, () -> ReflectionTestUtils.invokeMethod(
@@ -97,7 +97,7 @@ class MigrationExecutorShardSafetyTest {
 
     @Test
     void interruptClosesPrivateShardConnectionsAndRejectsLateRegistrations() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         Connection source = mock(Connection.class);
         Connection target = mock(Connection.class);
         Connection late = mock(Connection.class);
@@ -113,6 +113,32 @@ class MigrationExecutorShardSafetyTest {
                 () -> executor.registerShardConnection(33L, late));
         assertEquals("57014", rejected.getSQLState());
         verify(late).close();
+    }
+
+    @Test
+    void pauseClosesOnlySourcesAndRejectsLateSourcesWhileTargetsCanFinish() throws Exception {
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
+        Connection source = mock(Connection.class);
+        Connection target = mock(Connection.class);
+        Connection lateSource = mock(Connection.class);
+        Connection lateTarget = mock(Connection.class);
+        executor.registerShardSourceConnection(330L, source);
+        executor.registerShardConnection(330L, target);
+
+        executor.interruptShardSourceConnections(330L);
+
+        verify(source).close();
+        verify(target, never()).close();
+        SQLException rejected = assertThrows(SQLException.class,
+                () -> executor.registerShardSourceConnection(330L, lateSource));
+        assertEquals("57014", rejected.getSQLState());
+        verify(lateSource).close();
+        executor.registerShardConnection(330L, lateTarget);
+        verify(lateTarget, never()).close();
+
+        executor.interruptShardConnections(330L);
+        verify(target).close();
+        verify(lateTarget).close();
     }
 
     @Test
@@ -153,7 +179,7 @@ class MigrationExecutorShardSafetyTest {
                 .build();
 
         assertNull(ReflectionTestUtils.invokeMethod(
-                new MigrationExecutor(), "findNumericPkColumn", context));
+                com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()), "findNumericPkColumn", context));
     }
 
     @Test
@@ -209,7 +235,7 @@ class MigrationExecutorShardSafetyTest {
                 .build();
 
         assertEquals("Order", ReflectionTestUtils.invokeMethod(
-                new MigrationExecutor(), "findNumericPkColumn", context));
+                com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()), "findNumericPkColumn", context));
     }
 
     @Test
@@ -233,7 +259,7 @@ class MigrationExecutorShardSafetyTest {
                                 .jdbcType(Types.DOUBLE).build()))
                         .build())
                 .build();
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -248,7 +274,7 @@ class MigrationExecutorShardSafetyTest {
     void persistedShardsRejectCurrentLobClassificationInsteadOfFallingBack() throws Exception {
         MigrationShardCkptMapper mapper = mapperWithPersistedShard(35L);
         MigrationContext context = persistedShardContext(35L, true, true);
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -263,7 +289,7 @@ class MigrationExecutorShardSafetyTest {
     void persistedShardsRejectIdentitySingleConnectionRequirementInsteadOfFallingBack() throws Exception {
         MigrationShardCkptMapper mapper = mapperWithPersistedShard(36L);
         MigrationContext context = persistedShardContext(36L, false, true);
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -278,7 +304,7 @@ class MigrationExecutorShardSafetyTest {
     void persistedShardsRejectMissingConnectionSuppliersInsteadOfFallingBack() throws Exception {
         MigrationShardCkptMapper mapper = mapperWithPersistedShard(37L);
         MigrationContext context = persistedShardContext(37L, false, false);
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -295,7 +321,7 @@ class MigrationExecutorShardSafetyTest {
         when(mapper.selectList(any())).thenReturn(Collections.emptyList());
         MigrationContext context = persistedShardContext(38L, false, true);
         context.setMigratedRows(250L);
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
         ReflectionTestUtils.setField(executor, "largeTableThreshold", 1L);
 
@@ -321,7 +347,7 @@ class MigrationExecutorShardSafetyTest {
                 .build();
 
         assertThrows(IllegalStateException.class, () -> ReflectionTestUtils.invokeMethod(
-                new MigrationExecutor(), "findNumericPkColumn", context));
+                com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()), "findNumericPkColumn", context));
     }
 
     @Test
@@ -335,7 +361,7 @@ class MigrationExecutorShardSafetyTest {
         when(statement.executeQuery("SELECT COUNT(*) FROM \"orders_copy\"")).thenReturn(rows);
         when(rows.next()).thenReturn(true);
         when(rows.getLong(1)).thenReturn(0L);
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -354,7 +380,7 @@ class MigrationExecutorShardSafetyTest {
         MigrationContext context = progressedShardContext(taskId, false);
         when(context.getTargetConnection().createStatement())
                 .thenThrow(new SQLException("count timed out", "57014"));
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
 
         IllegalStateException error = assertThrows(IllegalStateException.class,
@@ -374,7 +400,7 @@ class MigrationExecutorShardSafetyTest {
                         .build())
                 .build();
         return ReflectionTestUtils.invokeMethod(
-                new MigrationExecutor(), "findNumericPkColumn", context);
+                com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()), "findNumericPkColumn", context);
     }
 
     private MigrationShardCkptMapper mapperWithPersistedShard(long taskId) {

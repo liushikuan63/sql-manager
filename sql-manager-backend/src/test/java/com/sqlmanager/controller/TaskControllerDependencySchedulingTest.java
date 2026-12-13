@@ -74,7 +74,7 @@ class TaskControllerDependencySchedulingTest {
         ProjectDependencyPlanner.DependencyPlan plan = plan(parent, child);
         Map<Long, MigrationTask> state = state(parent, child);
         MigrationTaskMapper mapper = mapper(state);
-        TaskController controller = spy(new TaskController());
+        TaskController controller = spy(com.sqlmanager.config.TestExecutionGate.wire(new TaskController()));
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         List<Long> executionOrder = new ArrayList<>();
         doAnswer(invocation -> {
@@ -97,7 +97,7 @@ class TaskControllerDependencySchedulingTest {
         Map<Long, MigrationTask> state = state(parent, child);
         MigrationTaskMapper mapper = mapper(state);
         when(mapper.update(any(), any())).thenReturn(1);
-        TaskController controller = spy(new TaskController());
+        TaskController controller = spy(com.sqlmanager.config.TestExecutionGate.wire(new TaskController()));
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         List<Long> executed = new ArrayList<>();
         doAnswer(invocation -> {
@@ -130,7 +130,7 @@ class TaskControllerDependencySchedulingTest {
             }
             return state.get(id);
         });
-        TaskController controller = spy(new TaskController());
+        TaskController controller = spy(com.sqlmanager.config.TestExecutionGate.wire(new TaskController()));
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         List<Long> executionOrder = new ArrayList<>();
         doAnswer(invocation -> {
@@ -156,7 +156,7 @@ class TaskControllerDependencySchedulingTest {
         MigrationTaskMapper mapper = mock(MigrationTaskMapper.class);
         when(mapper.selectById(21L)).thenThrow(new IllegalStateException("management database offline"));
         when(mapper.update(isNull(), any())).thenReturn(1);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         controller.executeDependencyPlan(plan);
@@ -190,7 +190,7 @@ class TaskControllerDependencySchedulingTest {
         when(scheduler.isShutdown()).thenReturn(false);
         when(scheduler.schedule(any(Runnable.class), anyLong(), eq(TimeUnit.MILLISECONDS)))
                 .thenReturn(future);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "dependencyRecoveryExecutor", scheduler);
 
@@ -218,7 +218,7 @@ class TaskControllerDependencySchedulingTest {
     @Test
     void shutdownStopsDependencyRecoveryExecutor() {
         ScheduledExecutorService scheduler = mock(ScheduledExecutorService.class);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "dependencyRecoveryExecutor", scheduler);
 
         controller.shutdownExecutor();
@@ -233,7 +233,7 @@ class TaskControllerDependencySchedulingTest {
             MigrationTask task = task(30L + status, "orders_" + status);
             task.setStatus(status);
             TaskSchedulingService schedulingService = mock(TaskSchedulingService.class);
-            TaskController controller = new TaskController();
+            TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
             ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
             Map<Long, Object> claims = (ConcurrentHashMap<Long, Object>)
                     ReflectionTestUtils.getField(controller, "workerClaims");
@@ -258,7 +258,7 @@ class TaskControllerDependencySchedulingTest {
             ProjectDependencyPlanner.DependencyPlan plan = plan(parent, child);
             MigrationTaskMapper mapper = mapper(state(parent, child));
             TaskSchedulingService schedulingService = mock(TaskSchedulingService.class);
-            TaskController controller = new TaskController();
+            TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
             ReflectionTestUtils.setField(controller, "taskMapper", mapper);
             ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
             Map<Long, Object> claims = (ConcurrentHashMap<Long, Object>)
@@ -283,7 +283,7 @@ class TaskControllerDependencySchedulingTest {
             throw new IllegalStateException("commit acknowledgement lost");
         });
         when(mapper.selectById(task.getId())).thenReturn(task);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         MigrationTask claimed = controller.claimAndLoadQueuedTask(task);
@@ -305,7 +305,7 @@ class TaskControllerDependencySchedulingTest {
         when(mapper.selectById(task.getId()))
                 .thenThrow(new IllegalStateException("temporary read outage"))
                 .thenReturn(task);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         MigrationTask claimed = controller.claimAndLoadQueuedTask(task);
@@ -329,7 +329,7 @@ class TaskControllerDependencySchedulingTest {
             return 0;
         });
         when(mapper.selectById(task.getId())).thenReturn(task);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         MigrationTask claimed = controller.claimAndLoadQueuedTask(task);
@@ -350,7 +350,7 @@ class TaskControllerDependencySchedulingTest {
             return 1;
         });
         when(mapper.selectById(task.getId())).thenReturn(task);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         Map<Long, MigrationContext> contexts = (ConcurrentHashMap<Long, MigrationContext>)
                 ReflectionTestUtils.getField(controller, "runningContexts");
@@ -381,7 +381,7 @@ class TaskControllerDependencySchedulingTest {
             task.setStatus(7);
             throw new IllegalStateException("commit acknowledgement lost");
         });
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
 
@@ -416,7 +416,7 @@ class TaskControllerDependencySchedulingTest {
         });
         ThreadPoolExecutor executor = mock(ThreadPoolExecutor.class);
         when(executor.isShutdown()).thenReturn(true);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
         ReflectionTestUtils.setField(controller, "executorService", executor);
@@ -450,7 +450,7 @@ class TaskControllerDependencySchedulingTest {
             task.setTotalRows(20L);
             throw new IllegalStateException("failure commit acknowledgement lost");
         });
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         ReflectionTestUtils.invokeMethod(controller, "persistWorkerFailureWithRecovery",
@@ -476,7 +476,7 @@ class TaskControllerDependencySchedulingTest {
             task.setStatus(6);
             throw new IllegalStateException("cancellation commit acknowledgement lost");
         });
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         ReflectionTestUtils.invokeMethod(controller, "finishCancellationAfterCleanup", task.getId());
@@ -539,7 +539,7 @@ class TaskControllerDependencySchedulingTest {
         CountDownLatch allowClaimRemoval = new CountDownLatch(1);
         BlockingWorkerClaims claims = new BlockingWorkerClaims(
                 claimRemovalEntered, allowClaimRemoval);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "workerClaims", claims);
         AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -585,7 +585,7 @@ class TaskControllerDependencySchedulingTest {
             child.setStatus(7);
             throw new IllegalStateException("commit acknowledgement lost");
         }).when(schedulingService).markDependencyGroupQueued(eq(10L), any());
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
 
@@ -624,7 +624,7 @@ class TaskControllerDependencySchedulingTest {
             return 1;
         });
         when(mapper.selectById(31L)).thenReturn(task);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         ReflectionTestUtils.setField(controller, "taskSchedulingService", schedulingService);
         AtomicReference<Throwable> workerFailure = new AtomicReference<>();
@@ -683,7 +683,7 @@ class TaskControllerDependencySchedulingTest {
         params.put("taskIds", Collections.singletonList(1));
         params.put("action", "start");
 
-        Result<?> result = controller.batchAction(params);
+        Result<?> result = controller.batchAction(params, 1L, "ADMIN");
 
         assertEquals(409, result.getCode());
         assertEquals("task.dependencyPlan.inspectFailed", result.getMessageKey());
@@ -768,7 +768,8 @@ class TaskControllerDependencySchedulingTest {
         when(planner.inspect(eq(connection), eq("POSTGRESQL"), any(), any()))
                 .thenThrow(new java.sql.SQLException("metadata offline"));
 
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
+        ReflectionTestUtils.setField(controller, "projectAccess", new com.sqlmanager.service.ProjectAccessService(null));
         ReflectionTestUtils.setField(controller, "taskMapper", taskMapper);
         ReflectionTestUtils.setField(controller, "projectMapper", projectMapper);
         ReflectionTestUtils.setField(controller, "dataSourceMapper", dataSourceMapper);

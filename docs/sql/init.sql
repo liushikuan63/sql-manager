@@ -103,7 +103,7 @@ CREATE TABLE IF NOT EXISTS `t_validation_report` (
     `dest_count` BIGINT DEFAULT NULL COMMENT '目标端记录数',
     `diff_count` BIGINT DEFAULT NULL COMMENT '差异行数',
     `diff_detail` TEXT DEFAULT NULL COMMENT '差异明细JSON',
-    `result` INT NOT NULL COMMENT '校验结论: 1=一致,2=不一致',
+    `result` INT NOT NULL COMMENT '校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）',
     `create_time` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '校验时间',
     PRIMARY KEY (`id`),
     KEY `idx_task` (`task_id`)

@@ -29,6 +29,49 @@ import static org.mockito.Mockito.when;
 class MigrationExecutorCommitOutcomeTest {
 
     @Test
+    void ownershipLostBeforeWriteRefusesAllTargetIo() {
+        MigrationExecutor executor = new MigrationExecutor();
+        com.sqlmanager.config.RuntimeExecutionGate gate = com.sqlmanager.config.TestExecutionGate.ready();
+        ReflectionTestUtils.setField(executor, "executionGate", gate);
+        gate.failClosed("TEST_LOST_LOCK");
+        BatchWriter writer = mock(BatchWriter.class);
+        Connection connection = mock(Connection.class);
+        assertThrows(IllegalStateException.class, () -> executor.writeAndCommit(writer, connection,
+                MigrationContext.builder().taskId(20L).build(), Collections.singletonList(new Object[]{1L}), "lost-before-write"));
+        org.mockito.Mockito.verifyNoInteractions(writer, connection);
+    }
+
+    @Test
+    void ownershipLostDuringWriteRefusesCommitAndAllowsRollback() throws Exception {
+        MigrationExecutor executor = new MigrationExecutor();
+        com.sqlmanager.config.RuntimeExecutionGate gate = com.sqlmanager.config.TestExecutionGate.ready();
+        ReflectionTestUtils.setField(executor, "executionGate", gate);
+        BatchWriter writer = mock(BatchWriter.class);
+        Connection connection = mock(Connection.class);
+        org.mockito.Mockito.doAnswer(call -> { gate.failClosed("TEST_LOST_LOCK"); return null; })
+                .when(writer).writeBatch(any(), any(), any());
+        assertThrows(IllegalStateException.class, () -> executor.writeAndCommit(writer, connection,
+                MigrationContext.builder().taskId(20L).build(), Collections.singletonList(new Object[]{1L}), "lost-during-write"));
+        verify(connection).rollback();
+        verify(connection, never()).commit();
+    }
+
+    @Test
+    void ownershipLostWithUnknownRollbackRemainsCommitOutcomeUnknown() throws Exception {
+        MigrationExecutor executor = new MigrationExecutor();
+        com.sqlmanager.config.RuntimeExecutionGate gate = com.sqlmanager.config.TestExecutionGate.ready();
+        ReflectionTestUtils.setField(executor, "executionGate", gate);
+        BatchWriter writer = mock(BatchWriter.class);
+        Connection connection = mock(Connection.class);
+        org.mockito.Mockito.doAnswer(call -> { gate.failClosed("TEST_LOST_LOCK"); return null; })
+                .when(writer).writeBatch(any(), any(), any());
+        doThrow(new SQLException("rollback acknowledgement lost", "08006")).when(connection).rollback();
+        assertThrows(CommitOutcomeUnknownException.class, () -> executor.writeAndCommit(writer, connection,
+                MigrationContext.builder().taskId(20L).build(), Collections.singletonList(new Object[]{1L}), "lost-rollback"));
+        verify(connection, never()).commit();
+    }
+
+    @Test
     void mysqlModeRestoreFailureRollsBackBeforeCommit() throws Exception {
         Connection connection = mock(Connection.class);
         DatabaseMetaData metadata = mock(DatabaseMetaData.class);
@@ -59,7 +102,7 @@ class MigrationExecutorCommitOutcomeTest {
                 .build();
 
         SQLException failure = assertThrows(SQLException.class,
-                () -> MigrationExecutor.writeAndCommit(new BatchWriter(), connection, context,
+                () -> com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()).writeAndCommit(new BatchWriter(), connection, context,
                         Collections.singletonList(new Object[]{0L}), "mysql-zero"));
 
         assertSame(restoreFailure, failure);
@@ -80,7 +123,7 @@ class MigrationExecutorCommitOutcomeTest {
 
         CommitOutcomeUnknownException failure = assertThrows(
                 CommitOutcomeUnknownException.class,
-                () -> MigrationExecutor.writeAndCommit(writer, connection, context, rows, "batch-1"));
+                () -> com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()).writeAndCommit(writer, connection, context, rows, "batch-1"));
 
         assertSame(commitFailure, failure.getCause());
         assertEquals("08006", failure.getSQLState());
@@ -98,7 +141,7 @@ class MigrationExecutorCommitOutcomeTest {
         MigrationContext context = MigrationContext.builder().taskId(22L).build();
 
         SQLException actual = assertThrows(SQLException.class,
-                () -> MigrationExecutor.writeAndCommit(writer, connection, context,
+                () -> com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()).writeAndCommit(writer, connection, context,
                         Collections.singletonList(new Object[]{1L}), "batch-2"));
 
         assertSame(writeFailure, actual);
@@ -117,7 +160,7 @@ class MigrationExecutorCommitOutcomeTest {
         MigrationContext context = MigrationContext.builder().taskId(25L).build();
 
         CommitOutcomeUnknownException failure = assertThrows(CommitOutcomeUnknownException.class,
-                () -> MigrationExecutor.writeAndCommit(writer, connection, context,
+                () -> com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor()).writeAndCommit(writer, connection, context,
                         Collections.singletonList(new Object[]{1L}), "batch-rollback"));
 
         assertSame(rollbackFailure, failure.getCause());
@@ -226,7 +269,7 @@ class MigrationExecutorCommitOutcomeTest {
     }
 
     private MigrationExecutor executorWithWriter(BatchWriter writer, int retryCount) {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "batchWriter", writer);
         ReflectionTestUtils.setField(executor, "writeIoRetryMax", retryCount);
         ReflectionTestUtils.setField(executor, "writeIoRetryDelayMs", 0L);

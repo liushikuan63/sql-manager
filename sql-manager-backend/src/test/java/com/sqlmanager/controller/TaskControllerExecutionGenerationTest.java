@@ -89,7 +89,7 @@ class TaskControllerExecutionGenerationTest {
         MigrationTaskMapper mapper = mock(MigrationTaskMapper.class);
         when(mapper.update(isNull(), any())).thenReturn(1);
         when(mapper.selectById(7L)).thenReturn(task(7L, 2, 6L));
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
 
         MigrationTask claimed = controller.claimAndLoadQueuedTask(task(7L, 7, 5L));
@@ -106,7 +106,7 @@ class TaskControllerExecutionGenerationTest {
     private TaskController controllerFor(MigrationTask durable) {
         MigrationTaskMapper mapper = mock(MigrationTaskMapper.class);
         when(mapper.selectById(durable.getId())).thenReturn(durable);
-        TaskController controller = new TaskController();
+        TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
         ReflectionTestUtils.setField(controller, "taskMapper", mapper);
         return controller;
     }

@@ -17,6 +17,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class MigrationExecutorCheckpointCompatibilityTest {
@@ -137,6 +138,24 @@ class MigrationExecutorCheckpointCompatibilityTest {
         verify(checkpointManager, never()).clearCheckpoint(anyLong());
     }
 
+    @Test
+    void unsupportedOracleFilterStopsBeforeIndexProbeCheckpointOrTargetSession() {
+        for (String sourceType : Arrays.asList("ORACLE", "DAMENG")) {
+            MigrationContext context = baseContext(sourceType, Collections.singletonList("id"), false);
+            context.setWhereCondition("state = 'READY'");
+            context.setTimeField("CREATED_AT");
+            context.setTimeStart("2026-01-01 00:00:00");
+            CheckpointManager checkpointManager = mock(CheckpointManager.class);
+            MigrationExecutor executor = executor(checkpointManager);
+            ReflectionTestUtils.setField(executor, "timeCursorEnabled", true);
+
+            RuntimeException failure = assertThrows(RuntimeException.class, () -> executor.execute(context));
+
+            assertTrue(failure.getMessage().contains("过滤范围"), failure.getMessage());
+            verifyNoInteractions(context.getSourceConnection(), context.getTargetConnection(), checkpointManager);
+        }
+    }
+
     private void assertDestinationCountFailurePreservesCheckpoint(
             MigrationContext context, CheckpointManager.CheckpointInfo checkpoint) throws Exception {
         when(context.getTargetConnection().createStatement())
@@ -153,7 +172,7 @@ class MigrationExecutorCheckpointCompatibilityTest {
     }
 
     private MigrationExecutor executor(CheckpointManager checkpointManager) {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         ReflectionTestUtils.setField(executor, "checkpointManager", checkpointManager);
         return executor;
     }

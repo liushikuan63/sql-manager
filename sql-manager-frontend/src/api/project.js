@@ -32,6 +32,16 @@ export function previewDDL(data, { silent = false } = {}) {
   })
 }
 
+/** 实时只读预检，返回规范化配置、逐表检查和稳定计划摘要。 */
+export function preflightMigration(data, { silent = false } = {}) {
+  return request({ url: '/projects/preflight', method: 'post', data, silent })
+}
+
+/** 将预检配置、项目、全部任务与持久幂等申请原子提交。 */
+export function createCheckedProject(data, { silent = false } = {}) {
+  return request({ url: '/projects/create-checked', method: 'post', data, silent })
+}
+
 /** 创建迁移项目 */
 export function createProject(data, { silent = false } = {}) {
   return request({
@@ -82,7 +92,7 @@ export function fillMissingTasks(projectId) {
   })
 }
 
-/** 批量修复时间列（v3.24：逐表校验 timeField 是否真实存在，自动纠正为真实时间列） */
+/** 批量核验现有时间列与范围，失效时要求显式调整任务配置。 */
 export function fixTimeFields(projectId) {
   return request({
     url: `/projects/${projectId}/fix-time-fields`,

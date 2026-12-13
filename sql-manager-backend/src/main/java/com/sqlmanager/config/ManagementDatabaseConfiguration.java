@@ -4,9 +4,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.sql.init.SqlDataSourceScriptDatabaseInitializer;
 import org.springframework.boot.autoconfigure.sql.init.SqlInitializationProperties;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.sql.init.DatabaseInitializationMode;
 import org.springframework.boot.sql.init.DatabaseInitializationSettings;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.DefaultResourceLoader;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.util.StringUtils;
 
 import javax.sql.DataSource;
@@ -14,8 +17,9 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicReference;
 
-/** Selects management-database SQL scripts after validating the configured platform. */
+/** Selects and stages the management-database SQL scripts after validating the configured platform. */
 @Configuration
 @EnableConfigurationProperties(SqlInitializationProperties.class)
 public class ManagementDatabaseConfiguration {
@@ -30,21 +34,123 @@ public class ManagementDatabaseConfiguration {
     }
 
     /**
-     * Replaces Boot's default initializer so script selection and MyBatis use the
-     * same validated platform. SQL_SCHEMA_LOCATIONS and SQL_DATA_LOCATIONS remain
-     * available as explicit, deployment-owned overrides.
+     * Replaces Boot's default initializer so the management schema can be executed in an explicit
+     * order: read-only preflight, base schema, v7 member schema, v7 backfill/gate/CAS, then the
+     * deployment data scripts. A deployment-supplied schema override is refused because it could
+     * bypass the owner preflight or the member DDL stage; data overrides stay supported because they
+     * only seed business data after the ledger has been verified.
      */
     @Bean
     public SqlDataSourceScriptDatabaseInitializer managementDatabaseScriptInitializer(
             DataSource dataSource,
             SqlInitializationProperties properties,
             ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
             @Value("${app.management-database.schema-locations:}") String schemaLocations,
-            @Value("${app.management-database.data-locations:}") String dataLocations) {
+            @Value("${app.management-database.data-locations:}") String dataLocations,
+            @Value("${app.schema-migration.v8-enabled:false}") boolean schema8MigrationEnabled) {
+        return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
+                schemaLocations, dataLocations, schema8MigrationEnabled);
+    }
+
+    /**
+     * Overload without the v8 switch, kept for existing callers and tests so that adding the
+     * optional v8 step did not change the established signature. Behaviour is identical to
+     * {@code app.schema-migration.v8-enabled=false}.
+     */
+    public SqlDataSourceScriptDatabaseInitializer managementDatabaseScriptInitializer(
+            DataSource dataSource,
+            SqlInitializationProperties properties,
+            ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
+            String schemaLocations,
+            String dataLocations) {
+        return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
+                schemaLocations, dataLocations, false);
+    }
+
+    private SqlDataSourceScriptDatabaseInitializer buildScriptInitializer(
+            DataSource dataSource,
+            SqlInitializationProperties properties,
+            ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
+            String schemaLocations,
+            String dataLocations,
+            boolean schema8MigrationEnabled) {
+        if (StringUtils.hasText(schemaLocations)) {
+            throw new IllegalStateException("APP_SCHEMA schema override is not supported for the staged management"
+                    + " schema initialization; remove APP_MANAGEMENT_DATABASE_SCHEMA_LOCATIONS and keep the platform"
+                    + " schema plus its v7 member DDL.");
+        }
+        // spring.sql.init.schema-locations would be silently dropped by the assignment below, so refuse it too.
+        if (properties.getSchemaLocations() != null
+                && properties.getSchemaLocations().stream().anyMatch(StringUtils::hasText)) {
+            throw new IllegalStateException("spring.sql.init.schema-locations is not supported for the staged"
+                    + " management schema initialization; remove SQL_SCHEMA_LOCATIONS and keep the platform schema"
+                    + " plus its v7 member DDL.");
+        }
         DatabaseInitializationSettings settings = SqlDataSourceScriptDatabaseInitializer.getSettings(properties);
-        settings.setSchemaLocations(selectLocations(schemaLocations, platform.getSchemaLocation()));
+        settings.setSchemaLocations(selectLocations("", platform.getSchemaLocation()));
         settings.setDataLocations(selectLocations(dataLocations, platform.getDataLocation()));
-        return new SqlDataSourceScriptDatabaseInitializer(dataSource, settings);
+        AtomicReference<ResourceLoader> resourceLoader = new AtomicReference<>(new DefaultResourceLoader());
+        return new SqlDataSourceScriptDatabaseInitializer(dataSource, settings) {
+            @Override
+            public void setResourceLoader(ResourceLoader loader) {
+                super.setResourceLoader(loader);
+                if (loader != null) resourceLoader.set(loader);
+            }
+
+            @Override
+            public boolean initializeDatabase() {
+                try {
+                    guard.start();
+                    schemaManager.prepareSqlInitialization();
+                    boolean initialized = false;
+                    if (settings.getMode() != DatabaseInitializationMode.NEVER) {
+                        ManagementSqlScripts scripts = new ManagementSqlScripts(dataSource, resourceLoader.get(),
+                                settings.isContinueOnError(), settings.getSeparator(), settings.getEncoding());
+                        if (schemaManager.branch() == ManagementSchemaManager.Branch.COMPATIBLE) {
+                            // The v7-compatible runtime must never re-run the v7 baseline or deployment data
+                            // against a database whose ledger already records schema 8.
+                            schemaManager.finishStagedInitialization();
+                        } else {
+                            initialized |= scripts.run(settings.getSchemaLocations());
+                            initialized |= scripts.run(settings.getDataLocations());
+                            // The ledger marker is written only after deployment data scripts ran, so a seeded
+                            // project also receives its initial OWNER row inside the same staged step.
+                            schemaManager.finishStagedInitialization();
+                        }
+                    }
+                    // Optional additive schema-v8 step. It is deliberately OUTSIDE the SQL_INIT_MODE
+                    // branch: that switch governs baseline script execution, not an additive upgrade.
+                    // Gating v8 on it would silently skip the migration whenever SQL_INIT_MODE=never,
+                    // which is a supported deployment mode. Strictly the v7 -> v8 transition, idempotent,
+                    // and it advances the marker only after its own required gate passes.
+                    if (schema8MigrationEnabled) {
+                        Integer observed = schemaManager.preflightVersion();
+                        // migrate() handles both cases: it performs the v7 -> v8 upgrade when the
+                        // ledger is at 7, and re-verifies the audit chain when it is already 8.
+                        // This runs on EVERY startup, including the COMPATIBLE branch, because a
+                        // chain corrupted between restarts must never go undetected.
+                        if (observed != null) {
+                            new ManagementSchemaV8Migrator(dataSource, platform).migrate(observed);
+                        }
+                    }
+                    executionGate.assertOwnershipHeld();
+                    executionGate.complete(RuntimeExecutionGate.Stage.SQL_INITIALIZED);
+                    return initialized;
+                } catch (RuntimeException failure) {
+                    executionGate.failClosed("MANAGEMENT_SQL_INITIALIZATION_FAILED");
+                    throw failure;
+                }
+            }
+        };
     }
 
     static List<String> selectLocations(String configuredLocations, String defaultLocation) {
@@ -88,7 +194,7 @@ public class ManagementDatabaseConfiguration {
         }
         if (!normalizedUrl.startsWith(requiredPrefix)) {
             throw new IllegalArgumentException("APP_MANAGEMENT_DATABASE_PLATFORM=" + platform.name()
-                    + " 要求 APP_DB_URL 使用 " + requiredPrefix + " 前缀；当前为: " + dataSourceUrl);
+                    + " 要求 APP_DB_URL 使用 " + requiredPrefix + " 前缀；未输出连接信息");
         }
     }
 }

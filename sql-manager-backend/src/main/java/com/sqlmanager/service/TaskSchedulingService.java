@@ -3,9 +3,13 @@ package com.sqlmanager.service;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.engine.migration.CheckpointManager;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
+import com.sqlmanager.mapper.DataSourceMapper;
+import com.sqlmanager.service.validation.ValidationRepairException;
+import com.sqlmanager.service.validation.ValidationRepairGuard;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -24,21 +28,41 @@ public class TaskSchedulingService {
 
     private final MigrationTaskMapper taskMapper;
     private final MigrationProjectMapper projectMapper;
+    private final com.sqlmanager.config.RuntimeExecutionGate executionGate;
+    private final DataSourceMapper dataSourceMapper;
+    private final ValidationRepairGuard repairGuard;
 
     public TaskSchedulingService(MigrationTaskMapper taskMapper,
-                                 MigrationProjectMapper projectMapper) {
+                                 MigrationProjectMapper projectMapper,
+                                 com.sqlmanager.config.RuntimeExecutionGate executionGate,
+                                 DataSourceMapper dataSourceMapper,
+                                 ValidationRepairGuard repairGuard) {
         this.taskMapper = taskMapper;
         this.projectMapper = projectMapper;
+        this.executionGate = executionGate;
+        this.dataSourceMapper = dataSourceMapper;
+        this.repairGuard = repairGuard;
     }
 
     /** Returns true only when an active project owns a task transitioned to queued. */
     @Transactional
     public boolean markQueued(Long taskId, Long projectId, int expectedStatus) {
-        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
-        if (project == null) {
+        executionGate.assertReady();
+        MigrationProject observed = projectMapper.selectById(projectId);
+        if (observed == null) {
             return false;
         }
-        return updateQueued(taskId, projectId, expectedStatus) == 1;
+        try (DestinationIdentityGuard.Lease lease = admissionLease(observed)) {
+            lease.releaseAfterTransaction();
+            MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+            if (project == null) {
+                return false;
+            }
+            assertSameDestination(observed, project);
+            repairGuard.assertProjectSafe(projectId);
+            repairGuard.assertTaskSafe(taskId);
+            return updateQueued(taskId, projectId, expectedStatus) == 1;
+        }
     }
 
     /**
@@ -48,16 +72,44 @@ public class TaskSchedulingService {
      */
     @Transactional(rollbackFor = Exception.class)
     public void markDependencyGroupQueued(Long projectId, List<MigrationTask> tasks) {
-        MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
-        if (project == null) {
+        executionGate.assertReady();
+        MigrationProject observed = projectMapper.selectById(projectId);
+        if (observed == null) {
             throw new QueueGroupRejectedException("迁移项目已删除或不可用");
         }
-        for (MigrationTask task : tasks) {
-            if (task == null || task.getId() == null || task.getStatus() == null
-                    || !projectId.equals(task.getProjectId())
-                    || updateQueued(task.getId(), projectId, task.getStatus()) != 1) {
-                throw new QueueGroupRejectedException("依赖任务状态已变化，整组排队已回滚");
+        try (DestinationIdentityGuard.Lease lease = admissionLease(observed)) {
+            lease.releaseAfterTransaction();
+            MigrationProject project = projectMapper.selectActiveByIdForUpdate(projectId);
+            if (project == null) {
+                throw new QueueGroupRejectedException("迁移项目已删除或不可用");
             }
+            assertSameDestination(observed, project);
+            repairGuard.assertProjectSafe(projectId);
+            for (MigrationTask task : tasks) {
+                if (task == null || task.getId() == null || task.getStatus() == null
+                        || !projectId.equals(task.getProjectId())
+                        || updateQueued(task.getId(), projectId, task.getStatus()) != 1) {
+                    throw new QueueGroupRejectedException("依赖任务状态已变化，整组排队已回滚");
+                }
+            }
+        }
+    }
+
+    private DestinationIdentityGuard.Lease admissionLease(MigrationProject project) {
+        DataSource destination = dataSourceMapper.selectById(project.getDestSourceId());
+        if (destination == null) {
+            throw new QueueGroupRejectedException("目标数据源已删除或不可用");
+        }
+        DestinationIdentityGuard.Lease lease = DestinationIdentityGuard.tryAcquire(destination);
+        if (lease == null) {
+            throw new ValidationRepairException(409, "protected");
+        }
+        return lease;
+    }
+
+    private void assertSameDestination(MigrationProject observed, MigrationProject current) {
+        if (!java.util.Objects.equals(observed.getDestSourceId(), current.getDestSourceId())) {
+            throw new QueueGroupRejectedException("项目目标已变化，请刷新后重新排队");
         }
     }
 
@@ -91,15 +143,15 @@ public class TaskSchedulingService {
     }
 
     private int updateQueued(Long taskId, Long projectId, int expectedStatus) {
+        executionGate.assertReady();
         return taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                 .eq(MigrationTask::getId, taskId)
                 .eq(MigrationTask::getProjectId, projectId)
                 .eq(MigrationTask::getStatus, expectedStatus)
                 .and(w -> w.isNull(MigrationTask::getFailureCode)
-                        .or().notIn(MigrationTask::getFailureCode,
-                                CheckpointManager.COMMIT_PENDING_CODE,
-                                CheckpointManager.COMMIT_OUTCOME_UNKNOWN_CODE,
-                                CheckpointManager.TARGET_ROW_MISMATCH_CODE))
+                        .or().notIn(MigrationTask::getFailureCode, CheckpointManager.UNRESOLVED_FAILURE_CODES))
+                .notInSql(MigrationTask::getId,
+                        "SELECT task_id FROM t_migration_shard_ckpt WHERE status = 3")
                 .set(MigrationTask::getStatus, 7)
                 .set(MigrationTask::getFailureCode, null)
                 .set(MigrationTask::getFailureArgs, null)

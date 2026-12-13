@@ -117,7 +117,7 @@ CREATE TABLE IF NOT EXISTS "t_validation_report" (
     "dest_count" BIGINT,
     "diff_count" BIGINT,
     "diff_detail" TEXT,
-    "result" INT NOT NULL,
+    "result" INT NOT NULL, -- 校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）
     "create_time" TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY ("id")
 );

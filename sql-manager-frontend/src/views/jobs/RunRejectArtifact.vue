@@ -1,0 +1,177 @@
+<template>
+  <section class="reject-artifact" data-testid="reject-artifact" :aria-label="t('jobs.rejectArtifact.title')" :aria-busy="loading || downloading">
+    <h3>{{ t('jobs.rejectArtifact.title') }}</h3>
+    <p class="field-hint">{{ t('jobs.rejectArtifact.hint') }}</p>
+    <el-button native-type="button" :disabled="!scopeKey || downloading" :loading="loading" data-testid="load-reject-artifact" @click="loadObservation">{{ t(loaded ? 'jobs.rejectArtifact.refresh' : 'jobs.rejectArtifact.load') }}</el-button>
+    <p v-if="loading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.loading') }}</p>
+    <p v-if="readError" role="alert" class="inline-error">{{ readError }}</p>
+    <p v-if="!loaded && !loading && !readError" class="field-hint">{{ t('jobs.rejectArtifact.notLoaded') }}</p>
+    <p v-if="loaded && observation.state !== 'available'" role="status" class="field-hint">{{ t(observation.state === 'unavailable' ? 'jobs.rejectArtifact.unavailable' : 'jobs.rejectArtifact.unsupported') }}</p>
+    <template v-if="loaded && observation.state === 'available'">
+      <p role="status" class="reject-status" data-testid="reject-status">{{ statusLabel }}</p>
+      <template v-if="observation.status === 'CONFIRMED'">
+        <code class="artifact-id">{{ observation.artifact.artifactId }}</code>
+        <p data-testid="reject-count">{{ t('jobs.rejectArtifact.size', { rows: observation.artifact.rowCount, size: observation.artifact.sizeBytes }) }}</p>
+        <p v-if="observation.artifact.rowCount === 0" class="field-hint">{{ t('jobs.rejectArtifact.empty') }}</p>
+        <el-button native-type="button" :disabled="!scopeKey || loading" :loading="downloading" data-testid="download-reject-artifact" @click="downloadArtifact">{{ t('jobs.rejectArtifact.download') }}</el-button>
+      </template>
+      <p v-else class="field-hint">{{ t(observation.status === 'UNKNOWN' ? 'jobs.rejectArtifact.unknownHint' : 'jobs.rejectArtifact.notPublishedHint') }}</p>
+    </template>
+    <p v-if="downloading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.downloading') }}</p>
+    <p v-if="downloadError" role="alert" class="inline-error">{{ downloadError }}</p>
+  </section>
+</template>
+
+<script setup>
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
+import { getEtlRunRejectArtifact, downloadEtlRejectArtifact } from '@/api/etl'
+import { readRejectObservation, rejectRunKey } from './runRejectArtifact'
+
+const props = defineProps({ run: { type: Object, required: true }, flowId: { type: String, required: true }, active: { type: Boolean, default: false } })
+const { t } = useI18n()
+const user = useUserStore()
+const loaded = ref(false)
+const observation = shallowRef({ state: 'unavailable' })
+const loading = ref(false)
+const downloading = ref(false)
+const readError = ref('')
+const downloadError = ref('')
+const storageRevision = ref(0)
+let disposed = false
+let readSeq = 0
+let downloadSeq = 0
+let readController = null
+let downloadController = null
+const objectUrls = new Map()
+const scopeKey = computed(() => {
+  // Storage events revoke pending work even for an A→B→A token transition.
+  const revision = storageRevision.value
+  const runKey = rejectRunKey(props.run, props.flowId)
+  return props.active && user.canOperate && user.isIdentityReady && !!user.token
+    && user.token === localStorage.getItem('token') && ['ADMIN', 'DBA'].includes(user.userRole) && runKey
+    ? JSON.stringify([runKey, user.token, user.sessionRevision, user.userInfo?.id, user.userRole, revision]) : ''
+})
+const statusLabel = computed(() => t(observation.value.status === 'CONFIRMED' ? 'jobs.rejectArtifact.confirmed'
+  : observation.value.status === 'UNKNOWN' ? 'jobs.rejectArtifact.unknown' : 'jobs.rejectArtifact.notPublished'))
+
+function releaseUrl(url) {
+  const timer = objectUrls.get(url)
+  if (timer !== undefined) window.clearTimeout(timer)
+  URL.revokeObjectURL(url)
+  objectUrls.delete(url)
+}
+function invalidateDownload() {
+  ++downloadSeq
+  downloadController?.abort()
+  downloadController = null
+  downloading.value = false
+  downloadError.value = ''
+  for (const url of objectUrls.keys()) releaseUrl(url)
+}
+function reset() {
+  ++readSeq
+  readController?.abort()
+  readController = null
+  invalidateDownload()
+  loaded.value = loading.value = false
+  observation.value = { state: 'unavailable' }
+  readError.value = ''
+}
+function activeScope(key) {
+  return !disposed && !!key && key === scopeKey.value && user.token === localStorage.getItem('token')
+}
+function failureText(error, download = false) {
+  const status = error?.response?.status ?? error?.code
+  if (status === 401) return t('jobs.rejectArtifact.errors.auth')
+  if (status === 403) return t('jobs.rejectArtifact.errors.forbidden')
+  if (status === 404) return t('jobs.rejectArtifact.errors.notFound')
+  if (status === 409) return t('jobs.rejectArtifact.errors.unavailable')
+  if (status === 503) return t('jobs.rejectArtifact.errors.service')
+  return t(download ? 'jobs.rejectArtifact.errors.download' : 'jobs.rejectArtifact.errors.read')
+}
+async function loadObservation() {
+  const key = scopeKey.value
+  if (!activeScope(key)) return
+  const run = { ...props.run }
+  const flowId = props.flowId
+  const seq = ++readSeq
+  readController?.abort()
+  invalidateDownload()
+  readController = new AbortController()
+  loading.value = true
+  readError.value = ''
+  const active = () => activeScope(key) && seq === readSeq
+  try {
+    const result = await getEtlRunRejectArtifact(run.id, { signal: readController.signal })
+    if (!active()) return
+    observation.value = readRejectObservation(result, run, flowId)
+    loaded.value = true
+  } catch (error) {
+    if (active()) readError.value = failureText(error)
+  } finally {
+    if (active()) loading.value = false
+  }
+}
+async function downloadArtifact() {
+  const key = scopeKey.value
+  const current = observation.value
+  if (!activeScope(key) || loading.value || !loaded.value || current.state !== 'available' || current.status !== 'CONFIRMED') return
+  const selected = { ...current.artifact }
+  const signature = JSON.stringify(selected)
+  const listSeq = readSeq
+  const seq = ++downloadSeq
+  const runId = props.run.id
+  downloadController?.abort()
+  downloadController = new AbortController()
+  downloading.value = true
+  downloadError.value = ''
+  const active = () => activeScope(key) && seq === downloadSeq && listSeq === readSeq
+    && observation.value.status === 'CONFIRMED' && JSON.stringify(observation.value.artifact) === signature
+  try {
+    const blob = await downloadEtlRejectArtifact(runId, selected.artifactId, { signal: downloadController.signal })
+    if (!active()) return
+    if (!(blob instanceof Blob) || blob.type.split(';', 1)[0].trim().toLowerCase() !== 'application/x-ndjson'
+      || blob.size !== selected.sizeBytes) throw new Error('ETL_REJECT_ARTIFACT_INVALID_RESPONSE')
+    const bytes = await blob.arrayBuffer()
+    if (!active()) return
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes)
+    if (!active()) return
+    const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    if (hash !== selected.sha256) throw new Error('ETL_REJECT_ARTIFACT_INVALID_RESPONSE')
+    const url = URL.createObjectURL(blob)
+    objectUrls.set(url, window.setTimeout(() => releaseUrl(url), 60000))
+    if (!active()) { releaseUrl(url); return }
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `${selected.artifactId}.ndjson`
+    anchor.hidden = true
+    try { document.body.appendChild(anchor); anchor.click() } finally { anchor.remove() }
+  } catch (error) {
+    if (active()) downloadError.value = failureText(error, true)
+  } finally {
+    if (active()) downloading.value = false
+  }
+}
+function storageChanged(event) {
+  if (event.key === 'token' || event.key === null) { ++storageRevision.value; reset() }
+}
+watch(scopeKey, reset, { flush: 'sync' })
+window.addEventListener('storage', storageChanged)
+onBeforeUnmount(() => { disposed = true; reset(); window.removeEventListener('storage', storageChanged) })
+</script>
+
+<style scoped>
+.reject-artifact { display: grid; justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
+h3, p { margin: 0; }
+h3 { font-size: var(--workbench-font-section); }
+p { line-height: 1.6; overflow-wrap: anywhere; }
+.field-hint { color: var(--workbench-text-muted); }
+.inline-error { color: var(--el-color-danger); }
+.reject-status { font-weight: 600; }
+.artifact-id { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.reject-artifact :deep(.el-button) { max-width: 100%; height: auto; min-height: var(--workbench-control-height, 32px); white-space: normal; text-align: start; }
+.reject-artifact :deep(.el-button > span) { overflow-wrap: anywhere; white-space: normal; }
+.reject-artifact :deep(button:focus-visible) { outline: 2px solid var(--workbench-focus); outline-offset: 2px; scroll-margin-block-start: 200px; }
+</style>

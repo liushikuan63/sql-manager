@@ -126,6 +126,14 @@ export function getSourceTables(sourceId, schema) {
   })
 }
 
+export function getSourceColumns(sourceId, schema, table) {
+  return request({
+    url: `/sources/${sourceId}/columns`,
+    method: 'get',
+    params: { schema, table }
+  })
+}
+
 /**
  * 获取指定表的时间类型字段列表（v3.23：按时间迁移配置的下拉候选）
  * @param {number} sourceId 数据源 ID

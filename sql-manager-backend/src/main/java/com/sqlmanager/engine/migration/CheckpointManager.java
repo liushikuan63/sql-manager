@@ -16,6 +16,9 @@ import org.springframework.transaction.annotation.Transactional;
 
 import javax.annotation.Resource;
 import java.time.LocalDateTime;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -46,6 +49,28 @@ public class CheckpointManager {
     public static final String COMMIT_OUTCOME_UNKNOWN_CODE = "commitOutcomeUnknown";
     public static final String TARGET_ROW_MISMATCH_CODE = "targetRowMismatch";
     public static final String CHECKPOINT_RECONCILIATION_CODE = "checkpointReconciliationRequired";
+    public static final List<String> UNRESOLVED_FAILURE_CODES = Collections.unmodifiableList(Arrays.asList(
+            COMMIT_PENDING_CODE, COMMIT_OUTCOME_UNKNOWN_CODE, TARGET_ROW_MISMATCH_CODE,
+            CHECKPOINT_RECONCILIATION_CODE, "task." + COMMIT_PENDING_CODE,
+            "task." + COMMIT_OUTCOME_UNKNOWN_CODE, "task." + TARGET_ROW_MISMATCH_CODE,
+            "task." + CHECKPOINT_RECONCILIATION_CODE));
+
+    public static boolean hasUnresolvedFailureCode(String code) {
+        return UNRESOLVED_FAILURE_CODES.contains(code);
+    }
+
+    public void assertNoUnresolvedState(Long taskId) {
+        Long tasks = taskMapper.selectCount(new LambdaQueryWrapper<MigrationTask>()
+                .eq(MigrationTask::getId, taskId)
+                .in(MigrationTask::getFailureCode, UNRESOLVED_FAILURE_CODES));
+        Long shards = shardCkptMapper.selectCount(new LambdaQueryWrapper<MigrationShardCkpt>()
+                .eq(MigrationShardCkpt::getTaskId, taskId)
+                .eq(MigrationShardCkpt::getStatus, 3));
+        if (tasks == null || shards == null || tasks != 0L || shards != 0L) {
+            throw new CheckpointReconciliationRequiredException(
+                    "提交状态未确认，禁止清除断点或重新写入目标: taskId=" + taskId);
+        }
+    }
 
     /** 内存位点存储（运行期间快速读取） */
     private final Map<Long, CheckpointInfo> checkpointStore = new ConcurrentHashMap<>();
@@ -95,7 +120,10 @@ public class CheckpointManager {
             checkpointTime = LocalDateTime.now();
             int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                     .eq(MigrationTask::getId, taskId)
-                    .eq(MigrationTask::getStatus, 2)
+                    // Pause/cancel can arrive after the target has committed. The
+                    // live worker still owns its pending batch until JDBC cleanup
+                    // finishes, so acknowledge that batch without changing status.
+                    .in(MigrationTask::getStatus, 2, 5, 8)
                     .eq(MigrationTask::getFailureCode, COMMIT_PENDING_CODE)
                     .set(MigrationTask::getMigratedRows, migratedRows)
                     .set(MigrationTask::getLastPkValue, serialized)
@@ -138,9 +166,9 @@ public class CheckpointManager {
                 .eq(MigrationTask::getId, taskId)
                 .eq(MigrationTask::getStatus, 4)
                 .and(w -> w.isNull(MigrationTask::getFailureCode)
-                        .or().notIn(MigrationTask::getFailureCode,
-                                COMMIT_PENDING_CODE, COMMIT_OUTCOME_UNKNOWN_CODE,
-                                TARGET_ROW_MISMATCH_CODE))
+                        .or().notIn(MigrationTask::getFailureCode, UNRESOLVED_FAILURE_CODES))
+                .notInSql(MigrationTask::getId,
+                        "SELECT task_id FROM t_migration_shard_ckpt WHERE status = 3")
                 .set(MigrationTask::getStatus, 1)
                 .set(MigrationTask::getFailureCode, null)
                 .set(MigrationTask::getFailureArgs, null)
@@ -318,16 +346,23 @@ public class CheckpointManager {
      */
     @Transactional(rollbackFor = Exception.class)
     public void clearCheckpoint(Long taskId) {
+        assertNoUnresolvedState(taskId);
         // 清除数据库中的断点信息：必须用条件更新显式 SET NULL，
         // updateById 会跳过 null 字段，导致旧断点残留（已完成任务误报可续传）
         int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                 .eq(MigrationTask::getId, taskId)
+                .and(w -> w.isNull(MigrationTask::getFailureCode)
+                        .or().notIn(MigrationTask::getFailureCode, UNRESOLVED_FAILURE_CODES))
+                .notInSql(MigrationTask::getId,
+                        "SELECT task_id FROM t_migration_shard_ckpt WHERE status = 3")
                 .set(MigrationTask::getMigratedRows, 0L)
                 .set(MigrationTask::getLastPkValue, null)
                 .set(MigrationTask::getCheckpointTime, null));
         if (updated != 1) {
+            assertNoUnresolvedState(taskId);
             MigrationTask current = taskMapper.selectById(taskId);
             boolean alreadyClear = current != null
+                    && !hasUnresolvedFailureCode(current.getFailureCode())
                     && (current.getMigratedRows() == null || current.getMigratedRows() == 0L)
                     && current.getLastPkValue() == null
                     && current.getCheckpointTime() == null;
@@ -336,7 +371,10 @@ public class CheckpointManager {
             }
         }
         shardCkptMapper.delete(new LambdaQueryWrapper<MigrationShardCkpt>()
-                .eq(MigrationShardCkpt::getTaskId, taskId));
+                .eq(MigrationShardCkpt::getTaskId, taskId)
+                .and(w -> w.isNull(MigrationShardCkpt::getStatus)
+                        .or().ne(MigrationShardCkpt::getStatus, 3)));
+        assertNoUnresolvedState(taskId);
         checkpointStore.remove(taskId);
 
         log.info("断点位点已清除: taskId={}", taskId);

@@ -30,6 +30,9 @@ import java.util.Map;
 public class HealthController {
 
     @Autowired
+    private com.sqlmanager.config.RuntimeExecutionGate executionGate;
+
+    @Autowired
     private DataSource dataSource;
 
     @ApiOperation("健康检查")
@@ -52,8 +55,8 @@ public class HealthController {
     @ApiOperation("就绪检查")
     @GetMapping("/health/ready")
     public ResponseEntity<Result<Map<String, Object>>> ready() {
-        if (!managementDatabaseReachable()) {
-            return ResponseEntity.status(503).body(Result.fail(503, "管理数据库不可用"));
+        if (!executionGate.isReady() || !managementDatabaseReachable() || !executionGate.isReady()) {
+            return ResponseEntity.status(503).body(Result.fail(503, "运行门禁未就绪或管理数据库不可用"));
         }
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("status", "UP");
@@ -74,7 +77,7 @@ public class HealthController {
                 return rows.next();
             }
         } catch (Exception e) {
-            log.warn("就绪检查失败：管理数据库不可用: {}", e.getMessage());
+            log.warn("就绪检查失败：管理数据库不可用（诊断详情未公开）");
             return false;
         }
     }

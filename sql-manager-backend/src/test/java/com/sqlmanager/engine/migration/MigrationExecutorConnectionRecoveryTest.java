@@ -32,7 +32,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void fullyInitializesReplacementBeforePublishingAndClosingPreviousConnection() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         Connection previous = mock(Connection.class);
         Connection replacement = mock(Connection.class);
         MigrationContext context = MigrationContext.builder()
@@ -51,7 +51,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void closesRejectedReplacementAndKeepsPreviousConnectionPublished() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         Connection previous = mock(Connection.class);
         Connection replacement = mock(Connection.class);
         doThrow(new SQLException("cannot disable autocommit"))
@@ -72,7 +72,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void closesReplacementWhenIdentitySessionInitializationFails() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         Connection previous = mock(Connection.class);
         Connection replacement = mock(Connection.class);
         when(replacement.prepareStatement(anyString()))
@@ -99,7 +99,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void shardSourceReconnectDoesNotReplaceOrCloseTheSharedTaskConnection() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         Connection sharedTaskConnection = mock(Connection.class);
         Connection previousShardConnection = mock(Connection.class);
         Connection replacementShardConnection = mock(Connection.class);
@@ -121,7 +121,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void successfulExecutorReturnLeavesFinalCheckpointForController() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         CheckpointManager checkpointManager = mock(CheckpointManager.class);
         ReflectionTestUtils.setField(executor, "checkpointManager", checkpointManager);
         ReflectionTestUtils.setField(executor, "taskMapper", mock(MigrationTaskMapper.class));
@@ -153,7 +153,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void unboundedTimeFieldUsesFullTableCountAndClearsStaleTimeCursorState() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         BatchReader batchReader = mock(BatchReader.class);
         ReflectionTestUtils.setField(executor, "batchReader", batchReader);
         ReflectionTestUtils.setField(executor, "checkpointManager", mock(CheckpointManager.class));
@@ -185,7 +185,7 @@ class MigrationExecutorConnectionRecoveryTest {
     @Test
     void executorRejectsUnsupportedNoPrimaryKeySourcesBeforeOpeningConnections() {
         for (String dbType : Arrays.asList("MYSQL", "POSTGRESQL", "HIGHGO", "SQLSERVER", "UNKNOWN")) {
-            MigrationExecutor executor = new MigrationExecutor();
+            MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
             Connection source = mock(Connection.class);
             Connection target = mock(Connection.class);
             MigrationContext context = MigrationContext.builder()
@@ -209,7 +209,7 @@ class MigrationExecutorConnectionRecoveryTest {
 
     @Test
     void interruptedBatchDelayCannotCompleteWhenCountFailedAndSourceWasNotExhausted() throws Exception {
-        MigrationExecutor executor = new MigrationExecutor();
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
         BatchReader batchReader = mock(BatchReader.class);
         BatchWriter batchWriter = mock(BatchWriter.class);
         DataConverter dataConverter = mock(DataConverter.class);

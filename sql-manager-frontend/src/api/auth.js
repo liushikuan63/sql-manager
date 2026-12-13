@@ -20,6 +20,11 @@ export function login(username, password) {
   })
 }
 
+/** 身份恢复失败由恢复页面持续展示；401 仍由统一拦截器退出当前会话。 */
+export function getUserInfo() {
+  return request({ url: '/auth/userinfo', method: 'get', silent: true })
+}
+
 /**
  * 获取一次性 WebSocket 握手票据。
  * 请求层会在 Authorization 头中携带 JWT；票据接口失败由实时通道静默退避重试，

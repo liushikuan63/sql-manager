@@ -2,6 +2,8 @@ package com.sqlmanager.common.exception;
 
 import com.sqlmanager.common.i18n.I18nMessageService;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.common.security.ProjectAccessException;
+import com.sqlmanager.service.validation.ValidationRepairException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -31,6 +33,48 @@ public class GlobalExceptionHandler {
 
     @Autowired(required = false)
     private I18nMessageService messages;
+
+    @ExceptionHandler(ValidationRepairException.class)
+    public Result<?> handleValidationRepair(ValidationRepairException error) {
+        return Result.localizedFail(error.getStatus(),
+                text(error.getMessageKey(), "修复记录需要核对，暂不能执行此操作"), error.getMessageKey());
+    }
+
+    /** EXP-15A: project ACL denials keep a same-shape 404/403/409 and a stable message key. */
+    @ExceptionHandler(ProjectAccessException.class)
+    public Result<?> handleProjectAccess(ProjectAccessException error) {
+        return Result.localizedFail(error.getStatus(),
+                text(error.getMessageKey(), error.getMessage()), error.getMessageKey());
+    }
+
+    /** EXP-15B: secret API failures keep a stable status and message key. */
+    @ExceptionHandler(com.sqlmanager.common.security.SecretException.class)
+    public Result<?> handleSecret(com.sqlmanager.common.security.SecretException error) {
+        return Result.localizedFail(error.getStatus(),
+                text(error.getMessageKey(), error.getMessage()), error.getMessageKey());
+    }
+
+    /** EXP-15C: asset API failures carry a stable status and error code. */
+    @ExceptionHandler(com.sqlmanager.common.security.EtlAssetException.class)
+    public Result<?> handleEtlAsset(com.sqlmanager.common.security.EtlAssetException error) {
+        return Result.localizedFail(error.getStatus(), error.getMessage(), error.getErrorCode());
+    }
+
+    /** EXP-15B: an unavailable audit chain must surface as 503, never as an unrecorded success. */
+    @ExceptionHandler(com.sqlmanager.service.audit.AuditUnavailableException.class)
+    public Result<?> handleAuditUnavailable(com.sqlmanager.service.audit.AuditUnavailableException error) {
+        log.error("审计链不可用", error);
+        return Result.localizedFail(503, text("audit.unavailable", "审计服务不可用，操作已取消"),
+                "audit.unavailable");
+    }
+
+    /** A non-verifying stored audit chain fails closed; it is never silently rebuilt. */
+    @ExceptionHandler(com.sqlmanager.service.audit.AuditIntegrityException.class)
+    public Result<?> handleAuditIntegrity(com.sqlmanager.service.audit.AuditIntegrityException error) {
+        log.error("审计链校验失败", error);
+        return Result.localizedFail(503, text("audit.corrupt", "审计链校验失败，服务已拒绝该操作"),
+                "audit.corrupt");
+    }
 
     /** 业务异常：直接透传错误码与文案 */
     @ExceptionHandler(BusinessException.class)

@@ -6,6 +6,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZonedDateTime;
 
@@ -17,6 +19,52 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class DataConverterTemporalTest {
 
     private final DataConverter converter = new DataConverter();
+
+    @Test
+    void mysqlTimestampRowPreservesInstantAndUsesUtcCalendarForPlainTargetsInAnyJvmZone() {
+        java.util.TimeZone original = java.util.TimeZone.getDefault();
+        OffsetDateTime instant = OffsetDateTime.parse("2026-11-07T20:30:00.123456+08:00");
+        try {
+            for (String zone : new String[]{"UTC", "Asia/Shanghai"}) {
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone(zone));
+                MigrationContext context = MigrationContext.builder().srcDbType("MYSQL")
+                        .destDbType("POSTGRESQL").columnMappings(java.util.Collections.singletonList(
+                                MigrationContext.ColumnMapping.builder().srcTypeName("TIMESTAMP(6)")
+                                        .srcJdbcType(Types.TIMESTAMP).destTypeName("TIMESTAMP(6)")
+                                        .destJdbcType(Types.TIMESTAMP).build())).build();
+                Timestamp converted = (Timestamp) converter.convertRow(new Object[]{instant}, context)[0];
+                assertEquals(LocalDateTime.parse("2026-11-07T12:30:00.123456"), converted.toLocalDateTime());
+                context.setDestDbType("MYSQL");
+                assertSame(instant, converter.convertRow(new Object[]{instant}, context)[0]);
+            }
+        } finally {
+            java.util.TimeZone.setDefault(original);
+        }
+    }
+
+    @Test
+    void convertsLocalDateTimeWithoutLosingCalendarOrFractionalFields() {
+        LocalDateTime[] sources = {
+                LocalDateTime.parse("2026-01-02T00:00:00"),
+                LocalDateTime.parse("2024-02-29T23:59:59.123456789")
+        };
+        for (LocalDateTime source : sources) {
+            for (String target : new String[]{"TIMESTAMP", "TIMESTAMP(9)", "DATETIME(6)"}) {
+                Timestamp converted = (Timestamp) converter.convert(source, Types.TIMESTAMP,
+                        target, Types.TIMESTAMP);
+
+                assertEquals(source, converted.toLocalDateTime());
+                assertEquals(source.getNano(), converted.getNanos());
+            }
+        }
+    }
+
+    @Test
+    void rejectsLocalTimeAsTimestampWithoutAnExplicitCalendarDate() {
+        assertThrows(IllegalArgumentException.class,
+                () -> converter.convert(LocalTime.of(12, 30), Types.TIME,
+                        "TIMESTAMP", Types.TIMESTAMP));
+    }
 
     @Test
     void preservesStandardOffsetDateTimeForZoneAwareTargetsAndIsoTextFallback() {

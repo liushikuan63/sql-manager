@@ -148,7 +148,7 @@ CREATE TABLE IF NOT EXISTS "t_validation_report" (
 CREATE INDEX "idx_vr_task" ON "t_validation_report" ("task_id");
 COMMENT ON TABLE "t_validation_report" IS '数据校验报告表';
 COMMENT ON COLUMN "t_validation_report"."check_type" IS '校验方式: 1=行数比对,2=主键哈希,3=抽样字段';
-COMMENT ON COLUMN "t_validation_report"."result" IS '校验结论: 1=一致,2=不一致';
+COMMENT ON COLUMN "t_validation_report"."result" IS '校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）';
 
 -- ============================================================
 -- 3.6 操作日志表

@@ -32,7 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * 主键哈希校验器。
+ * 主键集合校验器。内部摘要仅覆盖主键值，不证明非主键字段内容一致。
  *
  * <p>源端按主键顺序流式读取，并以目标端方言允许的 {@code IN} 参数上限分片查询。摘要一致时
  * 不再做逐项比较；摘要不一致时，才计算实际缺失/多余的主键集合，因此 {@code diffCount}
@@ -59,10 +59,12 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
         long start = System.currentTimeMillis();
         long diffCount = 0;
         List<String> diffDetails = new ArrayList<>();
+        context.getDetails().clear();
+        context.setDetailsTruncated(false);
 
         try {
             if (context.getPrimaryKeyColumns() == null || context.getPrimaryKeyColumns().size() != 1) {
-                return failedResult(start, "主键哈希校验当前要求表具有单列主键");
+                return failedResult(start, "validation.unsupportedPrimaryKey");
             }
 
             String pkCol = context.getPrimaryKeyColumns().get(0);
@@ -73,8 +75,8 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
             String srcPk = SqlDialectUtil.quoteIdentifier(pkCol, context.getSrcDbType());
             String destPk = SqlDialectUtil.quoteIdentifier(pkCol, context.getDestDbType());
 
-            long srcCount = getCount(context.getSourceConnection(), srcTable);
-            long destCount = getCount(context.getTargetConnection(), destTable);
+            long srcCount = getCount(context.getSourceConnection(), srcTable, context.getSourcePredicate());
+            long destCount = getCount(context.getTargetConnection(), destTable, null);
             int configuredShardSize = context.getShardSize() > 0
                     ? context.getShardSize() : DEFAULT_SAFE_IN_PARAMETER_LIMIT;
             int targetShardSize = Math.max(1, Math.min(configuredShardSize, inParameterLimit(context.getDestDbType())));
@@ -86,17 +88,18 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
             try (Statement srcStmt = context.getSourceConnection().createStatement()) {
                 srcStmt.setFetchSize(targetShardSize);
                 try (ResultSet srcRs = srcStmt.executeQuery("SELECT " + srcPk + " FROM " + srcTable
+                        + ValidationQueryScope.where(context.getSourcePredicate())
                         + " ORDER BY " + srcPk)) {
                     List<Object> shardValues = new ArrayList<>(targetShardSize);
                     while (srcRs.next()) {
                         shardValues.add(srcRs.getObject(1));
                         if (shardValues.size() == targetShardSize) {
                             ShardComparison comparison = compareShard(context.getTargetConnection(), destTable, destPk,
-                                    shardValues, sourceShardCount);
+                                    shardValues, sourceShardCount, context);
                             if (!comparison.matches) {
                                 requireReverseScan = true;
                                 diffCount += comparison.missingValues.size();
-                                diffDetails.add(comparison.describe("目标端缺失主键"));
+                                if (diffDetails.size() < ValidationDetails.LIMIT) diffDetails.add(comparison.describe("目标端缺失主键"));
                             }
                             sourceShardCount++;
                             shardValues.clear();
@@ -104,11 +107,11 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
                     }
                     if (!shardValues.isEmpty()) {
                         ShardComparison comparison = compareShard(context.getTargetConnection(), destTable, destPk,
-                                shardValues, sourceShardCount);
+                                shardValues, sourceShardCount, context);
                         if (!comparison.matches) {
                             requireReverseScan = true;
                             diffCount += comparison.missingValues.size();
-                            diffDetails.add(comparison.describe("目标端缺失主键"));
+                            if (diffDetails.size() < ValidationDetails.LIMIT) diffDetails.add(comparison.describe("目标端缺失主键"));
                         }
                         sourceShardCount++;
                     }
@@ -119,7 +122,7 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
             if (requireReverseScan || srcCount != destCount) {
                 ReverseComparison reverse = collectUnexpectedTargetValues(
                         context.getTargetConnection(), destTable, destPk,
-                        context.getSourceConnection(), srcTable, srcPk, sourceShardSize, diffDetails);
+                        context.getSourceConnection(), srcTable, srcPk, sourceShardSize, diffDetails, context);
                 diffCount += reverse.unexpectedCount;
                 log.debug("主键哈希反向核对完成: taskId={}, 目标分片数={}, 目标多余键数={}",
                         context.getTaskId(), reverse.shardCount, reverse.unexpectedCount);
@@ -129,7 +132,8 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
             // 集合差精确覆盖；若只有计数不等，至少报告其不可抵消的差额而不是把整片标为差异。
             if (diffCount == 0 && srcCount != destCount) {
                 diffCount = Math.abs(srcCount - destCount);
-                diffDetails.add(String.format("源端/目标端行数不一致: src=%d, dest=%d", srcCount, destCount));
+                if (diffDetails.size() < ValidationDetails.LIMIT) diffDetails.add(String.format("源端/目标端行数不一致: src=%d, dest=%d", srcCount, destCount));
+                ValidationDetails.add(context, "ROW_COUNT_MISMATCH", null, null, srcCount, destCount);
             }
 
             long duration = System.currentTimeMillis() - start;
@@ -146,10 +150,12 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
                     .diffDetail(diffDetails.isEmpty() ? null : String.join("\n", diffDetails))
                     .result(result)
                     .durationMs(duration)
+                    .details(new ArrayList<>(context.getDetails()))
+                    .detailsTruncated(context.isDetailsTruncated())
                     .build();
         } catch (Exception e) {
             log.error("主键哈希校验失败: taskId={}", context.getTaskId(), e);
-            return failedResult(start, "校验执行异常: " + e.getMessage());
+            return failedResult(start, "validation.executionFailed");
         }
     }
 
@@ -175,22 +181,23 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
     }
 
     private ShardComparison compareShard(Connection lookupConnection, String lookupTable, String lookupPk,
-                                         List<Object> expectedValues, int shardIndex) throws Exception {
-        List<Object> actualValues = selectValuesByPrimaryKey(lookupConnection, lookupTable, lookupPk, expectedValues);
+                                         List<Object> expectedValues, int shardIndex, ValidationContext context) throws Exception {
+        List<Object> actualValues = selectValuesByPrimaryKey(lookupConnection, lookupTable, lookupPk, expectedValues, null);
         String expectedHash = md5(expectedValues);
         String actualHash = md5(actualValues);
         if (expectedHash.equals(actualHash)) {
             return new ShardComparison(shardIndex, expectedValues.size(), expectedHash, actualHash,
                     true, Collections.emptyList());
         }
-        return new ShardComparison(shardIndex, expectedValues.size(), expectedHash, actualHash,
-                false, valuesMissingFrom(expectedValues, actualValues));
+        List<Object> missing = valuesMissingFrom(expectedValues, actualValues);
+        for (Object value : missing) ValidationDetails.add(context, "MISSING_TARGET_ROW", canonicalValue(value), null, value, null);
+        return new ShardComparison(shardIndex, expectedValues.size(), expectedHash, actualHash, false, missing);
     }
 
     private ReverseComparison collectUnexpectedTargetValues(Connection targetConnection, String targetTable,
                                                              String targetPk, Connection sourceConnection,
                                                              String sourceTable, String sourcePk, int shardSize,
-                                                             List<String> diffDetails) throws Exception {
+                                                             List<String> diffDetails, ValidationContext context) throws Exception {
         long unexpectedCount = 0;
         int shardIndex = 0;
         try (Statement targetStmt = targetConnection.createStatement()) {
@@ -202,14 +209,14 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
                     targetValues.add(targetRs.getObject(1));
                     if (targetValues.size() == shardSize) {
                         unexpectedCount += appendUnexpectedDetail(sourceConnection, sourceTable, sourcePk,
-                                targetValues, shardIndex, diffDetails);
+                                targetValues, shardIndex, diffDetails, context);
                         shardIndex++;
                         targetValues.clear();
                     }
                 }
                 if (!targetValues.isEmpty()) {
                     unexpectedCount += appendUnexpectedDetail(sourceConnection, sourceTable, sourcePk,
-                            targetValues, shardIndex, diffDetails);
+                            targetValues, shardIndex, diffDetails, context);
                     shardIndex++;
                 }
             }
@@ -218,8 +225,8 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
     }
 
     private long appendUnexpectedDetail(Connection sourceConnection, String sourceTable, String sourcePk,
-                                        List<Object> targetValues, int shardIndex, List<String> diffDetails) throws Exception {
-        List<Object> sourceValues = selectValuesByPrimaryKey(sourceConnection, sourceTable, sourcePk, targetValues);
+                                        List<Object> targetValues, int shardIndex, List<String> diffDetails, ValidationContext context) throws Exception {
+        List<Object> sourceValues = selectValuesByPrimaryKey(sourceConnection, sourceTable, sourcePk, targetValues, context.getSourcePredicate());
         String targetHash = md5(targetValues);
         String sourceHash = md5(sourceValues);
         if (targetHash.equals(sourceHash)) {
@@ -227,20 +234,21 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
         }
         List<Object> unexpected = valuesMissingFrom(targetValues, sourceValues);
         if (!unexpected.isEmpty()) {
-            diffDetails.add(new ShardComparison(shardIndex, targetValues.size(), targetHash, sourceHash,
+            for (Object value : unexpected) ValidationDetails.add(context, "UNEXPECTED_TARGET_ROW", canonicalValue(value), null, null, value);
+            if (diffDetails.size() < ValidationDetails.LIMIT) diffDetails.add(new ShardComparison(shardIndex, targetValues.size(), targetHash, sourceHash,
                     false, unexpected).describe("目标端多余主键"));
         }
         return unexpected.size();
     }
 
     private List<Object> selectValuesByPrimaryKey(Connection connection, String table, String primaryKey,
-                                                   List<Object> values) throws Exception {
+                                                   List<Object> values, String predicate) throws Exception {
         if (values.isEmpty()) {
             return Collections.emptyList();
         }
         String placeholders = String.join(", ", Collections.nCopies(values.size(), "?"));
         String sql = "SELECT " + primaryKey + " FROM " + table + " WHERE " + primaryKey
-                + " IN (" + placeholders + ")";
+                + " IN (" + placeholders + ")" + ValidationQueryScope.and(predicate);
         List<Object> result = new ArrayList<>(values.size());
         try (PreparedStatement ps = connection.prepareStatement(sql)) {
             for (int i = 0; i < values.size(); i++) {
@@ -277,10 +285,13 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
         return missing;
     }
 
-    private long getCount(Connection conn, String table) throws Exception {
+    private long getCount(Connection conn, String table, String predicate) throws Exception {
         try (Statement stmt = conn.createStatement();
-             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM " + table)) {
-            return rs.next() ? rs.getLong(1) : 0;
+             ResultSet rs = stmt.executeQuery("SELECT COUNT(*) FROM " + table + ValidationQueryScope.where(predicate))) {
+            if (!rs.next()) throw new java.sql.SQLException("COUNT returned no row");
+            long count = rs.getLong(1);
+            if (rs.wasNull() || count < 0) throw new java.sql.SQLException("COUNT returned an invalid value");
+            return count;
         }
     }
 
@@ -416,8 +427,8 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
     private ValidationResult failedResult(long start, String detail) {
         return ValidationResult.builder()
                 .checkType(getCheckType())
-                .result(2)
-                .diffDetail(detail)
+                .result(3)
+                .errorKey(detail)
                 .durationMs(System.currentTimeMillis() - start)
                 .build();
     }

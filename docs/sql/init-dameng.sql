@@ -172,7 +172,7 @@ COMMENT ON COLUMN "t_validation_report"."src_count" IS '源端记录数';
 COMMENT ON COLUMN "t_validation_report"."dest_count" IS '目标端记录数';
 COMMENT ON COLUMN "t_validation_report"."diff_count" IS '差异行数';
 COMMENT ON COLUMN "t_validation_report"."diff_detail" IS '差异明细JSON';
-COMMENT ON COLUMN "t_validation_report"."result" IS '校验结论: 1=一致,2=不一致';
+COMMENT ON COLUMN "t_validation_report"."result" IS '校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）';
 COMMENT ON COLUMN "t_validation_report"."create_time" IS '校验时间';
 COMMENT ON TABLE "t_validation_report" IS '数据校验报告表';
 

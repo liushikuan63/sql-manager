@@ -1,6 +1,7 @@
 package com.sqlmanager.engine.migration;
 
 import com.sqlmanager.common.util.SqlDialectUtil;
+import com.sqlmanager.common.util.JdbcTemporalValues;
 import lombok.extern.slf4j.Slf4j;
 
 import java.sql.Connection;
@@ -145,7 +146,7 @@ public class BatchWriter {
             for (Object[] row : rows) {
                 // v3.18：DataConverter 已在读取阶段将 LOB 物料化为 byte[]/String，
                 // 此处统一 setObject 写入，避免流式写（getBinaryStream）耦合源库慢速 LOB 读取导致写批阻塞
-                bindRow(ps, row, columnCount);
+                bindRow(ps, row, context);
                 ps.addBatch();
             }
 
@@ -209,7 +210,7 @@ public class BatchWriter {
                     if (!conn.getAutoCommit()) {
                         savepoint = conn.setSavepoint();
                     }
-                    bindRow(ps, row, columnCount);
+                    bindRow(ps, row, context);
                     ps.executeUpdate();
                 } catch (SQLException e) {
                     if (!isUniqueConstraintViolation(e)) {
@@ -241,9 +242,10 @@ public class BatchWriter {
         }
     }
 
-    private void bindRow(PreparedStatement ps, Object[] row, int columnCount) throws SQLException {
-        for (int i = 0; i < columnCount; i++) {
-            ps.setObject(i + 1, row[i]);
+    private void bindRow(PreparedStatement ps, Object[] row, MigrationContext context) throws SQLException {
+        for (int i = 0; i < context.getColumnMappings().size(); i++) {
+            JdbcTemporalValues.bind(ps, i + 1, row[i], context.getDestDbType(),
+                    context.getColumnMappings().get(i).getDestTypeName());
         }
     }
 
@@ -266,7 +268,9 @@ public class BatchWriter {
         try (PreparedStatement ps = conn.prepareStatement(primaryKeyBinding.existsSql)) {
             applyQueryTimeout(ps);
             for (int i = 0; i < primaryKeyBinding.rowIndexes.size(); i++) {
-                ps.setObject(i + 1, row[primaryKeyBinding.rowIndexes.get(i)]);
+                int rowIndex = primaryKeyBinding.rowIndexes.get(i);
+                JdbcTemporalValues.bind(ps, i + 1, row[rowIndex], context.getDestDbType(),
+                        context.getColumnMappings().get(rowIndex).getDestTypeName());
             }
             try (ResultSet rs = ps.executeQuery()) {
                 return rs.next();

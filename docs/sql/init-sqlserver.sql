@@ -127,7 +127,7 @@ CREATE TABLE [t_validation_report] (
     [dest_count]  BIGINT,
     [diff_count]  BIGINT,
     [diff_detail] NVARCHAR(MAX),
-    [result]      INT NOT NULL,
+    [result]      INT NOT NULL, -- 校验结论: 0=未完成,1=一致,2=不一致,3=失败/取消/中断（未判定）
     [create_time] DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
     CONSTRAINT [PK_t_validation_report] PRIMARY KEY CLUSTERED ([id])
 );

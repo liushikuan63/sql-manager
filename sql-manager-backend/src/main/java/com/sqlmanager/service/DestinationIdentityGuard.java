@@ -47,6 +47,12 @@ public final class DestinationIdentityGuard {
         return new Lease(lock);
     }
 
+    /** A maintenance request reports a conflict immediately while another admission owns the target. */
+    public static Lease tryAcquire(DataSource dataSource) {
+        ReentrantLock lock = LOCKS.computeIfAbsent(fingerprint(dataSource), ignored -> new ReentrantLock(true));
+        return lock.tryLock() ? new Lease(lock) : null;
+    }
+
     private static String normalizeDbType(String dbType) {
         String normalized = normalize(dbType).replace("_", "").replace("-", "")
                 .toUpperCase(Locale.ROOT);

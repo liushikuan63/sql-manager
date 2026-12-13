@@ -10,19 +10,26 @@ import java.sql.Connection;
 @Component
 public class JdbcConnectionFactory {
 
-    private final DataSourcePasswordCipher passwordCipher;
+    private final DataSourceCredentialResolver credentials;
+    private final com.sqlmanager.config.RuntimeExecutionGate executionGate;
 
-    public JdbcConnectionFactory(DataSourcePasswordCipher passwordCipher) {
-        this.passwordCipher = passwordCipher;
+    public JdbcConnectionFactory(DataSourceCredentialResolver credentials,
+                                 com.sqlmanager.config.RuntimeExecutionGate executionGate) {
+        this.credentials = credentials;
+        this.executionGate = executionGate;
     }
 
     /** Opens a connection using a password read from persistent storage. */
     public Connection getConnection(DataSource dataSource) throws Exception {
-        return JdbcUtil.getConnection(dataSource, passwordCipher.decrypt(dataSource.getPassword()));
+        executionGate.assertOwnershipHeld();
+        Connection connection = JdbcUtil.getConnection(dataSource, credentials.password(dataSource));
+        return com.sqlmanager.config.OwnershipCheckedJdbc.wrap(connection, executionGate::assertOwnershipHeld);
     }
 
     /** Opens a transient connection using a password supplied by the current request. */
     public Connection getConnectionWithPlainPassword(DataSource dataSource, String password) throws Exception {
-        return JdbcUtil.getConnection(dataSource, password);
+        executionGate.assertReady();
+        Connection connection = JdbcUtil.getConnection(dataSource, password);
+        return com.sqlmanager.config.OwnershipCheckedJdbc.wrap(connection, executionGate::assertOwnershipHeld);
     }
 }

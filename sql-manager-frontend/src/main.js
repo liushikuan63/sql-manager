@@ -23,6 +23,7 @@ import 'element-plus/es/components/message-box/style/css'
 
 // 暗色主题变量（html 根元素挂 .dark 类时激活，见 App.vue 主题切换逻辑）
 import 'element-plus/theme-chalk/dark/css-vars.css'
+import './workbench.css'
 
 // 项目实际使用到的 Element Plus 图标清单（按需注册）
 import {

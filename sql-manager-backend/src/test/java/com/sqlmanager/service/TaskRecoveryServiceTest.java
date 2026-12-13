@@ -55,7 +55,7 @@ class TaskRecoveryServiceTest {
         // sweep precede the two per-task CAS updates.
         when(mapper.update(isNull(), any())).thenReturn(0, 0, 0, 1, 0);
 
-        TaskRecoveryService service = new TaskRecoveryService();
+        TaskRecoveryService service = com.sqlmanager.config.TestExecutionGate.wire(new TaskRecoveryService());
         ReflectionTestUtils.setField(service, "taskMapper", mapper);
         ReflectionTestUtils.setField(service, "shardCkptMapper", mock(MigrationShardCkptMapper.class));
         ReflectionTestUtils.setField(service, "wsEventEndpoint", endpoint);
@@ -187,7 +187,7 @@ class TaskRecoveryServiceTest {
                                         WsEventEndpoint endpoint,
                                         RowCountPrefetchService prefetchService,
                                         TaskController taskController) {
-        TaskRecoveryService service = new TaskRecoveryService();
+        TaskRecoveryService service = com.sqlmanager.config.TestExecutionGate.wire(new TaskRecoveryService());
         ReflectionTestUtils.setField(service, "taskMapper", mapper);
         ReflectionTestUtils.setField(service, "shardCkptMapper", shardMapper);
         ReflectionTestUtils.setField(service, "wsEventEndpoint", endpoint);

@@ -21,6 +21,8 @@ import com.sqlmanager.engine.migration.MigrationExecutor;
 import com.sqlmanager.engine.migration.MigrationMode;
 import com.sqlmanager.engine.validation.RowCountValidator;
 import com.sqlmanager.engine.validation.ValidationExecutor;
+import com.sqlmanager.engine.validation.ValidationQueryScope;
+import com.sqlmanager.engine.validation.ValidationScopeException;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
@@ -80,6 +82,15 @@ public class TaskController {
     private MigrationTaskMapper taskMapper;
 
     @Autowired
+    private com.sqlmanager.service.ProjectAccessService projectAccess;
+
+    @Autowired
+    private com.sqlmanager.service.TaskPhaseService taskPhases;
+
+    @Autowired
+    private com.sqlmanager.service.TaskDiagnosticsService taskDiagnostics;
+
+    @Autowired
     private MigrationExecutor migrationExecutor;
 
     @Autowired
@@ -89,6 +100,15 @@ public class TaskController {
     private DataSourceMapper dataSourceMapper;
 
     @Autowired
+    private com.sqlmanager.config.RuntimeExecutionGate executionGate;
+
+    @Autowired
+    private com.sqlmanager.service.etl.EtlAdmissionGuard etlAdmission;
+
+    @Autowired
+    private com.sqlmanager.service.validation.ValidationRepairGuard repairGuard;
+
+    @Autowired
     private JdbcConnectionFactory jdbcConnectionFactory;
 
     @Autowired
@@ -96,6 +116,9 @@ public class TaskController {
 
     @Autowired
     private RowCountValidator rowCountValidator;
+
+    @Autowired
+    private com.sqlmanager.service.validation.ValidationJobService validationJobService;
 
     @Autowired
     private ValidationReportMapper validationReportMapper;
@@ -346,6 +369,7 @@ public class TaskController {
     public enum SubmitStatus { SUBMITTED, REJECTED }
 
     private SubmitStatus safeSubmit(Runnable task) {
+        executionGate.assertReady();
         try {
             if (executorService.isShutdown()) {
                 return SubmitStatus.REJECTED;
@@ -366,6 +390,7 @@ public class TaskController {
      * persisted status of 7 before it can enter {@link #executeMigration}.
      */
     private boolean enqueueMigration(MigrationTask task, int expectedStatus) {
+        executionGate.assertReady();
         Long taskId = task.getId();
         if (expectedStatus != 1 && expectedStatus != 4 && expectedStatus != 5) {
             return false;
@@ -391,6 +416,8 @@ public class TaskController {
             if (!taskSchedulingService.markQueued(taskId, task.getProjectId(), expectedStatus)) {
                 return false;
             }
+        } catch (com.sqlmanager.service.validation.ValidationRepairException protectedRepair) {
+            throw protectedRepair;
         } catch (RuntimeException e) {
             // The transaction may have committed status=7 even though the proxy
             // lost the commit acknowledgement. Keep an owner and reconcile the
@@ -446,6 +473,7 @@ public class TaskController {
      * only after all selected parent tasks have durably reached COMPLETED.
      */
     private DependencySubmission submitDependencyAware(List<MigrationTask> requestedTasks) {
+        executionGate.assertReady();
         if (requestedTasks == null || requestedTasks.isEmpty()) {
             return DependencySubmission.empty();
         }
@@ -472,6 +500,16 @@ public class TaskController {
         if (source == null) {
             throw new DependencyRejectedException("task.dependencyPlan.sourceMissing",
                     "源数据源不存在，无法分析强关联");
+        }
+        try {
+            for (MigrationTask task : requestedTasks) {
+                if (!Integer.valueOf(MigrationMode.STRUCTURE_ONLY).equals(task.getMigrateMode())) {
+                    ValidationQueryScope.sourcePredicate(task, source.getDbType());
+                }
+            }
+        } catch (ValidationScopeException unsupported) {
+            throw new DependencyRejectedException("project.task.filterUnsupported",
+                    "当前源库或过滤表达式不支持可靠的范围迁移，请简化过滤或改用受支持源库", unsupported);
         }
         DataSource destination = dataSourceMapper.selectById(project.getDestSourceId());
         if (destination == null) {
@@ -734,6 +772,9 @@ public class TaskController {
             releaseDependencyPlan(plan, planKey);
             log.info("强关联任务组排队状态已变化，整组未提交: {}", e.getMessage());
             return 0;
+        } catch (com.sqlmanager.service.validation.ValidationRepairException protectedRepair) {
+            releaseDependencyPlan(plan, planKey);
+            throw protectedRepair;
         } catch (RuntimeException e) {
             // A transaction-proxy exception can mean "commit succeeded but the
             // acknowledgement was lost". Do not release the plan ownership until
@@ -771,6 +812,14 @@ public class TaskController {
     }
 
     void executeDependencyPlan(ProjectDependencyPlanner.DependencyPlan plan) {
+        try (com.sqlmanager.service.etl.EtlAdmissionGuard.LegacyLease ignored = etlAdmission.enterLegacy()) {
+            executeAdmittedDependencyPlan(plan);
+        } catch (com.sqlmanager.service.etl.EtlFlowException denied) {
+            failQueuedDependencyPlan(plan, denied);
+        }
+    }
+
+    private void executeAdmittedDependencyPlan(ProjectDependencyPlanner.DependencyPlan plan) {
         String planKey = dependencyPlanKey(plan);
         for (MigrationTask planned : plan.getOrderedTasks()) {
             RuntimeException lastFailure = null;
@@ -891,17 +940,40 @@ public class TaskController {
             recordDeferredConstraintFailure(relations, "目标数据源不存在，无法补建外键约束");
             return;
         }
-        try (Connection connection = jdbcConnectionFactory.getConnection(destination)) {
-            TargetConstraintInstaller.InstallResult result = targetConstraintInstaller.install(
-                    connection, destination.getDbType(), relations,
-                    deferredConstraintEndpoints(plan, relations));
-            log.info("强关联任务组延迟外键补建完成: created={}, alreadyPresent={}, duplicate={}",
-                    result.getCreatedCount(), result.getAlreadyPresent().size(),
-                    result.getDuplicateRelations().size());
+        try (DestinationIdentityGuard.Lease ignored = DestinationIdentityGuard.acquire(destination)) {
+            repairGuard.assertTaskSafe(anchor.getId());
+            Set<Long> childIds = new LinkedHashSet<>();
+            for (ProjectDependencyPlanner.ForeignKeyRelation relation : relations) childIds.add(relation.getChildTaskId());
+            if (validationJobService.hasActiveJobs(childIds)) throw new IllegalStateException("校验占用目标表，延迟约束未安装");
+            recordConstraintPhases(relations, "RUNNING", null);
+            try (Connection connection = jdbcConnectionFactory.getConnection(destination)) {
+                connection.setAutoCommit(true);
+                TargetConstraintInstaller.InstallResult result = targetConstraintInstaller.install(
+                        connection, destination.getDbType(), relations,
+                        deferredConstraintEndpoints(plan, relations));
+                log.info("强关联任务组延迟外键补建完成: created={}, alreadyPresent={}, duplicate={}",
+                        result.getCreatedCount(), result.getAlreadyPresent().size(),
+                        result.getDuplicateRelations().size());
+            }
+            recordConstraintPhases(relations, "SUCCEEDED", null);
+            for (Long childId : childIds) {
+                MigrationTask current = taskMapper.selectById(childId);
+                if (current != null) clearDeferredConstraintWarning(childId, current.getExecutionGeneration());
+            }
         } catch (Exception e) {
             String reason = safeMessage(e);
             log.error("强关联任务组延迟外键补建失败，目标结构可能缺少源端外键: {}", reason, e);
             recordDeferredConstraintFailure(relations, reason);
+        }
+    }
+
+    private void recordConstraintPhases(List<ProjectDependencyPlanner.ForeignKeyRelation> relations,
+                                        String status, String failureCode) {
+        Set<Long> children = new LinkedHashSet<>();
+        for (ProjectDependencyPlanner.ForeignKeyRelation relation : relations) children.add(relation.getChildTaskId());
+        for (Long childId : children) {
+            MigrationTask current = taskMapper.selectById(childId);
+            if (current != null) taskPhases.record(childId, current.getExecutionGeneration(), "CONSTRAINT", status, failureCode, null);
         }
     }
 
@@ -984,12 +1056,10 @@ public class TaskController {
         }
         for (Long taskId : childTaskIds) {
             try {
-                taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
-                        .eq(MigrationTask::getId, taskId)
-                        .set(MigrationTask::getFailureCode, "deferredConstraintFailed")
-                        .set(MigrationTask::getLastError, message));
                 MigrationTask current = taskMapper.selectById(taskId);
                 if (current != null) {
+                    taskPhases.record(taskId, current.getExecutionGeneration(), "CONSTRAINT", "FAILED", "CONSTRAINT_INSTALL_FAILED", null);
+                    recordDeferredConstraintWarning(taskId, current.getExecutionGeneration(), message);
                     publishStatus(current, current.getStatus() == null ? 3 : current.getStatus(),
                             current.getMigratedRows(), current.getTotalRows(), message);
                 }
@@ -1086,6 +1156,7 @@ public class TaskController {
      * registering its claim without depending on clock accuracy.
      */
     void sweepOrphanQueuedTasks() {
+        if (!executionGate.isReady()) { return; }
         List<MigrationTask> queued = taskMapper.selectList(
                 new LambdaQueryWrapper<MigrationTask>()
                         .eq(MigrationTask::getStatus, 7));
@@ -1164,6 +1235,7 @@ public class TaskController {
     }
 
     private void attemptDependencyRecovery(DependencyRecovery recovery) {
+        if (!executionGate.isReady()) { return; }
         for (Long taskId : new ArrayList<>(recovery.unresolvedTaskIds)) {
             if (Thread.currentThread().isInterrupted()) {
                 return;
@@ -1311,11 +1383,7 @@ public class TaskController {
         if (task == null) {
             return false;
         }
-        String code = task.getFailureCode();
-        return CheckpointManager.COMMIT_PENDING_CODE.equals(code)
-                || CheckpointManager.COMMIT_OUTCOME_UNKNOWN_CODE.equals(code)
-                || CheckpointManager.TARGET_ROW_MISMATCH_CODE.equals(code)
-                || CheckpointManager.CHECKPOINT_RECONCILIATION_CODE.equals(code);
+        return CheckpointManager.hasUnresolvedFailureCode(task.getFailureCode());
     }
 
     private String joinIds(Collection<Long> ids) {
@@ -1464,6 +1532,7 @@ public class TaskController {
      * check also closes the narrow window before that context has been fully constructed.
      */
     private void assertTaskStillRunnable(Long taskId, MigrationContext context) {
+        executionGate.assertOwnershipHeld();
         if (context != null && context.isCancelled()) {
             throw new TaskStoppedException("任务已被暂停或取消");
         }
@@ -1498,7 +1567,7 @@ public class TaskController {
         MigrationContext context = runningContexts.get(task.getId());
         if (context != null) {
             context.setCancelled(true);
-            interruptJdbcQuietly(context);
+            interruptSourceJdbcQuietly(context);
         }
         publishStatus(task, 5, null);
         return true;
@@ -1670,6 +1739,7 @@ public class TaskController {
      * 不在范围，不会被重复启动。仅启动触发一次，任务失败落库为失败(4)，等待人工/下次启动，不无限重试（安全护栏）。
      */
     public void autoResumePendingTasks() {
+        executionGate.assertReady();
         try {
             List<MigrationTask> pending = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
                     .in(MigrationTask::getStatus, 1, 4, 5)
@@ -1804,12 +1874,171 @@ public class TaskController {
      * 获取任务实时进度（含速率、ETA、批次信息、断点位点）
      * 前端每 5 秒轮询一次此接口
      */
+    @GetMapping("/{taskId}/phases")
+    @ApiOperation("查询当前执行代次的持久化阶段事实，旧任务未记录阶段返回 UNKNOWN")
+    public Result<Map<String, Object>> phases(@PathVariable Long taskId) {
+        MigrationTask task = taskMapper.selectById(taskId);
+        if (task == null) return Result.fail(404, "任务不存在");
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("executionGeneration", task.getExecutionGeneration());
+            minimal.put("phases", minimalPhases(taskPhases.view(taskId, task.getExecutionGeneration())));
+            return Result.success(minimal);
+        }
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("taskId", taskId); data.put("executionGeneration", task.getExecutionGeneration());
+        data.put("phases", taskPhases.view(taskId, task.getExecutionGeneration()));
+        return Result.success(data);
+    }
+
+    private static List<Map<String, Object>> minimalPhases(List<Map<String, Object>> phases) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> phase : phases) {
+            Map<String, Object> summary = new LinkedHashMap<>();
+            summary.put("phase", phase.get("phase"));
+            summary.put("status", phase.get("status"));
+            summary.put("updatedAt", phase.get("updatedAt"));
+            result.add(summary);
+        }
+        return result;
+    }
+
+    @GetMapping("/{taskId}/diagnostics")
+    @com.sqlmanager.config.RequireRoles({"ADMIN", "DBA"})
+    @ApiOperation("只读导出绑定当前任务及代次的脱敏提交诊断包")
+    public Result<Map<String, Object>> diagnostics(@PathVariable Long taskId) {
+        MigrationTask task = taskMapper.selectById(taskId);
+        if (task == null) return Result.fail(404, "任务不存在");
+        return Result.success(taskDiagnostics.snapshot(task));
+    }
+
+    @PostMapping("/{taskId}/constraints/retry")
+    @com.sqlmanager.config.RequireRoles({"ADMIN", "DBA"})
+    @ApiOperation("独立幂等补建约束，绑定已完成任务代次，不重跑数据")
+    public Result<?> retryConstraints(@PathVariable Long taskId, @RequestBody Map<String, Object> params) {
+        if (!executionGate.isReady()) return constraintFailure(503, "unavailable");
+        Long expectedGeneration;
+        try {
+            Object value = params == null ? null : params.get("expectedExecutionGeneration");
+            if (value == null || !value.toString().matches("[0-9]{1,19}")) return constraintFailure(400, "generationRequired");
+            expectedGeneration = Long.valueOf(value.toString());
+        } catch (NumberFormatException invalid) { return constraintFailure(400, "generationRequired"); }
+        MigrationTask observed = taskMapper.selectById(taskId);
+        if (observed == null) return Result.fail(404, "任务不存在");
+        MigrationProject project = projectMapper.selectById(observed.getProjectId());
+        if (project == null) return constraintFailure(409, "scopeChanged");
+        DataSource destination = dataSourceMapper.selectById(project.getDestSourceId());
+        DataSource source = dataSourceMapper.selectById(project.getSrcSourceId());
+        if (destination == null || source == null) return constraintFailure(409, "scopeChanged");
+        DestinationIdentityGuard.Lease targetLease = DestinationIdentityGuard.tryAcquire(destination);
+        if (targetLease == null) return constraintFailure(409, "busy");
+        try (DestinationIdentityGuard.Lease ignored = targetLease;
+             com.sqlmanager.service.etl.EtlAdmissionGuard.LegacyLease legacy = etlAdmission.enterLegacy()) {
+            repairGuard.assertTaskSafe(taskId);
+            MigrationTask task = taskMapper.selectById(taskId);
+            if (task == null || !expectedGeneration.equals(task.getExecutionGeneration())
+                    || !project.getId().equals(task.getProjectId())) return constraintFailure(409, "scopeChanged");
+            if (!Integer.valueOf(3).equals(task.getStatus()) || !migratesStructureSafely(task)) return constraintFailure(409, "completedStructureRequired");
+            List<MigrationTask> projectTasks = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
+                    .eq(MigrationTask::getProjectId, project.getId()));
+            DestinationTaskScope scope = loadDestinationScopeTasks(project, projectTasks, destination);
+            if (scope.tasks == null || scope.tasks.isEmpty()) return constraintFailure(503, "unavailable");
+            if (!findTargetWriteConflicts(scope.tasks, project.getId(), scope.defaultNamespaces).isEmpty()) return constraintFailure(409, "targetConflict");
+            Set<Long> scopeIds = new LinkedHashSet<>();
+            for (MigrationTask candidate : scope.tasks) {
+                scopeIds.add(candidate.getId());
+                if (hasLiveWorker(candidate.getId()) || dependencyRecoveryTaskOwners.containsKey(candidate.getId())
+                        || isActiveTaskState(candidate.getStatus())) return constraintFailure(409, "busy");
+                if (requiresManualReconciliation(candidate)) return constraintFailure(409, "protected");
+            }
+            checkpointManager.assertNoUnresolvedState(taskId);
+            if (validationJobService.hasActiveJobs(scopeIds)) return constraintFailure(409, "busy");
+            Long validations = validationReportMapper.selectCount(new LambdaQueryWrapper<com.sqlmanager.entity.ValidationReport>()
+                    .in(com.sqlmanager.entity.ValidationReport::getTaskId, scopeIds).eq(com.sqlmanager.entity.ValidationReport::getResult, 0));
+            if (validations == null) return constraintFailure(503, "unavailable");
+            if (validations != 0L) return constraintFailure(409, "busy");
+            ProjectDependencyPlanner.DependencyPlan plan;
+            try (Connection connection = jdbcConnectionFactory.getConnection(source)) {
+                plan = projectDependencyPlanner.inspectConstraints(connection, source.getDbType(), projectTasks, Collections.singleton(taskId));
+            }
+            if (!plan.getCyclicComponents().isEmpty() || !plan.getBlockedUnselectedParentTaskIds().isEmpty()
+                    || !plan.getPartialParentTaskIds().isEmpty() || !plan.getExternalParentTables().isEmpty()) {
+                return constraintFailure(409, "dependencyUnmet");
+            }
+            for (MigrationTask endpoint : deferredConstraintEndpoints(plan, plan.getForeignKeyRelations())) {
+                if (!Integer.valueOf(3).equals(endpoint.getStatus()) || requiresManualReconciliation(endpoint)) return constraintFailure(409, "dependencyUnmet");
+            }
+            taskPhases.record(taskId, expectedGeneration, "CONSTRAINT", "RUNNING", null, null);
+            try {
+                TargetConstraintInstaller.InstallResult result;
+                try (Connection target = jdbcConnectionFactory.getConnection(destination)) {
+                    target.setAutoCommit(true);
+                    result = targetConstraintInstaller.install(target, destination.getDbType(), plan.getForeignKeyRelations(),
+                            deferredConstraintEndpoints(plan, plan.getForeignKeyRelations()));
+                }
+                taskPhases.record(taskId, expectedGeneration, "CONSTRAINT", "SUCCEEDED", null, null);
+                clearDeferredConstraintWarning(taskId, expectedGeneration);
+                Map<String, Object> data = new LinkedHashMap<>();
+                data.put("taskId", taskId); data.put("executionGeneration", expectedGeneration);
+                data.put("createdCount", result.getCreatedCount()); data.put("alreadyPresentCount", result.getAlreadyPresent().size());
+                data.put("phases", taskPhases.view(taskId, expectedGeneration));
+                return Result.success(data);
+            } catch (Exception failed) {
+                log.warn("约束独立重试安装或确认失败: taskId={}, generation={}", taskId, expectedGeneration, failed);
+                taskPhases.record(taskId, expectedGeneration, "CONSTRAINT", "FAILED", "CONSTRAINT_INSTALL_FAILED", null);
+                recordDeferredConstraintWarning(taskId, expectedGeneration, "约束补建失败，请检查目标端约束与数据完整性后重试");
+                return constraintFailure(422, "installFailed");
+            }
+        } catch (com.sqlmanager.service.validation.ValidationRepairException protectedRepair) {
+            throw protectedRepair;
+        } catch (com.sqlmanager.service.etl.EtlFlowException occupied) {
+            return constraintFailure(occupied.getStatus(), "protected");
+        } catch (CheckpointReconciliationRequiredException protectedState) {
+            return constraintFailure(409, "protected");
+        } catch (Exception failure) {
+            log.error("约束独立重试无法完成: taskId={}", taskId, failure);
+            return constraintFailure(503, "unavailable");
+        }
+    }
+
+    private static boolean isActiveTaskState(Integer state) {
+        return state != null && (state == 2 || state == 5 || state == 7 || state == 8);
+    }
+
+    private static Result<?> constraintFailure(int code, String reason) {
+        return Result.localizedFail(code, "约束操作未完成，请刷新阶段状态后检查保护原因或依赖", "task.constraintRetry." + reason);
+    }
+
+    private void clearDeferredConstraintWarning(Long taskId, Long generation) {
+        taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>().eq(MigrationTask::getId, taskId)
+                .eq(MigrationTask::getExecutionGeneration, generation).eq(MigrationTask::getStatus, 3)
+                .eq(MigrationTask::getFailureCode, "deferredConstraintFailed")
+                .set(MigrationTask::getFailureCode, null).set(MigrationTask::getFailureArgs, null).set(MigrationTask::getLastError, null));
+    }
+
+    private void recordDeferredConstraintWarning(Long taskId, Long generation, String message) {
+        taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>().eq(MigrationTask::getId, taskId)
+                .eq(MigrationTask::getExecutionGeneration, generation).eq(MigrationTask::getStatus, 3)
+                .and(w -> w.isNull(MigrationTask::getFailureCode).or().eq(MigrationTask::getFailureCode, "deferredConstraintFailed"))
+                .set(MigrationTask::getFailureCode, "deferredConstraintFailed").set(MigrationTask::getLastError, message));
+    }
+
     @ApiOperation("获取任务实时进度（含速率/ETA/批次/断点）")
     @GetMapping("/{taskId}/progress")
     public Result<Map<String, Object>> progress(@PathVariable Long taskId) {
         MigrationTask task = taskMapper.selectById(taskId);
         if (task == null) {
             return Result.fail(404, "任务不存在");
+        }
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("hasCheckpoint", task.getLastPkValue() != null);
+            minimal.put("migratedRows", task.getMigratedRows());
+            minimal.put("totalRows", task.getTotalRows());
+            minimal.put("isRunning", runningContexts.containsKey(taskId));
+            return Result.success(minimal);
         }
 
         Map<String, Object> data = new HashMap<>();
@@ -1869,6 +2098,16 @@ public class TaskController {
             data.put("failureArgs", task.getFailureArgs());
         }
 
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            data.remove("lastPkValue");
+            data.remove("checkpointTime");
+            data.remove("lastError");
+            data.remove("failureCode");
+            data.remove("failureArgs");
+            data.remove("errorRows");
+            data.remove("currentBatch");
+            data.remove("lastBatchSpeed");
+        }
         return Result.success(data);
     }
 
@@ -1882,6 +2121,15 @@ public class TaskController {
         if (task == null) {
             return Result.fail(404, "任务不存在");
         }
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            Map<String, Object> minimal = new LinkedHashMap<>();
+            minimal.put("taskId", taskId);
+            minimal.put("hasCheckpoint", task.getLastPkValue() != null);
+            minimal.put("migratedRows", task.getMigratedRows());
+            minimal.put("totalRows", task.getTotalRows());
+            minimal.put("isRunning", runningContexts.containsKey(taskId));
+            return Result.success(minimal);
+        }
 
         Map<String, Object> data = new HashMap<>();
         data.put("taskId", taskId);
@@ -1893,6 +2141,10 @@ public class TaskController {
 
         // 判断是否正在运行
         data.put("isRunning", runningContexts.containsKey(taskId));
+        if (com.sqlmanager.common.security.ProjectViewPolicy.minimalView()) {
+            data.remove("lastPkValue");
+            data.remove("checkpointTime");
+        }
 
         return Result.success(data);
     }
@@ -1909,6 +2161,7 @@ public class TaskController {
     @ApiOperation("任务操作（启动/暂停/继续/取消/重试）")
     @PostMapping("/{taskId}/{action}")
     public Result<?> action(@PathVariable Long taskId, @PathVariable String action) {
+        executionGate.assertReady();
         MigrationTask task = taskMapper.selectById(taskId);
         if (task == null) {
             return Result.fail(404, "任务不存在");
@@ -2004,8 +2257,10 @@ public class TaskController {
             log.info("任务已有 worker 认领，跳过重复执行: taskId={}", taskId);
             return;
         }
-        try {
+        try (com.sqlmanager.service.etl.EtlAdmissionGuard.LegacyLease ignored = etlAdmission.enterLegacy()) {
             executeClaimedMigration(task);
+        } catch (com.sqlmanager.service.etl.EtlFlowException denied) {
+            failQueuedTask(task, denied);
         } finally {
             workerClaims.remove(taskId, claim);
             // Close the final cancellation race: before claim removal cancel writes
@@ -2027,6 +2282,7 @@ public class TaskController {
      * such as PAUSED/CANCELLED always win.</p>
      */
     MigrationTask claimAndLoadQueuedTask(MigrationTask queuedTask) {
+        executionGate.assertOwnershipHeld();
         if (queuedTask == null || queuedTask.getId() == null) {
             return null;
         }
@@ -2040,6 +2296,11 @@ public class TaskController {
                 int updated = taskMapper.update(null, new LambdaUpdateWrapper<MigrationTask>()
                         .eq(MigrationTask::getId, taskId)
                         .eq(MigrationTask::getStatus, 7)
+                        .and(w -> w.isNull(MigrationTask::getFailureCode)
+                                .or().notIn(MigrationTask::getFailureCode,
+                                        CheckpointManager.UNRESOLVED_FAILURE_CODES))
+                        .notInSql(MigrationTask::getId,
+                                "SELECT task_id FROM t_migration_shard_ckpt WHERE status = 3")
                         .set(MigrationTask::getStatus, 2)
                         .set(MigrationTask::getStartTime, LocalDateTime.now())
                         // 每次成功认领都推进执行代次。状态可能被 pause→resume 重新置回
@@ -2136,6 +2397,7 @@ public class TaskController {
     }
 
     private void executeClaimedMigration(MigrationTask task) {
+        executionGate.assertOwnershipHeld();
         Long taskId = task.getId();
         String tableFullName = (task.getSrcSchema() != null ? task.getSrcSchema() + "." : "") + task.getSrcTable();
         log.info("开始异步执行迁移任务: taskId={}, 源表={}", taskId, tableFullName);
@@ -2183,7 +2445,9 @@ public class TaskController {
         boolean connectionsClosed = false;
 
         try {
+            taskPhases.beginMigration(task);
             assertTaskStillRunnable(taskId, context);
+            checkpointManager.assertNoUnresolvedState(taskId);
             int migrateMode = MigrationMode.requireValid(task.getMigrateMode());
             // ===== 阶段 1: 获取项目和数据源信息 =====
             MigrationProject project = projectMapper.selectById(task.getProjectId());
@@ -2198,6 +2462,13 @@ public class TaskController {
             }
             if (destDs == null) {
                 throw new RuntimeException("目标数据源不存在: sourceId=" + project.getDestSourceId());
+            }
+            if (migrateMode != 1) {
+                try {
+                    ValidationQueryScope.sourcePredicate(task, srcDs.getDbType());
+                } catch (ValidationScopeException unsupported) {
+                    throw new IllegalArgumentException("源端过滤范围不受支持，已拒绝数据迁移", unsupported);
+                }
             }
 
             // ===== 阶段 2: 建立 JDBC 连接 =====
@@ -2279,6 +2550,7 @@ public class TaskController {
             boolean targetStructureCreated = false;
             boolean targetDataResetByDdl = false;
             if (structureMigration) {
+                taskPhases.record(taskId, context.getExecutionGeneration(), "STRUCTURE", "RUNNING", null, null);
                 try {
                     assertTaskStillRunnable(taskId, context);
                     DDLGenerator ddlGenerator = ddlGeneratorFactory.getGenerator(destDs.getDbType());
@@ -2353,11 +2625,16 @@ public class TaskController {
                         executeIndexDdl(destConn, ddlGenerator, targetTableMeta);
                     }
                     log.info("结构迁移完成: 目标表 {}.{}", task.getDestSchema(), task.getDestTable());
+                    recordCommittedPhase(taskId, context.getExecutionGeneration(), "STRUCTURE",
+                            targetStructureCreated ? "SUCCEEDED" : "SKIPPED");
                 } catch (RuntimeException e) {
                     throw e;
                 } catch (Exception e) {
                     throw new RuntimeException("目标表 DDL 执行失败 [" + task.getDestTable() + "]: " + e.getMessage(), e);
                 }
+            } else {
+                taskPhases.record(taskId, context.getExecutionGeneration(), "STRUCTURE", "SKIPPED", null, null);
+                taskPhases.record(taskId, context.getExecutionGeneration(), "CONSTRAINT", "SKIPPED", null, null);
             }
 
             // 如果仅结构迁移（mode=1），直接完成
@@ -2443,6 +2720,7 @@ public class TaskController {
             }
             context = fullContext;
             assertTaskStillRunnable(taskId, context);
+            taskPhases.record(taskId, context.getExecutionGeneration(), "DATA", "RUNNING", null, null);
             migrationExecutor.execute(context);
             // The executor may replace either JDBC connection after a transport
             // failure. All post-processing must use, and finally close, the current
@@ -2457,6 +2735,7 @@ public class TaskController {
                     && (task.getStatus() == 5 || task.getStatus() == 6 || task.getStatus() == 8)) {
                 log.info("任务执行期间已被暂停/取消，保留当前状态不标记完成或失败: taskId={}, status={}",
                         taskId, task.getStatus());
+                taskPhases.interruptOpen(taskId, context.getExecutionGeneration(), "TASK_STOPPED");
                 return;
             }
 
@@ -2536,6 +2815,7 @@ public class TaskController {
             // 更新任务状态为已完成：条件更新，仅允许仍处于"运行中"的任务转为已完成，
             // 防止与并发的暂停/取消操作互相覆盖
             assertTaskStillRunnable(taskId, context);
+            recordCommittedPhase(taskId, context.getExecutionGeneration(), "DATA", "SUCCEEDED");
             LocalDateTime completedAt = LocalDateTime.now();
             if (!completeTaskDurably(
                     taskId, context.getMigratedRows(), context.getTotalRows(), completedAt)) {
@@ -2555,6 +2835,7 @@ public class TaskController {
 
         } catch (TaskStoppedException e) {
             log.info("任务按暂停/取消状态停止: taskId={}, 原因={}", taskId, e.getMessage());
+            recordStoppedPhases(taskId, context.getExecutionGeneration(), "TASK_STOPPED", false);
         } catch (Exception e) {
             log.error("迁移任务失败: taskId={}, 源表={}", taskId, tableFullName, e);
             String errorMsg = e.getMessage();
@@ -2572,6 +2853,7 @@ public class TaskController {
                     : (checkpointReconciliation
                     ? CheckpointManager.CHECKPOINT_RECONCILIATION_CODE
                     : (mappingFailure ? "typeMappingFailed" : "executionFailed")));
+            recordStoppedPhases(taskId, context.getExecutionGeneration(), failureCode, manualReconciliation);
             if (errorMsg != null && errorMsg.length() > 500) {
                 errorMsg = errorMsg.substring(0, 500) + "...";
             }
@@ -2598,6 +2880,25 @@ public class TaskController {
             } finally {
                 runningContexts.remove(taskId, context);
             }
+        }
+    }
+
+    /** A phase acknowledgement can fail after target DDL/data committed. Preserve the replay barrier. */
+    private void recordCommittedPhase(Long taskId, Long generation, String phase, String status)
+            throws com.sqlmanager.engine.migration.CommitOutcomeUnknownException {
+        try {
+            taskPhases.record(taskId, generation, phase, status, null, null);
+        } catch (RuntimeException failure) {
+            throw new com.sqlmanager.engine.migration.CommitOutcomeUnknownException(
+                    "目标阶段已完成但阶段记录无法确认，禁止自动重试: taskId=" + taskId, failure);
+        }
+    }
+
+    private void recordStoppedPhases(Long taskId, Long generation, String failureCode, boolean unknown) {
+        try {
+            taskPhases.failRunning(taskId, generation, failureCode, unknown);
+        } catch (RuntimeException failure) {
+            log.error("无法持久化任务阶段停止事实: taskId={}", taskId, failure);
         }
     }
 
@@ -2788,29 +3089,36 @@ public class TaskController {
         return null;
     }
 
-    /**
-     * v3.12：暂停时主动关闭任务的 JDBC 连接，使当前批次立即中断、worker 快速释放。
-     * 幂等：连接可能已被 executor 收尾关闭，重复 close 安全（异常静默吞掉）；
-     * 关闭连接会隐式回滚当前未提交批次，断点仍停留在上一批，恢复时续传无损。
-     */
+    /** Pause stops source reads while an admitted target batch confirms its commit and checkpoint.
+     * The worker keeps its lifecycle claim until every session has finished, preventing concurrent resume. */
+    private void interruptSourceJdbcQuietly(MigrationContext ctx) {
+        migrationExecutor.interruptShardSourceConnections(ctx.getTaskId());
+        try {
+            if (ctx.getSourceConnection() != null && !ctx.getSourceConnection().isClosed()) ctx.getSourceConnection().close();
+        } catch (Exception failure) {
+            log.warn("暂停时关闭源连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), failure.getMessage());
+        }
+    }
+
+    /** Cancel interrupts both sides. Any unconfirmed target commit remains protected for reconciliation. */
     private void interruptJdbcQuietly(MigrationContext ctx) {
         // Parallel shards own private JDBC sessions which are intentionally not
         // published on MigrationContext. Close them first so a blocked shard cannot
-        // outlive the user's pause/cancel request.
+        // outlive the user's cancellation request.
         migrationExecutor.interruptShardConnections(ctx.getTaskId());
         try {
             if (ctx.getSourceConnection() != null && !ctx.getSourceConnection().isClosed()) {
                 ctx.getSourceConnection().close();
             }
         } catch (Exception e) {
-            log.warn("暂停时关闭源连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
+            log.warn("取消时关闭源连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
         }
         try {
             if (ctx.getTargetConnection() != null && !ctx.getTargetConnection().isClosed()) {
                 ctx.getTargetConnection().close();
             }
         } catch (Exception e) {
-            log.warn("暂停时关闭目标连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
+            log.warn("取消时关闭目标连接失败（忽略）: taskId={}, {}", ctx.getTaskId(), e.getMessage());
         }
     }
 
@@ -2829,19 +3137,8 @@ public class TaskController {
 
     static boolean shouldGenerateTargetStructure(int migrateMode, int createTableStrategy,
                                                  int conflictStrategy, boolean tableExists) {
-        if (migrateMode != 1 && migrateMode != 3) {
-            return false;
-        }
-        switch (createTableStrategy) {
-            case 2:
-                return true;
-            case 3:
-                return false;
-            case 4:
-                return !tableExists;
-            default:
-                return !(tableExists && conflictStrategy == 1);
-        }
+        return com.sqlmanager.service.MigrationDestinationPlanner.shouldGenerateStructure(
+                migrateMode, createTableStrategy, conflictStrategy, tableExists);
     }
 
     static boolean usesDestructiveReplacement(int createTableStrategy,
@@ -3006,6 +3303,7 @@ public class TaskController {
 
     private void commitTargetOrThrow(Connection connection, Long taskId, String phase)
             throws com.sqlmanager.engine.migration.CommitOutcomeUnknownException {
+        executionGate.assertOwnershipHeld();
         try {
             connection.commit();
         } catch (SQLException e) {
@@ -3109,7 +3407,10 @@ public class TaskController {
      */
     @ApiOperation("批量任务操作（启动/暂停/取消）")
     @PostMapping("/batch-action")
-    public Result<?> batchAction(@RequestBody Map<String, Object> params) {
+    public Result<?> batchAction(@RequestBody Map<String, Object> params,
+                                 @RequestAttribute("userId") Long userId,
+                                 @RequestAttribute("role") String globalRole) {
+        executionGate.assertReady();
         @SuppressWarnings("unchecked")
         List<Number> taskIdNums = (List<Number>) params.get("taskIds");
         String action = (String) params.get("action");
@@ -3119,6 +3420,10 @@ public class TaskController {
         if (action == null || action.isEmpty()) {
             return Result.fail(400, "请指定操作类型");
         }
+        List<Long> requestedTaskIds = new ArrayList<>();
+        for (Number taskId : taskIdNums) requestedTaskIds.add(taskId.longValue());
+        boolean ownerOnly = "cancel".equals(action);
+        projectAccess.requireTaskBatch(requestedTaskIds, userId, globalRole, ownerOnly);
 
         int successCount = 0;
         int skipCount = 0;
@@ -3224,7 +3529,11 @@ public class TaskController {
      */
     @ApiOperation("一键执行项目下所有待执行任务")
     @PostMapping("/project/{projectId}/execute-all")
-    public Result<?> executeAll(@PathVariable Long projectId) {
+    public Result<?> executeAll(@PathVariable Long projectId,
+                                @RequestAttribute("userId") Long userId,
+                                @RequestAttribute("role") String globalRole) {
+        executionGate.assertReady();
+        projectAccess.requireWrite(projectId, userId, globalRole);
         List<MigrationTask> pendingTasks = taskMapper.selectList(
                 new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<MigrationTask>()
                         .eq(MigrationTask::getProjectId, projectId)
@@ -3261,64 +3570,6 @@ public class TaskController {
     @ApiOperation("发起数据校验")
     @PostMapping("/{taskId}/validate")
     public Result<?> validate(@PathVariable Long taskId, @RequestBody(required = false) Map<String, Object> params) {
-        MigrationTask task = taskMapper.selectById(taskId);
-        if (task == null) {
-            return Result.fail(404, "任务不存在");
-        }
-        if (task.getStatus() != 3) {
-            return Result.fail(400, "只有已完成的任务才能发起校验");
-        }
-
-        Connection srcConn = null;
-        Connection destConn = null;
-        try {
-            MigrationProject project = projectMapper.selectById(task.getProjectId());
-            DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
-            DataSource destDs = dataSourceMapper.selectById(project.getDestSourceId());
-
-            srcConn = jdbcConnectionFactory.getConnection(srcDs);
-            destConn = jdbcConnectionFactory.getConnection(destDs);
-
-            ValidationExecutor.ValidationContext context = ValidationExecutor.ValidationContext.builder()
-                    .taskId(taskId)
-                    .sourceConnection(srcConn)
-                    .targetConnection(destConn)
-                    .srcDbType(srcDs.getDbType())
-                    .destDbType(destDs.getDbType())
-                    .srcSchema(task.getSrcSchema())
-                    .srcTable(task.getSrcTable())
-                    .destSchema(task.getDestSchema())
-                    .destTable(task.getDestTable())
-                    .build();
-
-            ValidationExecutor.ValidationResult result = rowCountValidator.validate(context);
-
-            // 保存校验结果到数据库
-            com.sqlmanager.entity.ValidationReport report = new com.sqlmanager.entity.ValidationReport();
-            report.setTaskId(taskId);
-            report.setCheckType(result.getCheckType());
-            report.setSrcCount(result.getSrcCount());
-            report.setDestCount(result.getDestCount());
-            report.setDiffCount(result.getDiffCount());
-            report.setResult(result.getResult());
-            report.setDurationMs(result.getDurationMs());
-            validationReportMapper.insert(report);
-
-            Map<String, Object> data = new HashMap<>();
-            data.put("reportId", report.getId());
-            data.put("checkType", result.getCheckType());
-            data.put("srcCount", result.getSrcCount());
-            data.put("destCount", result.getDestCount());
-            data.put("diffCount", result.getDiffCount());
-            data.put("result", result.getResult() == 1 ? "一致" : "不一致");
-            data.put("durationMs", result.getDurationMs());
-            return Result.success(data);
-        } catch (Exception e) {
-            log.error("校验失败: taskId={}", taskId, e);
-            return Result.fail(500, "校验失败: " + e.getMessage());
-        } finally {
-            try { if (srcConn != null) srcConn.close(); } catch (Exception ex) { log.warn("关闭源连接失败", ex); }
-            try { if (destConn != null) destConn.close(); } catch (Exception ex) { log.warn("关闭目标连接失败", ex); }
-        }
+        return validationJobService.submit(taskId, params);
     }
 }

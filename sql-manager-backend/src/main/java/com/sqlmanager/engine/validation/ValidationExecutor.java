@@ -15,14 +15,14 @@ import java.util.Map;
  *
  * 三种校验策略：
  * 1. 行数比对（RowCount）：最基础，SELECT COUNT(*) 源/目标比对
- * 2. 主键哈希（PrimaryKeyHash）：按主键分片计算 MD5 校验和，定位差异行
- * 3. 抽样字段（Sampling）：随机/边界抽样，逐字段比对
+ * 2. 主键集合（PrimaryKeyHash）：分片核对主键集合；摘要不覆盖非主键字段
+ * 3. 前 N 条字段抽样（Sampling）：按源主键排序选取前 N 行，逐字段比对
  */
 public interface ValidationExecutor {
 
     /**
      * 获取校验类型标识
-     * @return 1=行数比对, 2=主键哈希, 3=抽样字段
+     * @return 1=行数比对, 2=主键集合, 3=按主键排序的前 N 行字段抽样
      */
     int getCheckType();
 
@@ -57,6 +57,11 @@ public interface ValidationExecutor {
         private int sampleSize;
         /** 分片大小（仅主键哈希校验使用） */
         private int shardSize;
+        /** Server-validated SOURCE predicate copied from the persisted migration task. */
+        private String sourcePredicate;
+        @Builder.Default
+        private List<Map<String, Object>> details = new java.util.ArrayList<>();
+        private boolean detailsTruncated;
     }
 
     /**
@@ -69,17 +74,21 @@ public interface ValidationExecutor {
     class ValidationResult {
         /** 校验类型 */
         private int checkType;
-        /** 源端记录数 */
+        /** 源端记录数；result=3 时未知，调用方不得使用 primitive 默认值。 */
         private long srcCount;
-        /** 目标端记录数 */
+        /** 目标端记录数；result=3 时未知。 */
         private long destCount;
-        /** 差异行数 */
+        /** 差异行数；result=3 时未判定。 */
         private long diffCount;
         /** 差异明细（JSON 格式） */
         private String diffDetail;
-        /** 校验结论：1=一致, 2=不一致 */
+        /** 校验结论：1=一致, 2=不一致, 3=执行失败（数据一致性未判定）。 */
         private int result;
         /** 校验耗时（毫秒） */
         private long durationMs;
+        private List<Map<String, Object>> details;
+        private boolean detailsTruncated;
+        private Long sampledRows;
+        private String errorKey;
     }
 }

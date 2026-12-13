@@ -4,12 +4,27 @@
  */
 import request from '@/utils/request'
 
+export function getTaskPhases(taskId) {
+  return request({ url: `/tasks/${taskId}/phases`, method: 'get' })
+}
+
+export function getTaskDiagnostics(taskId) {
+  return request({ url: `/tasks/${taskId}/diagnostics`, method: 'get' })
+}
+
+export function retryTaskConstraints(taskId, expectedExecutionGeneration) {
+  return request({ url: `/tasks/${taskId}/constraints/retry`, method: 'post',
+    data: { expectedExecutionGeneration } })
+}
+
 /** 查询项目下的任务列表（支持分页） */
-export function getTaskList(projectId, params) {
+export function getTaskList(projectId, params, { silent = false, timeout = 30000 } = {}) {
   return request({
     url: `/projects/${projectId}/tasks`,
     method: 'get',
-    params
+    params,
+    silent,
+    timeout
   })
 }
 
@@ -19,11 +34,12 @@ export function getTaskList(projectId, params) {
  * @param {number} taskId 任务 ID
  * @returns {Promise<{ status, totalRows, migratedRows, progress, speed, estimatedRemainingSec, currentBatch, lastPkValue, checkpointTime }>}
  */
-export function getTaskProgress(taskId) {
+export function getTaskProgress(taskId, { timeout = 30000 } = {}) {
   return request({
     url: `/tasks/${taskId}/progress`,
     method: 'get',
-    silent: true
+    silent: true,
+    timeout
   })
 }
 

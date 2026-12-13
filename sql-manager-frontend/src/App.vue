@@ -16,57 +16,35 @@
   <el-config-provider :locale="elementLocale">
     <!-- 登录页：不显示布局框架 -->
     <router-view v-if="isPublicPage" />
+    <IdentityRecovery v-else-if="!userStore.isIdentityReady" />
     <!-- 业务页：经典后台管理布局 -->
     <el-container v-else class="app-container">
     <!-- 桌面端左侧菜单栏 -->
-    <el-aside v-if="!isMobile" :width="isCollapse ? '64px' : '220px'" class="app-aside">
+    <el-aside v-if="!isMobile" :width="isCollapse ? '64px' : '216px'" :class="['app-aside', { 'is-collapsed': isCollapse }]">
       <!-- 系统 Logo -->
       <div class="logo-area">
-        <el-icon :size="24" color="#409eff"><Coin /></el-icon>
+        <el-icon :size="24" class="logo-icon"><Coin /></el-icon>
         <span v-show="!isCollapse" class="logo-text">{{ t('app.name') }}</span>
       </div>
 
       <!-- 导航菜单 -->
+      <nav :aria-label="t('nav.primary')">
       <el-menu
         :default-active="activeMenu"
         :collapse="isCollapse"
         :collapse-transition="false"
         router
-        background-color="#304156"
-        text-color="#bfcbd9"
-        active-text-color="#409eff"
         class="sidebar-menu"
       >
-        <el-menu-item index="/dashboard">
-          <el-icon><Odometer /></el-icon>
-          <template #title>{{ t('nav.dashboard') }}</template>
-        </el-menu-item>
-
-        <el-menu-item index="/datasource">
-          <el-icon><Connection /></el-icon>
-          <template #title>{{ t('nav.datasource') }}</template>
-        </el-menu-item>
-
-        <el-menu-item index="/project">
-          <el-icon><FolderOpened /></el-icon>
-          <template #title>{{ t('nav.project') }}</template>
-        </el-menu-item>
-
-        <el-menu-item index="/typemapping">
-          <el-icon><Switch /></el-icon>
-          <template #title>{{ t('nav.typeMapping') }}</template>
-        </el-menu-item>
-
-        <el-menu-item index="/config">
-          <el-icon><Setting /></el-icon>
-          <template #title>{{ t('nav.config') }}</template>
-        </el-menu-item>
-
-        <el-menu-item index="/audit">
-          <el-icon><Document /></el-icon>
-          <template #title>{{ t('nav.audit') }}</template>
-        </el-menu-item>
+        <el-menu-item index="/dashboard"><el-icon><Odometer /></el-icon><template #title>{{ t('nav.dashboard') }}</template></el-menu-item>
+        <el-menu-item-group v-for="group in navigationGroups" :key="group.key" :title="isCollapse ? '' : t(`nav.groups.${group.key}`)">
+          <el-menu-item v-for="item in group.items" :key="item.path" :index="item.path">
+            <el-icon><component :is="item.icon" /></el-icon>
+            <template #title>{{ t(`nav.${item.key}`) }}</template>
+          </el-menu-item>
+        </el-menu-item-group>
       </el-menu>
+      </nav>
     </el-aside>
 
     <!-- 移动端导航：Drawer 保留焦点管理、Esc/遮罩关闭与可访问标题 -->
@@ -74,48 +52,28 @@
       v-model="mobileNavVisible"
       :title="t('nav.menu')"
       direction="ltr"
-      size="220px"
+      size="224px"
       append-to-body
       class="mobile-nav-drawer"
     >
       <nav :aria-label="t('nav.primary')">
         <div class="logo-area">
-          <el-icon :size="24" color="#409eff"><Coin /></el-icon>
+          <el-icon :size="24" class="logo-icon"><Coin /></el-icon>
           <span class="logo-text">{{ t('app.name') }}</span>
         </div>
         <el-menu
           :default-active="activeMenu"
           router
-          background-color="#304156"
-          text-color="#bfcbd9"
-          active-text-color="#409eff"
           class="sidebar-menu mobile-sidebar-menu"
           @select="closeMobileNavigation"
         >
-          <el-menu-item index="/dashboard">
-            <el-icon><Odometer /></el-icon>
-            <template #title>{{ t('nav.dashboard') }}</template>
-          </el-menu-item>
-          <el-menu-item index="/datasource">
-            <el-icon><Connection /></el-icon>
-            <template #title>{{ t('nav.datasource') }}</template>
-          </el-menu-item>
-          <el-menu-item index="/project">
-            <el-icon><FolderOpened /></el-icon>
-            <template #title>{{ t('nav.project') }}</template>
-          </el-menu-item>
-          <el-menu-item index="/typemapping">
-            <el-icon><Switch /></el-icon>
-            <template #title>{{ t('nav.typeMapping') }}</template>
-          </el-menu-item>
-          <el-menu-item index="/config">
-            <el-icon><Setting /></el-icon>
-            <template #title>{{ t('nav.config') }}</template>
-          </el-menu-item>
-          <el-menu-item index="/audit">
-            <el-icon><Document /></el-icon>
-            <template #title>{{ t('nav.audit') }}</template>
-          </el-menu-item>
+          <el-menu-item index="/dashboard"><el-icon><Odometer /></el-icon><template #title>{{ t('nav.dashboard') }}</template></el-menu-item>
+          <el-menu-item-group v-for="group in navigationGroups" :key="group.key" :title="t(`nav.groups.${group.key}`)">
+            <el-menu-item v-for="item in group.items" :key="item.path" :index="item.path">
+              <el-icon><component :is="item.icon" /></el-icon>
+              <template #title>{{ t(`nav.${item.key}`) }}</template>
+            </el-menu-item>
+          </el-menu-item-group>
         </el-menu>
       </nav>
     </el-drawer>
@@ -143,6 +101,7 @@
           <!-- 面包屑导航 -->
           <el-breadcrumb separator="/">
           <el-breadcrumb-item :to="{ path: '/' }">{{ t('nav.home') }}</el-breadcrumb-item>
+            <el-breadcrumb-item v-if="route.path.startsWith('/jobs/')" :to="{ path: '/jobs' }">{{ t('nav.jobs') }}</el-breadcrumb-item>
             <el-breadcrumb-item v-if="currentTitle">
               {{ currentTitle }}
             </el-breadcrumb-item>
@@ -150,11 +109,37 @@
         </div>
 
         <div class="header-right">
+          <el-dropdown class="appearance-dropdown" trigger="click" @command="selectStyle">
+            <el-button
+              class="style-btn"
+              text
+              :aria-label="t('app.visualStyle')"
+              :title="t('app.visualStyle')"
+            >
+              <el-icon><Brush /></el-icon>
+            </el-button>
+            <template #dropdown>
+              <el-dropdown-menu class="appearance-style-menu">
+                <el-dropdown-item
+                  v-for="style in styleOptions"
+                  :key="style"
+                  :command="style"
+                  :class="{ 'is-active': activeStyle === style }"
+                  :aria-current="activeStyle === style ? 'true' : undefined"
+                >
+                  <span :class="['style-option-swatch', `style-option-swatch--${style}`]" aria-hidden="true"></span>
+                  <span>{{ t(`app.styles.${style}`) }}</span>
+                  <el-icon v-if="activeStyle === style"><Check /></el-icon>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
           <el-button
             class="theme-btn"
             text
             :aria-label="isDark ? t('app.themeToLight') : t('app.themeToDark')"
             :title="isDark ? t('app.themeToLight') : t('app.themeToDark')"
+            :aria-pressed="isDark"
             @click="toggleTheme"
           >
             <el-icon><Sunny v-if="isDark" /><Moon v-else /></el-icon>
@@ -169,15 +154,15 @@
           </el-select>
           <!-- 用户信息 -->
           <el-dropdown trigger="click">
-            <span class="user-info" role="button" tabindex="0" :aria-label="t('app.userMenu')">
+            <button type="button" class="user-info" :aria-label="t('app.userMenu')">
               <el-icon><User /></el-icon>
-              <span class="username">{{ userStore.userInfo.username || t('common.administrator') }}</span>
+              <span class="username">{{ userStore.userInfo.username || t('auth.identityUnknown') }}</span>
               <el-icon class="el-icon--right"><ArrowDown /></el-icon>
-            </span>
+            </button>
             <template #dropdown>
               <el-dropdown-menu>
                 <el-dropdown-item>
-                  {{ t('app.role', { role: userStore.userInfo.role || 'ADMIN' }) }}
+                  {{ t('app.role', { role: userStore.userRole || t('auth.identityUnknown') }) }}
                 </el-dropdown-item>
                 <el-dropdown-item divided @click="handleLogout">
                   {{ t('app.logout') }}
@@ -190,7 +175,11 @@
 
       <!-- 主内容区 -->
       <el-main class="app-main">
-        <router-view />
+        <router-view v-slot="{ Component }">
+          <transition name="page-reveal" mode="out-in">
+            <component :is="Component" />
+          </transition>
+        </router-view>
       </el-main>
     </el-container>
     </el-container>
@@ -208,13 +197,56 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
 import { ElMessage, ElNotification } from 'element-plus'
+import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer } from '@element-plus/icons-vue'
 import { activeLocale, setLocale } from '@/i18n'
 import { getElementPlusLocale } from '@/i18n/element-plus'
+import IdentityRecovery from '@/views/IdentityRecovery.vue'
+import { currentIdentityRedirect } from '@/utils/identityRedirect'
+import { useTheme } from '@/composables/useTheme'
 
 const route = useRoute()
 const router = useRouter()
 const userStore = useUserStore()
 const { t, te } = useI18n()
+// Both navigation surfaces use the same permitted entries and ordering.
+const navigationGroups = computed(() => [
+  { key: 'development', items: [{ path: '/jobs', key: 'jobs', icon: Position }, { path: '/project', key: 'project', icon: FolderOpened }] },
+  { key: 'resources', items: [
+    ...(userStore.canOperate ? [{ path: '/datasource', key: 'datasource', icon: Connection }] : []),
+    { path: '/typemapping', key: 'typeMapping', icon: Switch }
+  ] },
+  { key: 'operations', items: [{ path: '/operations', key: 'operations', icon: Monitor }, { path: '/operations/schedules', key: 'schedules', icon: Timer }] },
+  { key: 'administration', items: [
+    { path: '/config', key: 'config', icon: Setting },
+    ...(userStore.isAdmin ? [{ path: '/audit', key: 'audit', icon: Document }] : [])
+  ] }
+])
+let sessionSyncDisposed = false
+
+/** 跨标签 token 变动立即撤销旧角色；确认新身份后重新经过目标路由的角色守卫。 */
+async function onSessionStorage(event) {
+  if (event.storageArea && event.storageArea !== window.localStorage) return
+  if (event.key !== null && event.key !== 'token') return
+  const redirect = currentIdentityRedirect(router)
+  userStore.syncSessionFromStorage(true)
+  const revision = userStore.sessionRevision
+  closeRealtime()
+  try {
+    if (!userStore.token) {
+      await router.replace({ path: '/login', query: { redirect } })
+      return
+    }
+    await router.replace({ path: '/identity', query: { redirect } })
+    if (sessionSyncDisposed || revision !== userStore.sessionRevision) return
+    try { await userStore.ensureIdentity() } catch { /* 恢复页保留错误与重试入口。 */ }
+    if (sessionSyncDisposed) return
+    if (!userStore.token && currentIdentityRedirect(router) === redirect) {
+      await router.replace({ path: '/login', query: { redirect } })
+    } else if (revision === userStore.sessionRevision && userStore.isIdentityReady) {
+      await router.replace(redirect)
+    }
+  } catch { /* 路由加载失败时保留恢复入口，不让异步事件产生未处理拒绝。 */ }
+}
 
 const localeOptions = ['zh-CN', 'en-US']
 const selectedLocale = computed({
@@ -262,31 +294,15 @@ const activeMenu = computed(() => {
   const path = route.path
   // /project/123 高亮 /project，/project/create 高亮 /project
   if (path.startsWith('/project')) return '/project'
+  if (path === '/jobs' || path.startsWith('/jobs/')) return '/jobs'
   return path
 })
 
 /** 当前页面标题（用于面包屑显示） */
 const currentTitle = computed(() => route.meta?.titleKey ? t(route.meta.titleKey) : '')
 
-// ========== 主题切换 ==========
-/**
- * 亮/暗主题：Element Plus 暗色方案以 html 根元素 .dark 类激活（main.js 已引入 dark/css-vars.css），
- * 用户选择持久化到 localStorage，刷新后恢复。
- */
-const isDark = ref(localStorage.getItem('theme') === 'dark')
-
-/** 应用当前主题到文档根元素 */
-function applyTheme() {
-  document.documentElement.classList.toggle('dark', isDark.value)
-}
-
-/** 切换主题并持久化 */
-function toggleTheme() {
-  isDark.value = !isDark.value
-  localStorage.setItem('theme', isDark.value ? 'dark' : 'light')
-  applyTheme()
-}
-applyTheme()
+// 登录页和业务外壳共用主题状态；不影响会话与路由。
+const { isDark, activeStyle, styleOptions, selectStyle, toggleTheme } = useTheme()
 
 /** 退出登录：清空登录态后跳转登录页（路由守卫会拦截未登录状态） */
 function handleLogout() {
@@ -327,12 +343,10 @@ function handleRealtimeEvent(event) {
   }
 }
 onMounted(() => {
+  window.addEventListener('storage', onSessionStorage)
   window.addEventListener('resize', updateMobile)
   mobileMedia.addEventListener?.('change', updateMobile)
   updateMobile()
-  if (!isPublicPage.value) {
-    unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
-  }
 })
 
 // 路由变更后关闭移动端 Drawer，避免跳转后遮挡新页面。
@@ -341,24 +355,25 @@ watch(() => route.fullPath, () => {
 })
 
 // 登录页 <-> 业务页切换时重新挂载订阅（登录成功进入业务页、退出回到登录页）
-watch(isPublicPage, (pub) => {
-  if (pub) {
-    closeMobileNavigation()
-    if (unsubscribeRealtime) {
-      unsubscribeRealtime()
-      unsubscribeRealtime = null
-    }
-    closeRealtime()
-  } else {
+watch([isPublicPage, () => userStore.isIdentityReady, () => userStore.token], ([pub, ready]) => {
+  closeMobileNavigation()
+  if (unsubscribeRealtime) {
+    unsubscribeRealtime()
+    unsubscribeRealtime = null
+  }
+  closeRealtime()
+  if (!pub && ready) {
     unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
   }
-})
+}, { immediate: true })
 
 watch(activeLocale, (locale) => {
   document.documentElement.lang = locale
 }, { immediate: true })
 
 onUnmounted(() => {
+  sessionSyncDisposed = true
+  window.removeEventListener('storage', onSessionStorage)
   window.removeEventListener('resize', updateMobile)
   mobileMedia.removeEventListener?.('change', updateMobile)
   if (unsubscribeRealtime) {
@@ -369,177 +384,211 @@ onUnmounted(() => {
 </script>
 
 <style>
-/* ========== 全局样式重置 ========== */
-* {
-  margin: 0;
-  padding: 0;
-  box-sizing: border-box;
-}
-
-html, body, #app {
-  width: 100%;
-  height: 100%;
-  font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Hiragino Sans GB',
-    'Microsoft YaHei', Arial, sans-serif;
-}
-
-/* ========== 布局容器 ========== */
 .app-container {
   height: 100vh;
-}
-
-/* ========== 左侧菜单栏 ========== */
-.app-aside {
-  background-color: #304156;
-  transition: width 0.3s;
+  height: 100dvh;
   overflow: hidden;
 }
-
+.app-aside {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
+  background: var(--workbench-nav);
+  border-right: 1px solid color-mix(in srgb, var(--workbench-nav-text) 12%, transparent);
+  transition: width 0.26s cubic-bezier(0.2, 0.75, 0.25, 1);
+  overflow: hidden;
+}
+.app-aside > nav { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+.app-aside::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 180px;
+  background: radial-gradient(ellipse at 50% 100%, color-mix(in srgb, var(--workbench-nav-marker) 18%, transparent), transparent 70%);
+  pointer-events: none;
+  content: '';
+}
 .logo-area {
-  height: 60px;
+  flex-shrink: 0;
+  position: relative;
+  height: 56px;
+  padding: 0 20px;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  background-color: #263445;
-  border-bottom: 1px solid #1f2d3d;
+  justify-content: flex-start;
+  gap: 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--workbench-nav-text) 12%, transparent);
+  transition: padding 0.2s ease;
 }
-
+.logo-icon {
+  width: 30px;
+  height: 30px;
+  color: var(--workbench-nav-marker);
+  flex-shrink: 0;
+  border: 1px solid color-mix(in srgb, var(--workbench-nav-marker) 30%, transparent);
+  border-radius: 6px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--workbench-nav-marker) 20%, transparent), color-mix(in srgb, var(--workbench-accent) 14%, transparent));
+  box-shadow: 0 8px 20px color-mix(in srgb, var(--workbench-nav) 24%, transparent), inset 0 1px color-mix(in srgb, #ffffff 10%, transparent);
+}
+.logo-lockup { display: flex; min-width: 0; flex-direction: column; gap: 1px; }
 .logo-text {
-  color: #fff;
-  font-size: 16px;
-  font-weight: 600;
+  color: var(--workbench-nav-active);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
   white-space: nowrap;
 }
-
+.logo-caption {
+  color: var(--workbench-nav-text);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  opacity: 0.68;
+  white-space: nowrap;
+}
+.app-aside.is-collapsed .logo-area { justify-content: center; padding-inline: 0; }
 .sidebar-menu {
-  border-right: none;
+  --el-menu-bg-color: var(--workbench-nav);
+  --el-menu-text-color: var(--workbench-nav-text);
+  --el-menu-active-color: var(--workbench-nav-active);
+  --el-menu-hover-bg-color: var(--workbench-nav-hover);
+  --el-menu-item-height: 38px;
+  border-right: 0;
+  padding: 8px 0;
+  background: transparent;
 }
-
-.mobile-nav-drawer .el-drawer__body {
-  padding: 0;
-  background-color: #304156;
+.sidebar-menu .el-menu-item-group__title { padding: 14px 20px 5px; font-size: 11px; letter-spacing: .04em; color: var(--workbench-nav-text); opacity: .75; }
+.app-aside.is-collapsed .el-menu-item-group__title { padding: 0; height: 8px; overflow: hidden; }
+.sidebar-menu .el-menu-item {
+  position: relative;
+  height: 38px;
+  margin: 2px 8px;
+  padding: 0 12px !important;
+  gap: 11px;
+  border-radius: 5px;
+  transition: color 160ms ease, background-color 160ms ease, transform 160ms ease;
 }
-
-.mobile-sidebar-menu {
-  min-height: 100%;
+.sidebar-menu .el-menu-item:hover { transform: translateX(2px); }
+.sidebar-menu .el-menu-item::before {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 3px;
+  border-radius: 0 4px 4px 0;
+  background: var(--workbench-nav-marker);
+  opacity: 0;
+  transform: scaleY(0.72);
+  transition: opacity 160ms ease, transform 160ms ease;
+  content: '';
 }
+.sidebar-menu .el-menu-item.is-active {
+  background: var(--workbench-nav-selected);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--workbench-nav-marker) 14%, transparent);
+}
+.sidebar-menu .el-menu-item.is-active::before { opacity: 1; transform: scaleY(1); }
+.sidebar-menu .el-menu-item .el-icon { font-size: 18px; }
+.sidebar-menu.el-menu--collapse .el-menu-item { justify-content: center; margin-inline: 8px; padding: 0 !important; }
+.sidebar-menu.el-menu--collapse .el-menu-item:hover { transform: translateY(-1px); }
+.sidebar-menu.el-menu--collapse .el-menu-item::before { left: 0; }
+.sidebar-menu .el-menu-item:focus-visible {
+  outline-color: var(--workbench-nav-marker);
+  outline-offset: -3px;
+}
+.mobile-nav-drawer { background: var(--workbench-nav); }
+.mobile-nav-drawer .el-drawer__header {
+  margin: 0;
+  padding: 20px;
+  color: var(--workbench-nav-active);
+  border-bottom: 1px solid color-mix(in srgb, var(--workbench-nav-text) 12%, transparent);
+}
+.mobile-nav-drawer .el-drawer__close-btn { color: var(--workbench-nav-text); }
+.mobile-nav-drawer .el-drawer__close-btn:focus-visible { outline-color: var(--workbench-nav-marker); }
+.mobile-nav-drawer .el-drawer__body { padding: 0; background: var(--workbench-nav); }
+.mobile-sidebar-menu { min-height: 100%; }
 
-/* ========== 顶部导航栏 ========== */
 .app-header {
-  height: 60px;
+  position: relative;
+  height: 52px;
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 20px;
-  background: #fff;
-  box-shadow: 0 1px 4px rgba(0, 21, 41, 0.08);
+  gap: var(--workbench-space-2);
+  padding: 0 16px;
+  color: var(--workbench-text);
+  background: color-mix(in srgb, var(--workbench-panel) 91%, transparent);
+  backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--workbench-border);
   z-index: 1;
 }
-
-.header-left {
-  display: flex;
-  align-items: center;
-  gap: 16px;
-}
-
-.collapse-btn,
-.theme-btn {
+.header-left { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.collapse-btn, .theme-btn, .style-btn {
+  width: 42px;
+  height: 42px;
   flex-shrink: 0;
-  color: #606266;
-  transition: color 0.2s;
+  color: var(--workbench-text-regular);
+  border-radius: 5px;
 }
-
-.collapse-btn:hover,
-.theme-btn:hover,
-.collapse-btn:focus-visible,
-.theme-btn:focus-visible {
-  color: #409eff;
-}
-
-.user-info:focus-visible {
-  outline: 2px solid #409eff;
-  outline-offset: 4px;
-  border-radius: 4px;
-}
-
-.header-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.locale-select {
-  width: 132px;
-}
-
+.collapse-btn:hover, .theme-btn:hover, .style-btn:hover { color: var(--workbench-accent); background: var(--workbench-accent-soft); }
+.header-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.appearance-dropdown { display: flex; }
+.style-btn .el-icon, .theme-btn .el-icon { font-size: 18px; }
+.locale-select { width: 132px; }
 .user-info {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 9px;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--workbench-panel-muted);
   cursor: pointer;
-  color: #606266;
-  font-size: 14px;
+  color: var(--workbench-text-regular);
+  font-size: var(--workbench-font-body);
+  transition: color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
 }
-
-.user-info:hover {
-  color: #409eff;
-}
-
-.username {
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* ========== 主内容区 ========== */
-.main-container {
-  background-color: var(--el-bg-color-page);
-}
-
+.user-info:hover { color: var(--workbench-accent); background: var(--workbench-accent-soft); box-shadow: 0 0 0 1px var(--workbench-border) inset; }
+.username { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.main-container { min-width: 0; min-height: 0; background: transparent; }
 .app-main {
-  padding: 20px;
-  overflow-y: auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 16px;
+  overflow: auto;
+  scrollbar-gutter: stable;
 }
+.page-reveal-enter-active, .page-reveal-leave-active { transition: opacity 180ms ease, transform 180ms ease; }
+.page-reveal-enter-from { opacity: 0; transform: translateY(8px); }
+.page-reveal-leave-to { opacity: 0; transform: translateY(-4px); }
 
+@media (max-width: 1024px) {
+  .app-main { padding: 14px; }
+}
 @media (max-width: 767px) {
-  .app-header {
-    padding: 0 12px;
-  }
-
-  .header-left {
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .el-breadcrumb {
-    min-width: 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .username {
-    display: none;
-  }
-
-  .locale-select {
-    width: 108px;
-  }
-
-  .app-main {
-    padding: 12px;
-  }
+  .app-header { height: 52px; padding: 0 12px; gap: 8px; }
+  .header-left { gap: 8px; }
+  .header-left .el-breadcrumb { min-width: 0; white-space: nowrap; overflow: hidden; }
+  .header-left .el-breadcrumb__item:first-child { display: none; }
+  .header-left .el-breadcrumb__separator { margin: 0 6px; }
+  .username { display: none; }
+  .header-right { gap: 2px; }
+  .collapse-btn, .theme-btn, .style-btn { width: 38px; height: 38px; }
+  .locale-select { width: 94px; }
+  .app-main { padding: 12px 10px 20px; }
 }
-
+@media (max-width: 480px) {
+  .header-left .el-breadcrumb { display: none; }
+  .header-right { gap: 1px; }
+  .collapse-btn, .theme-btn, .style-btn { width: 34px; height: 36px; }
+  .locale-select { width: 82px; }
+  .user-info { min-width: 34px; min-height: 36px; justify-content: center; padding-inline: 8px; }
+  .user-info .el-icon--right { display: none; }
+}
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-  }
+  .page-reveal-enter-active, .page-reveal-leave-active { transition: none; }
 }
 </style>

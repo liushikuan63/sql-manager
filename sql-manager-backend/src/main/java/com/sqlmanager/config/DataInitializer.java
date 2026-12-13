@@ -37,6 +37,7 @@ import java.util.Objects;
  */
 @Slf4j
 @Component
+@org.springframework.context.annotation.DependsOn("managementDatabaseScriptInitializer")
 public class DataInitializer implements CommandLineRunner {
 
     static final int INITIAL_ADMIN_MAX_USERNAME_LENGTH = 64;
@@ -51,13 +52,10 @@ public class DataInitializer implements CommandLineRunner {
     private MigrationConfigMapper configMapper;
 
     @Autowired
-    private DataSource dataSource;
+    private ManagementSchemaManager schemaManager;
 
     @Autowired
-    private ManagementDatabasePlatform managementDatabasePlatform;
-
-    @Value("${app.schema-migration.enabled:false}")
-    private boolean schemaMigrationEnabled;
+    private RuntimeExecutionGate executionGate;
 
     @Value("${app.bootstrap.enabled:false}")
     private boolean bootstrapEnabled;
@@ -73,17 +71,19 @@ public class DataInitializer implements CommandLineRunner {
 
     @Override
     public void run(String... args) {
-        if (schemaMigrationEnabled) {
-            migrateDatabase();
-        } else {
-            log.info("已跳过自动 schema 升级；如需执行兼容性升级，请显式设置 APP_SCHEMA_MIGRATION_ENABLED=true");
+        try {
+            executionGate.assertOwnershipHeld();
+            schemaManager.validateAndRecord();
+            executionGate.assertOwnershipHeld();
+            bootstrapAdministrator();
+            Long configCount = configMapper.selectCount(null);
+            log.info("系统配置项数量: {}", configCount);
+            executionGate.assertOwnershipHeld();
+            executionGate.complete(RuntimeExecutionGate.Stage.SCHEMA_VALIDATED);
+        } catch (RuntimeException failure) {
+            executionGate.failClosed("MANAGEMENT_DATA_INITIALIZATION_FAILED");
+            throw failure;
         }
-
-        bootstrapAdministrator();
-
-        // 打印配置数量
-        Long configCount = configMapper.selectCount(null);
-        log.info("系统配置项数量: {}", configCount);
     }
 
     /**
@@ -141,14 +141,13 @@ public class DataInitializer implements CommandLineRunner {
     /**
      * 数据库增量升级：检测并添加缺失的列
      */
-    private void migrateDatabase() {
-        try (Connection conn = dataSource.getConnection()) {
-            addColumnIfMissing(conn, "t_migration_project", "src_schema", "VARCHAR(512) DEFAULT NULL",
-                    "源Schema(多个逗号分隔)");
-            addColumnIfMissing(conn, "t_migration_project", "dest_schema", "VARCHAR(512) DEFAULT NULL",
-                    "目标Schema(多个逗号分隔)");
+    static void upgradeLegacySchema(Connection conn) throws SQLException {
+        if (ManagementSchemaManager.tableExists(conn, "t_migration_project")) {
+            addColumnIfMissing(conn, "t_migration_project", "src_schema", "VARCHAR(512) DEFAULT NULL", null);
+            addColumnIfMissing(conn, "t_migration_project", "dest_schema", "VARCHAR(512) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_project", "create_table_strategy", "INT DEFAULT 1", null);
-
+        }
+        if (ManagementSchemaManager.tableExists(conn, "t_migration_task")) {
             addColumnIfMissing(conn, "t_migration_task", "time_field", "VARCHAR(128) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "time_start", "VARCHAR(64) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "time_end", "VARCHAR(64) DEFAULT NULL", null);
@@ -158,15 +157,11 @@ public class DataInitializer implements CommandLineRunner {
             addColumnIfMissing(conn, "t_migration_task", "checkpoint_time", "TIMESTAMP DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "failure_code", "VARCHAR(64) DEFAULT NULL", null);
             addColumnIfMissing(conn, "t_migration_task", "failure_args", "TEXT DEFAULT NULL", null);
-            addColumnIfMissing(conn, "t_migration_task", "execution_generation",
-                    "BIGINT NOT NULL DEFAULT 0", "执行代次: 每次排队认领自增");
-
-            ensureShardCheckpointTable(conn);
-            ensureTypeMappingUniqueRule(conn);
-        } catch (Exception e) {
-            log.error("显式数据库升级失败，拒绝在未知 schema 状态下继续启动", e);
-            throw new IllegalStateException("APP_SCHEMA_MIGRATION_ENABLED=true，但数据库升级失败", e);
+            // Before schema-postgresql.sql COMMENTs; never after the initializer has already failed.
+            addColumnIfMissing(conn, "t_migration_task", "execution_generation", "BIGINT NOT NULL DEFAULT 0", null);
         }
+        ensureShardCheckpointTable(conn);
+        if (ManagementSchemaManager.tableExists(conn, "t_type_mapping")) { ensureTypeMappingUniqueRule(conn); }
     }
 
     /** Creates the durable per-shard intent/checkpoint table for upgraded databases. */
@@ -255,10 +250,10 @@ public class DataInitializer implements CommandLineRunner {
         return removed;
     }
 
-    private static boolean hasUniqueTypeMappingRule(Connection conn) throws SQLException {
+    static boolean hasUniqueTypeMappingRule(Connection conn) throws SQLException {
         for (String tableName : identifierCandidates("t_type_mapping")) {
             Map<String, List<IndexColumn>> indexColumns = new HashMap<>();
-            try (ResultSet indexes = conn.getMetaData().getIndexInfo(null, null, tableName, true, false)) {
+            try (ResultSet indexes = conn.getMetaData().getIndexInfo(conn.getCatalog(), ManagementSchemaManager.currentSchema(conn), tableName, true, false)) {
                 while (indexes.next()) {
                     if (indexes.getShort("TYPE") == DatabaseMetaData.tableIndexStatistic
                             || indexes.getBoolean("NON_UNIQUE")) {
@@ -310,8 +305,8 @@ public class DataInitializer implements CommandLineRunner {
         return identifier.equals(upperCase) ? new String[]{identifier} : new String[]{identifier, upperCase};
     }
 
-    private void addColumnIfMissing(Connection conn, String tableName, String columnName, String definition,
-                                    String postgresqlComment) throws Exception {
+    private static void addColumnIfMissing(Connection conn, String tableName, String columnName, String definition,
+                                    String postgresqlComment) throws SQLException {
         if (columnExists(conn, tableName, columnName)) {
             return;
         }
@@ -319,29 +314,16 @@ public class DataInitializer implements CommandLineRunner {
             stmt.execute("ALTER TABLE " + tableName + " ADD COLUMN " + columnName + " " + definition);
             log.info("数据库升级: {} 新增列 {}", tableName, columnName);
         }
-        if (managementDatabasePlatform == ManagementDatabasePlatform.POSTGRESQL && postgresqlComment != null) {
+        if ("PostgreSQL".equals(conn.getMetaData().getDatabaseProductName()) && postgresqlComment != null) {
             try (Statement stmt = conn.createStatement()) {
                 stmt.execute("COMMENT ON COLUMN " + tableName + "." + columnName + " IS '" + postgresqlComment + "'");
             }
         }
     }
 
-    /** 检查指定表是否存在指定列 */
-    private boolean columnExists(Connection conn, String tableName, String columnName) {
-        try {
-            for (String tableCandidate : identifierCandidates(tableName)) {
-                for (String columnCandidate : identifierCandidates(columnName)) {
-                    try (ResultSet rs = conn.getMetaData().getColumns(null, null, tableCandidate, columnCandidate)) {
-                        if (rs.next()) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        } catch (Exception e) {
-            return false;
-        }
-        return false;
+    /** Scope to the actual catalog/schema; metadata denial is not evidence of a missing column. */
+    static boolean columnExists(Connection conn, String tableName, String columnName) throws SQLException {
+        return ManagementSchemaManager.columnExists(conn, tableName, columnName);
     }
 
     private static final class SystemTypeMappingRow {

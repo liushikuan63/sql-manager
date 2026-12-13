@@ -56,6 +56,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MigrationExecutor {
 
     @Resource
+    private com.sqlmanager.config.RuntimeExecutionGate executionGate;
+
+    @Resource
     private CheckpointManager checkpointManager;
 
     /** v3.13：执行开始回写 total_rows 用（进度分母修复，详见 execute Step 1 处注释） */
@@ -612,6 +615,7 @@ public class MigrationExecutor {
      * 返回该分片累计迁移行数。
      */
     private long runShard(MigrationContext template, String pkCol, long lo, long hi, int shardNo, long taskId) throws Exception {
+        executionGate.assertOwnershipHeld();
         SourceConnectionHandle source = new SourceConnectionHandle(null, false);
         java.sql.Connection dest = null;
         try {
@@ -619,7 +623,7 @@ public class MigrationExecutor {
             if (source.connection == null) {
                 throw new IllegalStateException("分片源连接工厂返回 null");
             }
-            registerShardConnection(taskId, source.connection);
+            registerShardSourceConnection(taskId, source.connection);
             dest = template.getDestConnSupplier().get();
             if (dest == null) {
                 throw new IllegalStateException("分片目标连接工厂返回 null");
@@ -997,6 +1001,7 @@ public class MigrationExecutor {
         int connRetryAttempt = 0;
         int snapshotRetryAttempt = 0;
         while (true) {
+            executionGate.assertOwnershipHeld();
             try {
                 return shardMode
                         ? br.readBatchShard(source.connection, ctx, lastPk, lo, hi)
@@ -1121,7 +1126,7 @@ public class MigrationExecutor {
                 throw new IllegalStateException("源连接工厂返回 null");
             }
             if (!source.sharedContext) {
-                registerShardConnection(context.getTaskId(), fresh);
+                registerShardSourceConnection(context.getTaskId(), fresh);
             }
             source.connection = fresh;
             if (source.sharedContext) {
@@ -1165,13 +1170,34 @@ public class MigrationExecutor {
         }
     }
 
+    /** A pause interrupts reads while leaving each target session available for
+     * the worker to confirm its in-flight batch and durable checkpoint. Closing
+     * a target socket here would destroy rollback/commit acknowledgement. */
+    public void interruptShardSourceConnections(Long taskId) {
+        if (taskId == null) {
+            return;
+        }
+        ShardConnectionRegistry registry = activeShardConnections.get(taskId);
+        if (registry != null) {
+            registry.interruptSources();
+        }
+    }
+
     void registerShardConnection(Long taskId, Connection connection) throws SQLException {
+        registerShardConnection(taskId, connection, false);
+    }
+
+    void registerShardSourceConnection(Long taskId, Connection connection) throws SQLException {
+        registerShardConnection(taskId, connection, true);
+    }
+
+    private void registerShardConnection(Long taskId, Connection connection, boolean source) throws SQLException {
         if (taskId == null || connection == null) {
             return;
         }
         ShardConnectionRegistry registry = activeShardConnections.computeIfAbsent(
                 taskId, ignored -> new ShardConnectionRegistry());
-        if (!registry.register(connection)) {
+        if (!registry.register(connection, source)) {
             throw new SQLException("任务已暂停或取消，分片连接已关闭", "57014");
         }
     }
@@ -1187,19 +1213,23 @@ public class MigrationExecutor {
     }
 
     private static final class ShardConnectionRegistry {
-        private final java.util.Set<Connection> connections =
-                java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private final java.util.concurrent.ConcurrentMap<Connection, Boolean> connections =
+                new java.util.concurrent.ConcurrentHashMap<>();
         private final java.util.concurrent.atomic.AtomicBoolean interrupted =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
+        private final java.util.concurrent.atomic.AtomicBoolean sourcesInterrupted =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
 
-        boolean register(Connection connection) {
-            if (interrupted.get()) {
+        boolean register(Connection connection, boolean source) {
+            if (interrupted.get() || (source && sourcesInterrupted.get())) {
                 closeQuietly(connection);
                 return false;
             }
-            connections.add(connection);
-            if (interrupted.get() && connections.remove(connection)) {
-                closeQuietly(connection);
+            connections.put(connection, source);
+            if (interrupted.get() || (source && sourcesInterrupted.get())) {
+                if (connections.remove(connection) != null) {
+                    closeQuietly(connection);
+                }
                 return false;
             }
             return true;
@@ -1211,9 +1241,18 @@ public class MigrationExecutor {
 
         void interruptAndClose() {
             interrupted.set(true);
-            for (Connection connection : connections) {
-                if (connections.remove(connection)) {
+            for (Connection connection : connections.keySet()) {
+                if (connections.remove(connection) != null) {
                     closeQuietly(connection);
+                }
+            }
+        }
+
+        void interruptSources() {
+            sourcesInterrupted.set(true);
+            for (java.util.Map.Entry<Connection, Boolean> entry : connections.entrySet()) {
+                if (entry.getValue() && connections.remove(entry.getKey(), true)) {
+                    closeQuietly(entry.getKey());
                 }
             }
         }
@@ -1312,9 +1351,10 @@ public class MigrationExecutor {
         writeAndCommit(batchWriter, context.getTargetConnection(), context, rows, tag);
     }
 
-    static void writeAndCommit(BatchWriter writer, Connection connection,
+    void writeAndCommit(BatchWriter writer, Connection connection,
                                MigrationContext context, List<Object[]> rows,
                                String tag) throws SQLException {
+        executionGate.assertOwnershipHeld();
         try {
             writer.writeBatch(connection, context, rows);
         } catch (SQLException e) {
@@ -1329,6 +1369,17 @@ public class MigrationExecutor {
                 throw unknown;
             }
             throw e;
+        }
+        try {
+            executionGate.assertOwnershipHeld();
+        } catch (RuntimeException ownershipLost) {
+            // This check is not target fencing: an already in-flight write may have happened.
+            // Refuse commit, allow cleanup, and leave durable commit intent for offline reconciliation.
+            try { connection.rollback(); }
+            catch (SQLException rollbackFailure) {
+                throw new CommitOutcomeUnknownException("失去管理库所有权且目标回滚结果未知，禁止自动重试", rollbackFailure);
+            }
+            throw ownershipLost;
         }
         try {
             connection.commit();
@@ -1721,6 +1772,7 @@ public class MigrationExecutor {
      * @throws RuntimeException 迁移失败（包装后的可读错误信息，供任务失败原因展示）
      */
     public void execute(MigrationContext context) {
+        executionGate.assertOwnershipHeld();
         Long taskId = context.getTaskId();
         String srcTable = (context.getSrcSchema() != null ? context.getSrcSchema() + "." : "") + context.getSrcTable();
         String destTable = (context.getDestSchema() != null ? context.getDestSchema() + "." : "") + context.getDestTable();
@@ -1734,26 +1786,27 @@ public class MigrationExecutor {
         // 每次执行先清除运行时探测结果，避免复用 context 时把旧模式带入本次恢复。
         context.setTimeCursorIndexed(false);
         context.setTimeCursorIndexName(null);
-        if (timeCursorEnabled && timeBoundaryConfigured) {
-            boolean isOra = context.getSrcDbType() != null
-                    && ("ORACLE".equalsIgnoreCase(context.getSrcDbType()) || "DAMENG".equalsIgnoreCase(context.getSrcDbType()));
-            if (isOra && context.getTimeField() != null && !context.getTimeField().isEmpty()) {
-                String idxName = probeTimeColumnIndexed(context);
-                context.setTimeCursorIndexed(idxName != null);
-                context.setTimeCursorIndexName(idxName);
-                log.info("时间列游标探测: taskId={}, timeField={}, 有索引={}, 索引={}", taskId,
-                        context.getTimeField(), context.isTimeCursorIndexed(), idxName);
-            }
-        }
 
         IdentityColumnSupport.Session identitySession = null;
         Throwable migrationFailure = null;
         boolean migrationSuccessful = false;
         boolean commitOutcomeUnknown = false;
         try {
+            BatchReader.sourcePredicate(context);
             // 数据执行器只接受已验证的稳定游标。该检查位于身份列会话、源表 COUNT 和任何目标写入之前：
             // Oracle/达梦可用 ROWID；其他源库无主键时失败关闭，结构-only 流程不会进入本方法。
             BatchReader.requireStableDataCursor(context, null);
+            if (timeCursorEnabled && timeBoundaryConfigured) {
+                boolean isOra = context.getSrcDbType() != null
+                        && ("ORACLE".equalsIgnoreCase(context.getSrcDbType()) || "DAMENG".equalsIgnoreCase(context.getSrcDbType()));
+                if (isOra && context.getTimeField() != null && !context.getTimeField().isEmpty()) {
+                    String idxName = probeTimeColumnIndexed(context);
+                    context.setTimeCursorIndexed(idxName != null);
+                    context.setTimeCursorIndexName(idxName);
+                    log.info("时间列游标探测: taskId={}, timeField={}, 有索引={}, 索引={}", taskId,
+                            context.getTimeField(), context.isTimeCursorIndexed(), idxName);
+                }
+            }
             CheckpointManager.CheckpointInfo checkpoint = checkpointManager.loadCheckpoint(taskId);
             if (checkpoint != null) {
                 // 旧版 Oracle/达梦无主键 OFFSET 数字位点不能安全转换为 ROWID 后续传。

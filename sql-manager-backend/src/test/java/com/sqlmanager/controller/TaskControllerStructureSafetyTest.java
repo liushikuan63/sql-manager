@@ -28,7 +28,7 @@ import static org.mockito.Mockito.when;
 
 class TaskControllerStructureSafetyTest {
 
-    private final TaskController controller = new TaskController();
+    private final TaskController controller = com.sqlmanager.config.TestExecutionGate.wire(new TaskController());
 
     @Test
     void skipsGeneratedStructureValidationForDataOnlyAndExistingTargets() {

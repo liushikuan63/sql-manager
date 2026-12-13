@@ -2,6 +2,7 @@ package com.sqlmanager.engine.migration;
 
 import com.sqlmanager.engine.typemapping.TypeExpression;
 import com.sqlmanager.engine.typemapping.TypeExpressionParser;
+import com.sqlmanager.common.util.JdbcTemporalValues;
 import lombok.extern.slf4j.Slf4j;
 
 import java.math.BigDecimal;
@@ -11,6 +12,7 @@ import java.lang.reflect.Method;
 import java.sql.Connection;
 import java.sql.Types;
 import java.text.SimpleDateFormat;
+import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZoneOffset;
@@ -148,7 +150,20 @@ public class DataConverter {
         Object[] destRow = new Object[srcRow.length];
         for (int i = 0; i < srcRow.length; i++) {
             MigrationContext.ColumnMapping mapping = context.getColumnMappings().get(i);
-            destRow[i] = convert(srcRow[i], mapping.getSrcJdbcType(),
+            Object value = srcRow[i];
+            if (value instanceof OffsetDateTime
+                    && JdbcTemporalValues.isMySqlTimestamp(context.getDestDbType(), mapping.getDestTypeName())) {
+                // MySQL TIMESTAMP remains an instant through the driver bind.
+                destRow[i] = value;
+                continue;
+            }
+            if (value instanceof OffsetDateTime
+                    && JdbcTemporalValues.isMySqlTimestamp(context.getSrcDbType(), mapping.getSrcTypeName())) {
+                // A zone-less destination represents a MySQL instant as UTC
+                // calendar fields, independent of both JVM and session defaults.
+                value = ((OffsetDateTime) value).withOffsetSameInstant(ZoneOffset.UTC);
+            }
+            destRow[i] = convert(value, mapping.getSrcJdbcType(),
                     mapping.getDestTypeName(), mapping.getDestJdbcType());
         }
         return destRow;
@@ -669,6 +684,9 @@ public class DataConverter {
         }
         if (value instanceof OffsetTime) {
             return keepsTimeZone(destType) ? value : java.sql.Time.valueOf(((OffsetTime) value).toLocalTime());
+        }
+        if (value instanceof LocalDateTime) {
+            return java.sql.Timestamp.valueOf((LocalDateTime) value);
         }
         if (value instanceof java.sql.Timestamp) {
             return value;

@@ -5,6 +5,7 @@ import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.TableMeta;
+import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
@@ -12,6 +13,8 @@ import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -27,6 +30,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.mock;
@@ -36,6 +40,101 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 class ProjectControllerTaskValidationTest {
+
+    @ParameterizedTest
+    @ValueSource(strings = {"POSTGRESQL", "MYSQL"})
+    void persistsNormalizedWhereTogetherWithTheRequestedTimeWindow(String sourceType) {
+        FilterFixture fixture = new FilterFixture(sourceType);
+        Map<String, Object> request = fixture.request("orders", "  state = 'READY' OR state = 'DONE'  ");
+        request.put("timeField", "created_at"); request.put("timeStart", "2026-01-01 00:00:00");
+
+        Result<?> response = fixture.controller.batchCreateTasks(30L, Collections.singletonList(request));
+
+        assertEquals(0, response.getCode());
+        ArgumentCaptor<MigrationTask> inserted = ArgumentCaptor.forClass(MigrationTask.class);
+        verify(fixture.tasks).insert(inserted.capture());
+        assertEquals("state = 'READY' OR state = 'DONE'", inserted.getValue().getWhereCondition());
+        assertEquals("2026-01-01 00:00:00", inserted.getValue().getTimeStart());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ORACLE", "DAMENG"})
+    void rejectsWhereForSourcesWhoseHistoricalRowidReaderCanIgnoreIt(String sourceType) {
+        FilterFixture fixture = new FilterFixture(sourceType);
+
+        Result<?> response = fixture.controller.batchCreateTasks(30L,
+                Collections.singletonList(fixture.request("orders", "id >= 1")));
+
+        assertEquals(422, response.getCode()); assertEquals("project.task.filterUnsupported", response.getMessageKey());
+        verify(fixture.tasks, never()).insert(any()); verifyNoInteractions(fixture.connections);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"id = 1; DELETE FROM records", "id = 1 -- comment", "id IN (SELECT id FROM records)",
+            "sleep(10) = 0", "CURRENT_TIMESTAMP > '2026-01-01'"})
+    void validatesEveryWhereBeforeInsertingAnyTask(String unsafeFilter) {
+        FilterFixture fixture = new FilterFixture("POSTGRESQL");
+
+        Result<?> response = fixture.controller.batchCreateTasks(30L, Arrays.asList(
+                fixture.request("first", "id >= 1"), fixture.request("second", unsafeFilter)));
+
+        assertEquals(422, response.getCode()); assertEquals("project.task.filterUnsupported", response.getMessageKey());
+        verify(fixture.tasks, never()).insert(any()); verifyNoInteractions(fixture.connections);
+    }
+
+    @Test
+    void enforcesPersistedFilterLengthAndDoesNotConvertNonStringValues() {
+        FilterFixture fixture = new FilterFixture("POSTGRESQL");
+        char[] value = new char[1015]; Arrays.fill(value, 'a');
+        Result<?> tooLong = fixture.controller.batchCreateTasks(30L,
+                Collections.singletonList(fixture.request("orders", "state = '" + new String(value) + "'")));
+        Result<?> wrongType = fixture.controller.batchCreateTasks(30L,
+                Collections.singletonList(fixture.request("orders", 12)));
+
+        assertEquals(400, tooLong.getCode()); assertEquals("project.task.filterInvalid", tooLong.getMessageKey());
+        assertEquals(400, wrongType.getCode());
+        verify(fixture.tasks, never()).insert(any()); verifyNoInteractions(fixture.connections);
+    }
+
+    @Test
+    void acceptsExactly1024CharactersAndKeepsBlankFiltersAsNull() {
+        FilterFixture fixture = new FilterFixture("POSTGRESQL");
+        char[] value = new char[1014]; Arrays.fill(value, 'a');
+        String filter = "state = '" + new String(value) + "'";
+        assertEquals(1024, filter.length());
+
+        Result<?> response = fixture.controller.batchCreateTasks(30L, Arrays.asList(
+                fixture.request("first", filter), fixture.request("second", "  "), fixture.request("third", null)));
+
+        assertEquals(0, response.getCode());
+        ArgumentCaptor<MigrationTask> inserted = ArgumentCaptor.forClass(MigrationTask.class);
+        verify(fixture.tasks, org.mockito.Mockito.times(3)).insert(inserted.capture());
+        assertEquals(filter, inserted.getAllValues().get(0).getWhereCondition());
+        assertNull(inserted.getAllValues().get(1).getWhereCondition());
+        assertNull(inserted.getAllValues().get(2).getWhereCondition());
+    }
+
+    private final class FilterFixture {
+        final MigrationTaskMapper tasks = mock(MigrationTaskMapper.class);
+        final JdbcConnectionFactory connections = mock(JdbcConnectionFactory.class);
+        final ProjectController controller;
+        FilterFixture(String sourceType) {
+            MigrationProjectMapper projects = mock(MigrationProjectMapper.class);
+            DataSourceMapper sources = mock(DataSourceMapper.class);
+            MigrationProject project = project(30L); project.setSrcSourceId(98L);
+            when(projects.selectById(30L)).thenReturn(project); when(projects.selectActiveByIdForUpdate(30L)).thenReturn(project);
+            when(sources.selectById(99L)).thenReturn(destination(99L, "POSTGRESQL"));
+            when(sources.selectById(98L)).thenReturn(destination(98L, sourceType));
+            controller = controller(projects, tasks, sources, connections);
+            MetadataExtractorFactory metadata = mock(MetadataExtractorFactory.class);
+            when(metadata.isSupported(sourceType)).thenReturn(true);
+            ReflectionTestUtils.setField(controller, "metadataExtractorFactory", metadata);
+            wireSourceMetadata(controller, sources, connections, sourceType);
+        }
+        Map<String, Object> request(String table, Object where) {
+            Map<String, Object> request = task(table); request.put("destTable", table); request.put("whereCondition", where); return request;
+        }
+    }
 
     @Test
     void rejectsInvalidMigrationModeBeforeOpeningConnectionsOrInsertingTasks() {
@@ -136,12 +235,13 @@ class ProjectControllerTaskValidationTest {
     }
 
     @Test
-    void allowsSameMysqlTableNameInDifferentExplicitSchemasAcrossEquivalentSources() {
+    void allowsSameMysqlTableNameInDifferentExplicitSchemasAcrossEquivalentSources() throws Exception {
         MigrationProjectMapper projectMapper = mock(MigrationProjectMapper.class);
         MigrationTaskMapper taskMapper = mock(MigrationTaskMapper.class);
         DataSourceMapper dataSourceMapper = mock(DataSourceMapper.class);
         JdbcConnectionFactory connectionFactory = mock(JdbcConnectionFactory.class);
         MigrationProject current = project(251L);
+        current.setSrcSourceId(98L);
         current.setDestSchema("tenant_a");
         MigrationProject other = project(252L);
         other.setDestSourceId(100L);
@@ -167,6 +267,7 @@ class ProjectControllerTaskValidationTest {
         when(taskMapper.selectList(any())).thenReturn(Collections.singletonList(occupied));
         ProjectController controller = controller(
                 projectMapper, taskMapper, dataSourceMapper, connectionFactory);
+        wireSourceMetadata(controller, dataSourceMapper, connectionFactory, "POSTGRESQL");
         Map<String, Object> requested = task("orders_source");
         requested.put("destSchema", "tenant_a");
         requested.put("destTable", "orders");
@@ -178,7 +279,7 @@ class ProjectControllerTaskValidationTest {
         verify(taskMapper).insert(inserted.capture());
         assertEquals("tenant_a", inserted.getValue().getDestSchema());
         assertEquals("orders", inserted.getValue().getDestTable());
-        verifyNoInteractions(connectionFactory);
+        verify(connectionFactory).getConnection(any());
     }
 
     @Test
@@ -354,7 +455,7 @@ class ProjectControllerTaskValidationTest {
     }
 
     @Test
-    void persistsResolvedMysqlDatabaseForBlankDestinationSchema() {
+    void persistsResolvedMysqlDatabaseForBlankDestinationSchema() throws Exception {
         MigrationProjectMapper projectMapper = mock(MigrationProjectMapper.class);
         MigrationTaskMapper taskMapper = mock(MigrationTaskMapper.class);
         DataSourceMapper dataSourceMapper = mock(DataSourceMapper.class);
@@ -369,6 +470,7 @@ class ProjectControllerTaskValidationTest {
         when(dataSourceMapper.selectById(99L)).thenReturn(destination);
         when(taskMapper.selectList(any())).thenReturn(Collections.emptyList());
         ProjectController controller = controller(projectMapper, taskMapper, dataSourceMapper, connectionFactory);
+        wireSourceMetadata(controller, dataSourceMapper, connectionFactory, "POSTGRESQL");
         Map<String, Object> requested = task("orders_source");
         requested.put("destSchema", " ");
         requested.put("destTable", " Orders ");
@@ -380,7 +482,7 @@ class ProjectControllerTaskValidationTest {
         verify(taskMapper).insert(inserted.capture());
         assertEquals("app_db", inserted.getValue().getDestSchema());
         assertEquals("Orders", inserted.getValue().getDestTable());
-        verifyNoInteractions(connectionFactory);
+        verify(connectionFactory).getConnection(any());
     }
 
     @Test
@@ -435,6 +537,49 @@ class ProjectControllerTaskValidationTest {
         verify(sourceConnection).close();
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"commitPending", "commitOutcomeUnknown", "targetRowMismatch", "checkpointReconciliationRequired",
+            "task.commitPending", "task.commitOutcomeUnknown", "task.targetRowMismatch", "task.checkpointReconciliationRequired"})
+    void deletionCannotEraseUnresolvedTargetEvidence(String code) {
+        assertDeletionOutcome(code, 0L, 409);
+    }
+
+    @Test
+    void deletionCannotEraseAnOrphanedShardCommitIntent() {
+        assertDeletionOutcome(null, 1L, 409);
+    }
+
+    @Test
+    void ordinaryFailedProjectsCanStillBeDeleted() {
+        assertDeletionOutcome("sourceUnavailable", 0L, 0);
+    }
+
+    private void assertDeletionOutcome(String code, long pendingShards, int expectedCode) {
+        MigrationProjectMapper projects = mock(MigrationProjectMapper.class);
+        MigrationTaskMapper tasks = mock(MigrationTaskMapper.class);
+        com.sqlmanager.mapper.MigrationShardCkptMapper shards = mock(com.sqlmanager.mapper.MigrationShardCkptMapper.class);
+        when(projects.selectActiveByIdForUpdate(30L)).thenReturn(project(30L));
+        when(projects.selectById(30L)).thenReturn(project(30L));
+        MigrationTask task = new MigrationTask();
+        task.setId(31L); task.setProjectId(30L); task.setStatus(4); task.setFailureCode(code);
+        when(tasks.selectList(any())).thenReturn(Collections.singletonList(task));
+        when(shards.selectCount(any())).thenReturn(pendingShards);
+        ProjectController controller = controller(projects, tasks, mock(JdbcConnectionFactory.class));
+        ReflectionTestUtils.setField(controller, "shardCkptMapper", shards);
+
+        assertEquals(expectedCode, controller.delete(30L).getCode());
+
+        if (expectedCode == 409) {
+            verify(shards, never()).delete(any());
+            verify(tasks, never()).delete(any());
+            verify(projects, never()).deleteById(30L);
+        } else {
+            verify(shards).delete(any());
+            verify(tasks).delete(any());
+            verify(projects).deleteById(30L);
+        }
+    }
+
     private ProjectController controller(MigrationProjectMapper projectMapper,
                                          MigrationTaskMapper taskMapper,
                                          JdbcConnectionFactory connectionFactory) {
@@ -449,11 +594,30 @@ class ProjectControllerTaskValidationTest {
                                          DataSourceMapper dataSourceMapper,
                                          JdbcConnectionFactory connectionFactory) {
         ProjectController controller = new ProjectController();
+        when(taskMapper.insert(any())).thenReturn(1);
         ReflectionTestUtils.setField(controller, "projectMapper", projectMapper);
         ReflectionTestUtils.setField(controller, "taskMapper", taskMapper);
         ReflectionTestUtils.setField(controller, "dataSourceMapper", dataSourceMapper);
         ReflectionTestUtils.setField(controller, "jdbcConnectionFactory", connectionFactory);
+        ReflectionTestUtils.setField(controller, "repairGuard", mock(com.sqlmanager.service.validation.ValidationRepairGuard.class));
+        ReflectionTestUtils.setField(controller, "defaultBatchSize", 10000);
         return controller;
+    }
+
+    private void wireSourceMetadata(ProjectController controller, DataSourceMapper sources,
+                                    JdbcConnectionFactory connections, String sourceType) {
+        DataSource source = destination(98L, sourceType);
+        when(sources.selectById(98L)).thenReturn(source);
+        MetadataExtractorFactory metadata = mock(MetadataExtractorFactory.class);
+        MetadataExtractor extractor = mock(MetadataExtractor.class);
+        when(metadata.isSupported(sourceType)).thenReturn(true);
+        when(metadata.getExtractor(sourceType)).thenReturn(extractor);
+        when(extractor.extractFullTable(any(), any(), any())).thenReturn(TableMeta.builder().columns(Arrays.asList(
+                ColumnMeta.builder().columnName("id").jdbcType(java.sql.Types.INTEGER).build(),
+                ColumnMeta.builder().columnName("created_at").jdbcType(java.sql.Types.TIMESTAMP).build())).build());
+        try { when(connections.getConnection(source)).thenReturn(mock(Connection.class)); }
+        catch (Exception failure) { throw new AssertionError(failure); }
+        ReflectionTestUtils.setField(controller, "metadataExtractorFactory", metadata);
     }
 
     private MigrationProject project(Long id) {

@@ -95,7 +95,7 @@ class CheckpointCommitIntentTest {
         LambdaUpdateWrapper<MigrationTask> update = captureOnlyUpdate(mapper);
         String where = normalize(update.getSqlSegment());
         assertTrue(where.contains("id="), where);
-        assertTrue(where.contains("status="), where);
+        assertTrue(where.contains("statusin("), where);
         assertTrue(where.contains("failurecode="), where);
         assertTrue(update.getParamNameValuePairs().containsValue(19L));
         assertTrue(update.getParamNameValuePairs().containsValue(2));
@@ -228,6 +228,20 @@ class CheckpointCommitIntentTest {
     }
 
     @Test
+    void clearCannotEraseAnUnresolvedShardIntent() {
+        MigrationTaskMapper tasks = mock(MigrationTaskMapper.class);
+        MigrationShardCkptMapper shards = mock(MigrationShardCkptMapper.class);
+        when(shards.selectCount(any())).thenReturn(1L);
+        when(tasks.update(isNull(), any())).thenReturn(1);
+        CheckpointManager manager = managerWith(tasks, shards);
+
+        assertThrows(CheckpointReconciliationRequiredException.class, () -> manager.clearCheckpoint(25L));
+
+        verify(tasks, never()).update(isNull(), any());
+        verify(shards, never()).delete(any());
+    }
+
+    @Test
     void retryPreservesDurableMainAndShardProgress() {
         MigrationTaskMapper taskMapper = mock(MigrationTaskMapper.class);
         MigrationShardCkptMapper shardMapper = mock(MigrationShardCkptMapper.class);
@@ -239,6 +253,13 @@ class CheckpointCommitIntentTest {
 
         LambdaUpdateWrapper<MigrationTask> update = captureOnlyUpdate(taskMapper);
         String assignments = normalize(update.getSqlSet());
+        String where = normalize(update.getSqlSegment());
+        for (String code : java.util.Arrays.asList("commitPending", "commitOutcomeUnknown", "targetRowMismatch",
+                "checkpointReconciliationRequired", "task.commitPending", "task.commitOutcomeUnknown",
+                "task.targetRowMismatch", "task.checkpointReconciliationRequired")) {
+            assertTrue(update.getParamNameValuePairs().containsValue(code), code);
+        }
+        assertTrue(where.contains("idnotin(selecttaskidfromtmigrationshardckptwherestatus=3)"), where);
         assertFalse(assignments.contains("migratedrows"), assignments);
         assertFalse(assignments.contains("lastpkvalue"), assignments);
         assertFalse(assignments.contains("checkpointtime"), assignments);

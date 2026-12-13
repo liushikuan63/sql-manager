@@ -26,7 +26,7 @@
           </el-button>
         </el-col>
         <el-col :span="12" style="text-align: right">
-          <el-button type="primary" @click="router.push('/project/create')">
+          <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">
             <el-icon><Plus /></el-icon> {{ t('project.create') }}
           </el-button>
         </el-col>
@@ -41,7 +41,7 @@
         <el-table-column :label="t('project.sourceToTarget')" min-width="220">
           <template #default="{ row }">
             <span>{{ getSourceName(row.srcSourceId) }}</span>
-            <el-icon style="margin: 0 6px; color: #409eff"><Right /></el-icon>
+            <el-icon style="margin: 0 6px; color: var(--el-color-primary)"><Right /></el-icon>
             <span>{{ getSourceName(row.destSourceId) }}</span>
           </template>
         </el-table-column>
@@ -65,7 +65,7 @@
                 {{ t('dashboard.completedCount', { completed: row.taskCompleted, total: row.taskTotal }) }}
               </el-tag>
             </span>
-            <span v-else style="color: #999">-</span>
+            <span v-else style="color: var(--el-text-color-secondary)">-</span>
           </template>
         </el-table-column>
         <el-table-column prop="createTime" :label="t('project.createdAt')" width="180" />
@@ -74,17 +74,18 @@
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
               {{ t('common.details') }}
             </el-button>
-            <el-button link type="primary" @click="openEdit(row)">
+            <el-button v-if="userStore.canOperate" link type="primary" @click="openEdit(row)">
               {{ t('common.edit') }}
             </el-button>
             <el-button
+              v-if="userStore.canOperate"
               link type="success"
               :loading="executingId === row.id"
               @click="handleExecuteAll(row)"
             >
               {{ t('project.executeAll') }}
             </el-button>
-            <el-button link type="danger" @click="handleDelete(row)">
+            <el-button v-if="userStore.canOperate" link type="danger" @click="handleDelete(row)">
               {{ t('common.delete') }}
             </el-button>
           </template>
@@ -117,12 +118,12 @@
         </template>
       </el-alert>
       <el-empty v-else-if="!loading && tableData.length === 0" :description="t('project.empty')">
-        <el-button type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
+        <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
       </el-empty>
     </el-card>
 
     <!-- 项目修改弹窗 -->
-    <ProjectEditDialog v-model="editVisible" :project="editingProject" @saved="loadData" />
+    <ProjectEditDialog v-if="userStore.canOperate" v-model="editVisible" :project="editingProject" @saved="loadData" />
   </div>
 </template>
 
@@ -133,6 +134,7 @@
  */
 import { ref, reactive, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
@@ -144,6 +146,7 @@ import { getErrorMessage } from '@/utils/error'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 
 const router = useRouter()
+const userStore = useUserStore()
 const { t } = useI18n()
 
 // ========== 状态 ==========
@@ -160,6 +163,7 @@ const editingProject = ref(null)
 
 /** 打开修改弹窗 */
 function openEdit(row) {
+  if (!userStore.canOperate) return
   editingProject.value = row
   editVisible.value = true
 }
@@ -199,6 +203,7 @@ async function loadData() {
 
 /** 加载数据源列表（用于显示名称） */
 async function loadSources() {
+  if (!userStore.canOperate) { sourceMap.value = {}; return }
   try {
     const res = await getSourceList({ page: 1, size: 100 })
     const list = res.records || []
@@ -219,11 +224,12 @@ function getSourceName(sourceId) {
 
 /** 删除项目（危险操作：二次确认后执行，取消静默） */
 async function handleDelete(row) {
+  if (!userStore.canOperate) return
   const confirmed = await confirmDanger(t('project.deleteConfirm', { name: row.name }), {
     title: t('project.deleteTitle'),
     confirmText: t('common.delete')
   })
-  if (!confirmed) return
+  if (!confirmed || !userStore.canOperate) return
   try {
     await deleteProject(row.id)
     ElMessage.success(t('common.deleted'))
@@ -236,11 +242,12 @@ async function handleDelete(row) {
 
 /** 一键执行项目下所有待执行任务（危险操作：二次确认 + 按钮 loading 防重复提交） */
 async function handleExecuteAll(row) {
+  if (!userStore.canOperate) return
   const confirmed = await confirmDanger(t('project.executeConfirm', { name: row.name }), {
     title: t('project.executeTitle'),
     confirmText: t('task.start')
   })
-  if (!confirmed) return
+  if (!confirmed || !userStore.canOperate) return
   executingId.value = row.id
   try {
     const res = await executeProjectTasks(row.id)

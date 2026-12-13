@@ -12,6 +12,9 @@
 import { watch } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
 import { activeLocale, translate } from '@/i18n'
+import { useUserStore } from '@/stores/user'
+import { identityRedirect } from '@/utils/identityRedirect'
+import { ElMessage } from 'element-plus'
 
 /**
  * 路由表定义
@@ -23,6 +26,12 @@ const routes = [
     name: 'Login',
     component: () => import('@/views/Login.vue'),
     meta: { titleKey: 'routes.login', public: true }
+  },
+  {
+    path: '/identity',
+    name: 'IdentityRecovery',
+    component: () => import('@/views/IdentityRecovery.vue'),
+    meta: { titleKey: 'routes.identityRecovery', public: true }
   },
   {
     path: '/',
@@ -38,7 +47,7 @@ const routes = [
     path: '/datasource',
     name: 'DataSource',
     component: () => import('@/views/datasource/SourceList.vue'),
-    meta: { titleKey: 'routes.datasource', icon: 'Connection' }
+    meta: { titleKey: 'routes.datasource', icon: 'Connection', roles: ['ADMIN', 'DBA'] }
   },
   {
     path: '/project',
@@ -50,13 +59,43 @@ const routes = [
     path: '/project/create',
     name: 'ProjectWizard',
     component: () => import('@/views/project/ProjectWizard.vue'),
-    meta: { titleKey: 'routes.projectCreate', icon: 'Plus', hidden: true }
+    meta: { titleKey: 'routes.projectCreate', icon: 'Plus', hidden: true, roles: ['ADMIN', 'DBA'] }
   },
   {
     path: '/project/:id',
     name: 'ProjectDetail',
     component: () => import('@/views/project/ProjectDetail.vue'),
     meta: { titleKey: 'routes.projectDetail', hidden: true }
+  },
+  {
+    path: '/jobs',
+    name: 'FlowList',
+    component: () => import('@/views/jobs/FlowList.vue'),
+    meta: { titleKey: 'routes.jobs', icon: 'Position' }
+  },
+  {
+    path: '/jobs/new',
+    name: 'FlowCreate',
+    component: () => import('@/views/jobs/FlowDesigner.vue'),
+    meta: { titleKey: 'routes.jobCreate', hidden: true, roles: ['ADMIN', 'DBA'] }
+  },
+  {
+    path: '/jobs/:id',
+    name: 'FlowDesigner',
+    component: () => import('@/views/jobs/FlowDesigner.vue'),
+    meta: { titleKey: 'routes.jobDesigner', hidden: true }
+  },
+  {
+    path: '/operations',
+    name: 'RunMonitor',
+    component: () => import('@/views/operations/RunMonitor.vue'),
+    meta: { titleKey: 'routes.operations', icon: 'Monitor' }
+  },
+  {
+    path: '/operations/schedules',
+    name: 'ScheduleList',
+    component: () => import('@/views/operations/ScheduleList.vue'),
+    meta: { titleKey: 'routes.schedules', icon: 'Timer' }
   },
   {
     path: '/validation/:taskId',
@@ -80,7 +119,7 @@ const routes = [
     path: '/audit',
     name: 'AuditLog',
     component: () => import('@/views/audit/AuditLog.vue'),
-    meta: { titleKey: 'routes.audit', icon: 'Document' }
+    meta: { titleKey: 'routes.audit', icon: 'Document', roles: ['ADMIN'] }
   },
   {
     path: '/:pathMatch(.*)*',
@@ -103,24 +142,34 @@ function updateDocumentTitle(route) {
 
 /**
  * 全局前置守卫
- * - 检查是否已登录（localStorage 中是否有 token）
- * - 未登录则跳转登录页
+ * - 有缓存 token 时，先确认真实身份再开放业务页；网络失败进入可重试公开页。
+ * - 前端入口限制只改善交互，服务端鉴权仍是权限边界。
  */
-router.beforeEach((to, from, next) => {
-  // 鉴权守卫：公开页面放行，否则检查 Token
-  const token = localStorage.getItem('token')
+router.beforeEach(async (to) => {
+  const userStore = useUserStore()
   if (to.meta.public) {
-    // 已登录用户访问登录页，直接跳转首页
-    if (token && to.path === '/login') {
-      next('/')
-    } else {
-      next()
-    }
-  } else if (!token) {
-    next('/login')
-  } else {
-    next()
+    if (userStore.isIdentityReady) return identityRedirect(to.query.redirect)
+    if (to.path === '/identity' && !userStore.token) return { path: '/login', query: to.query }
+    return true
   }
+  const login = { path: '/login', query: { redirect: to.fullPath } }
+  if (!localStorage.getItem('token')) {
+    userStore.logout()
+    return login
+  }
+  try {
+    await userStore.ensureIdentity()
+  } catch {
+    // 保留 token 供重试，不能把网络失败当作管理员或放行业务页。
+  }
+  if (!userStore.isIdentityReady) {
+    return userStore.token ? { path: '/identity', query: { redirect: to.fullPath } } : login
+  }
+  if (to.meta.roles && !to.meta.roles.includes(userStore.userRole)) {
+    ElMessage.warning(translate('http.forbidden'))
+    return '/dashboard'
+  }
+  return true
 })
 
 router.afterEach((to) => {

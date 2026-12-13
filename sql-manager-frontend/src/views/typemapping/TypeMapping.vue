@@ -22,7 +22,7 @@
           <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
         </el-col>
         <el-col :span="10" style="text-align: right">
-          <el-button type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('typeMapping.add') }}</el-button>
+          <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('typeMapping.add') }}</el-button>
         </el-col>
       </el-row>
     </el-card>
@@ -78,8 +78,8 @@
         </el-table-column>
         <el-table-column :label="t('common.operation')" width="160" fixed="right">
           <template #default="{ row }">
-            <el-button v-if="!row.isSystem" link type="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</el-button>
-            <el-button v-if="!row.isSystem" link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
+            <el-button v-if="userStore.canOperate && !row.isSystem" link type="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</el-button>
+            <el-button v-if="userStore.canOperate && !row.isSystem" link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -110,7 +110,7 @@
     </el-card>
 
     <!-- 新增/编辑规则弹窗 -->
-    <el-dialog v-model="dialogVisible" :title="isEdit ? t('typeMapping.edit') : t('typeMapping.add')" width="500px">
+    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('typeMapping.edit') : t('typeMapping.add')" width="500px">
       <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
         <el-form-item :label="t('typeMapping.sourceDatabase')" prop="srcDbType">
           <el-select v-model="editForm.srcDbType" style="width: 100%">
@@ -149,6 +149,7 @@
  */
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 import {
   getTypeMappingList,
@@ -161,6 +162,7 @@ import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 
 const loading = ref(false)
+const userStore = useUserStore()
 const { t } = useI18n()
 const dbTypeOptions = computed(() => getDbTypeOptions(t))
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
@@ -255,6 +257,7 @@ async function loadData() {
 
 /** 打开新增/编辑弹窗：编辑时用行数据回填，新增时沿用当前筛选方向或恢复默认值 */
 function openDialog(row) {
+  if (!userStore.canOperate) return
   isEdit.value = !!row
   editId.value = row?.id || null
   if (row) {
@@ -273,8 +276,9 @@ function openDialog(row) {
 
 /** 提交新增/编辑：先走表单校验，submitting 防重复点击，成功后刷新列表与矩阵 */
 async function handleSubmit() {
+  if (!userStore.canOperate) return
   const valid = await formRef.value.validate().catch(() => false)
-  if (!valid) return
+  if (!valid || !userStore.canOperate) return
 
   submitting.value = true
   try {
@@ -298,11 +302,12 @@ async function handleSubmit() {
 
 /** 删除规则（危险操作：二次确认后执行，取消静默返回） */
 async function handleDelete(row) {
+  if (!userStore.canOperate) return
   const confirmed = await confirmDanger(t('typeMapping.deleteConfirm', { source: row.srcType, target: row.destType }), {
     title: t('typeMapping.deleteTitle'),
     confirmText: t('common.delete')
   })
-  if (!confirmed) return
+  if (!confirmed || !userStore.canOperate) return
   try {
     await deleteTypeMapping(row.id)
     ElMessage.success(t('common.deleted'))
@@ -322,29 +327,30 @@ onMounted(() => {
 <style scoped>
 .type-mapping { display: flex; flex-direction: column; gap: 16px; }
 .search-card :deep(.el-card__body) { padding-bottom: 0; }
-.priority-hint { font-size: 12px; color: #909399; line-height: 1.5; margin-top: 4px; }
+.priority-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.5; margin-top: 4px; }
 
-.direction-header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 12px; }
+.direction-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
 .direction-title { font-weight: 600; }
-.direction-hint { font-size: 12px; color: #909399; }
+.direction-hint { font-size: 12px; color: var(--el-text-color-secondary); }
 .direction-grid { display: flex; flex-direction: column; gap: 8px; }
 .direction-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.direction-source { width: 96px; font-size: 13px; color: #606266; flex: none; }
+.direction-source { width: 96px; font-size: 14px; color: var(--el-text-color-regular); flex: none; }
 .direction-cell {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
-  border: 1px solid #dcdfe6;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--workbench-control-border);
   border-radius: 4px;
-  background: #fff;
+  background: var(--workbench-panel);
   font-size: 12px;
-  color: #303133;
+  color: var(--el-text-color-primary);
   cursor: pointer;
-  transition: all 0.15s;
+  transition: border-color 0.15s, background-color 0.15s;
 }
-.direction-cell:hover { border-color: #409eff; color: #409eff; }
-.direction-cell.is-selected { border-color: #409eff; color: #409eff; background: #ecf5ff; }
-.direction-cell.is-empty { color: #c0c4cc; }
+.direction-cell:hover { border-color: var(--el-color-primary); color: var(--el-color-primary); }
+.direction-cell.is-selected { border-color: var(--el-color-primary); color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
+.direction-cell.is-empty { color: var(--el-text-color-secondary); }
 .direction-cell-count { font-variant-numeric: tabular-nums; }
 </style>

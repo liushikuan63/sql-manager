@@ -131,7 +131,7 @@ async function submit() {
 <style scoped>
 .strategy-hint {
   font-size: 12px;
-  color: #909399;
+  color: var(--el-text-color-secondary);
   line-height: 1.5;
   margin-top: 4px;
 }

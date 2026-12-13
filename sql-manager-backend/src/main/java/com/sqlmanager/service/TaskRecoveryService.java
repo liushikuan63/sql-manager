@@ -39,6 +39,9 @@ import java.util.regex.Pattern;
 @Service
 public class TaskRecoveryService {
 
+    private final java.util.concurrent.atomic.AtomicBoolean recoveryStarted = new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean postRecoveryStarted = new java.util.concurrent.atomic.AtomicBoolean();
+
     private static final String PENDING_SHARD_TASK_IDS_SQL =
             "SELECT task_id FROM t_migration_shard_ckpt WHERE status = 3";
     private static final String SHARD_CHECKPOINT_TABLE = "t_migration_shard_ckpt";
@@ -48,6 +51,9 @@ public class TaskRecoveryService {
                     + "[^\\r\\n]{0,120}(?:does(?:n't| not) exist|not found|不存在|未找到)"
                     + "|(?:unknown\\s+table|invalid\\s+object\\s+name)[^\\r\\n]{0,120}"
                     + SHARD_CHECKPOINT_TABLE + ")");
+
+    @Autowired
+    private com.sqlmanager.config.RuntimeExecutionGate executionGate;
 
     @Autowired
     private MigrationTaskMapper taskMapper;
@@ -74,8 +80,11 @@ public class TaskRecoveryService {
     private boolean autoResumePendingOnStartup;
 
     @EventListener(ApplicationReadyEvent.class)
+    @org.springframework.core.annotation.Order(10)
     public void recoverOrphanTasks() {
         try {
+            executionGate.assertOwnershipHeld();
+            if (!recoveryStarted.compareAndSet(false, true)) { return; }
             Set<Long> shardCommitPendingTaskIds = new LinkedHashSet<>();
             List<MigrationShardCkpt> pendingShardCommits;
             try {
@@ -264,7 +273,23 @@ public class TaskRecoveryService {
             // （已迁移行数 < 源表总行数），启动时统一降级为需人工核对的失败。
             // 历史完成流程已经清除了断点，不能把目标端部分数据从头自动重放。
             auditFakeCompletedTasks();
+            executionGate.assertOwnershipHeld();
+            executionGate.complete(com.sqlmanager.config.RuntimeExecutionGate.Stage.TASK_RECOVERY_COMPLETE);
+        } catch (Exception e) {
+            executionGate.failClosed("TASK_RECOVERY_FAILED");
+            log.error("启动恢复失败，已阻止应用进入可执行状态；请修复管理库连接、权限或超时后重启", e);
+            throw new IllegalStateException(
+                    "启动恢复失败，无法确认待处理的提交意图，应用已拒绝进入可执行状态", e);
+        }
+    }
 
+    /** External IO must wait for BOTH independent recovery phases, not just this service. */
+    @EventListener(ApplicationReadyEvent.class)
+    @org.springframework.core.annotation.Order(30)
+    public void resumeRecoveredWork() {
+        try {
+            executionGate.assertReady();
+            if (!postRecoveryStarted.compareAndSet(false, true)) { return; }
             // 补偿预统计：重启会丢失上一进程的预统计队列，对所有待执行且尚未统计总量的任务
             // 重新提交异步预统计，让任务未启动即可显示真实进度分母（低并发限流，不影响源库）
             List<MigrationTask> needCount = taskMapper.selectList(new LambdaQueryWrapper<MigrationTask>()
@@ -287,13 +312,8 @@ public class TaskRecoveryService {
                 log.info("启动自动执行未完成任务：开关关闭（migration.auto-resume-pending-on-startup=false），如需自动续跑请开启");
             }
         } catch (Exception e) {
-            // Recovery decides whether old checkpoints are safe to replay. If its
-            // management-database query fails, continuing to accept work can replay
-            // a target batch whose commit outcome is unknown. Propagate the failure
-            // from ApplicationReadyEvent so Spring closes the partially started app.
-            log.error("启动恢复失败，已阻止应用进入可执行状态；请修复管理库连接、权限或超时后重启", e);
-            throw new IllegalStateException(
-                    "启动恢复失败，无法确认待处理的提交意图，应用已拒绝进入可执行状态", e);
+            executionGate.failClosed("POST_RECOVERY_SCHEDULING_FAILED");
+            throw new IllegalStateException("启动后排队失败，运行门禁已关闭", e);
         }
     }
 

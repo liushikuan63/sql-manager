@@ -73,8 +73,18 @@ class ManagementDatabasePlatformTest {
         SqlInitializationProperties properties = new SqlInitializationProperties();
         properties.setMode(DatabaseInitializationMode.ALWAYS);
         ManagementDatabaseConfiguration configuration = new ManagementDatabaseConfiguration();
+        RuntimeExecutionGate gate = new RuntimeExecutionGate(60000);
+        try (ManagementLockSession maintenance = ManagementLockSession.open(ManagementDatabasePlatform.H2,
+                "SINGLE_PROCESS_SMOKE", dataSource.getURL(), null, null, 2000)) {
+            assertTrue(maintenance.acquire());
+            maintenance.initializeOwner("test", "first initialization", "isolated single-process H2 fixture");
+        }
+        try (ManagementInstanceGuard guard = new ManagementInstanceGuard(gate,
+                () -> ManagementLockSession.open(ManagementDatabasePlatform.H2, "SINGLE_PROCESS_SMOKE",
+                        dataSource.getURL(), null, null, 2000), 1000)) {
         SqlDataSourceScriptDatabaseInitializer initializer = configuration.managementDatabaseScriptInitializer(
-                dataSource, properties, ManagementDatabasePlatform.H2, "", "");
+                dataSource, properties, ManagementDatabasePlatform.H2, guard,
+                new ManagementSchemaManager(dataSource, gate, false), gate, "", "");
         initializer.setResourceLoader(new DefaultResourceLoader());
         initializer.afterPropertiesSet();
 
@@ -91,6 +101,7 @@ class ManagementDatabasePlatformTest {
             assertThrows(SQLException.class, () -> statement.executeUpdate("INSERT INTO t_type_mapping "
                     + "(src_db_type, dest_db_type, src_type, dest_type, priority, is_system) "
                     + "VALUES ('ORACLE', 'MYSQL', 'NUMBER', 'DECIMAL', 200, 1)"));
+        }
         }
     }
 

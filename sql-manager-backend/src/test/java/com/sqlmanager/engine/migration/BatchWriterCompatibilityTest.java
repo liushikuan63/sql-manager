@@ -25,6 +25,48 @@ import static org.mockito.Mockito.when;
 class BatchWriterCompatibilityTest {
 
     @Test
+    void mysqlCivilDatetimeBindingsPreserveCalendarFieldsInsteadOfImplicitInstantConversion() throws Exception {
+        Connection connection = mock(Connection.class);
+        PreparedStatement statement = mock(PreparedStatement.class);
+        when(connection.prepareStatement(anyString())).thenReturn(statement);
+        java.sql.Timestamp source = java.sql.Timestamp.valueOf("2026-11-07 12:30:00.123456");
+        MigrationContext context = MigrationContext.builder()
+                .destDbType("MYSQL").destTable("civil_rows")
+                .columnMappings(Arrays.asList(MigrationContext.ColumnMapping.builder()
+                        .destColumnName("created_at").destTypeName("DATETIME(6)")
+                        .destJdbcType(java.sql.Types.TIMESTAMP).build())).build();
+
+        new BatchWriter().writeBatch(connection, context,
+                java.util.Collections.singletonList(new Object[]{source}));
+
+        verify(statement).setObject(1, source.toLocalDateTime());
+        verify(statement).executeBatch();
+    }
+
+    @Test
+    void mysqlDuplicateProbeUsesTheSameCivilBindingAsTheInsert() throws Exception {
+        Connection connection = mock(Connection.class);
+        PreparedStatement insert = mock(PreparedStatement.class);
+        PreparedStatement probe = mock(PreparedStatement.class);
+        ResultSet existing = mock(ResultSet.class);
+        when(connection.prepareStatement(anyString())).thenReturn(insert, probe);
+        when(insert.executeUpdate()).thenThrow(new SQLException("duplicate", "23000", 1062));
+        when(probe.executeQuery()).thenReturn(existing);
+        when(existing.next()).thenReturn(true);
+        java.sql.Timestamp source = java.sql.Timestamp.valueOf("2026-11-07 12:30:00.123456");
+        MigrationContext context = MigrationContext.builder().destDbType("MYSQL").destTable("civil_pk")
+                .ignoreDup(true).primaryKeyColumns(Arrays.asList("occurred_at"))
+                .columnMappings(Arrays.asList(MigrationContext.ColumnMapping.builder()
+                        .destColumnName("occurred_at").destTypeName("DATETIME(6)").build())).build();
+
+        new BatchWriter().writeBatch(connection, context,
+                java.util.Collections.singletonList(new Object[]{source}));
+
+        verify(insert).setObject(1, source.toLocalDateTime());
+        verify(probe).setObject(1, source.toLocalDateTime());
+    }
+
+    @Test
     void ignoreDuplicateKeepsNonDuplicateRowsOnMySqlFamilyTargets() throws Exception {
         try (Connection connection = DriverManager.getConnection(
                 "jdbc:h2:mem:writer;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1")) {

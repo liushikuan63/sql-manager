@@ -49,20 +49,22 @@ public final class SqlDialectUtil {
             return identifier;
         }
 
-        // 统一转大写比较，兼容大小写输入
-        String type = (dbType != null) ? dbType.toUpperCase() : "";
-
-        switch (type) {
-            case "MYSQL":
+        switch (com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(dbType)) {
+            case MYSQL:
                 return quoteMySQL(identifier);
-            case "SQLSERVER":
+            case SQLSERVER:
                 return quoteSQLServer(identifier);
-            case "ORACLE":
-            case "DAMENG":
+            case ORACLE:
                 return quoteStandard(identifier);
-            case "POSTGRESQL":
-            case "HIGHGO":
-                // v3.22：PG 内核（PG/瀚高）额外做大小写折叠——纯大写标识符转小写
+            case POSTGRESQL:
+                // KingbaseES is registered in the PostgreSQL family but runs in Oracle-compatibility
+                // mode by default: it folds unquoted identifiers to UPPER case, so the PG-style
+                // lower-case folding below would create quoted lower-case objects that unquoted
+                // SQL cannot resolve. Keep the supplied case for KINGBASE.
+                if ("KINGBASE".equalsIgnoreCase(dbType)) {
+                    return quoteStandard(identifier);
+                }
+                // v3.22：PG 内核（PG/瀚高及同族产品）额外做大小写折叠——纯大写标识符转小写
                 return quotePostgreSQL(identifier);
             default:
                 // 未知数据库类型，默认使用 ANSI SQL 标准双引号
@@ -110,12 +112,13 @@ public final class SqlDialectUtil {
         if (!hasStart && !hasEnd) {
             return "";
         }
-        String type = dbType != null ? dbType.toUpperCase(Locale.ROOT) : "";
-        boolean isOracleFamily = "ORACLE".equals(type) || "DAMENG".equals(type);
-        boolean isPgFamily = "POSTGRESQL".equals(type) || "HIGHGO".equals(type);
-        StringBuilder sb = new StringBuilder("(").append(f);
+        com.sqlmanager.common.dialect.DatabaseDialectFamily family =
+                com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(dbType);
+        boolean isOracleFamily = family == com.sqlmanager.common.dialect.DatabaseDialectFamily.ORACLE;
+        boolean isPgFamily = family == com.sqlmanager.common.dialect.DatabaseDialectFamily.POSTGRESQL;
+        StringBuilder sb = new StringBuilder("(");
         if (hasStart) {
-            sb.append(" >= ").append(timeRangeLiteral(start.trim(), isOracleFamily, isPgFamily));
+            sb.append(f).append(" >= ").append(timeRangeLiteral(start.trim(), isOracleFamily, isPgFamily));
         }
         if (hasStart && hasEnd) {
             sb.append(" AND ");
@@ -220,18 +223,16 @@ public final class SqlDialectUtil {
      */
     public static String buildLimitClause(String dbType, int limit) {
         if (limit <= 0) return "";
-        String type = (dbType != null) ? dbType.toUpperCase() : "";
-        switch (type) {
-            case "ORACLE":
-            case "DAMENG":
+        switch (com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(dbType)) {
+            case ORACLE:
                 // Oracle/达梦使用 ROWNUM（兼容所有版本）
                 // 注意：ROWNUM 需要在 WHERE 子句中使用，此处返回空字符串，由调用方处理
                 return "";
-            case "SQLSERVER":
+            case SQLSERVER:
                 // SQL Server 2012+ 支持 OFFSET-FETCH
                 return " OFFSET 0 ROWS FETCH NEXT " + limit + " ROWS ONLY";
             default:
-                // MySQL / PostgreSQL / HighGo 使用标准 LIMIT
+                // MySQL / PostgreSQL / HighGo 及同族产品使用标准 LIMIT
                 return " LIMIT " + limit;
         }
     }

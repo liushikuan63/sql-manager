@@ -4,14 +4,36 @@
  * 所有展示文字均通过调用方传入的 t() 解析，数值和枚举值保持与后端协议一致。
  */
 
-const DB_TYPES = ['MYSQL', 'ORACLE', 'POSTGRESQL', 'HIGHGO', 'DAMENG', 'SQLSERVER']
+const DB_TYPES = ['MYSQL', 'ORACLE', 'POSTGRESQL', 'HIGHGO', 'DAMENG', 'SQLSERVER', 'KINGBASE', 'OPENGAUSS', 'ANTDB', 'POLARDB_PG', 'OCEANBASE', 'TIDB', 'GBASE8A', 'OSCAR', 'GREENPLUM', 'DORIS', 'STARROCKS', 'HOLOGRES', 'CLICKHOUSE', 'TRINO', 'HIVE', 'CASSANDRA', 'TDENGINE', 'MONGODB', 'ELASTICSEARCH', 'HBASE', 'NEO4J', 'INFLUXDB']
 const DB_TYPE_MESSAGE_KEYS = {
   MYSQL: 'database.mysql',
   ORACLE: 'database.oracle',
   POSTGRESQL: 'database.postgresql',
   HIGHGO: 'database.highgo',
   DAMENG: 'database.dameng',
-  SQLSERVER: 'database.sqlserver'
+  SQLSERVER: 'database.sqlserver',
+  KINGBASE: 'database.kingbase',
+  OPENGAUSS: 'database.opengauss',
+  ANTDB: 'database.antdb',
+  POLARDB_PG: 'database.polardbPg',
+  OCEANBASE: 'database.oceanbase',
+  TIDB: 'database.tidb',
+  GBASE8A: 'database.gbase8a',
+  OSCAR: 'database.oscar',
+  GREENPLUM: 'database.greenplum',
+  DORIS: 'database.doris',
+  STARROCKS: 'database.starrocks',
+  HOLOGRES: 'database.hologres',
+  CLICKHOUSE: 'database.clickhouse',
+  TRINO: 'database.trino',
+  HIVE: 'database.hive',
+  CASSANDRA: 'database.cassandra',
+  TDENGINE: 'database.tdengine',
+  MONGODB: 'database.mongodb',
+  ELASTICSEARCH: 'database.elasticsearch',
+  HBASE: 'database.hbase',
+  NEO4J: 'database.neo4j',
+  INFLUXDB: 'database.influxdb'
 }
 
 export function getDbTypeOptions(t) {
@@ -30,7 +52,73 @@ export const DB_DEFAULT_PORTS = {
   POSTGRESQL: 5432,
   HIGHGO: 5866,
   DAMENG: 5236,
-  SQLSERVER: 1433
+  SQLSERVER: 1433,
+  KINGBASE: 54321,
+  OPENGAUSS: 8000,
+  ANTDB: 5432,
+  POLARDB_PG: 5432,
+  OCEANBASE: 2881,
+  TIDB: 4000,
+  GBASE8A: 5258,
+  OSCAR: 2003,
+  GREENPLUM: 5432,
+  DORIS: 9030,
+  STARROCKS: 9030,
+  HOLOGRES: 80,
+  CLICKHOUSE: 8123,
+  TRINO: 8080,
+  HIVE: 10000,
+  CASSANDRA: 9042,
+  TDENGINE: 6041,
+  MONGODB: 27017,
+  ELASTICSEARCH: 9200,
+  HBASE: 8080,
+  NEO4J: 7687,
+  INFLUXDB: 8086
+}
+
+/**
+ * 数据库能力级别（DBX-07）。
+ *
+ * 级别口径见 docs/DBX-06-DRIVER-MATRIX.md：L1 = 连接 + 元数据 + 目标 DDL 已在真实实例上执行；
+ * L2 = 数据迁移 + 独立读回；L3 = 断点续传/增量等完整迁移能力。
+ *
+ * `VERIFIED` 表示已有真实实例证据；`RESEARCHED` 表示仅登记与代码路径，界面上必须与已验证区分，
+ * 不能显示成“已支持”。
+ */
+export const DB_CAPABILITY = {
+  MYSQL: { level: 'L3', status: 'VERIFIED' },
+  POSTGRESQL: { level: 'L3', status: 'VERIFIED' },
+  HIGHGO: { level: 'L1', status: 'RESEARCHED' },
+  DAMENG: { level: 'L1', status: 'RESEARCHED' },
+  ORACLE: { level: 'L1', status: 'RESEARCHED' },
+  SQLSERVER: { level: 'L1', status: 'RESEARCHED' },
+  KINGBASE: { level: 'L1', status: 'VERIFIED' },
+  OPENGAUSS: { level: 'L1', status: 'VERIFIED' },
+  POLARDB_PG: { level: 'L1', status: 'VERIFIED' },
+  TIDB: { level: 'L1', status: 'VERIFIED' },
+  ANTDB: { level: 'L1', status: 'RESEARCHED' },
+  OCEANBASE: { level: 'L1', status: 'VERIFIED' },
+  GBASE8A: { level: 'L1', status: 'RESEARCHED' },
+  OSCAR: { level: 'L1', status: 'RESEARCHED' },
+  GREENPLUM: { level: 'L1', status: 'VERIFIED' },
+  DORIS: { level: 'L1', status: 'VERIFIED' },
+  STARROCKS: { level: 'L1', status: 'VERIFIED' },
+  CLICKHOUSE: { level: 'L1', status: 'VERIFIED' },
+  TRINO: { level: 'L1', status: 'VERIFIED' },
+  HIVE: { level: 'L1', status: 'VERIFIED' },
+  CASSANDRA: { level: 'L1', status: 'VERIFIED' },
+  TDENGINE: { level: 'L1', status: 'VERIFIED' },
+  MONGODB: { level: 'L2', status: 'VERIFIED' },
+  ELASTICSEARCH: { level: 'L2', status: 'VERIFIED' },
+  HBASE: { level: 'L1', status: 'VERIFIED' },
+  NEO4J: { level: 'L2', status: 'VERIFIED' },
+  INFLUXDB: { level: 'L1', status: 'VERIFIED' },
+  HOLOGRES: { level: 'L1', status: 'RESEARCHED' }
+}
+
+export function dbCapability(value) {
+  return DB_CAPABILITY[value] || { level: 'L1', status: 'RESEARCHED' }
 }
 
 /** 任务状态（与后端状态字典一致） */

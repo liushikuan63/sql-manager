@@ -3,6 +3,8 @@ package com.sqlmanager.service;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.common.util.SqlDialectUtil;
+import com.sqlmanager.engine.validation.ValidationQueryScope;
+import com.sqlmanager.engine.validation.ValidationScopeException;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
@@ -46,6 +48,9 @@ import java.util.concurrent.TimeUnit;
 @Slf4j
 @Service
 public class RowCountPrefetchService {
+
+    @Autowired
+    private com.sqlmanager.config.RuntimeExecutionGate executionGate;
 
     @Autowired
     private MigrationTaskMapper taskMapper;
@@ -98,6 +103,7 @@ public class RowCountPrefetchService {
      * 重复调用安全（已有统计值时直接返回）。
      */
     public void ensureTotalRowsAsync(Long taskId) {
+        executionGate.assertReady();
         try {
             rowCountExecutor.execute(() -> countAndStore(taskId));
         } catch (Exception e) {
@@ -118,6 +124,7 @@ public class RowCountPrefetchService {
      * @param timeoutMs 最长等待时间（毫秒），超时未完成的任务按兜底规则处理
      */
     public void prefetchAndWait(List<Long> taskIds, long timeoutMs) {
+        executionGate.assertReady();
         if (taskIds == null || taskIds.isEmpty()) {
             return;
         }
@@ -148,6 +155,7 @@ public class RowCountPrefetchService {
     }
 
     private void countAndStore(Long taskId) {
+        executionGate.assertOwnershipHeld();
         MigrationTask t = taskMapper.selectById(taskId);
         if (t == null) return;
         if (t.getTotalRows() != null && t.getTotalRows() > 0) return; // 已有统计值
@@ -159,6 +167,13 @@ public class RowCountPrefetchService {
         DataSource srcDs = dataSourceMapper.selectById(project.getSrcSourceId());
         if (srcDs == null) return;
 
+        String predicate;
+        try {
+            predicate = ValidationQueryScope.sourcePredicate(t, srcDs.getDbType());
+        } catch (ValidationScopeException unsupported) {
+            log.warn("预统计已跳过：源端过滤范围不受支持: taskId={}", taskId);
+            return;
+        }
         String fullTable = (t.getSrcSchema() != null ? t.getSrcSchema() + "." : "") + t.getSrcTable();
         try (Connection conn = jdbcConnectionFactory.getConnection(srcDs);
              Statement stmt = conn.createStatement()) {
@@ -171,17 +186,8 @@ public class RowCountPrefetchService {
             }
             StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ");
             sql.append(SqlDialectUtil.quoteTableName(t.getSrcSchema(), t.getSrcTable(), srcDs.getDbType()));
-            // v3.23：时间窗口与 whereCondition 同步参与预统计（口径与 BatchReader 读批一致），
-            // 避免窗口过滤场景下进度分母按整表行数统计而虚高
-            String timeCond = SqlDialectUtil.buildTimeRangeCondition(
-                    t.getTimeField(), t.getTimeStart(), t.getTimeEnd(), srcDs.getDbType());
-            if (t.getWhereCondition() != null && !t.getWhereCondition().isEmpty()) {
-                sql.append(" WHERE ").append(t.getWhereCondition());
-                if (!timeCond.isEmpty()) {
-                    sql.append(" AND ").append(timeCond);
-                }
-            } else if (!timeCond.isEmpty()) {
-                sql.append(" WHERE ").append(timeCond);
+            if (!predicate.isEmpty()) {
+                sql.append(" WHERE ").append(predicate);
             }
             try (ResultSet rs = stmt.executeQuery(sql.toString())) {
                 if (rs.next()) {

@@ -25,7 +25,7 @@ class HealthControllerTest {
     @Test
     @SuppressWarnings("unchecked")
     void livenessStaysUpWithoutTouchingTheManagementDatabase() {
-        HealthController controller = new HealthController();
+        HealthController controller = com.sqlmanager.config.TestExecutionGate.wire(new HealthController());
 
         Result<Map<String, Object>> result = controller.health();
 
@@ -67,8 +67,24 @@ class HealthControllerTest {
         assertEquals(null, response.getBody().getData());
     }
 
+    @Test
+    void connectivityAloneNeverMakesAnUnownedOrLostOwnerReady() {
+        DataSource dataSource = mock(DataSource.class);
+        HealthController controller = controllerWith(dataSource);
+        com.sqlmanager.config.RuntimeExecutionGate gate = new com.sqlmanager.config.RuntimeExecutionGate(5000);
+        ReflectionTestUtils.setField(controller, "executionGate", gate);
+        assertEquals(503, controller.ready().getStatusCodeValue());
+        org.mockito.Mockito.verifyNoInteractions(dataSource);
+        gate = com.sqlmanager.config.TestExecutionGate.ready();
+        gate.failClosed("TEST_LOST_LOCK");
+        ReflectionTestUtils.setField(controller, "executionGate", gate);
+        assertEquals(503, controller.ready().getStatusCodeValue());
+        org.mockito.Mockito.verifyNoInteractions(dataSource);
+        assertEquals("UP", controller.health().getData().get("status"));
+    }
+
     private HealthController controllerWith(DataSource dataSource) {
-        HealthController controller = new HealthController();
+        HealthController controller = com.sqlmanager.config.TestExecutionGate.wire(new HealthController());
         ReflectionTestUtils.setField(controller, "dataSource", dataSource);
         return controller;
     }
