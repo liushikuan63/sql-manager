@@ -67,6 +67,21 @@ class EtlFlowStoreTest {
     }
 
     @Test
+    void runInsertListenerRunsForEveryNewRun() throws Exception {
+        String flow = create();
+        String version = id(publish(flow));
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        store.setRunInsertListener((runId, flowId, versionId, snapshot) -> {
+            assertTrue(runId != null && !runId.isEmpty());
+            assertEquals(flow, flowId);
+            assertEquals(version, versionId);
+            calls.incrementAndGet();
+        });
+        store.createRun(7L, flow, version, "listener-run", () -> { });
+        assertEquals(1, calls.get());
+    }
+
+    @Test
     void durableTargetQueriesRetainCommittingAndUnknownReservationsWithoutRecoverySideEffects() throws Exception {
         assertFalse(store.hasTargetLocks());
         assertFalse(store.isTargetLocked(TARGET));

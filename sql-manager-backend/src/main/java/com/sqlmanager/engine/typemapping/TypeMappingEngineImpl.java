@@ -947,6 +947,10 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addOracleToSqlServerRules();
         addHighGoToPostgreSqlRules();
         addPostgreSqlFamilyToSqlServerRules("HIGHGO");
+        // DBX-01: KingbaseES reports PostgreSQL-kernel type names, so reuse the same directions.
+        addKingbaseRules();
+        addPostgreSqlFamilyToSqlServerRules("KINGBASE");
+        addPostgreSqlFamilyToDamengRules("KINGBASE");
         addDamengToSqlServerRules();
         addMySqlToDamengRules();
         addPostgreSqlFamilyToDamengRules("POSTGRESQL");
@@ -1047,6 +1051,43 @@ public class TypeMappingEngineImpl implements TypeMappingEngine {
         addRule("HIGHGO", "POSTGRESQL", "SERIAL", "SERIAL", 100);
         addRule("HIGHGO", "POSTGRESQL", "BIGSERIAL", "BIGSERIAL", 100);
         addRule("HIGHGO", "POSTGRESQL", "BIT(n)", "BIT(n)", 100);
+    }
+
+    /**
+     * DBX-01: KingbaseES source rules. KingbaseES exposes PostgreSQL-kernel type names
+     * (VARCHAR/NUMERIC/TIMESTAMP/BYTEA/JSONB/...), so identity mapping into the PostgreSQL
+     * family plus the existing family directions is enough; the information_schema extractor
+     * never reports Oracle-style NUMBER/VARCHAR2 names.
+     */
+    private void addKingbaseRules() {
+        String[] passthroughTypes = {
+                "VARCHAR(n)", "CHAR(n)", "TEXT", "SMALLINT", "INTEGER", "BIGINT", "BOOLEAN",
+                "NUMERIC(p,s)", "REAL", "DOUBLE PRECISION", "BYTEA", "TIMESTAMP",
+                "TIMESTAMP WITH TIME ZONE", "DATE", "TIME", "TIME WITH TIME ZONE",
+                "JSON", "JSONB", "UUID", "XML", "SERIAL", "BIGSERIAL", "BIT(n)"
+        };
+        for (String type : passthroughTypes) {
+            addRule("KINGBASE", "POSTGRESQL", type, type, 100);
+            addRule("KINGBASE", "KINGBASE", type, type, 100);
+        }
+        addRule("KINGBASE", "MYSQL", "VARCHAR(n)", "VARCHAR(n)", 200);
+        addRule("KINGBASE", "MYSQL", "CHAR(n)", "CHAR(n)", 200);
+        addRule("KINGBASE", "MYSQL", "TEXT", "LONGTEXT", 200);
+        addRule("KINGBASE", "MYSQL", "SMALLINT", "SMALLINT", 100);
+        addRule("KINGBASE", "MYSQL", "INTEGER", "INT", 100);
+        addRule("KINGBASE", "MYSQL", "BIGINT", "BIGINT", 100);
+        addRule("KINGBASE", "MYSQL", "BOOLEAN", "TINYINT(1)", 300);
+        addRule("KINGBASE", "MYSQL", "NUMERIC(p,s)", "DECIMAL(p,s)", 200);
+        addRule("KINGBASE", "MYSQL", "REAL", "FLOAT", 200);
+        addRule("KINGBASE", "MYSQL", "DOUBLE PRECISION", "DOUBLE", 200);
+        addRule("KINGBASE", "MYSQL", "BYTEA", "LONGBLOB", 200);
+        addRule("KINGBASE", "MYSQL", "TIMESTAMP", "DATETIME(6)", 200);
+        addRule("KINGBASE", "MYSQL", "DATE", "DATE", 200);
+        addRule("KINGBASE", "MYSQL", "TIME", "TIME", 200);
+        addRule("KINGBASE", "MYSQL", "JSON", "JSON", 200);
+        addRule("KINGBASE", "MYSQL", "JSONB", "JSON", 200);
+        addRule("KINGBASE", "MYSQL", "UUID", "VARCHAR(36)", 300);
+        addRule("KINGBASE", "MYSQL", "XML", "LONGTEXT", 200);
     }
 
     private void addPostgreSqlFamilyToSqlServerRules(String source) {

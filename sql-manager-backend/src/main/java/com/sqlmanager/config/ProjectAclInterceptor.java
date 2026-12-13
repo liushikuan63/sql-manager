@@ -49,6 +49,10 @@ public class ProjectAclInterceptor implements HandlerInterceptor {
     @Autowired(required = false)
     private I18nMessageService messages;
 
+    /** EXP-15B: when v8 is installed, a 403 must first write a durable DENIED audit event. */
+    @Autowired(required = false)
+    private com.sqlmanager.service.audit.OperationEventService operationEvents;
+
     public ProjectAclInterceptor(ProjectAccessService access, JdbcTemplate jdbc) {
         this.access = access;
         this.jdbc = jdbc;
@@ -87,7 +91,7 @@ public class ProjectAclInterceptor implements HandlerInterceptor {
             request.setAttribute(ROLE_ATTRIBUTE, membership == null ? ProjectAccessService.ADMIN : membership.getRole());
             return true;
         } catch (ProjectAccessException denial) {
-            return reject(response, denial);
+            return reject(request, response, denial);
         }
     }
 
@@ -190,7 +194,25 @@ public class ProjectAclInterceptor implements HandlerInterceptor {
         }
     }
 
-    private boolean reject(HttpServletResponse response, ProjectAccessException denial) throws Exception {
+    private boolean reject(HttpServletRequest request, HttpServletResponse response,
+                           ProjectAccessException denial) throws Exception {
+        if (denial.getStatus() == 403 && operationEvents != null && schema8Installed()) {
+            try {
+                java.util.Map<String, Object> detail = new java.util.LinkedHashMap<>();
+                detail.put("messageKey", denial.getMessageKey());
+                detail.put("path", request.getRequestURI());
+                detail.put("method", request.getMethod());
+                operationEvents.appendDenied(actorId(request), "HTTP_DENIED",
+                        "REQUEST_PATH", String.valueOf(request.getAttribute(
+                                HandlerMapping.BEST_MATCHING_PATTERN_ATTRIBUTE)), detail);
+            } catch (com.sqlmanager.service.audit.AuditUnavailableException unavailable) {
+                response.setStatus(503);
+                response.setContentType("application/json;charset=UTF-8");
+                response.getWriter().write(objectMapper.writeValueAsString(
+                        Result.localizedFail(503, "审计服务不可用，操作已取消", "audit.unavailable")));
+                return false;
+            }
+        }
         response.setStatus(denial.getStatus());
         response.setContentType("application/json;charset=UTF-8");
         String message = messages == null ? denial.getMessage()
@@ -198,5 +220,20 @@ public class ProjectAclInterceptor implements HandlerInterceptor {
         response.getWriter().write(objectMapper.writeValueAsString(
                 Result.localizedFail(denial.getStatus(), message, denial.getMessageKey())));
         return false;
+    }
+
+    private static Long actorId(HttpServletRequest request) {
+        Object value = request.getAttribute("userId");
+        return value instanceof Number ? ((Number) value).longValue() : null;
+    }
+
+    private boolean schema8Installed() {
+        try {
+            Integer version = jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version"
+                    + " WHERE scope='management'", Integer.class);
+            return version != null && version >= 8;
+        } catch (org.springframework.dao.DataAccessException missing) {
+            return false;
+        }
     }
 }

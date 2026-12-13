@@ -120,6 +120,28 @@ class DataSourceCredentialReadServiceTest {
                         + "1,'utf8mb4',0)", id, "source-" + id);
     }
 
+    @Test
+    void plaintextDeadlineBlocksLegacyValuesAfterNinetyDaysButKeepsCiphertextReadable() {
+        JdbcDataSource dataSource = database();
+        installV8CompatTables(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        jdbc.execute("CREATE TABLE t_security_migration_state(id INT PRIMARY KEY,status VARCHAR(32),"
+                + "activated_at TIMESTAMP,plaintext_deadline TIMESTAMP,attempt_count INT,revision BIGINT,updated_at TIMESTAMP)");
+        jdbc.update("INSERT INTO t_security_migration_state VALUES(1,'MARKER_ADVANCED',?,?,0,0,CURRENT_TIMESTAMP)",
+                java.sql.Timestamp.from(java.time.Instant.now().minus(91, java.time.temporal.ChronoUnit.DAYS)),
+                java.sql.Timestamp.from(java.time.Instant.now().minus(1, java.time.temporal.ChronoUnit.DAYS)));
+        source(jdbc, 47L);
+        DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(KEY);
+        DataSourceCredentialReadService service = new DataSourceCredentialReadService(jdbc, cipher);
+        DataSource plaintext = datasource(47L);
+        plaintext.setPassword("legacy-plain");
+        assertThrows(IllegalStateException.class, () -> service.password(plaintext));
+
+        DataSource encrypted = datasource(47L);
+        encrypted.setPassword(cipher.encrypt("still-readable"));
+        assertEquals("still-readable", service.password(encrypted));
+    }
+
     private static DataSource datasource(long id) {
         DataSource source = new DataSource();
         source.setId(id);

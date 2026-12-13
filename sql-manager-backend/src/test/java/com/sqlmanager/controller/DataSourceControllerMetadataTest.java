@@ -1,10 +1,14 @@
 package com.sqlmanager.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.common.exception.BusinessException;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.config.RoleAuthorizationInterceptor;
+import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
+import com.sqlmanager.engine.metadata.model.ColumnMeta;
+import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
 import org.junit.jupiter.api.Test;
@@ -371,15 +375,19 @@ class DataSourceControllerMetadataTest {
     }
 
     @Test
-    void rejectsUnsupportedColumnSourcesWithoutOpeningAConnection() throws Exception {
-        for (String dbType : Arrays.asList("ORACLE", "SQLSERVER", "DAMENG", "HIGHGO", "H2", null)) {
+    void rejectsColumnSourcesWithNoRegisteredExtractorWithoutOpeningAConnection() throws Exception {
+        // H2 and an absent dbType have no extractor at all, so the request must be refused before
+        // any connection is opened. ORACLE/SQLSERVER/DAMENG/HIGHGO used to sit in this list only
+        // because the endpoint had a two-product whitelist; they now route through their own
+        // extractors (see readsColumnsForEveryOtherProductThroughItsRegisteredExtractor).
+        for (String dbType : Arrays.asList("H2", null)) {
             Fixture f = new Fixture(dbType);
 
             Result<List<Map<String, Object>>> response = f.controller.getColumns(1L, "public", "orders");
 
             assertEquals(422, response.getCode());
             assertNull(response.getData());
-            verifyNoInteractions(f.connections, f.metadata, f.extractors);
+            verifyNoInteractions(f.connections, f.metadata);
         }
     }
 
@@ -690,6 +698,149 @@ class DataSourceControllerMetadataTest {
         verifyNoInteractions(f.connections, f.metadata, f.extractors);
     }
 
+    @Test
+    void readsColumnsForEveryOtherProductThroughItsRegisteredExtractor() throws Exception {
+        // DBX-06/07 regression: before this branch, every product except MYSQL/POSTGRESQL got
+        // 422 on /sources/{id}/columns, so 21 of 23 selectable products could not drive the
+        // migration dialog even though they connected and listed tables fine.
+        Fixture f = new Fixture("HIVE");
+        MetadataExtractor hive = mock(MetadataExtractor.class);
+        when(f.extractors.isSupported("HIVE")).thenReturn(true);
+        when(f.extractors.getExtractor("HIVE")).thenReturn(hive);
+        ColumnMeta id = new ColumnMeta();
+        id.setColumnName("id");
+        id.setJdbcType(Types.INTEGER);
+        id.setOriginalTypeName("int");
+        id.setNullable(false);
+        id.setPrimaryKey(true);
+        id.setAutoIncrement(false);
+        ColumnMeta created = new ColumnMeta();
+        created.setColumnName("created_at");
+        created.setJdbcType(Types.TIMESTAMP);
+        created.setOriginalTypeName("timestamp");
+        created.setNullable(true);
+        created.setPrimaryKey(false);
+        created.setAutoIncrement(false);
+        when(hive.extractColumns(f.connection, "default", "dbx_hive"))
+                .thenReturn(Arrays.asList(id, created));
+
+        Result<List<Map<String, Object>>> response =
+                f.controller.getColumns(1L, "default", "dbx_hive");
+
+        assertEquals(0, response.getCode());
+        assertEquals(2, response.getData().size());
+        assertEquals("id", response.getData().get(0).get("columnName"));
+        assertEquals(Boolean.TRUE, response.getData().get(0).get("primaryKey"));
+        assertEquals(Boolean.FALSE, response.getData().get(0).get("nullable"));
+        assertEquals("int", response.getData().get(0).get("typeName"));
+        assertEquals("created_at", response.getData().get(1).get("columnName"));
+        assertEquals(Boolean.TRUE, response.getData().get(1).get("nullable"));
+        // The strict JDBC metadata path must not run for a product routed to its extractor.
+        verify(f.metadata, never()).getColumns(any(), any(), any(), any());
+        verify(f.connection).close();
+    }
+
+    @Test
+    void reportsAMissingTableInsteadOfAnEmptyColumnList() throws Exception {
+        Fixture f = new Fixture("TDENGINE");
+        MetadataExtractor td = mock(MetadataExtractor.class);
+        when(f.extractors.isSupported("TDENGINE")).thenReturn(true);
+        when(f.extractors.getExtractor("TDENGINE")).thenReturn(td);
+        when(td.extractColumns(f.connection, "dbx", "absent"))
+                .thenReturn(Collections.emptyList());
+        when(td.extractTables(f.connection, "dbx")).thenReturn(Collections.emptyList());
+
+        Result<List<Map<String, Object>>> response =
+                f.controller.getColumns(1L, "dbx", "absent");
+
+        assertEquals(404, response.getCode());
+        assertNull(response.getData());
+    }
+
+    @Test
+    void reportsAFailureWhenTheTableExistsButItsColumnsCannotBeRead() throws Exception {
+        Fixture f = new Fixture("CASSANDRA");
+        MetadataExtractor cassandra = mock(MetadataExtractor.class);
+        when(f.extractors.isSupported("CASSANDRA")).thenReturn(true);
+        when(f.extractors.getExtractor("CASSANDRA")).thenReturn(cassandra);
+        when(cassandra.extractColumns(f.connection, "dbx", "dbx_rel"))
+                .thenReturn(Collections.emptyList());
+        TableMeta existing = new TableMeta();
+        existing.setTableName("dbx_rel");
+        when(cassandra.extractTables(f.connection, "dbx"))
+                .thenReturn(Collections.singletonList(existing));
+
+        Result<List<Map<String, Object>>> response =
+                f.controller.getColumns(1L, "dbx", "dbx_rel");
+
+        // An existing table with zero readable columns is a read failure, not "not found".
+        assertEquals(500, response.getCode());
+        assertNull(response.getData());
+    }
+
+    @Test
+    void reportsAnUnsupportedProductAs422WithoutOpeningAConnection() throws Exception {
+        // No registered extractor: this is a client error and must be reported before any
+        // connection is opened, never as a 500 from the connection attempt.
+        Fixture f = new Fixture("MONGODB");
+        when(f.extractors.isSupported("MONGODB")).thenReturn(false);
+
+        Result<List<Map<String, Object>>> response =
+                f.controller.getColumns(1L, "db", "coll");
+
+        assertEquals(422, response.getCode());
+        assertNull(response.getData());
+        verifyNoInteractions(f.connections);
+    }
+
+    @Test
+    void listsTablesForOtherProductsThroughTheirExtractorInsteadOfJdbcMetadata() throws Exception {
+        // TDengine REST ignores the schema argument (82 rows, 36 of them ins_*/perf_* system
+        // tables) and Cassandra's DatabaseMetaData returns nothing at all. Both must come from
+        // the product extractor so the list matches what the migration engine reads.
+        Fixture f = new Fixture("TDENGINE");
+        MetadataExtractor td = mock(MetadataExtractor.class);
+        when(f.extractors.isSupported("TDENGINE")).thenReturn(true);
+        when(f.extractors.getExtractor("TDENGINE")).thenReturn(td);
+        TableMeta rel = new TableMeta();
+        rel.setTableName("dbx_rel");
+        rel.setSchemaName("dbx");
+        rel.setComment("rel table");
+        when(td.extractTables(f.connection, "dbx")).thenReturn(Collections.singletonList(rel));
+
+        Result<List<Map<String, Object>>> response = f.controller.getTables(1L, "dbx");
+
+        assertEquals(0, response.getCode());
+        assertEquals(1, response.getData().size());
+        assertEquals("dbx_rel", response.getData().get(0).get("tableName"));
+        assertEquals("dbx", response.getData().get(0).get("schema"));
+        assertEquals("rel table", response.getData().get(0).get("remarks"));
+        verify(f.metadata, never()).getTables(any(), any(), any(), any());
+    }
+
+    @Test
+    void fallsBackToTheDataSourceDatabaseWhenTheDriverReportsNoSchemas() throws Exception {
+        // Cassandra's getSchemas() is empty; without this fallback the table list would be empty
+        // even though the extractor can read system_schema for the configured keyspace.
+        Fixture f = new Fixture("CASSANDRA", "dbx");
+        MetadataExtractor cassandra = mock(MetadataExtractor.class);
+        when(f.extractors.isSupported("CASSANDRA")).thenReturn(true);
+        when(f.extractors.getExtractor("CASSANDRA")).thenReturn(cassandra);
+        ResultSet emptySchemas = mock(ResultSet.class);
+        when(emptySchemas.next()).thenReturn(false);
+        when(f.metadata.getSchemas()).thenReturn(emptySchemas);
+        TableMeta rel = new TableMeta();
+        rel.setTableName("dbx_rel");
+        when(cassandra.extractTables(f.connection, "dbx")).thenReturn(Collections.singletonList(rel));
+
+        Result<List<Map<String, Object>>> response = f.controller.getTables(1L, null);
+
+        assertEquals(0, response.getCode());
+        assertEquals(1, response.getData().size());
+        assertEquals("dbx_rel", response.getData().get(0).get("tableName"));
+        verify(cassandra).extractTables(f.connection, "dbx");
+    }
+
     private static String pattern(String identifier) {
         return identifier.replace("\\", "\\\\").replace("_", "\\_").replace("%", "\\%");
     }
@@ -817,9 +968,14 @@ class DataSourceControllerMetadataTest {
         final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
 
         Fixture(String databaseType) throws Exception {
+            this(databaseType, null);
+        }
+
+        Fixture(String databaseType, String databaseName) throws Exception {
             DataSource source = new DataSource();
             source.setId(1L);
             source.setDbType(databaseType);
+            source.setDbName(databaseName);
             when(sources.selectById(1L)).thenReturn(source);
             when(connections.getConnection(source)).thenReturn(connection);
             when(connection.getMetaData()).thenReturn(metadata);

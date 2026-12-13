@@ -23,6 +23,12 @@ public class EtlRunEvidenceService {
     private final EtlTargetEvidenceAdapter adapter;
     private final Clock clock;
 
+    /**
+     * Two constructors exist (the second takes an injectable {@link Clock} for tests), so Spring
+     * cannot pick one implicitly. Without this annotation the bean fails with
+     * "No default constructor found" and the whole application refuses to start.
+     */
+    @org.springframework.beans.factory.annotation.Autowired
     public EtlRunEvidenceService(EtlFlowStore store, EtlRunEvidenceStore evidence, EtlTargetEvidenceAdapter adapter) {
         this(store, evidence, adapter, Clock.systemUTC());
     }

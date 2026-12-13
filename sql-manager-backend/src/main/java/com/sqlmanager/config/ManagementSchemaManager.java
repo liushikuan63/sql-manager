@@ -221,6 +221,15 @@ public class ManagementSchemaManager {
         validateAndRecord();
     }
 
+    /**
+     * Current ledger version as last observed by the read-only preflight.
+     * Used by the v8 step to pin its compare-and-set to the version it actually validated.
+     */
+    synchronized Integer preflightVersion() {
+        if (!preflightCompleted) throw new IllegalStateException("schema preflight must complete first");
+        return preflightVersion;
+    }
+
     private boolean anyBusinessTable(Connection connection) throws SQLException {
         java.util.Set<String> tables = new java.util.LinkedHashSet<>(REQUIRED.keySet());
         tables.addAll(ETL_REQUIRED.keySet());

@@ -1,17 +1,16 @@
 package com.sqlmanager.common.security;
 
+import com.sqlmanager.common.dialect.DatabaseProductRegistry;
 import com.sqlmanager.entity.DataSource;
 
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
 /** Validates connection descriptors before they are interpolated into JDBC URLs. */
 public final class DataSourceInputValidator {
 
-    private static final Set<String> DATABASE_TYPES = new HashSet<>(Arrays.asList(
-            "MYSQL", "ORACLE", "POSTGRESQL", "HIGHGO", "SQLSERVER", "DAMENG"));
+    private static final Set<String> DATABASE_TYPES = new HashSet<>(DatabaseProductRegistry.acceptedCodes());
 
     private DataSourceInputValidator() {
     }

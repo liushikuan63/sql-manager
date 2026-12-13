@@ -69,12 +69,13 @@ public class DataSourceCredentialReadService {
                 + " WHERE id=? AND deleted=0", Long.class, source.getId());
         if (pointers.isEmpty()) throw new IllegalStateException("datasource is unavailable");
         Long version = pointers.get(0);
-        if (version == null) return cipher.decrypt(source.getPassword());
+        if (version == null) { assertPlaintextDeadline(source.getPassword()); return cipher.decrypt(source.getPassword()); }
         if (version.longValue() == 1L) {
             Integer exactLegacy = jdbc.queryForObject("SELECT COUNT(*) FROM t_data_source_credential_version"
                     + " WHERE datasource_id=? AND version_no=1 AND cipher_text=?", Integer.class,
                     source.getId(), source.getPassword());
             if (exactLegacy == null || exactLegacy != 1) throw new IllegalStateException("legacy source credential differs from version one");
+            assertPlaintextDeadline(source.getPassword());
             return cipher.decrypt(source.getPassword());
         }
         List<DataSourceCredentialVersion> rows = jdbc.query("SELECT datasource_id,version_no,key_id,cipher_text,"
@@ -103,5 +104,26 @@ public class DataSourceCredentialReadService {
             throw new IllegalStateException("datasource credential version is malformed");
         }
         return cipher.decryptVersion(row.getCipherText(), source.getId(), version);
+    }
+
+    /**
+     * Contract v8 plaintext deadline: after 90 days from migration activation a legacy plaintext
+     * credential may no longer be used. v1/v2 ciphertext stays readable forever; only raw legacy
+     * values are blocked, and only when a v8 migration state row exists.
+     */
+    public void assertPlaintextDeadline(String storedValue) {
+        if (storedValue != null && (storedValue.startsWith("v1:") || storedValue.startsWith("v2:"))) return;
+        List<java.sql.Timestamp> activated;
+        try {
+            activated = jdbc.queryForList(
+                    "SELECT activated_at FROM t_security_migration_state WHERE id=1", java.sql.Timestamp.class);
+        } catch (org.springframework.dao.DataAccessException noStateTable) {
+            return; // pre-v8 fixture or schema: no activation clock exists yet
+        }
+        if (activated.isEmpty() || activated.get(0) == null) return;
+        java.time.Instant deadline = activated.get(0).toInstant().plus(90, java.time.temporal.ChronoUnit.DAYS);
+        if (java.time.Instant.now().isAfter(deadline)) {
+            throw new IllegalStateException("legacy plaintext credential deadline exceeded; rotate the credential to a v2 version");
+        }
     }
 }

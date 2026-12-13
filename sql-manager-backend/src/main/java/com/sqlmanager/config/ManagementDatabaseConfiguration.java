@@ -49,7 +49,40 @@ public class ManagementDatabaseConfiguration {
             ManagementSchemaManager schemaManager,
             RuntimeExecutionGate executionGate,
             @Value("${app.management-database.schema-locations:}") String schemaLocations,
-            @Value("${app.management-database.data-locations:}") String dataLocations) {
+            @Value("${app.management-database.data-locations:}") String dataLocations,
+            @Value("${app.schema-migration.v8-enabled:false}") boolean schema8MigrationEnabled) {
+        return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
+                schemaLocations, dataLocations, schema8MigrationEnabled);
+    }
+
+    /**
+     * Overload without the v8 switch, kept for existing callers and tests so that adding the
+     * optional v8 step did not change the established signature. Behaviour is identical to
+     * {@code app.schema-migration.v8-enabled=false}.
+     */
+    public SqlDataSourceScriptDatabaseInitializer managementDatabaseScriptInitializer(
+            DataSource dataSource,
+            SqlInitializationProperties properties,
+            ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
+            String schemaLocations,
+            String dataLocations) {
+        return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
+                schemaLocations, dataLocations, false);
+    }
+
+    private SqlDataSourceScriptDatabaseInitializer buildScriptInitializer(
+            DataSource dataSource,
+            SqlInitializationProperties properties,
+            ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
+            String schemaLocations,
+            String dataLocations,
+            boolean schema8MigrationEnabled) {
         if (StringUtils.hasText(schemaLocations)) {
             throw new IllegalStateException("APP_SCHEMA schema override is not supported for the staged management"
                     + " schema initialization; remove APP_MANAGEMENT_DATABASE_SCHEMA_LOCATIONS and keep the platform"
@@ -92,6 +125,21 @@ public class ManagementDatabaseConfiguration {
                             // The ledger marker is written only after deployment data scripts ran, so a seeded
                             // project also receives its initial OWNER row inside the same staged step.
                             schemaManager.finishStagedInitialization();
+                        }
+                    }
+                    // Optional additive schema-v8 step. It is deliberately OUTSIDE the SQL_INIT_MODE
+                    // branch: that switch governs baseline script execution, not an additive upgrade.
+                    // Gating v8 on it would silently skip the migration whenever SQL_INIT_MODE=never,
+                    // which is a supported deployment mode. Strictly the v7 -> v8 transition, idempotent,
+                    // and it advances the marker only after its own required gate passes.
+                    if (schema8MigrationEnabled) {
+                        Integer observed = schemaManager.preflightVersion();
+                        // migrate() handles both cases: it performs the v7 -> v8 upgrade when the
+                        // ledger is at 7, and re-verifies the audit chain when it is already 8.
+                        // This runs on EVERY startup, including the COMPATIBLE branch, because a
+                        // chain corrupted between restarts must never go undetected.
+                        if (observed != null) {
+                            new ManagementSchemaV8Migrator(dataSource, platform).migrate(observed);
                         }
                     }
                     executionGate.assertOwnershipHeld();

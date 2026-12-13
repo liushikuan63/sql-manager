@@ -147,6 +147,90 @@
             <scope>runtime</scope>
         </dependency>
 
+        <!-- ClickHouse JDBC（DBX-03；0.6.x 的 all 包缺失 com.clickhouse.client.ClickHouseClient，-->
+        <!-- 0.4.6 的 all 包经真实实例 23.8.16.16 验证可用） -->
+        <dependency>
+            <groupId>com.clickhouse</groupId>
+            <artifactId>clickhouse-jdbc</artifactId>
+            <version>0.4.6</version>
+            <classifier>all</classifier>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- HiveServer2 JDBC（DBX-04）**故意不声明为 Maven 依赖**。
+
+             必须用 4.0.0 的 standalone 包：普通 hive-jdbc 包不含
+             org.apache.hive.service.cli.HiveSQLException（只存在于 standalone 包）。
+             但 standalone 包内部捆绑了 461 个 org.springframework.core.* 类、38 个 org.slf4j.* 类、
+             119 个 com.fasterxml.jackson.* 类和 1776 个 org.eclipse.jetty.* 类；只要它出现在
+             应用或测试类路径上，就会覆盖 Spring Boot 自己的 Spring/slf4j/Jackson，
+             实测导致 175 个后端测试报 NoSuchFieldError: logger /
+             Could not initialize class SQLErrorCodesFactory。
+
+             实测结论：provided scope 也救不了 —— maven-surefire 默认把 provided 加入测试类路径，
+             回归仍然 28 failures / 146 errors。所以这里**完全不声明依赖**：
+             构建时由 maven-dependency-plugin:copy 按坐标把 jar 下载到 target/hive-driver/，
+             运行期由 HiveDriverClassLoader 以 child-first 方式单独加载。
+             业务代码不 import 任何 Hive 类（只用 java.sql），因此不需要编译期可见。
+             已在真实 Hive 4.0.0 实例验证连接/元数据/DDL/写入。 -->
+
+        <!-- DBX-05：Cassandra 与 TDengine 均无官方 JDBC，走第三方包装。
+             cassandra-jdbc-wrapper 4.14.0（DataStax Java driver 底层）已在 Cassandra 4.1.12 验证；
+             taos-jdbcdriver 3.4.0 的 REST 驱动（纯 Java，无需本地库）已在 TDengine 3.3.0.0 验证。 -->
+        <dependency>
+            <groupId>com.ing.data</groupId>
+            <artifactId>cassandra-jdbc-wrapper</artifactId>
+            <version>4.14.0</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.taosdata.jdbc</groupId>
+            <artifactId>taos-jdbcdriver</artifactId>
+            <version>3.4.0</version>
+            <scope>runtime</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>com.taosdata.jdbc</groupId>
+                    <artifactId>taos-jdbcdriver-native</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!-- DBX-02: OceanBase CE 4.4.2.1 使用官方 oceanbase-client，已在真实实例验证
+             连接/元数据/DDL/逐行复制；本地仓库由 mvn install:install-file 预装。 -->
+        <dependency>
+            <groupId>com.oceanbase</groupId>
+            <artifactId>oceanbase-client</artifactId>
+            <version>2.4.17.1</version>
+            <scope>runtime</scope>
+        </dependency>
+
+        <!-- DBX-05 §4.4 限制解除：非关系型独立连接器契约（不走 JDBC）。
+             MongoDB 用官方 sync 驱动；Neo4j 用官方 bolt 驱动；
+             Elasticsearch / InfluxDB / HBase 走各自原生 HTTP REST。 -->
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>mongodb-driver-sync</artifactId>
+            <version>4.11.2</version>
+        </dependency>
+        <!-- 强制统一驱动/bson 版本，避免 sync 4.11.2 与传递依赖 core 4.6.1 混用
+             导致 NoClassDefFoundError: com/mongodb/internal/diagnostics/logging/Loggers -->
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>mongodb-driver-core</artifactId>
+            <version>4.11.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.mongodb</groupId>
+            <artifactId>bson</artifactId>
+            <version>4.11.2</version>
+        </dependency>
+        <dependency>
+            <groupId>org.neo4j.driver</groupId>
+            <artifactId>neo4j-java-driver</artifactId>
+            <version>4.4.11</version>
+        </dependency>
+
         <!-- Test -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -168,6 +252,60 @@
                         </exclude>
                     </excludes>
                 </configuration>
+            </plugin>
+
+            <!--
+                DBX-04：把 Hive 驱动下载并复制到 target/hive-driver/，不进任何类路径。
+                运行时 HiveDriverClassLoader 只把该目录作为 child-first 加载源，
+                使 standalone 包自带的 spring-core/slf4j/Jackson 不会覆盖应用的版本。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.3.0</version>
+                <executions>
+                    <execution>
+                        <id>copy-hive-driver</id>
+                        <phase>prepare-package</phase>
+                        <goals>
+                            <goal>copy</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/hive-driver</outputDirectory>
+                            <stripVersion>false</stripVersion>
+                            <artifactItems>
+                                <artifactItem>
+                                    <groupId>org.apache.hive</groupId>
+                                    <artifactId>hive-jdbc</artifactId>
+                                    <version>4.0.0</version>
+                                    <classifier>standalone</classifier>
+                                    <type>jar</type>
+                                    <destFileName>hive-jdbc-4.0.0-standalone.jar</destFileName>
+                                </artifactItem>
+                                <artifactItem>
+                                    <groupId>org.apache.hadoop</groupId>
+                                    <artifactId>hadoop-common</artifactId>
+                                    <version>3.3.6</version>
+                                    <type>jar</type>
+                                    <destFileName>hadoop-common-3.3.6.jar</destFileName>
+                                </artifactItem>
+                                <!--
+                                  Hive 4.0.0 运行期仍引用 commons-collections 3.x 的
+                                  org.apache.commons.collections.map.UnmodifiableMap。
+                                  应用类路径只有 commons-collections4（包名不同，不兼容），
+                                  所以 3.x 必须只放进隔离目录，绝不能进入应用类路径。
+                                -->
+                                <artifactItem>
+                                    <groupId>commons-collections</groupId>
+                                    <artifactId>commons-collections</artifactId>
+                                    <version>3.2.2</version>
+                                    <type>jar</type>
+                                    <destFileName>commons-collections-3.2.2.jar</destFileName>
+                                </artifactItem>
+                            </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

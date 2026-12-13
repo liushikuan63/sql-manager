@@ -33,7 +33,6 @@ public class JdbcUtil {
      */
     public static Connection getConnection(DataSource ds, String password) throws Exception {
         String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
-        Class.forName(getDriverClass(ds.getDbType()));
         // 登录超时是 JVM 全局设置，每次取连接前刷新；多线程并发下相同取值，幂等无害
         DriverManager.setLoginTimeout(DEFAULT_LOGIN_TIMEOUT_SECONDS);
 
@@ -42,6 +41,16 @@ public class JdbcUtil {
         java.util.Properties props = new java.util.Properties();
         props.setProperty("user", ds.getUsername());
         props.setProperty("password", password != null ? password : "");
+
+        // DBX-04：Hive 驱动不在应用类路径上（standalone 包自带 461 个 spring-core 类、38 个
+        // slf4j 类、119 个 Jackson 类和 1776 个 Jetty 类，放进应用类路径会覆盖 Spring Boot
+        // 自己的版本，实测导致 175 个后端测试报 NoSuchFieldError: logger）。
+        // 必须在 Class.forName 之前分流，否则会先 ClassNotFoundException。
+        if ("HIVE".equalsIgnoreCase(ds.getDbType()) || "SPARK".equalsIgnoreCase(ds.getDbType())) {
+            return HiveDriverClassLoader.connect(url, props);
+        }
+
+        Class.forName(getDriverClass(ds.getDbType()));
         if ("ORACLE".equalsIgnoreCase(ds.getDbType())) {
             props.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000));
         }
@@ -85,6 +94,75 @@ public class JdbcUtil {
                 // 达梦 connectTimeout 单位毫秒
                 return String.format("jdbc:dm://%s:%d/%s?connectTimeout=%d",
                         host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "KINGBASE":
+                // KingbaseES V8 in Oracle-compatibility mode rejects the driver's startup probes
+                // (select ... from pg_type / pg_settings). Once those fail, every parameterized
+                // statement on the connection fails with "cache lookup failed for type <oid>".
+                // preferQueryMode=simple keeps parameter substitution client-side and avoids the
+                // server-side prepared path entirely; verified against V008R003C002B0320.
+                return String.format("jdbc:kingbase8://%s:%d/%s?connectTimeout=%d&preferQueryMode=simple",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS);
+            case "OPENGAUSS":
+                return String.format("jdbc:postgresql://%s:%d/%s?connectTimeout=%d&socketTimeout=%d&reWriteBatchedInserts=true",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS, DEFAULT_SOCKET_TIMEOUT_MS / 1000);
+            case "ANTDB":
+            case "POLARDB_PG":
+            case "GREENPLUM":
+            case "HOLOGRES":
+                return String.format("jdbc:postgresql://%s:%d/%s?connectTimeout=%d&socketTimeout=%d&reWriteBatchedInserts=true",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS, DEFAULT_SOCKET_TIMEOUT_MS / 1000);
+            case "OCEANBASE":
+                return String.format("jdbc:oceanbase://%s:%d/%s?connectTimeout=%d",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "TIDB": case "DORIS": case "STARROCKS":
+                return String.format("jdbc:mysql://%s:%d/%s?useUnicode=true&characterEncoding=utf8&rewriteBatchedStatements=true&connectTimeout=%d&socketTimeout=%d",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000, DEFAULT_SOCKET_TIMEOUT_MS);
+            case "GBASE8A":
+                return String.format("jdbc:gbase://%s:%d/%s?connectTimeout=%d",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "OSCAR":
+                return String.format("jdbc:oscar://%s:%d/%s?connectTimeout=%d",
+                        host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "CLICKHOUSE":
+                // ClickHouse speaks HTTP on 8123. socket_timeout is in milliseconds; the driver
+                // otherwise waits indefinitely on a half-open connection.
+                return String.format("jdbc:clickhouse://%s:%d/%s?socket_timeout=%d&connect_timeout=%d",
+                        host, port, dbName, DEFAULT_SOCKET_TIMEOUT_MS, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "TRINO":
+                // Trino addresses objects as catalog.schema.table, so dbName carries "catalog/schema".
+                // It is a federated query engine, not a storage: read-only source, no target DDL.
+                return String.format("jdbc:trino://%s:%d/%s", host, port, dbName);
+            case "HIVE":
+                // HiveServer2 (binary Thrift) on 10000; dbName is the Hive database/schema.
+                // There is no multi-statement transaction, so no session-level retry semantics.
+                return String.format("jdbc:hive2://%s:%d/%s", host, port, dbName);
+            case "SPARK":
+                // Spark Thrift Server 3.5.3 不返回 resultSet default fetch size，hive-jdbc 4.0.0
+                // 会拒绝建连（IllegalStateException: Server returned a null default fetch size）。
+                // 按官方建议在 URL 上显式指定；否则连接必失败。
+                return String.format("jdbc:hive2://%s:%d/%s;hive.server2.thrift.resultset.default.fetch.size=1000",
+                        host, port, dbName);
+            case "CASSANDRA":
+                // cassandra-jdbc-wrapper on top of the DataStax driver (CQL over the native
+                // protocol). localdatacenter is required or the driver refuses to build a
+                // session. dbName is the keyspace.
+                return String.format("jdbc:cassandra://%s:%d/%s?localdatacenter=datacenter1",
+                        host, port, dbName);
+            case "TDENGINE":
+                // REST/WebSocket endpoint (6041); dbName is the database. The driver connects to
+                // the instance root and the database is selected with USE, so it is appended only
+                // when present.
+                //
+                // No timezone parameter is emitted: measured on taos-jdbcdriver 3.4.0 against
+                // TDengine 3.3.0.0, both the `timezone` URL query and the `timezone` connection
+                // property are ignored by the REST driver (UTC / Asia/Shanghai /
+                // America/New_York all produced identical values). Timestamp fidelity depends on
+                // the JVM default zone matching the server zone, so callers must not rely on the
+                // URL to shift instants.
+                if (dbName == null || dbName.trim().isEmpty()) {
+                    return String.format("jdbc:TAOS-RS://%s:%d/", host, port);
+                }
+                return String.format("jdbc:TAOS-RS://%s:%d/%s", host, port, dbName);
             default:
                 throw new IllegalArgumentException("不支持的数据库类型: " + dbType);
         }
@@ -103,6 +181,21 @@ public class JdbcUtil {
                 return "com.highgo.jdbc.Driver";
             case "SQLSERVER": return "com.microsoft.sqlserver.jdbc.SQLServerDriver";
             case "DAMENG": return "dm.jdbc.driver.DmDriver";
+            case "KINGBASE": return "com.kingbase8.Driver";
+            case "OPENGAUSS": return "org.postgresql.Driver";
+            case "ANTDB":
+            case "POLARDB_PG":
+            case "GREENPLUM":
+            case "HOLOGRES": return "org.postgresql.Driver";
+            case "OCEANBASE": return "com.oceanbase.jdbc.Driver";
+            case "TIDB": case "DORIS": case "STARROCKS": return "com.mysql.cj.jdbc.Driver";
+            case "GBASE8A": return "com.gbase.jdbc.Driver";
+            case "OSCAR": return "com.oscar.Driver";
+            case "CLICKHOUSE": return "com.clickhouse.jdbc.ClickHouseDriver";
+            case "TRINO": return "io.trino.jdbc.TrinoDriver";
+            case "HIVE": case "SPARK": return "org.apache.hive.jdbc.HiveDriver";
+            case "CASSANDRA": return "com.ing.data.cassandra.jdbc.CassandraDriver";
+            case "TDENGINE": return "com.taosdata.jdbc.rs.RestfulDriver";
             default:
                 throw new IllegalArgumentException("不支持的数据库类型: " + dbType);
         }

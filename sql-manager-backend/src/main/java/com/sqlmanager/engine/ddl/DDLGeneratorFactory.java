@@ -28,6 +28,29 @@ public class DDLGeneratorFactory {
         for (DDLGenerator generator : generators) {
             generatorMap.put(generator.getDbType().toUpperCase(), generator);
         }
+        // DBX-06: same-family products reuse the family DDL generator. Cross-family products
+        // without a generator remain unsupported (never silently inherit).
+        // KINGBASE keeps the POSTGRESQL-family generator, but its Oracle-compatibility mode
+        // folds unquoted identifiers to upper case; see KingbaseDDLGenerator for the override.
+        for (com.sqlmanager.common.dialect.DatabaseProduct product
+                : com.sqlmanager.common.dialect.DatabaseProductRegistry.all()) {
+            if (generatorMap.containsKey(product.getCode()) || !product.isTargetDdlSupported()) continue;
+            String base;
+            switch (product.getFamily()) {
+                case MYSQL: base = "MYSQL"; break;
+                case POSTGRESQL: base = "POSTGRESQL"; break;
+                case SQLSERVER: base = "SQLSERVER"; break;
+                default: base = null;
+            }
+            if (base != null && generatorMap.containsKey(base)) {
+                generatorMap.put(product.getCode(), generatorMap.get(base));
+            }
+        }
+        // SPARK 复用 Hive DDL 生成器：Spark Thrift Server 使用 Hive 兼容的 CREATE TABLE ...
+        // STORED AS ORC 语法（实测 3.5.3 建表成功）。
+        if (!generatorMap.containsKey("SPARK") && generatorMap.containsKey("HIVE")) {
+            generatorMap.put("SPARK", generatorMap.get("HIVE"));
+        }
     }
 
     /**

@@ -1,0 +1,164 @@
+import com.sqlmanager.common.security.EtlAssetException;
+import com.sqlmanager.common.security.SecretCipher;
+import com.sqlmanager.service.EtlAssetService;
+import com.sqlmanager.service.ProjectAccessService;
+import com.sqlmanager.service.SecretService;
+import com.sqlmanager.service.audit.OperationEventService;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+
+import java.util.Base64;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Real-engine probe for the v8 secret service and v9 asset service.
+ *
+ * <p>Runs the actual Java service classes (not copies of their SQL) against MySQL 5.7 or
+ * PostgreSQL 12. Prepare the database with schema + v8 + v9 scripts before running. Prints one
+ * machine-checkable terminal line: {@code PROBE_RESULT=PASS} or {@code PROBE_RESULT=FAIL: ...}.
+ */
+public final class V9ServiceProbe {
+
+    private static final String KEY_B64;
+
+    static {
+        byte[] key = new byte[32];
+        for (int i = 0; i < key.length; i++) key[i] = (byte) (i + 7);
+        KEY_B64 = Base64.getEncoder().encodeToString(key);
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3) {
+            System.out.println("usage: V9ServiceProbe <jdbcUrl> <user> <password>");
+            System.exit(2);
+        }
+        try {
+            run(args[0], args[1], args[2]);
+            System.out.println("PROBE_RESULT=PASS");
+        } catch (Throwable failure) {
+            failure.printStackTrace(System.out);
+            System.out.println("PROBE_RESULT=FAIL: " + failure.getClass().getSimpleName()
+                    + ": " + failure.getMessage());
+            System.exit(1);
+        }
+    }
+
+    private static void run(String url, String user, String password) {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(url, user, password);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
+        ProjectAccessService access = new ProjectAccessService(jdbc);
+        OperationEventService audit = new OperationEventService(jdbc, manager);
+        Map<String, String> keyring = new LinkedHashMap<>();
+        keyring.put("probe-key", KEY_B64);
+        SecretCipher cipher = new SecretCipher(keyring, "probe-key");
+        SecretService secrets = new SecretService(jdbc, cipher, access, audit, manager);
+        EtlAssetService assets = new EtlAssetService(jdbc, access, audit, manager);
+
+        ensureAuditGenesis(jdbc);
+        ensureProject(jdbc, 10L, "probe-p10");
+        ensureProject(jdbc, 11L, "probe-p11");
+        ensureFlow(jdbc, "11111111-1111-1111-1111-111111111111", 10L);
+        ensureFlow(jdbc, "22222222-2222-2222-2222-222222222222", 11L);
+
+        // --- secret create / rotate / resolve ---
+        Map<String, Object> secret = secrets.create("PROJECT", 10L, "probe-secret", "value-one",
+                1L, "ADMIN", key("SECRET_CREATE_01"));
+        String secretId = (String) secret.get("secretId");
+        Map<String, Object> rotated = secrets.rotate(secretId, "value-two", 1L, 1L, "ADMIN",
+                key("SECRET_ROTATE_01"));
+        require(((Number) rotated.get("activeVersionNo")).longValue() == 2L, "secret version did not rotate");
+        String resolved = secrets.resolveVersion(secretId, 2L).plaintext;
+        require("value-two".equals(resolved), "rotated secret did not decrypt");
+        require("value-one".equals(secrets.resolveVersion(secretId, 1L).plaintext), "old secret version lost");
+        System.out.println("SECRET_OK id=" + secretId);
+
+        // --- asset create / publish / refs / fanout ---
+        Map<String, Object> asset = assets.createAsset("PROJECT", 10L, "probe-asset", "TABLE",
+                "{\"v\":1}", 1L, "ADMIN", key("ASSET_CREATE_01"));
+        String assetId = (String) asset.get("assetId");
+        assets.publishAsset(assetId, 1L, 1L, "ADMIN", key("ASSET_PUBLISH_01"));
+        Map<String, Object> refs = assets.setFlowRefs("11111111-1111-1111-1111-111111111111", 1L,
+                Collections.singletonList(new EtlAssetService.RefSpec("out", assetId, "LATEST", null)),
+                null, 1L, "ADMIN", key("CONSUMER_REFS_01"));
+        require(((Number) refs.get("refCount")).intValue() == 1, "consumer ref not written");
+
+        assets.saveDraft(assetId, "{\"v\":2}", 2L, 1L, "ADMIN", key("ASSET_DRAFT_01"));
+        assets.publishAsset(assetId, 3L, 1L, "ADMIN", key("ASSET_PUBLISH_02"));
+        Long resolvedVersion = jdbc.queryForObject("SELECT r.resolved_asset_version_no FROM t_etl_asset_ref r"
+                + " JOIN t_etl_consumer_head ch ON ch.revision_id=r.consumer_revision_id"
+                + " WHERE ch.flow_id='11111111-1111-1111-1111-111111111111'", Long.class);
+        require(resolvedVersion != null && resolvedVersion == 2L, "LATEST fanout did not advance");
+
+        // --- one hundred and one owners must reject with zero writes ---
+        for (int version = 1; version <= 101; version++) {
+            assets.setFlowRefs("22222222-2222-2222-2222-222222222222", version,
+                    Collections.singletonList(new EtlAssetService.RefSpec("out", assetId, "LATEST", null)),
+                    null, 1L, "ADMIN", key(String.format("FAN101_%011d", version)));
+        }
+        assets.saveDraft(assetId, "{\"v\":3}", 4L, 1L, "ADMIN", key("ASSET_DRAFT_02"));
+        try {
+            assets.publishAsset(assetId, 5L, 1L, "ADMIN", key("ASSET_PUBLISH_03"));
+            throw new IllegalStateException("101 consumers were not rejected");
+        } catch (EtlAssetException expected) {
+            require("ETL_ASSET_FANOUT_LIMIT".equals(expected.getErrorCode()),
+                    "unexpected error code " + expected.getErrorCode());
+        }
+        require("DRAFT".equals(jdbc.queryForObject("SELECT lifecycle_state FROM t_etl_asset WHERE id=?",
+                String.class, assetId)), "failed publish left the asset advanced");
+        Long advanced = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_asset_ref r"
+                + " JOIN t_etl_consumer_head ch ON ch.revision_id=r.consumer_revision_id"
+                + " WHERE r.asset_id=? AND r.resolved_asset_version_no=3", Long.class, assetId);
+        require(advanced != null && advanced == 0L, "failed publish wrote consumer refs");
+        System.out.println("ASSET_OK id=" + assetId + " fanout100=1 fanout101=rejected");
+
+        int events = audit.verify();
+        require(events > 0, "audit chain is empty");
+        System.out.println("AUDIT_OK events=" + events);
+    }
+
+    private static void ensureAuditGenesis(JdbcTemplate jdbc) {
+        Long heads = jdbc.queryForObject("SELECT COUNT(*) FROM t_operation_event_head", Long.class);
+        if (heads == null || heads == 0L) {
+            jdbc.update("INSERT INTO t_operation_event_head (id,last_sequence,last_hash,revision,updated_at)"
+                    + " VALUES (1,0,?,0,CURRENT_TIMESTAMP)", OperationEventService.ZERO_HASH);
+        }
+    }
+
+    private static void ensureProject(JdbcTemplate jdbc, long id, String name) {
+        Long existing = jdbc.queryForObject("SELECT COUNT(*) FROM t_migration_project WHERE id=?", Long.class, id);
+        if (existing == null || existing == 0L) {
+            jdbc.update("INSERT INTO t_migration_project (id,name,src_source_id,dest_source_id,create_by)"
+                    + " VALUES (?,?,1,2,1)", id, name);
+        }
+    }
+
+    private static void ensureFlow(JdbcTemplate jdbc, String flowId, long projectId) {
+        Long existing = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow WHERE id=?", Long.class, flowId);
+        if (existing == null || existing == 0L) {
+            jdbc.update("INSERT INTO t_etl_flow (id,name,description,revision,definition_json,definition_hash,"
+                            + "create_by,update_by,create_time,update_time) VALUES (?,'probe','probe',1,'{}',"
+                            + "'44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',1,1,"
+                            + "CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", flowId);
+            Long mapped = jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_flow_project WHERE flow_id=?",
+                    Long.class, flowId);
+            if (mapped == null || mapped == 0L) {
+                jdbc.update("INSERT INTO t_etl_flow_project (flow_id,project_id,revision,created_by,created_at)"
+                        + " VALUES (?,?,1,1,CURRENT_TIMESTAMP)", flowId, projectId);
+            }
+        }
+    }
+
+    private static String key(String prefix) {
+        StringBuilder value = new StringBuilder(prefix);
+        while (value.length() < 16) value.append('x');
+        return value.toString();
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new IllegalStateException(message);
+    }
+}

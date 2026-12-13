@@ -27,9 +27,20 @@
       <el-table :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
         <el-table-column prop="name" :label="t('datasource.name')" min-width="120" />
-        <el-table-column prop="dbType" :label="t('datasource.type')" width="120">
+        <el-table-column prop="dbType" :label="t('datasource.type')" width="200">
           <template #default="{ row }">
             <el-tag size="small">{{ dbTypeLabel(row.dbType) }}</el-tag>
+            <el-tag
+              v-if="capabilityOf(row.dbType)"
+              size="small"
+              :type="capabilityOf(row.dbType).status === 'VERIFIED' ? 'success' : 'info'"
+              class="capability-tag"
+            >
+              {{ capabilityOf(row.dbType).level }} ·
+              {{ capabilityOf(row.dbType).status === 'VERIFIED'
+                ? t('database.capability.verified')
+                : t('database.capability.researched') }}
+            </el-tag>
           </template>
         </el-table-column>
         <el-table-column :label="t('datasource.connection')" min-width="200">
@@ -120,7 +131,7 @@ import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 import { getSourceList, createSource, updateSource, deleteSource, testConnection, testConnectionById, copySource } from '@/api/datasource'
-import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel, DB_DEFAULT_PORTS } from '@/constants'
+import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel, dbCapability, DB_DEFAULT_PORTS } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 
@@ -156,6 +167,10 @@ const formRules = computed(() => ({
 
 function dbTypeLabel(value) {
   return getDbTypeLabel(value, t)
+}
+
+function capabilityOf(value) {
+  return value ? dbCapability(value) : null
 }
 
 /** 数据库类型 → 默认端口映射（新增数据源时自动填充） */
@@ -314,4 +329,5 @@ onMounted(() => { loadData() })
 <style scoped>
 .source-list { display: flex; flex-direction: column; gap: 16px; }
 .search-card :deep(.el-card__body) { padding-bottom: 0; }
+.capability-tag { margin-left: 4px; }
 </style>

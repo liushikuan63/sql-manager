@@ -35,6 +35,8 @@ public class EtlTargetEvidenceAdapter {
     private final Clock clock;
     private final Identity identities;
 
+    /** Two constructors exist (the second injects Clock/Identity for tests); name the injected one. */
+    @org.springframework.beans.factory.annotation.Autowired
     public EtlTargetEvidenceAdapter(DataSourceMapper dataSources, JdbcConnectionFactory connections) {
         this(dataSources, connections, Clock.systemUTC(),
                 (connection, mysql, namespace, table) -> EtlJdbcCompiler.serverIdentity(connection, mysql, namespace, table, true));

@@ -121,7 +121,9 @@ final class SnapshotPlan {
         String dialect = WorkerJson.text(node, "dialect", 16, false);
         JdbcDialect jdbcDialect = switch (dialect) {
             case "MYSQL" -> JdbcDialect.MYSQL8;
+            case "TIDB", "OCEANBASE", "GBASE8A" -> JdbcDialect.MYSQL8;
             case "POSTGRESQL" -> JdbcDialect.POSTGRESQL16;
+            case "KINGBASE", "OPENGAUSS", "ANTDB", "POLARDB_PG" -> JdbcDialect.POSTGRESQL16;
             default -> throw WorkerJson.invalid();
         };
         int major = (int) WorkerJson.integer(node, "serverMajorVersion", 1, Integer.MAX_VALUE);

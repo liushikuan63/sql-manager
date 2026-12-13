@@ -3,6 +3,7 @@ package com.sqlmanager.controller;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.common.exception.BusinessException;
 import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.common.security.DataSourceInputValidator;
 import com.sqlmanager.common.security.DataSourcePasswordCipher;
@@ -48,6 +49,10 @@ public class DataSourceController {
     @Autowired
     private MetadataExtractorFactory metadataExtractorFactory;
 
+    /** DBX-05 §4.4：非关系型产品走独立连接器契约，不使用 java.sql.Connection。 */
+    @Autowired
+    private com.sqlmanager.engine.nonrelational.NonRelationalConnectorFactory nonRelationalConnectorFactory;
+
     @Autowired
     private JdbcConnectionFactory jdbcConnectionFactory;
 
@@ -71,6 +76,27 @@ public class DataSourceController {
 
     private static final int MAX_METADATA_IDENTIFIER_LENGTH = 256;
     private static final int MAX_METADATA_COLUMNS = 512;
+
+    /** 非关系型连接器需要明文凭据；版本化数据源已在调用前拒绝。 */
+    private String resolveNonRelationalSecret(DataSource ds) {
+        String stored = ds.getPassword();
+        if (stored == null || stored.isEmpty()) {
+            return "";
+        }
+        if (passwordCipher != null) {
+            try {
+                return passwordCipher.decrypt(stored);
+            } catch (Exception ignored) {
+                // 未加密的存量数据直接使用原值
+            }
+        }
+        return stored;
+    }
+
+    private boolean isNonRelational(DataSource ds) {
+        return nonRelationalConnectorFactory != null
+                && ds != null && nonRelationalConnectorFactory.isSupported(ds.getDbType());
+    }
 
     @ApiOperation("分页查询数据源")
     @GetMapping
@@ -263,9 +289,23 @@ public class DataSourceController {
         if (credentialResolver != null && credentialResolver.isVersioned(id)) {
             return Result.localizedFail(409, "已版本化数据源元数据暂不支持读取", "datasource.credentialVersionMetadataUnsupported");
         }
-        boolean catalogBased = "MYSQL".equalsIgnoreCase(ds.getDbType());
-        if (!catalogBased && !"POSTGRESQL".equalsIgnoreCase(ds.getDbType())) {
-            return Result.fail(422, "列元数据读取目前仅支持 MYSQL 和 POSTGRESQL");
+        if (isNonRelational(ds)) {
+            // DBX-05 §4.4：非关系型走独立连接器（文档/宽列/图/时序），不套用关系型列口径。
+            return Result.success(nonRelationalConnectorFactory.getConnector(ds.getDbType())
+                    .listColumns(ds, resolveNonRelationalSecret(ds), schema, table));
+        }
+        boolean catalogBased = com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(ds.getDbType()) == com.sqlmanager.common.dialect.DatabaseDialectFamily.MYSQL;
+        // Keep the existing strict endpoint contract for the two verified products: they use the
+        // literal JDBC metadata path below, which refuses incomplete metadata instead of returning
+        // an empty column list.
+        boolean strictJdbcMetadata = "MYSQL".equalsIgnoreCase(ds.getDbType())
+                || "POSTGRESQL".equalsIgnoreCase(ds.getDbType());
+        if (!strictJdbcMetadata) {
+            // DBX-06/07: every other accepted product must still return columns through its own
+            // registered extractor. Before this branch existed, a HIVE/CLICKHOUSE/TDENGINE data
+            // source could be created and connect successfully but the column list always came
+            // back 422, which silently made the migration dialog unusable for 21 of 23 products.
+            return readColumnsThroughExtractor(ds, schema, table);
         }
         // 现有 Extractor 会吞掉列/主键 SQLException；新端点直接严格读取 JDBC 元数据，
         // 不改变旧采集器或 time-fields 的兼容行为，也不把失败转换成空列/无主键。
@@ -354,6 +394,71 @@ public class DataSourceController {
         } catch (Exception e) {
             // 驱动异常可能含 SQL、连接 URL 或凭据，不向响应或日志传递异常文本。
             log.warn("获取列元数据失败: sourceId={}", id);
+            return Result.fail(500, "获取列元数据失败，请检查数据源连接和读取权限");
+        }
+    }
+
+    /**
+     * 非 MYSQL/POSTGRESQL 产品的列元数据读取路径。
+     *
+     * <p>走产品自己注册的 {@link MetadataExtractor}，输出结构与上面的严格 JDBC 路径保持一致
+     * （columnName/dataType/primaryKey/nullable/typeName/columnSize/decimalDigits/precision/
+     * scale/autoIncrement），前端不需要按产品分支。主键信息取自同一提取器的
+     * {@code extractIndexes}，因为 Cassandra 的 system_schema 与 TDengine 的 information_schema
+     * 在 JDBC {@code getPrimaryKeys} 下都返回空。</p>
+     */
+    private Result<List<Map<String, Object>>> readColumnsThroughExtractor(
+            DataSource ds, String schema, String table) {
+        // A product with no registered extractor (e.g. H2, or an unknown/missing type) is a client
+        // error, not a server error: say so instead of failing while opening a connection.
+        if (ds.getDbType() == null || !metadataExtractorFactory.isSupported(ds.getDbType())) {
+            return Result.fail(422, "列元数据读取不支持该数据库类型: " + ds.getDbType());
+        }
+        try (Connection conn = jdbcConnectionFactory.getConnection(ds)) {
+            MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
+            List<ColumnMeta> columns = extractor.extractColumns(conn, schema, table);
+            if (columns == null || columns.isEmpty()) {
+                // 表不存在与“表存在但无列”必须区分：前者是 404，后者是读取失败。
+                boolean tableExists = false;
+                for (TableMeta candidate : extractor.extractTables(conn, schema)) {
+                    if (table.equals(candidate.getTableName())) {
+                        tableExists = true;
+                        break;
+                    }
+                }
+                if (!tableExists) {
+                    return Result.fail(404, "所选表不存在或不是普通表");
+                }
+                return Result.fail(500, "获取列元数据失败，请检查数据源连接和读取权限");
+            }
+            if (columns.size() > MAX_METADATA_COLUMNS) {
+                return Result.fail(500, "获取列元数据失败，请检查数据源连接和读取权限");
+            }
+            List<Map<String, Object>> result = new ArrayList<>();
+            for (ColumnMeta column : columns) {
+                Map<String, Object> item = new LinkedHashMap<>();
+                item.put("columnName", column.getColumnName());
+                item.put("dataType", column.getJdbcType());
+                item.put("primaryKey", column.isPrimaryKey());
+                item.put("nullable", column.isNullable());
+                item.put("typeName", column.getOriginalTypeName());
+                item.put("columnSize", column.getCharMaxLength() != null
+                        ? column.getCharMaxLength() : column.getPrecision());
+                item.put("decimalDigits", column.getScale());
+                boolean decimal = column.getJdbcType() != null
+                        && (column.getJdbcType() == Types.DECIMAL || column.getJdbcType() == Types.NUMERIC);
+                item.put("precision", decimal ? column.getPrecision() : null);
+                item.put("scale", decimal ? column.getScale() : null);
+                item.put("autoIncrement", column.isAutoIncrement());
+                result.add(item);
+            }
+            return Result.success(result);
+        } catch (BusinessException e) {
+            log.warn("获取列元数据失败: id={}, {}", ds.getId(), e.getMessage());
+            return Result.fail(422, e.getMessage());
+        } catch (Exception e) {
+            // 驱动异常可能含 SQL、连接 URL 或凭据，不向响应或日志传递异常文本。
+            log.warn("获取列元数据失败: id={}", ds.getId());
             return Result.fail(500, "获取列元数据失败，请检查数据源连接和读取权限");
         }
     }
@@ -454,6 +559,15 @@ public class DataSourceController {
     @ApiOperation("测试数据源连接（提交完整连接信息，用于新增/编辑对话框）")
     @PostMapping("/test")
     public Result<?> testConnection(@RequestBody DataSource dataSource) {
+        if (isNonRelational(dataSource)) {
+            try {
+                return Result.success(nonRelationalConnectorFactory.getConnector(dataSource.getDbType())
+                        .testConnection(dataSource, dataSource.getPassword()));
+            } catch (Exception e) {
+                log.warn("非关系型连接测试失败: {}", e.getMessage());
+                return Result.fail(500, "连接失败，请检查网络地址和凭据");
+            }
+        }
         if (credentialResolver != null && dataSource.getId() != null && credentialResolver.isVersioned(dataSource.getId())) {
             return Result.localizedFail(409, "已版本化数据源不可使用临时凭据测试", "datasource.credentialVersionTestUnsupported");
         }
@@ -498,6 +612,10 @@ public class DataSourceController {
             return Result.localizedFail(409, "已版本化数据源测试连接请走精确版本读取入口", "datasource.credentialVersionTestUnsupported");
         }
         try {
+            if (isNonRelational(ds)) {
+                return Result.success(nonRelationalConnectorFactory.getConnector(ds.getDbType())
+                        .testConnection(ds, resolveNonRelationalSecret(ds)));
+            }
             try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) { }
             return Result.success("连接成功");
         } catch (Exception failure) {
@@ -564,10 +682,14 @@ public class DataSourceController {
             return Result.localizedFail(409, "已版本化数据源读取请走精确版本凭据路径", "datasource.credentialVersionMetadataUnsupported");
         }
         try {
+            if (isNonRelational(ds)) {
+                return Result.success(nonRelationalConnectorFactory.getConnector(ds.getDbType())
+                        .listSchemas(ds, resolveNonRelationalSecret(ds)));
+            }
             try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
                 List<String> schemas = new java.util.ArrayList<>();
                 java.sql.DatabaseMetaData metadata = conn.getMetaData();
-                boolean catalogBased = "MYSQL".equalsIgnoreCase(ds.getDbType());
+                boolean catalogBased = com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(ds.getDbType()) == com.sqlmanager.common.dialect.DatabaseDialectFamily.MYSQL;
                 try (java.sql.ResultSet rs = catalogBased ? metadata.getCatalogs() : metadata.getSchemas()) {
                     while (rs.next()) {
                         String schemaName = rs.getString(catalogBased ? "TABLE_CAT" : "TABLE_SCHEM");
@@ -596,9 +718,14 @@ public class DataSourceController {
             return Result.localizedFail(409, "已版本化数据源读取请走精确版本凭据路径", "datasource.credentialVersionMetadataUnsupported");
         }
         try {
+            if (isNonRelational(ds)) {
+                // DBX-05 §4.4：非关系型表/索引/label 清单走独立连接器。
+                return Result.success(nonRelationalConnectorFactory.getConnector(ds.getDbType())
+                        .listTables(ds, resolveNonRelationalSecret(ds), schema));
+            }
             try (java.sql.Connection conn = jdbcConnectionFactory.getConnection(ds)) {
                 java.sql.DatabaseMetaData metaData = conn.getMetaData();
-                boolean catalogBased = "MYSQL".equalsIgnoreCase(ds.getDbType());
+                boolean catalogBased = com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(ds.getDbType()) == com.sqlmanager.common.dialect.DatabaseDialectFamily.MYSQL;
                 String namespaceColumn = catalogBased ? "TABLE_CAT" : "TABLE_SCHEM";
                 List<Map<String, Object>> tables = new java.util.ArrayList<>();
 
@@ -618,8 +745,18 @@ public class DataSourceController {
             // 次级对象(MDRT_*)等非用户对象也标为 TABLE 返回，无法按字典属性过滤；
             // 改为复用 OracleMetadataExtractor（内含 v3.8 属性过滤策略：SECONDARY/NESTED/DROPPED/
             // TEMPORARY/ALL_EXTERNAL_TABLES），保证表清单与迁移引擎采集口径一致
-            if ("ORACLE".equalsIgnoreCase(ds.getDbType())) {
-                MetadataExtractor extractor = metadataExtractorFactory.getExtractor("ORACLE");
+            //
+            // DBX-06/07：同一分支现已适用于除 MYSQL/POSTGRESQL 外的所有产品。实测两类必须走
+            // 提取器的真实缺陷：
+            //   1) TDengine REST 驱动忽略 schema 参数，getTables 返回 82 张表，其中 36 张是
+            //      information_schema 的 ins_*/perf_* 系统表，真正用户表只有 dbx_rel；
+            //   2) Cassandra 的 DatabaseMetaData 全空，getTables 直接返回 0 行，表清单永远为空。
+            // 提取器按产品自己查字典表（information_schema.ins_tables / system_schema.tables），
+            // 口径与迁移引擎一致。
+            boolean strictJdbcTableList = "MYSQL".equalsIgnoreCase(ds.getDbType())
+                    || "POSTGRESQL".equalsIgnoreCase(ds.getDbType());
+            if (!strictJdbcTableList && metadataExtractorFactory.isSupported(ds.getDbType())) {
+                MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
                 java.util.List<String> targetSchemas = new java.util.ArrayList<>();
                 if (schemaSet.isEmpty()) {
                     // 未指定 schema：枚举所有非系统 schema（Oracle 系统名单见 ORACLE_SYSTEM_SCHEMAS）
@@ -633,6 +770,12 @@ public class DataSourceController {
                             }
                         }
                     }
+                    if (targetSchemas.isEmpty() && ds.getDbName() != null
+                            && !ds.getDbName().trim().isEmpty()) {
+                        // 部分驱动（TDengine REST、Cassandra wrapper）的 getSchemas 返回空；
+                        // 数据源自身声明的库就是唯一可用的命名空间。
+                        targetSchemas.add(ds.getDbName().trim());
+                    }
                 } else {
                     targetSchemas.addAll(schemaSet);
                 }
@@ -640,7 +783,7 @@ public class DataSourceController {
                     for (TableMeta tm : extractor.extractTables(conn, s)) {
                         Map<String, Object> table = new HashMap<>();
                         table.put("tableName", tm.getTableName());
-                        table.put("schema", tm.getSchemaName());
+                        table.put("schema", tm.getSchemaName() != null ? tm.getSchemaName() : s);
                         table.put("remarks", tm.getComment());
                         tables.add(table);
                     }

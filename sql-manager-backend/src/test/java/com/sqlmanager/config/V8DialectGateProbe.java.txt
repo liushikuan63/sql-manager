@@ -1,0 +1,176 @@
+import java.sql.*;
+import java.util.*;
+
+/**
+ * Read-only replication of ManagementSchemaManager.validateV7CompatSchema8 metadata checks.
+ * Purpose: verify the §9.1 physical DDL against REAL MySQL 5.7 and PostgreSQL 12 JDBC metadata.
+ * It asserts exactly what the S1 compatibility gate asserts; nothing is written.
+ */
+public final class SchemaGateProbe {
+
+    static final int TS = Types.TIMESTAMP;
+
+    static String currentSchema(Connection c) throws SQLException {
+        String product = c.getMetaData().getDatabaseProductName();
+        if ("MySQL".equalsIgnoreCase(product)) {
+            if (c.getCatalog() == null) throw new SQLException("management catalog required");
+            return null;
+        }
+        String s = c.getSchema();
+        if (s == null || s.isEmpty()) throw new SQLException("management schema required");
+        return s;
+    }
+
+    static String pattern(DatabaseMetaData md, String identifier) throws SQLException {
+        String escape = md.getSearchStringEscape();
+        if (escape == null || escape.isEmpty()) throw new SQLException("metadata identifier escape unavailable");
+        return identifier.replace(escape, escape + escape).replace("_", escape + "_").replace("%", escape + "%");
+    }
+
+    static String[] candidates(String name) {
+        return new String[]{name, name.toUpperCase(Locale.ROOT)};
+    }
+
+    static Map<String, int[]> columns(Connection c, String table) throws SQLException {
+        Map<String, int[]> result = new LinkedHashMap<String, int[]>();
+        DatabaseMetaData md = c.getMetaData();
+        String catalog = c.getCatalog();
+        String schema = currentSchema(c);
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = md.getColumns(catalog, schema, pattern(md, candidate), null)) {
+                while (rows.next()) {
+                    if (candidate.equalsIgnoreCase(rows.getString("TABLE_NAME"))) {
+                        result.put(rows.getString("COLUMN_NAME").toLowerCase(Locale.ROOT),
+                                new int[]{rows.getInt("DATA_TYPE"), rows.getInt("NULLABLE"), rows.getInt("COLUMN_SIZE")});
+                    }
+                }
+            }
+            if (!result.isEmpty()) break;
+        }
+        return result;
+    }
+
+    static boolean tableExists(Connection c, String table) throws SQLException {
+        DatabaseMetaData md = c.getMetaData();
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = md.getTables(c.getCatalog(), currentSchema(c), pattern(md, candidate), new String[]{"TABLE"})) {
+                while (rows.next()) {
+                    if (candidate.equalsIgnoreCase(rows.getString("TABLE_NAME"))) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static void requireType(Map<String, int[]> cols, String name, int type, int nullable, int minSize,
+                            List<String> failures) {
+        int[] col = cols.get(name);
+        if (col == null) { failures.add(name + ": MISSING"); return; }
+        if (col[0] != type) failures.add(name + ": jdbcType=" + col[0] + " expected=" + type);
+        if (col[1] != nullable) failures.add(name + ": nullable=" + col[1] + " expected=" + nullable);
+        if (col[2] < minSize) failures.add(name + ": size=" + col[2] + " min=" + minSize);
+    }
+
+    static List<String> primaryKey(Connection c, String table) throws SQLException {
+        TreeMap<Short, String> key = new TreeMap<Short, String>();
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = c.getMetaData().getPrimaryKeys(c.getCatalog(), currentSchema(c), candidate)) {
+                while (rows.next()) key.put(rows.getShort("KEY_SEQ"), rows.getString("COLUMN_NAME").toLowerCase(Locale.ROOT));
+            }
+            if (!key.isEmpty()) break;
+        }
+        return new ArrayList<String>(key.values());
+    }
+
+    static boolean hasUnique(Connection c, String table, String expected) throws SQLException {
+        Map<String, Set<String>> indexes = new LinkedHashMap<String, Set<String>>();
+        for (String candidate : candidates(table)) {
+            try (ResultSet rows = c.getMetaData().getIndexInfo(c.getCatalog(), currentSchema(c), candidate, true, false)) {
+                while (rows.next()) {
+                    String index = rows.getString("INDEX_NAME");
+                    if (index == null || rows.getBoolean("NON_UNIQUE")) continue;
+                    String condition = rows.getString("FILTER_CONDITION");
+                    String column = rows.getString("COLUMN_NAME");
+                    if ((condition != null && !condition.trim().isEmpty()) || column == null) continue;
+                    Set<String> set = indexes.get(index);
+                    if (set == null) { set = new LinkedHashSet<String>(); indexes.put(index, set); }
+                    set.add(column.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (!indexes.isEmpty()) break;
+        }
+        for (Set<String> set : indexes.values()) {
+            if (expected.equals(String.join(",", set))) return true;
+        }
+        return false;
+    }
+
+    static List<String> probe(Connection c) throws SQLException {
+        List<String> failures = new ArrayList<String>();
+
+        // pointer column on t_data_source
+        Map<String, int[]> source = columns(c, "t_data_source");
+        int[] pointer = source.get("current_credential_version_no");
+        if (pointer == null) {
+            failures.add("t_data_source.current_credential_version_no: MISSING");
+        } else {
+            if (pointer[0] != Types.BIGINT) failures.add("pointer: jdbcType=" + pointer[0] + " expected=" + Types.BIGINT);
+            if (pointer[1] != DatabaseMetaData.columnNullable) failures.add("pointer: nullable=" + pointer[1] + " expected=nullable");
+        }
+
+        // version table
+        String t = "t_data_source_credential_version";
+        if (!tableExists(c, t)) { failures.add(t + ": MISSING"); return failures; }
+        Map<String, int[]> v = columns(c, t);
+        for (String name : new String[]{"datasource_id", "version_no", "key_id", "cipher_text",
+                "credential_digest", "digest_algorithm", "created_by", "created_at"}) {
+            if (!v.containsKey(name)) failures.add(t + "." + name + ": MISSING");
+        }
+        requireType(v, "datasource_id", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0, failures);
+        requireType(v, "version_no", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0, failures);
+        requireType(v, "key_id", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 32, failures);
+        requireType(v, "credential_digest", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 64, failures);
+        requireType(v, "digest_algorithm", Types.VARCHAR, DatabaseMetaData.columnNoNulls, 32, failures);
+        requireType(v, "created_by", Types.BIGINT, DatabaseMetaData.columnNoNulls, 0, failures);
+        requireType(v, "created_at", TS, DatabaseMetaData.columnNoNulls, 0, failures);
+
+        int[] cipher = v.get("cipher_text");
+        if (cipher == null) {
+            failures.add("cipher_text: MISSING");
+        } else {
+            boolean okType = cipher[0] == Types.CLOB || cipher[0] == Types.LONGVARCHAR
+                    || cipher[0] == Types.LONGNVARCHAR
+                    || ((cipher[0] == Types.VARCHAR || cipher[0] == Types.NVARCHAR) && cipher[2] >= 4096);
+            if (cipher[1] != DatabaseMetaData.columnNoNulls) failures.add("cipher_text: nullable=" + cipher[1]);
+            if (!okType) failures.add("cipher_text: jdbcType=" + cipher[0] + " size=" + cipher[2] + " rejected by gate");
+        }
+
+        List<String> pk = primaryKey(c, t);
+        if (!"datasource_id,version_no".equals(String.join(",", pk))) {
+            failures.add("primary key=" + pk + " expected=[datasource_id,version_no]");
+        }
+        if (!hasUnique(c, t, "datasource_id,version_no")) {
+            failures.add("unique(datasource_id,version_no): MISSING");
+        }
+        return failures;
+    }
+
+    public static void main(String[] args) throws Exception {
+        String label = args[0], url = args[1], user = args[2], pass = args[3];
+        try (Connection c = DriverManager.getConnection(url, user, pass)) {
+            System.out.println("=== " + label + " ===");
+            System.out.println("product=" + c.getMetaData().getDatabaseProductName()
+                    + " version=" + c.getMetaData().getDatabaseProductVersion()
+                    + " driver=" + c.getMetaData().getDriverVersion());
+            List<String> failures = probe(c);
+            if (failures.isEmpty()) {
+                System.out.println("GATE_RESULT=PASS");
+            } else {
+                System.out.println("GATE_RESULT=FAIL count=" + failures.size());
+                for (String f : failures) System.out.println("  - " + f);
+            }
+            System.out.println("cipher_text jdbcType/size=" + Arrays.toString(columns(c, "t_data_source_credential_version").get("cipher_text")));
+            System.out.println("created_at  jdbcType/size=" + Arrays.toString(columns(c, "t_data_source_credential_version").get("created_at")));
+        }
+    }
+}

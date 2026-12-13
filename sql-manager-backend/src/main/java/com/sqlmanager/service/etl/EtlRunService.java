@@ -142,6 +142,12 @@ public class EtlRunService {
     @Autowired(required = false)
     public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
 
+    /** EXP-15B: binds exact secret versions inside the same run-creation transaction. */
+    @Autowired(required = false)
+    public void setRunSecretBindingService(EtlRunSecretBindingService value) {
+        if (value != null) store.setRunInsertListener(value);
+    }
+
     /** EXP-16A: BASELINE evidence is advisory; an unreachable target or store never blocks the run. */
     private void baselineEvidence(String runId) {
         if (evidence == null) return;

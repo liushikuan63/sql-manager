@@ -80,6 +80,22 @@ public class EtlFlowStore {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transactions;
+
+    /**
+     * Optional callback invoked inside the run-creation transaction after the run row, target
+     * locks and step rows exist. It exists so v8 can bind exact secret versions atomically; a
+     * listener failure rolls the whole run back.
+     */
+    public interface RunInsertListener {
+        void afterRunInserted(String runId, String flowId, String versionId,
+                              com.fasterxml.jackson.databind.JsonNode snapshot);
+    }
+
+    private volatile RunInsertListener runInsertListener;
+
+    public void setRunInsertListener(RunInsertListener listener) {
+        this.runInsertListener = listener;
+    }
     private final ObjectMapper json;
 
     /** Construction deliberately performs no SQL. Uses the application's actual transaction manager. */
@@ -689,6 +705,9 @@ public class EtlFlowStore {
         for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
             jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
                     uuid(), runId, node.getKey(), node.getValue(), "QUEUED", 1L, now, now);
+        }
+        if (runInsertListener != null) {
+            runInsertListener.afterRunInserted(runId, flow, version, (JsonNode) published.get("snapshot"));
         }
         return run(runId, false);
     }
