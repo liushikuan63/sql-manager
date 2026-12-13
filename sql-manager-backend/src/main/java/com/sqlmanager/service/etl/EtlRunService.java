@@ -71,8 +71,25 @@ public class EtlRunService {
     private final String javaExecutable;
     private final String workerJar;
     private final ConcurrentMap<String, Execution> active = new ConcurrentHashMap<>();
-    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(2, 2, 0L, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(16), daemonThreads("etl-supervisor-"), new ThreadPoolExecutor.AbortPolicy());
+    private volatile ThreadPoolExecutor workers = buildWorkerExecutor(2, 16);
+    private volatile int workerMaxConcurrency = 2;
+    private volatile int workerQueueCapacity = 16;
+    private volatile String workerXms = "64m";
+    private volatile String workerXmx = "512m";
+
+    public java.util.Map<String, Object> runtimeSnapshot() {
+        ThreadPoolExecutor pool = this.workers;
+        java.util.Map<String, Object> snap = new java.util.LinkedHashMap<>();
+        snap.put("activeRuns", active.size());
+        snap.put("workerActiveThreads", pool.getActiveCount());
+        snap.put("workerPoolSize", pool.getPoolSize());
+        snap.put("workerMaxConcurrency", workerMaxConcurrency);
+        snap.put("workerQueuedTasks", pool.getQueue().size());
+        snap.put("workerQueueCapacity", workerQueueCapacity);
+        snap.put("workerXms", workerXms);
+        snap.put("workerXmx", workerXmx);
+        return snap;
+    }
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor(daemonThreads("etl-deadline-"));
     private final SecureRandom random = new SecureRandom();
     private final Object lifecycle = new Object();
@@ -128,6 +145,39 @@ public class EtlRunService {
         this.json = json;
         this.javaExecutable = javaExecutable;
         this.workerJar = workerJar;
+    }
+
+    @Autowired(required = false)
+    public void configureWorkerRuntime(
+            @Value("${sql-manager.etl.worker.max-concurrency:4}") int maxConcurrency,
+            @Value("${sql-manager.etl.worker.queue-capacity:32}") int queueCapacity,
+            @Value("${sql-manager.etl.worker.xms:64m}") String xms,
+            @Value("${sql-manager.etl.worker.xmx:512m}") String xmx) {
+        int clampedConcurrency = Math.max(1, Math.min(32, maxConcurrency));
+        int clampedQueue = Math.max(4, Math.min(256, queueCapacity));
+        String safeXms = sanitizeHeapOption(xms, "64m");
+        String safeXmx = sanitizeHeapOption(xmx, "512m");
+        this.workerMaxConcurrency = clampedConcurrency;
+        this.workerQueueCapacity = clampedQueue;
+        this.workerXms = safeXms;
+        this.workerXmx = safeXmx;
+        ThreadPoolExecutor previous = this.workers;
+        this.workers = buildWorkerExecutor(clampedConcurrency, clampedQueue);
+        if (previous != null) {
+            previous.shutdown();
+        }
+    }
+
+    private static ThreadPoolExecutor buildWorkerExecutor(int concurrency, int queueCapacity) {
+        return new ThreadPoolExecutor(concurrency, concurrency, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(queueCapacity), daemonThreads("etl-supervisor-"),
+                new ThreadPoolExecutor.AbortPolicy());
+    }
+
+    static String sanitizeHeapOption(String raw, String fallback) {
+        if (raw == null) return fallback;
+        String trimmed = raw.trim();
+        return trimmed.matches("^[1-9][0-9]{0,5}[mMgG]$") ? trimmed : fallback;
     }
 
     @Autowired(required = false)
@@ -540,7 +590,7 @@ public class EtlRunService {
     }
 
     Process startWorker(String[] command) throws IOException {
-        ProcessBuilder process = new ProcessBuilder(command[0], "-Xms32m", "-Xmx256m", "-Dfile.encoding=UTF-8", "-jar", command[1]);
+        ProcessBuilder process = new ProcessBuilder(command[0], "-Xms" + workerXms, "-Xmx" + workerXmx, "-Dfile.encoding=UTF-8", "-jar", command[1]);
         // Child-only request: an old worker ignores it and retains the exact legacy HELLO/RESULT.
         process.environment().put("SQL_MANAGER_ETL_NODE_DIAGNOSTICS", "1");
         return process.start();
@@ -548,7 +598,7 @@ public class EtlRunService {
 
     Process startWorker(String[] command, boolean reject) throws IOException {
         if (!reject) return startWorker(command);
-        ProcessBuilder process = new ProcessBuilder(command[0], "-Xms32m", "-Xmx256m", "-Dfile.encoding=UTF-8", "-jar", command[1]);
+        ProcessBuilder process = new ProcessBuilder(command[0], "-Xms" + workerXms, "-Xmx" + workerXmx, "-Dfile.encoding=UTF-8", "-jar", command[1]);
         process.environment().put("SQL_MANAGER_ETL_NODE_DIAGNOSTICS", "1");
         process.environment().put("SQL_MANAGER_ETL_REJECT_ARTIFACT", "1");
         return process.start();

@@ -75,6 +75,64 @@ public class EtlPreviewCompiler {
         return SUPPORTED_Capabilities.contains(capability);
     }
 
+    public ObjectNode validateDraftSummary(JsonNode definition) {
+        gate.assertReady();
+        ObjectNode report = JsonNodeFactory.instance.objectNode();
+        if (definition == null || !definition.isObject()) {
+            report.put("valid", false);
+            report.put("errorCode", "ETL_INVALID_DEFINITION");
+            return report;
+        }
+        try {
+            ObjectNode validated = EtlGraphContract.validate(definition);
+            int protocolVersion = validated.path("protocolVersion").asInt(1);
+            ArrayNode nodes = validated.withArray("nodes");
+            ArrayNode edges = validated.withArray("edges");
+            String mode = protocolVersion == EtlChainContract.PROTOCOL_VERSION && EtlDagContract.applies(validated)
+                    ? "DAG"
+                    : protocolVersion == EtlChainContract.PROTOCOL_VERSION ? "CHAIN" : "LEGACY";
+            report.put("valid", true);
+            report.put("protocolVersion", protocolVersion);
+            report.put("mode", mode);
+            report.put("nodeCount", nodes.size());
+            report.put("edgeCount", edges.size());
+            if ("DAG".equals(mode)) {
+                report.put("capability", EtlDagPlanner.capability(validated));
+            } else if ("CHAIN".equals(mode)) {
+                report.put("capability", EtlChainPlanner.capability(validated));
+            }
+            ArrayNode nodeIds = report.putArray("nodeIds");
+            for (JsonNode node : nodes) {
+                nodeIds.add(node.path("id").asText());
+            }
+            return report;
+        } catch (EtlGraphContract.ContractException ex) {
+            report.put("valid", false);
+            report.put("errorCode", ex.getCode());
+            return report;
+        } catch (EtlFlowException ex) {
+            report.put("valid", false);
+            report.put("errorCode", ex.getCode());
+            return report;
+        }
+    }
+
+    public ObjectNode compileSummary(JsonNode definition, String nodeId, JsonNode rawBudgets) {
+        CompiledPreview compiled = compile(definition, nodeId, rawBudgets);
+        ObjectNode summary = JsonNodeFactory.instance.objectNode();
+        summary.put("capabilityVersion", compiled.capabilityVersion);
+        summary.put("sourceKind", compiled.sourceKind);
+        summary.put("targetNodeId", compiled.targetNodeId);
+        summary.put("snapshotHash", compiled.snapshotHash);
+        summary.set("budgets", compiled.budgets.deepCopy());
+        summary.set("outputFields", compiled.outputFields.deepCopy());
+        ObjectNode prefix = summary.putObject("prefixNodes");
+        for (Map.Entry<String, String> entry : compiled.prefixNodes.entrySet()) {
+            prefix.put(entry.getKey(), entry.getValue());
+        }
+        return summary;
+    }
+
     public CompiledPreview compile(JsonNode definition, String nodeId, JsonNode rawBudgets) {
         gate.assertReady();
         if (nodeId == null || nodeId.trim().isEmpty() || !nodeId.matches("[A-Za-z_][A-Za-z0-9_-]{0,127}")) {

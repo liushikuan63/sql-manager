@@ -2,11 +2,17 @@ package com.sqlmanager.controller;
 
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.config.RequireRoles;
+import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.SecretService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
+
+import javax.validation.Valid;
+import javax.validation.constraints.NotBlank;
+import javax.validation.constraints.NotNull;
 
 /**
  * Secret store API (EXP-15B v8). ADMIN-only. Every write requires an {@code Idempotency-Key}
@@ -20,9 +26,22 @@ import org.springframework.web.bind.annotation.*;
 public class SecretController {
 
     private final SecretService secrets;
+    private final RuntimeExecutionGate gate;
 
     public SecretController(SecretService secrets) {
+        this(secrets, null);
+    }
+
+    @Autowired
+    public SecretController(SecretService secrets, RuntimeExecutionGate gate) {
         this.secrets = secrets;
+        this.gate = gate;
+    }
+
+    private void assertReady() {
+        if (gate != null) {
+            gate.assertReady();
+        }
     }
 
     @ApiOperation("创建密钥")
@@ -30,7 +49,8 @@ public class SecretController {
     public Result<?> create(@RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role,
                             @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                            @RequestBody SecretCreateBody body) {
+                            @Valid @RequestBody SecretCreateBody body) {
+        assertReady();
         return Result.success(secrets.create(body.getScopeType(), body.getScopeId(), body.getName(),
                 body.getValue(), userId, role, key));
     }
@@ -41,6 +61,7 @@ public class SecretController {
                           @RequestParam(required = false) Long scopeId,
                           @RequestAttribute("userId") Long userId,
                           @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(secrets.list(scopeType, scopeId, userId, role));
     }
 
@@ -49,6 +70,7 @@ public class SecretController {
     public Result<?> detail(@PathVariable String secretId,
                             @RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(secrets.detail(secretId, userId, role));
     }
 
@@ -57,6 +79,7 @@ public class SecretController {
     public Result<?> versions(@PathVariable String secretId,
                               @RequestAttribute("userId") Long userId,
                               @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(secrets.versions(secretId, userId, role));
     }
 
@@ -66,7 +89,8 @@ public class SecretController {
                             @RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role,
                             @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                            @RequestBody SecretRotateBody body) {
+                            @Valid @RequestBody SecretRotateBody body) {
+        assertReady();
         return Result.success(secrets.rotate(secretId, body.getValue(), body.getExpectedRevision(),
                 userId, role, key));
     }
@@ -77,7 +101,8 @@ public class SecretController {
                              @RequestAttribute("userId") Long userId,
                              @RequestAttribute("role") String role,
                              @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                             @RequestBody RevisionBody body) {
+                             @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(secrets.changeLifecycle(secretId, SecretService.DISABLED,
                 body.getExpectedRevision(), userId, role, key));
     }
@@ -88,7 +113,8 @@ public class SecretController {
                              @RequestAttribute("userId") Long userId,
                              @RequestAttribute("role") String role,
                              @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                             @RequestBody RevisionBody body) {
+                             @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(secrets.changeLifecycle(secretId, SecretService.ACTIVE,
                 body.getExpectedRevision(), userId, role, key));
     }
@@ -100,26 +126,33 @@ public class SecretController {
                             @RequestAttribute("role") String role,
                             @RequestHeader(value = "Idempotency-Key", required = false) String key,
                             @RequestParam(value = "expectedRevision", required = false) Long expectedRevision) {
+        assertReady();
         return Result.success(secrets.changeLifecycle(secretId, SecretService.DELETED,
                 expectedRevision, userId, role, key));
     }
 
     @Data
     public static class SecretCreateBody {
+        @NotBlank(message = "scopeType is required")
         private String scopeType;
         private Long scopeId;
+        @NotBlank(message = "name is required")
         private String name;
+        @NotBlank(message = "value is required")
         private String value;
     }
 
     @Data
     public static class SecretRotateBody {
+        @NotBlank(message = "value is required")
         private String value;
+        @NotNull(message = "expectedRevision is required")
         private Long expectedRevision;
     }
 
     @Data
     public static class RevisionBody {
+        @NotNull(message = "expectedRevision is required")
         private Long expectedRevision;
     }
 }

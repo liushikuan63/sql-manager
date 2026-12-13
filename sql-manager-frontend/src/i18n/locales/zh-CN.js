@@ -412,7 +412,19 @@ export default {
       httpToDbDesc: 'HTTP JSON 数组采集 → 字段映射 → 写入目标数据库表',
       csvToDbTitle: 'CSV 文件入库',
       csvToDbName: '示例：用户 CSV 导入',
-      csvToDbDesc: '上传 CSV 源文件 → 字段映射 → 写入目标数据库表'
+      csvToDbDesc: '上传 CSV 源文件 → 字段映射 → 写入目标数据库表',
+      jdbcUpsertTitle: '数据库增量 Upsert 同步',
+      jdbcUpsertName: '订单增量 Upsert 同步',
+      jdbcUpsertDesc: '按 APPEND_ONLY 水位线增量拉取源表 → 字段映射 → 目标表按主键 UPSERT',
+      jdbcDeleteMarkedTitle: '逻辑删除增量同步',
+      jdbcDeleteMarkedName: '逻辑删除增量同步作业',
+      jdbcDeleteMarkedDesc: '源表启用 deleteFlagColumn 标记 → 字段映射 → 目标表 DELETE_MARKED 同步',
+      cleanDedupTitle: '数据清洗与去重链',
+      cleanDedupName: '客户数据清洗去重链',
+      cleanDedupDesc: 'JDBC 源表 → FILTER 过滤 + STRING 规范化 + DEDUP 去重 → 写入目标表',
+      fileDagJoinTitle: '多文件关联入库（DAG 自由画布）',
+      fileDagJoinName: '多文件关联入库 DAG',
+      fileDagJoinDesc: '双 CSV 文件源 → JOIN 关联 → 目标表，直接进入可视化自由画布'
     },
     noFlows: '暂无作业；有操作权限的账号可以创建草稿。',
     total: '共 {total} 条',
@@ -455,6 +467,9 @@ export default {
       table: '已有目标表',
       fieldsJson: '显式逻辑字段（JSON 数组）',
       configJson: '转换配置（JSON 对象）',
+      structuredEditor: '结构化配置',
+      switchToForm: '切回表单视图',
+      switchToJson: '切换高级 JSON',
       configHint: '严格使用所选节点的 DSL；复合过滤条件原样保留。超出安全整数范围的数值请使用带引号的精确文本，预检核对类型。',
       stringHint: 'STRING 配置 fields 数组，每项使用 name 与 action（TRIM / LOWER / UPPER）。仅接受字符串字段；TRIM 按 Java 空白规则移除两端空白，保留不换行空格；大小写使用 Locale.ROOT。保留 NULL 与字段约束，超长值失败，不截断。',
       assetsHint: '为当前文件源上传文件，或引用已有的不可变 assetId，不填写本地路径。上传仅更新当前节点；输入格式与字段须显式声明。撤销只恢复资产引用，不删除已存储文件。',
@@ -574,6 +589,8 @@ export default {
       booleanTrue: '真',
       booleanFalse: '假',
       nullField: '字段',
+      field: '字段',
+      value: '值',
       nullAction: '处理方式',
       nullFail: '遇到 NULL 失败',
       nullDefault: '使用默认值',
@@ -840,6 +857,23 @@ export default {
     where: '受限 WHERE 条件（可选）',
     whereHint: '仅填写条件表达式，不含 WHERE 关键字。支持范围及安全检查由服务端实时预检决定。',
     writeMode: '写入模式',
+    writeModes: {
+      INSERT: 'INSERT（仅追加写入）',
+      UPSERT: 'UPSERT（主键冲突更新）',
+      DELETE_MARKED: 'DELETE_MARKED（按删除标记同步删除）',
+      hint_INSERT: '直接向目标表插入新记录；主键冲突将报错。',
+      hint_UPSERT: '基于目标表主键或唯一键执行存在则更新、不存在则插入（需目标表已定义主键）。',
+      hint_DELETE_MARKED: '结合源表的逻辑删除标记列同步删除目标表对应记录，其余记录执行 UPSERT。'
+    },
+    incremental: {
+      title: '增量水位线与逻辑删除（可选）',
+      watermarkMode: '水位线模式',
+      modeNone: '全量读取（不启用水位线）',
+      modeAppendOnly: 'APPEND_ONLY（按水位线列递增增量）',
+      watermarkColumns: '水位线列（有序）',
+      deleteFlagColumn: '逻辑删除标记列',
+      hint: '启用 APPEND_ONLY 时需指定单调递增的水位线列（如 updated_at, id）；若目标写入模式为 DELETE_MARKED，请指定源表的逻辑删除标记列。'
+    },
     budget: { batchSize: '每批行数', maxRows: '最多读取行数', timeoutSeconds: '超时（秒）', maxValueBytes: '单值上限（字节）' },
     mappingHint: 'JDBC 源选择真实表列；文件与 HTTP 源使用显式声明字段；目标列来自已有 JDBC 表元数据。每个源列和目标列只能使用一次，类型兼容性与主键要求由实时预检判定。',
     sourceColumnNumber: '映射 {number}：源列',
@@ -881,7 +915,29 @@ export default {
     leaveTitle: '离开作业设计器',
     leaveUnsaved: '有未保存的修改。离开将丢失这些本地修改，是否离开？',
     leaveUncertain: '请求可能已在服务端提交，离开将丢失本页保留的安全重试信息。请先核对服务端结果，不要创建新的重复操作。仍要离开吗？',
-    leave: '确认离开'
+    leave: '确认离开',
+    canvas: {
+      source: '数据源',
+      transform: '清洗/转换',
+      merge: '关联/合并',
+      sink: '目标输出',
+      autoLayout: '自动布局',
+      fitView: '适配视图'
+    },
+    draftDiagnostics: {
+      button: '草稿校验',
+      valid: '草稿契约校验通过（{mode} · 协议 v{version} · {nodes} 节点 / {edges} 连线）',
+      invalid: '草稿契约未通过：{code}'
+    },
+    runtime: {
+      title: 'ETL 引擎运行态',
+      ready: '运行就绪',
+      notReady: '未就绪',
+      schema: '管理库 Schema',
+      workerPool: 'Worker 并发 / 队列',
+      workerHeap: 'Worker 堆内存',
+      notifyChannel: '通知通道'
+    }
   },
   auth: {
     user: { unavailable: '账号不可用，请重新登录', changed: '账号角色已变化，请重新登录' },
@@ -898,7 +954,30 @@ export default {
     passwordRequired: '请输入密码',
     loginSuccess: '登录成功',
     loginFailed: '登录失败，请检查用户名和密码',
-    expired: '登录已过期，请重新登录'
+    expired: '登录已过期，请重新登录',
+    landing: {
+      platform: '多源数据集成与 ETL 编排平台',
+      workspace: '数据集成工作台',
+      headline: '让数据流动，',
+      headlineAccent: '让集成更简单',
+      description: '统一连接异构数据源，设计可视化数据流程，管理可靠的跨库迁移。',
+      pipeline: '数据集成流程',
+      sources: '多源接入',
+      database: '数据库',
+      files: '本地文件',
+      http: 'HTTP 接口',
+      orchestration: 'ETL 编排',
+      transform: '转换 · 校验 · 执行',
+      targets: '灵活交付',
+      targetDatabase: '目标数据库',
+      targetFiles: '文件输出',
+      integration: '多源数据集成',
+      visualEtl: '可视化 ETL 编排',
+      migration: '跨库迁移管理',
+      welcome: '欢迎登录',
+      signInHint: '登录后继续使用您的数据工作台。',
+      accountHint: '请使用已配置的工作台账号登录。'
+    }
   },
   http: {
     network: '网络异常，请稍后重试',

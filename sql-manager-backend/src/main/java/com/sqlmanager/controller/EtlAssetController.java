@@ -2,12 +2,17 @@ package com.sqlmanager.controller;
 
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.config.RequireRoles;
+import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.service.EtlAssetService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.Data;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 
+import javax.validation.Valid;
+import javax.validation.constraints.NotBlank;
+import javax.validation.constraints.NotNull;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -23,9 +28,22 @@ import java.util.List;
 public class EtlAssetController {
 
     private final EtlAssetService assets;
+    private final RuntimeExecutionGate gate;
 
     public EtlAssetController(EtlAssetService assets) {
+        this(assets, null);
+    }
+
+    @Autowired
+    public EtlAssetController(EtlAssetService assets, RuntimeExecutionGate gate) {
         this.assets = assets;
+        this.gate = gate;
+    }
+
+    private void assertReady() {
+        if (gate != null) {
+            gate.assertReady();
+        }
     }
 
     @ApiOperation("创建资产（DRAFT，版本 1）")
@@ -33,7 +51,8 @@ public class EtlAssetController {
     public Result<?> create(@RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role,
                             @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                            @RequestBody AssetCreateBody body) {
+                            @Valid @RequestBody AssetCreateBody body) {
+        assertReady();
         return Result.success(assets.createAsset(body.getScopeType(), body.getScopeId(), body.getName(),
                 body.getKind(), body.getDefinitionJson(), userId, role, key));
     }
@@ -44,6 +63,7 @@ public class EtlAssetController {
                           @RequestParam(required = false) Long scopeId,
                           @RequestAttribute("userId") Long userId,
                           @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.listAssets(scopeType, scopeId, userId, role));
     }
 
@@ -52,6 +72,7 @@ public class EtlAssetController {
     public Result<?> detail(@PathVariable String assetId,
                             @RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.getAsset(assetId, userId, role));
     }
 
@@ -60,6 +81,7 @@ public class EtlAssetController {
     public Result<?> versions(@PathVariable String assetId,
                               @RequestAttribute("userId") Long userId,
                               @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.listAssetVersions(assetId, userId, role));
     }
 
@@ -69,7 +91,8 @@ public class EtlAssetController {
                                @RequestAttribute("userId") Long userId,
                                @RequestAttribute("role") String role,
                                @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                               @RequestBody DraftBody body) {
+                               @Valid @RequestBody DraftBody body) {
+        assertReady();
         return Result.success(assets.saveDraft(assetId, body.getDefinitionJson(),
                 body.getExpectedRevision(), userId, role, key));
     }
@@ -80,7 +103,8 @@ public class EtlAssetController {
                              @RequestAttribute("userId") Long userId,
                              @RequestAttribute("role") String role,
                              @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                             @RequestBody RevisionBody body) {
+                             @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(assets.publishAsset(assetId, body.getExpectedRevision(), userId, role, key));
     }
 
@@ -90,7 +114,8 @@ public class EtlAssetController {
                              @RequestAttribute("userId") Long userId,
                              @RequestAttribute("role") String role,
                              @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                             @RequestBody RevisionBody body) {
+                             @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(assets.archiveAsset(assetId, body.getExpectedRevision(), userId, role, key));
     }
 
@@ -100,7 +125,8 @@ public class EtlAssetController {
                                @RequestAttribute("userId") Long userId,
                                @RequestAttribute("role") String role,
                                @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                               @RequestBody RevisionBody body) {
+                               @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(assets.unarchiveAsset(assetId, body.getExpectedRevision(), userId, role, key));
     }
 
@@ -109,6 +135,7 @@ public class EtlAssetController {
     public Result<?> shares(@PathVariable String assetId,
                             @RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.listShares(assetId, userId, role));
     }
 
@@ -118,7 +145,8 @@ public class EtlAssetController {
                            @RequestAttribute("userId") Long userId,
                            @RequestAttribute("role") String role,
                            @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                           @RequestBody ShareBody body) {
+                           @Valid @RequestBody ShareBody body) {
+        assertReady();
         return Result.success(assets.grantShare(assetId, body.getTargetProjectId(), userId, role, key));
     }
 
@@ -128,6 +156,7 @@ public class EtlAssetController {
                             @RequestAttribute("userId") Long userId,
                             @RequestAttribute("role") String role,
                             @RequestHeader(value = "Idempotency-Key", required = false) String key) {
+        assertReady();
         return Result.success(assets.revokeShare(assetId, targetProjectId, userId, role, key));
     }
 
@@ -136,6 +165,7 @@ public class EtlAssetController {
     public Result<?> consumers(@PathVariable String assetId,
                                @RequestAttribute("userId") Long userId,
                                @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.listConsumers(assetId, userId, role));
     }
 
@@ -145,7 +175,8 @@ public class EtlAssetController {
                                      @RequestAttribute("userId") Long userId,
                                      @RequestAttribute("role") String role,
                                      @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                                     @RequestBody FlowProjectBody body) {
+                                     @Valid @RequestBody FlowProjectBody body) {
+        assertReady();
         return Result.success(assets.bindFlowProject(flowId, body.getProjectId(),
                 body.getExpectedRevision(), userId, role, key));
     }
@@ -155,6 +186,7 @@ public class EtlAssetController {
     public Result<?> flowLifecycle(@PathVariable String flowId,
                                    @RequestAttribute("userId") Long userId,
                                    @RequestAttribute("role") String role) {
+        assertReady();
         return Result.success(assets.flowLifecycle(flowId, userId, role));
     }
 
@@ -164,7 +196,8 @@ public class EtlAssetController {
                                  @RequestAttribute("userId") Long userId,
                                  @RequestAttribute("role") String role,
                                  @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                                 @RequestBody RevisionBody body) {
+                                 @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(assets.archiveFlow(flowId, body.getExpectedRevision(), userId, role, key));
     }
 
@@ -174,7 +207,8 @@ public class EtlAssetController {
                                    @RequestAttribute("userId") Long userId,
                                    @RequestAttribute("role") String role,
                                    @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                                   @RequestBody RevisionBody body) {
+                                   @Valid @RequestBody RevisionBody body) {
+        assertReady();
         return Result.success(assets.unarchiveFlow(flowId, body.getExpectedRevision(), userId, role, key));
     }
 
@@ -184,7 +218,8 @@ public class EtlAssetController {
                              @RequestAttribute("userId") Long userId,
                              @RequestAttribute("role") String role,
                              @RequestHeader(value = "Idempotency-Key", required = false) String key,
-                             @RequestBody RefsBody body) {
+                             @Valid @RequestBody RefsBody body) {
+        assertReady();
         List<EtlAssetService.RefSpec> refs = new ArrayList<>();
         if (body.getRefs() != null) {
             for (RefItem item : body.getRefs()) {
@@ -198,45 +233,59 @@ public class EtlAssetController {
 
     @Data
     public static class AssetCreateBody {
+        @NotBlank(message = "scopeType is required")
         private String scopeType;
         private Long scopeId;
+        @NotBlank(message = "name is required")
         private String name;
+        @NotBlank(message = "kind is required")
         private String kind;
+        @NotBlank(message = "definitionJson is required")
         private String definitionJson;
     }
 
     @Data
     public static class DraftBody {
+        @NotBlank(message = "definitionJson is required")
         private String definitionJson;
+        @NotNull(message = "expectedRevision is required")
         private Long expectedRevision;
     }
 
     @Data
     public static class RevisionBody {
+        @NotNull(message = "expectedRevision is required")
         private Long expectedRevision;
     }
 
     @Data
     public static class ShareBody {
+        @NotNull(message = "targetProjectId is required")
         private Long targetProjectId;
     }
 
     @Data
     public static class FlowProjectBody {
+        @NotNull(message = "projectId is required")
         private Long projectId;
+        @NotNull(message = "expectedRevision is required")
         private Long expectedRevision;
     }
 
     @Data
     public static class RefsBody {
+        @Valid
         private List<RefItem> refs;
         private Long expectedHeadRevision;
     }
 
     @Data
     public static class RefItem {
+        @NotBlank(message = "refSlot is required")
         private String refSlot;
+        @NotBlank(message = "assetId is required")
         private String assetId;
+        @NotBlank(message = "mode is required")
         private String mode;
         private Long versionNo;
     }

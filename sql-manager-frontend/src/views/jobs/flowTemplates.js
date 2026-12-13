@@ -96,6 +96,198 @@ const TEMPLATES = [
       }
       return draft
     }
+  },
+  {
+    id: 'jdbc-upsert-watermark',
+    titleKey: 'jobs.templates.jdbcUpsertTitle',
+    descKey: 'jobs.templates.jdbcUpsertDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.jdbcUpsertName')
+      draft.description = t('jobs.templates.jdbcUpsertDesc')
+      draft.sourceKind = 'JDBC_SOURCE'
+      draft.source = {
+        ...draft.source,
+        schema: 'public',
+        table: 'orders',
+        watermarkMode: 'APPEND_ONLY',
+        watermarkColumns: ['updated_at', 'id']
+      }
+      draft.chain = {
+        enabled: true,
+        steps: [
+          {
+            id: 'map_upsert',
+            kind: 'MAP',
+            config: {
+              mappings: [
+                { source: 'id', target: 'order_id' },
+                { source: 'status', target: 'status' },
+                { source: 'updated_at', target: 'updated_at' }
+              ]
+            }
+          }
+        ]
+      }
+      draft.sinkKind = 'JDBC_SINK'
+      draft.sink = {
+        ...draft.sink,
+        schema: 'dw',
+        table: 'dwd_orders',
+        writeMode: 'UPSERT',
+        batchSize: 500
+      }
+      return draft
+    }
+  },
+  {
+    id: 'jdbc-delete-marked',
+    titleKey: 'jobs.templates.jdbcDeleteMarkedTitle',
+    descKey: 'jobs.templates.jdbcDeleteMarkedDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.jdbcDeleteMarkedName')
+      draft.description = t('jobs.templates.jdbcDeleteMarkedDesc')
+      draft.sourceKind = 'JDBC_SOURCE'
+      draft.source = {
+        ...draft.source,
+        schema: 'public',
+        table: 'customers',
+        watermarkMode: 'APPEND_ONLY',
+        watermarkColumns: ['updated_at', 'id'],
+        deleteFlagColumn: 'is_deleted'
+      }
+      draft.chain = {
+        enabled: true,
+        steps: [
+          {
+            id: 'map_delete_marked',
+            kind: 'MAP',
+            config: {
+              mappings: [
+                { source: 'id', target: 'customer_id' },
+                { source: 'name', target: 'customer_name' },
+                { source: 'is_deleted', target: 'is_deleted' }
+              ]
+            }
+          }
+        ]
+      }
+      draft.sinkKind = 'JDBC_SINK'
+      draft.sink = {
+        ...draft.sink,
+        schema: 'dw',
+        table: 'dim_customers',
+        writeMode: 'DELETE_MARKED',
+        batchSize: 500
+      }
+      return draft
+    }
+  },
+  {
+    id: 'clean-dedup-chain',
+    titleKey: 'jobs.templates.cleanDedupTitle',
+    descKey: 'jobs.templates.cleanDedupDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.cleanDedupName')
+      draft.description = t('jobs.templates.cleanDedupDesc')
+      draft.sourceKind = 'JDBC_SOURCE'
+      draft.source = {
+        ...draft.source,
+        schema: 'public',
+        table: 'raw_customers'
+      }
+      draft.chain = {
+        enabled: true,
+        steps: [
+          { id: 'filter_1', kind: 'FILTER', config: { predicate: { op: 'NE', field: 'status', value: 'INVALID' } } },
+          { id: 'string_1', kind: 'STRING', config: { fields: [{ name: 'email', action: 'TRIM' }] } },
+          { id: 'dedup_1', kind: 'DEDUP', config: { keys: ['email'], keep: 'FIRST', maxRows: 10000, maxBufferBytes: 8388608 } }
+        ]
+      }
+      draft.sinkKind = 'JDBC_SINK'
+      draft.sink = {
+        ...draft.sink,
+        schema: 'dw',
+        table: 'dwd_customers',
+        writeMode: 'INSERT',
+        batchSize: 500
+      }
+      return draft
+    }
+  },
+  {
+    id: 'file-dag-join',
+    titleKey: 'jobs.templates.fileDagJoinTitle',
+    descKey: 'jobs.templates.fileDagJoinDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.fileDagJoinName')
+      draft.description = t('jobs.templates.fileDagJoinDesc')
+      draft.sourceKind = 'FILE_SOURCE'
+      draft.dag = {
+        enabled: true,
+        definition: {
+          protocolVersion: 2,
+          nodes: [
+            {
+              id: 'orders_csv',
+              kind: 'FILE_SOURCE',
+              config: {
+                assetId: '',
+                format: 'CSV',
+                fields: [
+                  { name: 'order_id', type: 'INT64', nullable: false },
+                  { name: 'user_id', type: 'INT64', nullable: false }
+                ]
+              }
+            },
+            {
+              id: 'users_csv',
+              kind: 'FILE_SOURCE',
+              config: {
+                assetId: '',
+                format: 'CSV',
+                fields: [
+                  { name: 'user_id', type: 'INT64', nullable: false },
+                  { name: 'user_name', type: 'STRING', nullable: true, maxLength: 120 }
+                ]
+              }
+            },
+            {
+              id: 'join_1',
+              kind: 'JOIN',
+              config: {
+                type: 'LEFT',
+                keys: [{ left: 'user_id', right: 'user_id' }],
+                project: [{ right: 'user_name', as: 'user_name' }],
+                maxOutputRows: 10000,
+                maxBufferBytes: 8388608,
+                maxFanoutPerKey: 100
+              }
+            },
+            {
+              id: 'sink_1',
+              kind: 'JDBC_SINK',
+              config: {
+                dataSourceId: null,
+                schema: 'dw',
+                table: 'dwd_order_users',
+                writeMode: 'INSERT',
+                batchSize: 500
+              }
+            }
+          ],
+          edges: [
+            { id: 'edge_1', source: 'orders_csv', sourcePort: 'out', target: 'join_1', targetPort: 'left' },
+            { id: 'edge_2', source: 'users_csv', sourcePort: 'out', target: 'join_1', targetPort: 'right' },
+            { id: 'edge_3', source: 'join_1', sourcePort: 'out', target: 'sink_1', targetPort: 'in' }
+          ]
+        }
+      }
+      return draft
+    }
   }
 ]
 

@@ -1,0 +1,230 @@
+<template>
+  <div class="dag-structured-form" data-testid="dag-structured-form">
+    <div class="dsf-header">
+      <span class="dsf-title">{{ t('jobs.dag.structuredEditor') }} · <code>{{ node.kind }}</code></span>
+      <el-button size="small" text type="primary" data-testid="dag-toggle-json-mode" @click="jsonMode = !jsonMode">
+        {{ jsonMode ? t('jobs.dag.switchToForm') : t('jobs.dag.switchToJson') }}
+      </el-button>
+    </div>
+
+    <template v-if="!jsonMode && !forceJson && supportsStructured">
+      <template v-if="node.kind === 'MAP'">
+        <div v-for="(item, idx) in listOf('mappings')" :key="idx" class="dsf-row">
+          <input :value="item.source || ''" :placeholder="t('jobs.dag.from')" :disabled="disabled" @input="updateListItem('mappings', idx, 'source', $event.target.value)">
+          <span class="dsf-arrow">→</span>
+          <input :value="item.target || ''" :placeholder="t('jobs.dag.to')" :disabled="disabled" @input="updateListItem('mappings', idx, 'target', $event.target.value)">
+          <el-button size="small" :disabled="disabled" @click="removeListItem('mappings', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('mappings', { source: '', target: '' })">{{ t('jobs.addMapping') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'PROJECT'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
+          <input :value="typeof item === 'string' ? item : (item.name || item.source || '')" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateStringListItem('fields', idx, $event.target.value)">
+          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('fields', '')">{{ t('jobs.chain.addRule') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'FILTER'">
+        <div class="dsf-row dsf-row-3">
+          <input :value="predicateConfig.field || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updatePredicate('field', $event.target.value)">
+          <select :value="predicateConfig.op || 'EQ'" :disabled="disabled" @change="updatePredicate('op', $event.target.value)">
+            <option v-for="op in filterOps" :key="op" :value="op">{{ op }}</option>
+          </select>
+          <input v-if="predicateConfig.op !== 'IS_NULL' && predicateConfig.op !== 'IS_NOT_NULL'" :value="predicateConfig.value ?? ''" :placeholder="t('jobs.chain.value')" :disabled="disabled" @input="updatePredicate('value', $event.target.value)">
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'TYPE_CAST'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
+          <input :value="item.name || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('fields', idx, 'type', $event.target.value)">
+            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+          </select>
+          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', type: 'STRING' })">{{ t('jobs.chain.addRule') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'STRING' || node.kind === 'TEXT'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
+          <input :value="item.name || ''" :placeholder="t('jobs.chain.stringField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          <select :value="item.action || 'TRIM'" :disabled="disabled" @change="updateListItem('fields', idx, 'action', $event.target.value)">
+            <option v-for="act in (node.kind === 'TEXT' ? textActions : stringActions)" :key="act" :value="act">{{ act }}</option>
+          </select>
+          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', action: 'TRIM' })">{{ t('jobs.chain.addRule') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'NULL_POLICY'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row dsf-row-3">
+          <input :value="item.name || ''" :placeholder="t('jobs.chain.nullField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          <select :value="item.action || 'FAIL'" :disabled="disabled" @change="updateNullPolicyAction(idx, $event.target.value)">
+            <option value="FAIL">FAIL</option>
+            <option value="DEFAULT">DEFAULT</option>
+          </select>
+          <input v-if="item.action === 'DEFAULT'" :value="item.value ?? ''" :placeholder="t('jobs.chain.nullValue')" :disabled="disabled" @input="updateListItem('fields', idx, 'value', $event.target.value)">
+          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', action: 'FAIL' })">{{ t('jobs.chain.addRule') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'SORT'">
+        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-row dsf-row-3">
+          <input :value="item.field || ''" :placeholder="t('jobs.chain.sortKeyField')" :disabled="disabled" @input="updateListItem('keys', idx, 'field', $event.target.value)">
+          <select :value="item.direction || 'ASC'" :disabled="disabled" @change="updateListItem('keys', idx, 'direction', $event.target.value)">
+            <option value="ASC">ASC</option>
+            <option value="DESC">DESC</option>
+          </select>
+          <select :value="item.nulls || 'LAST'" :disabled="disabled" @change="updateListItem('keys', idx, 'nulls', $event.target.value)">
+            <option value="LAST">NULLS LAST</option>
+            <option value="FIRST">NULLS FIRST</option>
+          </select>
+          <el-button size="small" :disabled="disabled" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('keys', { field: '', direction: 'ASC', nulls: 'LAST' })">{{ t('jobs.chain.addSortKey') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'DEDUP'">
+        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-row">
+          <input :value="typeof item === 'string' ? item : ''" :placeholder="t('jobs.chain.dedupKeyField')" :disabled="disabled" @input="updateStringListItem('keys', idx, $event.target.value)">
+          <el-button size="small" :disabled="disabled" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled" @click="addListItem('keys', '')">{{ t('jobs.chain.addDedupKey') }}</el-button>
+      </template>
+    </template>
+
+    <div v-show="jsonMode || forceJson || !supportsStructured" class="dsf-json-panel">
+      <slot name="json-fallback" />
+    </div>
+  </div>
+</template>
+
+<script setup>
+import { computed, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { cloneJson, fieldTypes } from './flowDefinition'
+
+const props = defineProps({
+  node: { type: Object, required: true },
+  disabled: Boolean,
+  forceJson: Boolean
+})
+const emit = defineEmits(['update:config'])
+const { t } = useI18n()
+
+const jsonMode = ref(false)
+const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP']
+const filterOps = ['EQ', 'NE', 'GT', 'GE', 'LT', 'LE', 'IN', 'IS_NULL', 'IS_NOT_NULL']
+const stringActions = ['TRIM', 'UPPER', 'LOWER']
+const textActions = ['TRIM', 'UPPER', 'LOWER', 'REPLACE', 'SUBSTRING']
+
+const supportsStructured = computed(() => structuredKinds.includes(props.node?.kind))
+const predicateConfig = computed(() => props.node?.config?.predicate || { field: '', op: 'EQ', value: '' })
+
+function updatePredicate(field, value) {
+  patchConfig(cfg => {
+    const next = { field: '', op: 'EQ', ...(cfg.predicate || {}) }
+    next[field] = value
+    if (next.op === 'IS_NULL' || next.op === 'IS_NOT_NULL') {
+      delete next.value
+    }
+    cfg.predicate = next
+  })
+}
+
+function updateNullPolicyAction(index, action) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg.fields) || !cfg.fields[index]) return
+    cfg.fields[index].action = action
+    if (action === 'FAIL') {
+      delete cfg.fields[index].value
+    } else if (cfg.fields[index].value === undefined) {
+      cfg.fields[index].value = ''
+    }
+  })
+}
+
+function listOf(key) {
+  return Array.isArray(props.node?.config?.[key]) ? props.node.config[key] : []
+}
+
+function patchConfig(mutator) {
+  if (props.disabled) return
+  const next = cloneJson(props.node.config || {})
+  mutator(next)
+  emit('update:config', next)
+}
+
+function addListItem(key, item) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg[key])) cfg[key] = []
+    cfg[key].push(cloneJson(item))
+  })
+}
+
+function removeListItem(key, index) {
+  patchConfig(cfg => {
+    if (Array.isArray(cfg[key])) cfg[key].splice(index, 1)
+  })
+}
+
+function updateListItem(key, index, field, value) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg[key]) || !cfg[key][index]) return
+    cfg[key][index][field] = value
+  })
+}
+
+function updateStringListItem(key, index, value) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg[key])) return
+    cfg[key][index] = value
+  })
+}
+</script>
+
+<style scoped>
+.dag-structured-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--el-border-color-lighter, #ebeef5);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.dsf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dsf-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+.dsf-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dsf-row input,
+.dsf-row select {
+  flex: 1;
+  min-width: 110px;
+  padding: 6px 8px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  font-size: 13px;
+  background: #ffffff;
+}
+.dsf-arrow {
+  color: #64748b;
+  font-weight: 700;
+}
+</style>

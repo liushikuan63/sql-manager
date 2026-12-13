@@ -116,7 +116,8 @@ describe('P1 draft definition', () => {
     definition => { definition.nodes.push({ id: 'transform', kind: 'SQL', config: {} }) },
     definition => { definition.nodes[0].id = 'another-source' },
     definition => { definition.nodes[0].config.futureOption = true },
-    definition => { definition.nodes[2].config.writeMode = 'UPSERT' },
+    definition => { definition.nodes[2].config.writeMode = 'TRUNCATE_ALL' },
+    definition => { definition.nodes[0].config.watermarkMode = 'UNKNOWN_MODE' },
     definition => { definition.edges[0].target = 'sink' },
     definition => { definition.nodes[1].config.mappings = [{ source: 'id', target: 'id', expression: 'id + 1' }] }
   ])('refuses to flatten unsupported or future definitions', mutate => {

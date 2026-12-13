@@ -19,18 +19,34 @@
     </div>
     <p v-if="!topologyValid" class="dag-error" role="alert" data-testid="dag-topology-error">{{ t('jobs.dag.invalidTopology') }}</p>
     <div class="dag-workspace">
-    <div class="dag-canvas" tabindex="0" role="region" :aria-label="t('jobs.dag.diagram')">
-      <svg :width="layout.width" :height="layout.height" :viewBox="`0 0 ${layout.width} ${layout.height}`" :aria-label="t('jobs.dag.diagram')" role="group">
-        <defs><marker id="file-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" /></marker></defs>
-        <path v-for="edge in diagramEdges" :key="edge.id" :d="edge.path" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#file-dag-arrow)" class="dag-line" />
-        <g v-for="node in definition.nodes" :key="node.id" :transform="`translate(${layout.positions[node.id].x}, ${layout.positions[node.id].y})`" role="button" tabindex="0" :class="['dag-node-group', { 'is-source': node.kind === 'FILE_SOURCE', 'is-sink': node.kind === 'JDBC_SINK' }]" :aria-label="`${node.id}: ${node.kind}`" :aria-pressed="selectedId === node.id" @click="selectedId = node.id" @keydown.enter.prevent="selectedId = node.id" @keydown.space.prevent="selectedId = node.id">
-          <title>{{ node.id }} · {{ node.kind }}</title>
-          <rect width="190" height="66" rx="6" class="dag-node" :class="{ selected: selectedId === node.id }" />
-          <path d="M 1 10 V 56" class="dag-node-rail" />
-          <text x="14" y="26" class="dag-node-id">{{ node.id.length > 23 ? `${node.id.slice(0, 20)}…` : node.id }}</text>
-          <text x="14" y="48" class="dag-node-kind">{{ node.kind }}</text>
-        </g>
-      </svg>
+    <div class="dag-canvas-stack">
+      <VisualFlowCanvas
+        :nodes="canvasNodes"
+        :edges="definition.edges"
+        :selected-id="selectedId"
+        :interactive="true"
+        :readonly="disabled"
+        height="360px"
+        @select="selectedId = $event"
+        @connect="connectEdge"
+        @remove-edge="removeEdgeById"
+      />
+      <details class="dag-a11y-diagram">
+        <summary>{{ t('jobs.dag.diagram') }}</summary>
+        <div class="dag-canvas" tabindex="0" role="region" :aria-label="t('jobs.dag.diagram')">
+          <svg :width="layout.width" :height="layout.height" :viewBox="`0 0 ${layout.width} ${layout.height}`" :aria-label="t('jobs.dag.diagram')" role="group">
+            <defs><marker id="file-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" /></marker></defs>
+            <path v-for="edge in diagramEdges" :key="edge.id" :d="edge.path" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#file-dag-arrow)" class="dag-line" />
+            <g v-for="node in definition.nodes" :key="node.id" :transform="`translate(${layout.positions[node.id].x}, ${layout.positions[node.id].y})`" role="button" tabindex="0" :class="['dag-node-group', { 'is-source': node.kind === 'FILE_SOURCE', 'is-sink': node.kind === 'JDBC_SINK' }]" :aria-label="`${node.id}: ${node.kind}`" :aria-pressed="selectedId === node.id" @click="selectedId = node.id" @keydown.enter.prevent="selectedId = node.id" @keydown.space.prevent="selectedId = node.id">
+              <title>{{ node.id }} · {{ node.kind }}</title>
+              <rect width="190" height="66" rx="6" class="dag-node" :class="{ selected: selectedId === node.id }" />
+              <path d="M 1 10 V 56" class="dag-node-rail" />
+              <text x="14" y="26" class="dag-node-id">{{ node.id.length > 23 ? `${node.id.slice(0, 20)}…` : node.id }}</text>
+              <text x="14" y="48" class="dag-node-kind">{{ node.kind }}</text>
+            </g>
+          </svg>
+        </div>
+      </details>
     </div>
     <fieldset :disabled="disabled" class="dag-controls">
       <legend>{{ t('jobs.dag.nodes') }}</legend>
@@ -61,11 +77,12 @@
             <label>{{ t('jobs.dag.connection') }}<select :value="selectedNode.config.dataSourceId ?? ''" data-testid="dag-sink-source" @change="updateConfig('dataSourceId', $event.target.value === '' ? null : Number($event.target.value))"><option value="">—</option><option v-if="selectedNode.config.dataSourceId != null && !sources.some(source => source.id === selectedNode.config.dataSourceId)" :value="selectedNode.config.dataSourceId">{{ t('jobs.dag.currentSource', { id: selectedNode.config.dataSourceId }) }}</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }} · {{ source.dbType }}</option></select></label>
             <label>{{ t('jobs.dag.schema') }}<input :value="selectedNode.config.schema || ''" data-testid="dag-sink-schema" @input="updateConfig('schema', $event.target.value)"></label>
             <label>{{ t('jobs.dag.table') }}<input :value="selectedNode.config.table || ''" data-testid="dag-sink-table" @input="updateConfig('table', $event.target.value)"></label>
+            <label>{{ t('jobs.writeMode') }}<select :value="selectedNode.config.writeMode || 'INSERT'" data-testid="dag-sink-write-mode" @change="updateConfig('writeMode', $event.target.value)"><option value="INSERT">{{ t('jobs.writeModes.INSERT') }}</option></select></label>
           </div>
           <details class="dag-limits"><summary>{{ t('jobs.workspace.limits') }}</summary><div class="dag-input-grid">
             <label v-for="key in budgetKeys" :key="key">{{ t(`jobs.budget.${key}`) }}<input type="number" :value="selectedNode.config[key]" min="1" step="1" :data-testid="`dag-budget-${key}`" @input="updateConfig(key, Number($event.target.value))"></label>
           </div></details>
-          <p class="dag-hint">INSERT · {{ t('jobs.dag.preflightHint') }}</p>
+          <p class="dag-hint">{{ selectedNode.config.writeMode || 'INSERT' }} · {{ t('jobs.dag.preflightHint') }}</p>
         </template>
         <p v-else-if="selectedNode.kind === 'UNION_ALL'" class="dag-hint">{{ t('jobs.dag.unionHint') }}</p>
         <template v-else-if="rowEditors.length">
@@ -104,9 +121,18 @@
           </div>
         </template>
         <template v-else>
-          <label>{{ t('jobs.dag.configJson') }}<textarea :value="jsonText(selectedNode, 'config')" rows="10" spellcheck="false" data-testid="dag-config-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:config`]" :aria-describedby="parseErrors[`${selectedNode.id}:config`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'config', $event.target.value)" /></label>
-          <p class="dag-hint">{{ t('jobs.dag.configHint') }}</p>
-          <p v-if="selectedNode.kind === 'STRING'" class="dag-hint" data-testid="dag-string-hint">{{ t('jobs.dag.stringHint') }}</p>
+          <DagNodeConfigForm
+            :node="selectedNode"
+            :disabled="disabled"
+            :force-json="Boolean(parseErrors[`${selectedNode.id}:config`])"
+            @update:config="replaceSelectedConfig"
+          >
+            <template #json-fallback>
+              <label>{{ t('jobs.dag.configJson') }}<textarea :value="jsonText(selectedNode, 'config')" rows="10" spellcheck="false" data-testid="dag-config-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:config`]" :aria-describedby="parseErrors[`${selectedNode.id}:config`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'config', $event.target.value)" /></label>
+              <p class="dag-hint">{{ t('jobs.dag.configHint') }}</p>
+              <p v-if="selectedNode.kind === 'STRING'" class="dag-hint" data-testid="dag-string-hint">{{ t('jobs.dag.stringHint') }}</p>
+            </template>
+          </DagNodeConfigForm>
         </template>
         <p v-if="Object.keys(parseErrors).some(key => key.startsWith(`${selectedNode.id}:`))" :id="jsonErrorId" class="dag-error" role="alert">{{ t('jobs.dag.invalidJson') }}</p>
       </section>
@@ -135,6 +161,8 @@
 import { computed, getCurrentInstance, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import VisualFlowCanvas from './VisualFlowCanvas.vue'
+import DagNodeConfigForm from './DagNodeConfigForm.vue'
 
 const props = defineProps({
   definition: { type: Object, required: true },
@@ -196,6 +224,16 @@ const rowEditors = computed(() => {
   return []
 })
 const sourceCount = computed(() => props.definition.nodes.filter(node => node.kind === 'FILE_SOURCE').length)
+const canvasNodes = computed(() => props.definition.nodes.map(node => ({
+  id: node.id,
+  kind: node.kind,
+  label: node.id,
+  summary: node.kind === 'JDBC_SINK'
+    ? [node.config?.schema, node.config?.table].filter(Boolean).join('.') || node.config?.writeMode || 'INSERT'
+    : node.kind === 'FILE_SOURCE'
+      ? (node.config?.format || 'CSV')
+      : ''
+})))
 const topologyValid = computed(() => fileDagOrder(props.definition) !== null)
 const editorValid = computed(() => topologyValid.value && Object.keys(parseErrors).length === 0)
 const layout = computed(() => {
@@ -406,6 +444,32 @@ function updateEdge(index, key, value) {
   })
 }
 function removeEdge(index) { change(definition => { definition.edges.splice(index, 1) }) }
+function removeEdgeById(edgeId) {
+  const index = props.definition.edges.findIndex(edge => edge.id === edgeId)
+  if (index >= 0) removeEdge(index)
+}
+function connectEdge({ source, target, sourcePort, targetPort }) {
+  if (props.disabled || props.definition.edges.length >= 64) return
+  if (props.definition.edges.some(edge => edge.source === source && edge.target === target && edge.targetPort === targetPort)) return
+  const validPorts = ports(target)
+  const resolvedPort = validPorts.includes(targetPort) ? targetPort : validPorts[0]
+  change(definition => {
+    definition.edges.push({
+      id: nextId('edge', definition.edges),
+      source,
+      sourcePort: sourcePort || 'out',
+      target,
+      targetPort: resolvedPort
+    })
+  })
+}
+function replaceSelectedConfig(config) {
+  if (!selectedNode.value) return
+  change(definition => {
+    const target = definition.nodes.find(node => node.id === selectedId.value)
+    if (target) target.config = cloneJson(config)
+  })
+}
 </script>
 
 <style scoped>

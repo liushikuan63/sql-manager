@@ -47,6 +47,9 @@ export function emptyChainStep(kind = 'MAP', index = 1) {
   return { id, kind: 'MAP', config: { mappings: [{ source: '', target: '' }] } }
 }
 
+export const writeModes = Object.freeze(['INSERT', 'UPSERT', 'DELETE_MARKED'])
+export const watermarkModes = Object.freeze(['APPEND_ONLY'])
+
 export function emptyDraft() {
   return {
     name: '', description: '', legacyDefinition: null, chainDefinition: null, parameters: null,
@@ -69,7 +72,7 @@ export function cloneJson(value) {
 
 const known = { source: ['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'], mapping: ['MAP'], sink: ['JDBC_SINK'] }
 const configKeys = {
-  source: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'whereCondition'],
+  source: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'whereCondition', 'watermarkMode', 'watermarkColumns', 'deleteFlagColumn'],
   mapping: ['mappings'],
   sink: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 }
@@ -105,9 +108,30 @@ function jdbcBindingConfig(config, keys) {
   } else if ('dataSourceId' in config) result.dataSourceId = config.dataSourceId
   for (const key of keys) {
     if (key === 'dataSourceId' || key === 'dataSourceRef') continue
-    if (key in config) result[key] = config[key]
+    if (!(key in config)) continue
+    const value = config[key]
+    if (key === 'watermarkMode' || key === 'deleteFlagColumn') {
+      if (typeof value === 'string' && value.trim()) result[key] = value.trim()
+      continue
+    }
+    if (key === 'watermarkColumns') {
+      if (Array.isArray(value)) {
+        const cleaned = value.map(item => typeof item === 'string' ? item.trim() : '').filter(Boolean)
+        if (cleaned.length) result[key] = cleaned
+      }
+      continue
+    }
+    result[key] = value
   }
   return result
+}
+
+function validJdbcSourceOptionals(config) {
+  if (config.deleteFlagColumn != null && typeof config.deleteFlagColumn !== 'string') return false
+  if (config.watermarkMode != null && config.watermarkMode !== '' && !watermarkModes.includes(config.watermarkMode)) return false
+  if (config.watermarkColumns != null && (!Array.isArray(config.watermarkColumns)
+    || config.watermarkColumns.some(item => typeof item !== 'string'))) return false
+  return true
 }
 const explicitSourceKeys = { FILE_SOURCE: ['assetId', 'format', 'fields'], HTTP_SOURCE: ['url', 'format', 'maxBytes', 'maxPages', 'fields', 'retry'] }
 const explicitSourceKinds = Object.keys(explicitSourceKeys)
@@ -244,9 +268,10 @@ function canEditLegacyDefinition(definition) {
       if (!validJdbcBinding(config)) return false
       if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
       if (['schema', 'table', 'whereCondition', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
+      if (role === 'source' && !validJdbcSourceOptionals(config)) return false
       if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
     }
-    if (role === 'sink' && node.config?.writeMode && node.config.writeMode !== 'INSERT') return false
+    if (role === 'sink' && node.config?.writeMode && !writeModes.includes(node.config.writeMode)) return false
     ids.add(node.id)
   }
   const edgeIds = new Set()
@@ -396,6 +421,7 @@ function validChainConfig(kind, config) {
     if (Object.keys(config).some(key => !configKeys.source.includes(key))) return false
     if (!validJdbcBinding(config)) return false
     if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
+    if (!validJdbcSourceOptionals(config)) return false
     return ['schema', 'table', 'whereCondition'].every(key => config[key] == null || typeof config[key] === 'string')
   }
   if (kind === 'JDBC_SINK') {
@@ -404,7 +430,7 @@ function validChainConfig(kind, config) {
     if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
     if (['schema', 'table', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
     if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
-    return config.writeMode == null || config.writeMode === 'INSERT'
+    return config.writeMode == null || writeModes.includes(config.writeMode)
   }
   if (kind === 'FILE_SINK') {
     return Object.keys(config).every(key => fileSinkKeys.includes(key)) && !!fileOutputFormat(config.format)

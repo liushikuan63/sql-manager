@@ -412,7 +412,19 @@ export default {
       httpToDbDesc: 'HTTP JSON array source -> mapping -> JDBC target table',
       csvToDbTitle: 'CSV file to database',
       csvToDbName: 'Sample: Users CSV import',
-      csvToDbDesc: 'Uploaded CSV file source -> field mapping -> JDBC target table'
+      csvToDbDesc: 'Uploaded CSV file source -> field mapping -> JDBC target table',
+      jdbcUpsertTitle: 'Incremental JDBC Upsert Sync',
+      jdbcUpsertName: 'Orders Incremental Upsert',
+      jdbcUpsertDesc: 'APPEND_ONLY watermark incremental read -> Field mapping -> Target UPSERT',
+      jdbcDeleteMarkedTitle: 'Logical-Delete Incremental Sync',
+      jdbcDeleteMarkedName: 'Logical Delete Sync Flow',
+      jdbcDeleteMarkedDesc: 'Source deleteFlagColumn tracking -> Field mapping -> Target DELETE_MARKED',
+      cleanDedupTitle: 'Data Cleaning & Dedup Chain',
+      cleanDedupName: 'Customer Clean & Dedup Chain',
+      cleanDedupDesc: 'JDBC Source -> FILTER + STRING normalize + DEDUP -> Target JDBC Sink',
+      fileDagJoinTitle: 'Multi-File Join DAG (Visual Canvas)',
+      fileDagJoinName: 'Multi-File Join DAG',
+      fileDagJoinDesc: 'Two CSV file sources -> JOIN -> Target sink on the visual free canvas'
     },
     noFlows: 'No jobs yet. An operator can create a draft.',
     total: '{total} records',
@@ -455,6 +467,9 @@ export default {
       table: 'Existing target table',
       fieldsJson: 'Explicit logical fields (JSON array)',
       configJson: 'Transform configuration (JSON object)',
+      structuredEditor: 'Structured Editor',
+      switchToForm: 'Switch to form',
+      switchToJson: 'Switch to JSON',
       configHint: 'Use the selected node DSL exactly. Compound predicates are preserved. Represent numbers outside the safe integer range as quoted exact text; preflight checks types.',
       stringHint: 'STRING takes a fields array of name and action (TRIM / LOWER / UPPER). String fields only. TRIM uses Java whitespace rules and preserves non-breaking spaces; case conversion uses Locale.ROOT. NULL and field constraints are preserved; oversized values fail, never truncate.',
       assetsHint: 'Upload a file for the selected source, or reference an existing immutable asset ID, never a local path. Each upload updates only this node. Declare its input format and fields explicitly; undo changes the reference, not the stored file.',
@@ -574,6 +589,8 @@ export default {
       booleanTrue: 'True',
       booleanFalse: 'False',
       nullField: 'Field',
+      field: 'Field',
+      value: 'Value',
       nullAction: 'Action',
       nullFail: 'Fail on NULL',
       nullDefault: 'Use default value',
@@ -840,6 +857,23 @@ export default {
     where: 'Restricted WHERE condition (optional)',
     whereHint: 'Enter a condition without the WHERE keyword. The server live preflight checks supported syntax and safety.',
     writeMode: 'Write mode',
+    writeModes: {
+      INSERT: 'INSERT (append only)',
+      UPSERT: 'UPSERT (insert or update by key)',
+      DELETE_MARKED: 'DELETE_MARKED (sync logical deletes)',
+      hint_INSERT: 'Insert new rows directly into the target table; key conflicts fail.',
+      hint_UPSERT: 'Update existing rows or insert new rows by target primary/unique key.',
+      hint_DELETE_MARKED: 'Delete target rows flagged by the source delete-flag column and upsert all others.'
+    },
+    incremental: {
+      title: 'Incremental Watermark & Delete Flag (Optional)',
+      watermarkMode: 'Watermark mode',
+      modeNone: 'Full read (no watermark)',
+      modeAppendOnly: 'APPEND_ONLY (monotonic incremental)',
+      watermarkColumns: 'Watermark columns (ordered)',
+      deleteFlagColumn: 'Delete-flag column',
+      hint: 'APPEND_ONLY requires monotonic watermark columns (e.g. updated_at, id); set Delete-flag column when sink write mode is DELETE_MARKED.'
+    },
     budget: { batchSize: 'Batch size (rows)', maxRows: 'Maximum rows read', timeoutSeconds: 'Timeout (seconds)', maxValueBytes: 'Maximum value (bytes)' },
     mappingHint: 'Choose actual table columns for a JDBC source or explicit declared fields for file and HTTP sources; target columns come from existing JDBC table metadata. Each source and target column can be used only once. Live preflight checks type compatibility and primary-key requirements.',
     sourceColumnNumber: 'Mapping {number}: source column',
@@ -881,7 +915,29 @@ export default {
     leaveTitle: 'Leave job designer',
     leaveUnsaved: 'You have unsaved changes. Leaving will discard these local edits. Leave anyway?',
     leaveUncertain: 'A request may already be committed. Leaving discards the safe retry information held on this page. Reconcile the server result before starting a duplicate operation. Leave anyway?',
-    leave: 'Leave anyway'
+    leave: 'Leave anyway',
+    canvas: {
+      source: 'Source',
+      transform: 'Transform',
+      merge: 'Join / Merge',
+      sink: 'Sink',
+      autoLayout: 'Auto layout',
+      fitView: 'Fit view'
+    },
+    draftDiagnostics: {
+      button: 'Check draft',
+      valid: 'Draft contract valid ({mode} · protocol v{version} · {nodes} nodes / {edges} edges)',
+      invalid: 'Draft contract failed: {code}'
+    },
+    runtime: {
+      title: 'ETL Runtime Health',
+      ready: 'Ready',
+      notReady: 'Not Ready',
+      schema: 'Schema Version',
+      workerPool: 'Worker Concurrency / Queue',
+      workerHeap: 'Worker Heap',
+      notifyChannel: 'Notify Channel'
+    }
   },
   auth: {
     user: { unavailable: 'This account is unavailable. Sign in again.', changed: 'The account role changed. Sign in again.' },
@@ -898,7 +954,30 @@ export default {
     passwordRequired: 'Enter a password',
     loginSuccess: 'Signed in',
     loginFailed: 'Sign-in failed. Check your username and password.',
-    expired: 'Your session has expired. Sign in again.'
+    expired: 'Your session has expired. Sign in again.',
+    landing: {
+      platform: 'Data integration and ETL orchestration',
+      workspace: 'DATA INTEGRATION WORKSPACE',
+      headline: 'Move your data,',
+      headlineAccent: 'with clarity',
+      description: 'Connect diverse sources, design visual data flows, and manage reliable database migrations.',
+      pipeline: 'DATA INTEGRATION FLOW',
+      sources: 'SOURCES',
+      database: 'Database',
+      files: 'Local files',
+      http: 'HTTP API',
+      orchestration: 'ETL Pipeline',
+      transform: 'Transform · Validate · Run',
+      targets: 'DESTINATIONS',
+      targetDatabase: 'Target database',
+      targetFiles: 'File output',
+      integration: 'Multi-source integration',
+      visualEtl: 'Visual ETL orchestration',
+      migration: 'Cross-database migrations',
+      welcome: 'Welcome back',
+      signInHint: 'Sign in to continue to your data workspace.',
+      accountHint: 'Sign in with your configured workspace account.'
+    }
   },
   http: {
     network: 'Network error. Try again later.',

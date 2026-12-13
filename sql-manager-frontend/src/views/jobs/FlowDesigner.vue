@@ -38,6 +38,7 @@
         </el-dropdown>
         <template v-if="userStore.canOperate && loaded && supported">
           <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" :title="t('jobs.saveShortcutHint')" data-testid="save-flow" @click="saveDraft">{{ t(flow ? 'common.save' : 'jobs.create') }}</el-button>
+          <el-button :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'draftCheck'" data-testid="check-draft" @click="checkDraftContract">{{ t('jobs.draftDiagnostics.button') }}</el-button>
           <el-button :disabled="!canValidate" :loading="busy === 'validate'" data-testid="validate-flow" @click="preflight">{{ t('jobs.validate') }}</el-button>
           <el-button :disabled="!canPublish" :loading="busy === 'publish'" data-testid="publish-flow" @click="publish">{{ t('jobs.publish') }}</el-button>
         </template>
@@ -112,6 +113,15 @@
         <div v-else class="pipeline-workspace">
           <section class="pipeline-canvas" :aria-label="t('jobs.pipeline')">
             <header class="canvas-toolbar"><h2>{{ t('jobs.pipeline') }}</h2><el-button v-if="chainEnabled && userStore.canOperate" size="small" :disabled="editorLocked || form.chain.steps.length >= 16" @click="addChainStep()">{{ t('jobs.chain.addStep') }}</el-button></header>
+            <VisualFlowCanvas
+              :nodes="pipelineCanvasNodes"
+              :edges="pipelineCanvasEdges"
+              :selected-id="selectedStage"
+              :interactive="false"
+              :readonly="true"
+              height="200px"
+              @select="selectedStage = $event"
+            />
             <ol class="pipeline-nodes">
               <li v-for="stage in visibleStages" :key="stage">
                 <button type="button" class="pipeline-node" :class="{ 'is-selected': selectedStage === stage }" :data-stage="stage" :aria-pressed="selectedStage === stage" :aria-controls="stagePanelId(stage)" @click="selectedStage = stage">
@@ -636,12 +646,43 @@
                   <p v-if="metadata[stage].error" class="inline-error" role="alert">{{ metadata[stage].error }}</p>
                   <el-button :disabled="editorLocked || !bindingConnectionId(stage)" :loading="metadata[stage].loading" @click="loadMetadata(stage)">{{ t('jobs.reloadMetadata') }}</el-button>
                 </template>
-                <el-form-item v-if="stage === 'source'" :label="t('jobs.where')" for="source-where" class="where-field">
-                  <el-input id="source-where" :model-value="form.source.whereCondition" type="textarea" :rows="2" maxlength="1024" :aria-label="t('jobs.where')" @update:model-value="setConfig('source', 'whereCondition', $event)" />
-                  <p class="field-hint">{{ t('jobs.whereHint') }}</p>
-                </el-form-item>
+                <template v-if="stage === 'source'">
+                  <el-form-item :label="t('jobs.where')" for="source-where" class="where-field">
+                    <el-input id="source-where" :model-value="form.source.whereCondition" type="textarea" :rows="2" maxlength="1024" :aria-label="t('jobs.where')" @update:model-value="setConfig('source', 'whereCondition', $event)" />
+                    <p class="field-hint">{{ t('jobs.whereHint') }}</p>
+                  </el-form-item>
+                  <details class="execution-limits incremental-config" :open="!!(form.source.watermarkMode || (form.source.watermarkColumns && form.source.watermarkColumns.length) || form.source.deleteFlagColumn || form.sink.writeMode === 'DELETE_MARKED')">
+                    <summary>{{ t('jobs.incremental.title') }}</summary>
+                    <div class="endpoint-grid">
+                      <el-form-item :label="t('jobs.incremental.watermarkMode')" for="source-watermark-mode">
+                        <el-select id="source-watermark-mode" :model-value="form.source.watermarkMode || ''" clearable :disabled="editorLocked" data-testid="source-watermark-mode" :aria-label="t('jobs.incremental.watermarkMode')" @update:model-value="setConfig('source', 'watermarkMode', $event || '')">
+                          <el-option :label="t('jobs.incremental.modeNone')" value="" />
+                          <el-option :label="t('jobs.incremental.modeAppendOnly')" value="APPEND_ONLY" />
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.incremental.watermarkColumns')" for="source-watermark-columns">
+                        <el-select id="source-watermark-columns" :model-value="form.source.watermarkColumns || []" multiple filterable allow-create default-first-option clearable :disabled="editorLocked || !form.source.watermarkMode" data-testid="source-watermark-columns" :aria-label="t('jobs.incremental.watermarkColumns')" @update:model-value="setConfig('source', 'watermarkColumns', Array.isArray($event) ? $event : [])">
+                          <el-option v-for="column in metadata.source.columns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" />
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.incremental.deleteFlagColumn')" for="source-delete-flag-column">
+                        <el-select id="source-delete-flag-column" :model-value="form.source.deleteFlagColumn || ''" filterable allow-create default-first-option clearable :disabled="editorLocked" data-testid="source-delete-flag-column" :aria-label="t('jobs.incremental.deleteFlagColumn')" @update:model-value="setConfig('source', 'deleteFlagColumn', $event || '')">
+                          <el-option v-for="column in metadata.source.columns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" />
+                        </el-select>
+                      </el-form-item>
+                    </div>
+                    <p class="field-hint">{{ t('jobs.incremental.hint') }}</p>
+                  </details>
+                </template>
                 <template v-else>
-                  <p class="write-mode">{{ t('jobs.writeMode') }}: INSERT</p>
+                  <el-form-item :label="t('jobs.writeMode')" for="sink-write-mode" class="write-mode-field">
+                    <el-select id="sink-write-mode" :model-value="form.sink.writeMode || 'INSERT'" :disabled="editorLocked" data-testid="sink-write-mode" :aria-label="t('jobs.writeMode')" @update:model-value="setConfig('sink', 'writeMode', $event || 'INSERT')">
+                      <el-option :label="t('jobs.writeModes.INSERT')" value="INSERT" />
+                      <el-option :label="t('jobs.writeModes.UPSERT')" value="UPSERT" />
+                      <el-option :label="t('jobs.writeModes.DELETE_MARKED')" value="DELETE_MARKED" />
+                    </el-select>
+                    <p class="field-hint">{{ t(`jobs.writeModes.hint_${form.sink.writeMode || 'INSERT'}`) }}</p>
+                  </el-form-item>
                   <details class="execution-limits"><summary>{{ t('jobs.workspace.limits') }}</summary><div class="budget-grid">
                     <el-form-item v-for="key in budgetKeys" :key="key" :label="t(`jobs.budget.${key}`)" :for="`sink-${key}`">
                       <el-input-number :id="`sink-${key}`" :model-value="form.sink[key]" :min="1" :precision="0" controls-position="right" :aria-label="t(`jobs.budget.${key}`)" @update:model-value="setConfig('sink', key, $event ?? null)" />
@@ -1033,9 +1074,10 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource, diffFlowSchema } from '@/api/etl'
+import { getFlow, createFlow, saveFlowDraft, validateFlow, validateDraftDefinition, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource, diffFlowSchema } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
+import VisualFlowCanvas from './VisualFlowCanvas.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import RunCheckpointPanel from './RunCheckpointPanel.vue'
 import RunEvidencePanel from './RunEvidencePanel.vue'
@@ -3342,6 +3384,44 @@ function applyFlowTemplate(templateId) {
   Object.assign(form, draft)
   activeTab.value = 'design'
   noticeMessage.value = { key: 'jobs.templates.applied', params: { name: draft.name } }
+}
+const pipelineCanvasNodes = computed(() => visibleStages.value.map(stage => ({
+  id: stage,
+  kind: stageKinds.value[stage] || stage.toUpperCase(),
+  label: stageLabel(stage),
+  summary: stageSummary(stage)
+})))
+const pipelineCanvasEdges = computed(() => visibleStages.value.slice(0, -1).map((stage, index) => ({
+  id: `pipe_${index}`,
+  source: stage,
+  target: visibleStages.value[index + 1]
+})))
+async function checkDraftContract() {
+  if (busy.value || editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
+  busy.value = 'draftCheck'
+  operationError.value = ''
+  try {
+    const payload = draftPayload(form)
+    const result = await validateDraftDefinition(payload.definition)
+    const data = result?.data ?? result
+    if (data?.valid) {
+      noticeMessage.value = {
+        key: 'jobs.draftDiagnostics.valid',
+        params: {
+          mode: data.mode || '-',
+          version: data.protocolVersion ?? '-',
+          nodes: data.nodeCount ?? 0,
+          edges: data.edgeCount ?? 0
+        }
+      }
+    } else {
+      operationError.value = t('jobs.draftDiagnostics.invalid', { code: data?.errorCode || 'UNKNOWN' })
+    }
+  } catch (err) {
+    operationError.value = diagnosticText(err, t('common.operationFailed'))
+  } finally {
+    busy.value = ''
+  }
 }
 watch(form, () => {
   if (hydrating) return

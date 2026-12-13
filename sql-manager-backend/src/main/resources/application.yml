@@ -98,7 +98,7 @@ app:
     allowed-origins: ${APP_ALLOWED_ORIGINS:http://localhost:3010}
     data-source-encryption-key: ${DATA_SOURCE_ENCRYPTION_KEY:}
     # This compat build may read schema-8 datasource credential versions, but never writes v2 credentials.
-    schema8-compatible-read: ${APP_SCHEMA8_COMPATIBLE_READ:false}
+    schema8-compatible-read: ${APP_SCHEMA8_COMPATIBLE_READ:true}
     # JSON object keyed by keyId; values are external secrets, never logged.
     secret-encryption-keys-json: ${APP_SECRET_ENCRYPTION_KEYS_JSON:{}}
     login-rate-limit-max-attempts: ${LOGIN_RATE_LIMIT_MAX_ATTEMPTS:10}
@@ -116,6 +116,8 @@ app:
     admin-real-name: ${INITIAL_ADMIN_REAL_NAME:系统管理员}
   schema-migration:
     enabled: ${APP_SCHEMA_MIGRATION_ENABLED:false}
+    v8-enabled: ${APP_SCHEMA_MIGRATION_V8_ENABLED:true}
+    v9-enabled: ${APP_SCHEMA_MIGRATION_V9_ENABLED:true}
 
 sql-manager:
   etl:
@@ -129,6 +131,18 @@ sql-manager:
     schedule:
       scan-interval-ms: ${SQL_MANAGER_ETL_SCHEDULE_SCAN_INTERVAL_MS:5000}
       initial-delay-ms: ${SQL_MANAGER_ETL_SCHEDULE_INITIAL_DELAY_MS:10000}
+    worker:
+      max-concurrency: ${SQL_MANAGER_ETL_WORKER_MAX_CONCURRENCY:4}
+      queue-capacity: ${SQL_MANAGER_ETL_WORKER_QUEUE_CAPACITY:32}
+      xms: ${SQL_MANAGER_ETL_WORKER_XMS:64m}
+      xmx: ${SQL_MANAGER_ETL_WORKER_XMX:512m}
+    notify:
+      channel: ${SQL_MANAGER_ETL_NOTIFY_CHANNEL:LOG}
+      file-directory: ${SQL_MANAGER_ETL_NOTIFY_FILE_DIRECTORY:}
+      webhook-url: ${SQL_MANAGER_ETL_NOTIFY_WEBHOOK_URL:}
+      webhook-secret: ${SQL_MANAGER_ETL_NOTIFY_WEBHOOK_SECRET:}
+      webhook-timeout-ms: ${SQL_MANAGER_ETL_NOTIFY_WEBHOOK_TIMEOUT_MS:5000}
+      webhook-allow-private-ips: ${SQL_MANAGER_ETL_NOTIFY_WEBHOOK_ALLOW_PRIVATE_IPS:false}
 
 # 迁移引擎配置
 migration:

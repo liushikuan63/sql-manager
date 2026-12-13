@@ -11,6 +11,11 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URI;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,6 +27,8 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Locale;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * EXP-12C: at-least-once delivery of terminal-notification outbox rows. Every state change is a CAS,
@@ -160,10 +167,121 @@ public class EtlNotifyDispatcher {
             }
             return fileSink(Paths.get(directory));
         }
+        if ("WEBHOOK".equals(channel)) {
+            String webhookUrl = environment.getProperty("sql-manager.etl.notify.webhook-url", "").trim();
+            if (webhookUrl.isEmpty()) {
+                throw new IllegalStateException("sql-manager.etl.notify.webhook-url is required for the WEBHOOK channel");
+            }
+            String secret = environment.getProperty("sql-manager.etl.notify.webhook-secret", "");
+            int timeoutMs = Math.max(500, Math.min(30_000,
+                    environment.getProperty("sql-manager.etl.notify.webhook-timeout-ms", Integer.class, 5000)));
+            boolean allowPrivateIps = environment.getProperty(
+                    "sql-manager.etl.notify.webhook-allow-private-ips", Boolean.class, false);
+            return webhookSink(webhookUrl, secret, timeoutMs, allowPrivateIps);
+        }
         if (!"LOG".equals(channel)) {
             throw new IllegalStateException("Unsupported sql-manager.etl.notify.channel: " + channel);
         }
         return logSink(json);
+    }
+
+    static Sink webhookSink(String webhookUrl, String secret, int timeoutMs, boolean allowPrivateIps) {
+        final URI uri = URI.create(webhookUrl);
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new IllegalStateException("Unsupported webhook URL scheme: " + scheme);
+        }
+        if (uri.getHost() == null || uri.getHost().trim().isEmpty()) {
+            throw new IllegalStateException("Webhook URL must specify a host");
+        }
+        return delivery -> {
+            assertWebhookTargetAllowed(uri, allowPrivateIps);
+            byte[] body = (delivery.payloadJson == null ? "{}" : delivery.payloadJson).getBytes(StandardCharsets.UTF_8);
+            HttpURLConnection conn = (HttpURLConnection) new URL(uri.toString()).openConnection(java.net.Proxy.NO_PROXY);
+            try {
+                conn.setInstanceFollowRedirects(false);
+                conn.setConnectTimeout(timeoutMs);
+                conn.setReadTimeout(timeoutMs);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+                conn.setRequestProperty("X-DataForge-Event", delivery.eventType == null ? "" : delivery.eventType);
+                conn.setRequestProperty("X-DataForge-Run-Id", delivery.runId == null ? "" : delivery.runId);
+                if (secret != null && !secret.isEmpty()) {
+                    conn.setRequestProperty("X-DataForge-Signature", "sha256=" + hmacSha256Hex(secret, body));
+                }
+                try (OutputStream out = conn.getOutputStream()) {
+                    out.write(body);
+                }
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new IOException("Webhook returned non-2xx status: " + code);
+                }
+            } finally {
+                conn.disconnect();
+            }
+        };
+    }
+
+    static void assertWebhookTargetAllowed(URI uri, boolean allowPrivateIps) throws IOException {
+        if (allowPrivateIps) {
+            return;
+        }
+        String host = uri.getHost();
+        if (host == null || host.trim().isEmpty()) {
+            throw new IOException("Webhook host is empty");
+        }
+        InetAddress[] addresses = InetAddress.getAllByName(host);
+        if (addresses.length == 0) {
+            throw new IOException("Webhook host could not be resolved");
+        }
+        for (InetAddress address : addresses) {
+            if (isBlockedAddress(address)) {
+                throw new IOException("Webhook target resolved to a blocked private/local address");
+            }
+        }
+    }
+
+    private static boolean isBlockedAddress(InetAddress address) {
+        if (address.isAnyLocalAddress()
+                || address.isLoopbackAddress()
+                || address.isLinkLocalAddress()
+                || address.isSiteLocalAddress()
+                || address.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = address.getAddress();
+        if (raw.length == 4) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            // CGNAT 100.64.0.0/10
+            if (b0 == 100 && (b1 & 0xC0) == 64) {
+                return true;
+            }
+        } else if (raw.length == 16) {
+            // IPv6 ULA fc00::/7
+            int b0 = raw[0] & 0xFE;
+            if (b0 == 0xFC) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static String hmacSha256Hex(String secret, byte[] body) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            byte[] digest = mac.doFinal(body);
+            StringBuilder hex = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception failure) {
+            throw new IllegalStateException("Unable to compute webhook HMAC-SHA256 signature", failure);
+        }
     }
 
     private static Sink logSink(ObjectMapper json) {

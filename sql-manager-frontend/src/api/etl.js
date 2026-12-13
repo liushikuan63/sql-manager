@@ -78,6 +78,21 @@ export function validateFlow(id, expectedRevision, environmentCode) {
     data: { expectedRevision, ...(environmentCode == null ? {} : { environmentCode }) }, silent: true })
 }
 
+/** B04: read-only unsaved draft contract check & preview preflight compilation. */
+export function validateDraftDefinition(definition) {
+  return request({ url: '/etl/drafts/validate', method: 'post', data: { definition }, silent: true })
+}
+
+export function compileDraftPreview(definition, nodeId, budgets) {
+  return request({ url: '/etl/drafts/preview-compile', method: 'post',
+    data: { definition, nodeId, ...(budgets ? { budgets } : {}) }, silent: true })
+}
+
+/** B08: read-only ETL engine runtime metrics (schema version, worker pool, notify channel). */
+export function getEtlRuntimeMetrics() {
+  return request({ url: '/etl/runtime/metrics', method: 'get', silent: true })
+}
+
 /** Deployment identity is read-only; an unresolved deployment never becomes a fabricated code. */
 export function getEtlEnvironment() {
   return request({ url: '/etl/environment', method: 'get', silent: true })
