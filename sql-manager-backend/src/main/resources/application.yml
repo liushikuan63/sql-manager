@@ -119,6 +119,7 @@ app:
     v8-enabled: ${APP_SCHEMA_MIGRATION_V8_ENABLED:true}
     v9-enabled: ${APP_SCHEMA_MIGRATION_V9_ENABLED:true}
     v10-enabled: ${APP_SCHEMA_MIGRATION_V10_ENABLED:true}
+    v11-enabled: ${APP_SCHEMA_MIGRATION_V11_ENABLED:true}
 
 sql-manager:
   etl:

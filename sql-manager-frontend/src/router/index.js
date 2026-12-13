@@ -122,6 +122,18 @@ const routes = [
     meta: { titleKey: 'routes.schemaGovernance', icon: 'Connection' }
   },
   {
+    path: '/alerts',
+    name: 'AlertCenter',
+    component: () => import('@/views/alerts/AlertCenter.vue'),
+    meta: { titleKey: 'routes.alertCenter', icon: 'Bell' }
+  },
+  {
+    path: '/observability',
+    name: 'Observability',
+    component: () => import('@/views/observability/ScheduleDagView.vue'),
+    meta: { titleKey: 'routes.observability', icon: 'Monitor' }
+  },
+  {
     path: '/config/drivers',
     name: 'JdbcDriverManagement',
     component: () => import('@/views/config/DriverManagement.vue'),

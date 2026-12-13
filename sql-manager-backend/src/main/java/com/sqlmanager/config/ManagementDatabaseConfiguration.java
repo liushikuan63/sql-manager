@@ -52,10 +52,28 @@ public class ManagementDatabaseConfiguration {
             @Value("${app.management-database.data-locations:}") String dataLocations,
             @Value("${app.schema-migration.v8-enabled:false}") boolean schema8MigrationEnabled,
             @Value("${app.schema-migration.v9-enabled:false}") boolean schema9MigrationEnabled,
-            @Value("${app.schema-migration.v10-enabled:false}") boolean schema10MigrationEnabled) {
+            @Value("${app.schema-migration.v10-enabled:false}") boolean schema10MigrationEnabled,
+            @Value("${app.schema-migration.v11-enabled:false}") boolean schema11MigrationEnabled) {
         return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
                 schemaLocations, dataLocations, schema8MigrationEnabled, schema9MigrationEnabled,
-                schema10MigrationEnabled);
+                schema10MigrationEnabled, schema11MigrationEnabled);
+    }
+
+    public SqlDataSourceScriptDatabaseInitializer managementDatabaseScriptInitializer(
+            DataSource dataSource,
+            SqlInitializationProperties properties,
+            ManagementDatabasePlatform platform,
+            ManagementInstanceGuard guard,
+            ManagementSchemaManager schemaManager,
+            RuntimeExecutionGate executionGate,
+            String schemaLocations,
+            String dataLocations,
+            boolean schema8MigrationEnabled,
+            boolean schema9MigrationEnabled,
+            boolean schema10MigrationEnabled) {
+        return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
+                schemaLocations, dataLocations, schema8MigrationEnabled, schema9MigrationEnabled,
+                schema10MigrationEnabled, false);
     }
 
     /**
@@ -74,7 +92,7 @@ public class ManagementDatabaseConfiguration {
             boolean schema8MigrationEnabled,
             boolean schema9MigrationEnabled) {
         return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
-                schemaLocations, dataLocations, schema8MigrationEnabled, schema9MigrationEnabled, false);
+                schemaLocations, dataLocations, schema8MigrationEnabled, schema9MigrationEnabled, false, false);
     }
 
     /**
@@ -92,7 +110,7 @@ public class ManagementDatabaseConfiguration {
             String dataLocations,
             boolean schema8MigrationEnabled) {
         return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
-                schemaLocations, dataLocations, schema8MigrationEnabled, false, false);
+                schemaLocations, dataLocations, schema8MigrationEnabled, false, false, false);
     }
 
     /**
@@ -110,7 +128,7 @@ public class ManagementDatabaseConfiguration {
             String schemaLocations,
             String dataLocations) {
         return buildScriptInitializer(dataSource, properties, platform, guard, schemaManager, executionGate,
-                schemaLocations, dataLocations, false, false, false);
+                schemaLocations, dataLocations, false, false, false, false);
     }
 
     private SqlDataSourceScriptDatabaseInitializer buildScriptInitializer(
@@ -124,7 +142,8 @@ public class ManagementDatabaseConfiguration {
             String dataLocations,
             boolean schema8MigrationEnabled,
             boolean schema9MigrationEnabled,
-            boolean schema10MigrationEnabled) {
+            boolean schema10MigrationEnabled,
+            boolean schema11MigrationEnabled) {
         if (StringUtils.hasText(schemaLocations)) {
             throw new IllegalStateException("APP_SCHEMA schema override is not supported for the staged management"
                     + " schema initialization; remove APP_MANAGEMENT_DATABASE_SCHEMA_LOCATIONS and keep the platform"
@@ -173,7 +192,7 @@ public class ManagementDatabaseConfiguration {
                     // branch: that switch governs baseline script execution, not additive upgrades.
                     // Enabling v9 automatically ensures v8 runs first so fresh v7 databases reach v9 cleanly.
                     Integer observed = schemaManager.preflightVersion();
-                    if (schema8MigrationEnabled || schema9MigrationEnabled || schema10MigrationEnabled) {
+                    if (schema8MigrationEnabled || schema9MigrationEnabled || schema10MigrationEnabled || schema11MigrationEnabled) {
                         if (observed != null) {
                             new ManagementSchemaV8Migrator(dataSource, platform).migrate(observed);
                             if (observed < ManagementSchemaV8Migrator.SCHEMA_V8) {
@@ -181,14 +200,20 @@ public class ManagementDatabaseConfiguration {
                             }
                         }
                     }
-                    if ((schema9MigrationEnabled || schema10MigrationEnabled) && observed != null) {
+                    if ((schema9MigrationEnabled || schema10MigrationEnabled || schema11MigrationEnabled) && observed != null) {
                         new ManagementSchemaV9Migrator(dataSource, platform).migrate(observed);
                         if (observed < ManagementSchemaV9Migrator.SCHEMA_V9) {
                             observed = ManagementSchemaV9Migrator.SCHEMA_V9;
                         }
                     }
-                    if (schema10MigrationEnabled && observed != null) {
+                    if ((schema10MigrationEnabled || schema11MigrationEnabled) && observed != null) {
                         new ManagementSchemaV10Migrator(dataSource, platform).migrate(observed);
+                        if (observed < ManagementSchemaV10Migrator.SCHEMA_V10) {
+                            observed = ManagementSchemaV10Migrator.SCHEMA_V10;
+                        }
+                    }
+                    if (schema11MigrationEnabled && observed != null) {
+                        new ManagementSchemaV11Migrator(dataSource, platform).migrate(observed);
                     }
                     executionGate.assertOwnershipHeld();
                     executionGate.complete(RuntimeExecutionGate.Stage.SQL_INITIALIZED);
