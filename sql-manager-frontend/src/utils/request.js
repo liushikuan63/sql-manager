@@ -234,6 +234,30 @@ service.interceptors.response.use(
       return Promise.reject(error)
     }
 
+    // 原始文本响应（如 Prometheus 指标、Markdown 数据字典导出）直接透传；
+    // 若服务端返回 JSON 包装体（例如 401/业务错误），仍走下方 Result<T> 解析。
+    if (response.config?.responseType === 'text' && typeof res === 'string') {
+      const contentType = response.headers?.['content-type'] || ''
+      if (!/^(?:application|text)\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(contentType)) {
+        return res
+      }
+      try {
+        const parsed = JSON.parse(res)
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.code === 0) return parsed.data
+          const error = apiError(parsed)
+          if (parsed.code === 401 && response.config.url !== '/auth/login') {
+            handleUnauthorized(response.config)
+            return Promise.reject(error)
+          }
+          if (!response.config.silent) ElMessage.error(error.message)
+          return Promise.reject(error)
+        }
+      } catch {
+        return res
+      }
+    }
+
     // 后端统一响应体格式：{ code: number, message: string, data: T }
     // code === 0 表示业务成功
     if (res.code === 0) {

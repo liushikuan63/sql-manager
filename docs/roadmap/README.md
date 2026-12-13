@@ -61,4 +61,6 @@ flowchart LR
 | P4 | `feat/p3-route-and-mq-sinks` (`21fa63f`) | ✅ 已完成 | SQL 工作台 + Schema Diff/数据字典/ER 图 + v10 迁移；三模块全量门禁全绿 |
 | P5 | `feat/p3-route-and-mq-sinks` (`0588a9f`) | ✅ 已完成 | 4 类高价值算子 + 9 方言 JDBC + HTTP Auth v2；三模块全量门禁全绿 |
 | P6 | `feat/p3-route-and-mq-sinks` (`112cff6`) | ✅ 已完成 | 告警中心 + v11 迁移 + 跨作业 DAG + SSE 实时日志 + Prometheus；后端 4135 绿，前端 1806 i18n 全绿 |
-| P7 | `feat/p3-route-and-mq-sinks` (本提交) | ✅ 已完成 | Excel/远程存储/NoSQL 连接器 + 外部溢出 + Reject 重放 API/UI；后端 4138 绿，Worker 3369 绿，前端 1816 i18n/52 套件/build 全绿 |
+| P7 | `feat/p3-route-and-mq-sinks` (`a808fdb`) | ✅ 已完成 | Excel/远程存储/NoSQL 连接器 + 外部溢出 + Reject 重放 API/UI；后端 4138 绿，Worker 3369 绿，前端 1816 i18n/52 套件/build 全绿 |
+| 收口加固 | `feat/p3-route-and-mq-sinks` (`79b32f3`) | ✅ 已完成 | 独立对抗审查缺陷全量修复（v10/v11 迁移幂等与兼容性、SQL 护栏防注释放行、管理员鉴权、`EtlJobStore` DAG 查询与侧边栏导航挂载）；后端 JDK8 4139 绿，Worker JDK21 3369 绿，前端 lint/i18n/52 套件/build 全绿 |
+| 实机浏览器与联调验收 | `feat/p3-route-and-mq-sinks` | ✅ 已完成 | 独占端口 `19180`（真 JDK8 Spring Boot + H2 v8→v11 迁移）+ `5201`（Vite 代理）：9 个实机 API 200 OK + 404 负对照通过；浏览器真登录验证 4 个侧边栏入口、4 个页面与 404 负对照全通过；实机发现并修复 `request.js` `responseType:'text'` 拦截器放行与 `ScheduleDagView.vue` `Promise.allSettled`，Prometheus 真实指标加载零报错；前端 lint/i18n/52 套件/build 全绿（`FIX_FE_EXIT=0,0,0,0`） |

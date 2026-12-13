@@ -67,22 +67,30 @@ const logLines = ref([])
 let eventSource = null
 
 async function loadAll() {
-  const [trRes, dagRes, promRes] = await Promise.all([
+  const [trResult, dagResult, promResult] = await Promise.allSettled([
     observabilityApi.getDashboardTrends(),
     observabilityApi.getScheduleDag(),
     observabilityApi.getPrometheusMetrics()
   ])
-  const tr = trRes?.data || trRes || {}
-  trends.totalRuns = tr.totalRuns || 0
-  trends.succeededRuns = tr.succeededRuns || 0
-  trends.failedRuns = tr.failedRuns || 0
-  trends.successRate = tr.successRate ?? 100
-  trends.alertDeliveries = tr.alertDeliveries || 0
-
-  const dag = dagRes?.data || dagRes || { nodes: [], edges: [] }
-  dagNodes.value = dag.nodes || []
-  dagEdges.value = dag.edges || []
-  prometheusText.value = typeof promRes === 'string' ? promRes : (promRes?.data || '')
+  if (trResult.status === 'fulfilled') {
+    const trRes = trResult.value
+    const tr = trRes?.data || trRes || {}
+    trends.totalRuns = tr.totalRuns || 0
+    trends.succeededRuns = tr.succeededRuns || 0
+    trends.failedRuns = tr.failedRuns || 0
+    trends.successRate = tr.successRate ?? 100
+    trends.alertDeliveries = tr.alertDeliveries || 0
+  }
+  if (dagResult.status === 'fulfilled') {
+    const dagRes = dagResult.value
+    const dag = dagRes?.data || dagRes || { nodes: [], edges: [] }
+    dagNodes.value = dag.nodes || []
+    dagEdges.value = dag.edges || []
+  }
+  if (promResult.status === 'fulfilled') {
+    const promRes = promResult.value
+    prometheusText.value = typeof promRes === 'string' ? promRes : (promRes?.data || '')
+  }
 }
 
 function disconnectSse() {
