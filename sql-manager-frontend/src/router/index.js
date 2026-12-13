@@ -116,6 +116,18 @@ const routes = [
     meta: { titleKey: 'routes.config', icon: 'Setting' }
   },
   {
+    path: '/assets',
+    name: 'AssetList',
+    component: () => import('@/views/assets/AssetList.vue'),
+    meta: { titleKey: 'routes.assets', icon: 'Collection' }
+  },
+  {
+    path: '/secrets',
+    name: 'SecretList',
+    component: () => import('@/views/secrets/SecretList.vue'),
+    meta: { titleKey: 'routes.secrets', icon: 'Key', roles: ['ADMIN'] }
+  },
+  {
     path: '/audit',
     name: 'AuditLog',
     component: () => import('@/views/audit/AuditLog.vue'),
@@ -123,7 +135,9 @@ const routes = [
   },
   {
     path: '/:pathMatch(.*)*',
-    redirect: { name: 'Dashboard' }
+    name: 'NotFound',
+    component: () => import('@/views/NotFound.vue'),
+    meta: { titleKey: 'routes.notFound', hidden: true }
   }
 ]
 

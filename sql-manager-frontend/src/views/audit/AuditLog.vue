@@ -27,8 +27,12 @@
         <el-table-column prop="detail" :label="t('audit.detail')" min-width="200" show-overflow-tooltip />
         <el-table-column prop="ipAddress" :label="t('audit.ip')" width="130" />
         <el-table-column prop="createTime" :label="t('audit.time')" width="180" />
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('audit.empty')" :image-size="72" />
+        </template>
       </el-table>
       <el-pagination
+        v-if="total > 0"
         v-model:current-page="searchParams.page"
         v-model:page-size="searchParams.size"
         :total="total"
@@ -45,13 +49,12 @@
         :closable="false"
         :title="t('audit.loadFailed')"
         :description="loadError"
-        style="margin-bottom: 12px"
+        style="margin-top: 12px"
       >
         <template #default>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('audit.empty')" />
     </el-card>
   </div>
 </template>

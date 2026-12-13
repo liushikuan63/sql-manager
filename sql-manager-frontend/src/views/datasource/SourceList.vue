@@ -11,19 +11,21 @@
         </el-col>
         <el-col :span="5">
           <el-select v-model="searchParams.dbType" :placeholder="t('datasource.type')" clearable filterable style="width: 100%" @change="handleSearch">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value">
-              <div class="db-type-option">
-                <span>{{ opt.label }}</span>
-                <el-tag
-                  v-if="capabilityOf(opt.value)"
-                  size="small"
-                  :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
-                  effect="plain"
-                >
-                  {{ capabilityOf(opt.value).level }}
-                </el-tag>
-              </div>
-            </el-option>
+            <el-option-group v-for="group in groupedDbTypeOptions" :key="group.label" :label="group.label">
+              <el-option v-for="opt in group.options" :key="opt.value" :label="opt.label" :value="opt.value">
+                <div class="db-type-option">
+                  <span>{{ opt.label }}</span>
+                  <el-tag
+                    v-if="capabilityOf(opt.value)"
+                    size="small"
+                    :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
+                    effect="plain"
+                  >
+                    {{ capabilityOf(opt.value).level }}
+                  </el-tag>
+                </div>
+              </el-option>
+            </el-option-group>
           </el-select>
         </el-col>
         <el-col :span="4">
@@ -103,27 +105,40 @@
     <!-- 新增/编辑对话框 -->
     <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="520px" destroy-on-close>
       <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
+        <el-form-item v-if="!isEdit" :label="t('datasource.quickParse')">
+          <div class="quick-parse-row">
+            <el-input
+              v-model="connectionUrlInput"
+              :placeholder="t('datasource.quickParsePlaceholder')"
+              clearable
+              @keyup.enter="handleParseUrl"
+            />
+            <el-button @click="handleParseUrl">{{ t('datasource.parseUrl') }}</el-button>
+          </div>
+        </el-form-item>
         <el-form-item :label="t('datasource.name')" prop="name">
           <el-input v-model="editForm.name" :placeholder="t('datasource.namePlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('datasource.type')" prop="dbType">
           <el-select v-model="editForm.dbType" filterable style="width: 100%" @change="onDbTypeChange">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value">
-              <div class="db-type-option">
-                <span>{{ opt.label }}</span>
-                <el-tag
-                  v-if="capabilityOf(opt.value)"
-                  size="small"
-                  :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
-                  effect="plain"
-                >
-                  {{ capabilityOf(opt.value).level }} ·
-                  {{ capabilityOf(opt.value).status === 'VERIFIED'
-                    ? t('database.capability.verified')
-                    : t('database.capability.researched') }}
-                </el-tag>
-              </div>
-            </el-option>
+            <el-option-group v-for="group in groupedDbTypeOptions" :key="group.label" :label="group.label">
+              <el-option v-for="opt in group.options" :key="opt.value" :label="opt.label" :value="opt.value">
+                <div class="db-type-option">
+                  <span>{{ opt.label }}</span>
+                  <el-tag
+                    v-if="capabilityOf(opt.value)"
+                    size="small"
+                    :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
+                    effect="plain"
+                  >
+                    {{ capabilityOf(opt.value).level }} ·
+                    {{ capabilityOf(opt.value).status === 'VERIFIED'
+                      ? t('database.capability.verified')
+                      : t('database.capability.researched') }}
+                  </el-tag>
+                </div>
+              </el-option>
+            </el-option-group>
           </el-select>
         </el-form-item>
         <el-form-item :label="t('datasource.host')" prop="host">
@@ -161,14 +176,16 @@ import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
 import { getSourceList, createSource, updateSource, deleteSource, testConnection, testConnectionById, copySource } from '@/api/datasource'
-import { getDbTypeOptions, dbTypeLabel as getDbTypeLabel, dbCapability, DB_DEFAULT_PORTS } from '@/constants'
+import { getGroupedDbTypeOptions, dbTypeLabel as getDbTypeLabel, dbCapability, DB_DEFAULT_PORTS } from '@/constants'
+import { parseConnectionUrl } from '@/utils/jdbcUrlParser'
 import { confirmDanger } from '@/utils/confirm'
 import { getErrorMessage } from '@/utils/error'
 
 const loading = ref(false)
 const userStore = useUserStore()
 const { t } = useI18n()
-const dbTypeOptions = computed(() => getDbTypeOptions(t))
+const groupedDbTypeOptions = computed(() => getGroupedDbTypeOptions(t))
+const connectionUrlInput = ref('')
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
 const testingId = ref(null)
@@ -240,12 +257,28 @@ function openDialog(row) {
   if (!userStore.canOperate) return
   isEdit.value = !!row
   editId.value = row?.id || null
+  connectionUrlInput.value = ''
   if (row) {
     Object.assign(editForm, { name: row.name, dbType: row.dbType, host: row.host, port: row.port, dbName: row.dbName, username: row.username, password: '' })
   } else {
     Object.assign(editForm, { name: '', dbType: 'MYSQL', host: 'localhost', port: 3306, dbName: '', username: '', password: '' })
   }
   dialogVisible.value = true
+}
+
+function handleParseUrl() {
+  const parsed = parseConnectionUrl(connectionUrlInput.value)
+  if (!parsed) {
+    ElMessage.warning(t('datasource.parseUrlFailed'))
+    return
+  }
+  editForm.dbType = parsed.dbType
+  editForm.host = parsed.host
+  editForm.port = parsed.port
+  if (parsed.dbName) {
+    editForm.dbName = parsed.dbName
+  }
+  ElMessage.success(t('datasource.parseUrlSuccess'))
 }
 
 async function handleSubmit() {
@@ -360,4 +393,5 @@ onMounted(() => { loadData() })
 .source-list { display: flex; flex-direction: column; gap: 16px; }
 .capability-tag { margin-left: 4px; }
 .db-type-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
+.quick-parse-row { display: flex; gap: 8px; width: 100%; }
 </style>

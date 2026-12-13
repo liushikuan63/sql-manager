@@ -90,10 +90,16 @@
             </el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('project.empty')" :image-size="72">
+            <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
+          </el-empty>
+        </template>
       </el-table>
 
       <!-- 分页 -->
       <el-pagination
+        v-if="total > 0"
         v-model:current-page="searchParams.page"
         v-model:page-size="searchParams.size"
         :total="total"
@@ -111,15 +117,12 @@
         :closable="false"
         :title="t('project.loadFailed')"
         :description="loadError"
-        style="margin-bottom: 12px"
+        style="margin-top: 12px"
       >
         <template #default>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('project.empty')">
-        <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
-      </el-empty>
     </el-card>
 
     <!-- 项目修改弹窗 -->

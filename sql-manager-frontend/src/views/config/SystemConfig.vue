@@ -24,6 +24,9 @@
             <el-button v-if="userStore.isAdmin" link type="primary" size="small" @click="openEdit(row)">{{ t('common.edit') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('config.empty')" :image-size="72" />
+        </template>
       </el-table>
       <el-alert
         v-if="loadError"
@@ -32,13 +35,12 @@
         :closable="false"
         :title="t('config.loadFailed')"
         :description="loadError"
-        style="margin-bottom: 12px"
+        style="margin-top: 12px"
       >
         <template #default>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && configList.length === 0" :description="t('config.empty')" />
     </el-card>
 
     <el-dialog v-if="userStore.isAdmin" v-model="dialogVisible" :title="t('config.edit')" width="400px">

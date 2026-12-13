@@ -177,7 +177,7 @@
       <el-main class="app-main">
         <router-view v-slot="{ Component }">
           <transition name="page-reveal" mode="out-in">
-            <component :is="Component" />
+            <component :is="Component" :key="route.path" />
           </transition>
         </router-view>
       </el-main>
@@ -197,7 +197,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
 import { ElMessage, ElNotification } from 'element-plus'
-import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer } from '@element-plus/icons-vue'
+import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer, Collection, Key } from '@element-plus/icons-vue'
 import { activeLocale, setLocale } from '@/i18n'
 import { getElementPlusLocale } from '@/i18n/element-plus'
 import IdentityRecovery from '@/views/IdentityRecovery.vue'
@@ -213,12 +213,13 @@ const navigationGroups = computed(() => [
   { key: 'development', items: [{ path: '/jobs', key: 'jobs', icon: Position }, { path: '/project', key: 'project', icon: FolderOpened }] },
   { key: 'resources', items: [
     ...(userStore.canOperate ? [{ path: '/datasource', key: 'datasource', icon: Connection }] : []),
+    { path: '/assets', key: 'assets', icon: Collection },
     { path: '/typemapping', key: 'typeMapping', icon: Switch }
   ] },
   { key: 'operations', items: [{ path: '/operations', key: 'operations', icon: Monitor }, { path: '/operations/schedules', key: 'schedules', icon: Timer }] },
   { key: 'administration', items: [
     { path: '/config', key: 'config', icon: Setting },
-    ...(userStore.isAdmin ? [{ path: '/audit', key: 'audit', icon: Document }] : [])
+    ...(userStore.isAdmin ? [{ path: '/secrets', key: 'secrets', icon: Key }, { path: '/audit', key: 'audit', icon: Document }] : [])
   ] }
 ])
 let sessionSyncDisposed = false

@@ -40,6 +40,20 @@ export function getDbTypeOptions(t) {
   return DB_TYPES.map(value => ({ label: dbTypeLabel(value, t), value }))
 }
 
+const DB_TYPE_GROUPS = [
+  { key: 'database.groups.common', types: ['MYSQL', 'POSTGRESQL', 'ORACLE', 'SQLSERVER'] },
+  { key: 'database.groups.domestic', types: ['KINGBASE', 'OPENGAUSS', 'DAMENG', 'HIGHGO', 'OCEANBASE', 'TIDB', 'POLARDB_PG', 'ANTDB', 'GBASE8A', 'OSCAR'] },
+  { key: 'database.groups.warehouse', types: ['GREENPLUM', 'DORIS', 'STARROCKS', 'HOLOGRES', 'CLICKHOUSE', 'TRINO', 'HIVE'] },
+  { key: 'database.groups.nosql', types: ['MONGODB', 'ELASTICSEARCH', 'NEO4J', 'HBASE', 'CASSANDRA', 'TDENGINE', 'INFLUXDB'] }
+]
+
+export function getGroupedDbTypeOptions(t) {
+  return DB_TYPE_GROUPS.map(group => ({
+    label: typeof t === 'function' ? t(group.key) : group.key,
+    options: group.types.map(value => ({ label: dbTypeLabel(value, t), value }))
+  }))
+}
+
 export function dbTypeLabel(value, t) {
   const key = DB_TYPE_MESSAGE_KEYS[value]
   return key && typeof t === 'function' ? t(key) : value

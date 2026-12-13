@@ -13,8 +13,31 @@
       </div>
       <div class="designer-actions">
         <el-button @click="router.push('/jobs')">{{ t('jobs.backToList') }}</el-button>
+        <el-dropdown
+          v-if="!flow && userStore.canOperate && loaded && supported"
+          trigger="click"
+          @command="applyFlowTemplate"
+        >
+          <el-button data-testid="template-menu">
+            {{ t('jobs.templates.button') }}
+          </el-button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item
+                v-for="tpl in flowTemplates"
+                :key="tpl.id"
+                :command="tpl.id"
+              >
+                <div class="template-option">
+                  <strong>{{ tpl.title }}</strong>
+                  <span class="template-desc">{{ tpl.description }}</span>
+                </div>
+              </el-dropdown-item>
+            </el-dropdown-menu>
+          </template>
+        </el-dropdown>
         <template v-if="userStore.canOperate && loaded && supported">
-          <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" data-testid="save-flow" @click="saveDraft">{{ t(flow ? 'common.save' : 'jobs.create') }}</el-button>
+          <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" :title="t('jobs.saveShortcutHint')" data-testid="save-flow" @click="saveDraft">{{ t(flow ? 'common.save' : 'jobs.create') }}</el-button>
           <el-button :disabled="!canValidate" :loading="busy === 'validate'" data-testid="validate-flow" @click="preflight">{{ t('jobs.validate') }}</el-button>
           <el-button :disabled="!canPublish" :loading="busy === 'publish'" data-testid="publish-flow" @click="publish">{{ t('jobs.publish') }}</el-button>
         </template>
@@ -1021,6 +1044,7 @@ import RunRejectArtifact from './RunRejectArtifact.vue'
 import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
+import { buildFlowTemplate, listFlowTemplates } from './flowTemplates'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
 import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, validDataSourceRefText } from './flowDefinition'
 
@@ -1038,6 +1062,7 @@ function routeTab(editable = true) {
   return !editable && ['design', 'settings'].includes(tab) ? 'definition' : tab
 }
 const activeTab = ref(routeTab())
+const flowTemplates = computed(() => listFlowTemplates(t))
 const tabList = ref(null)
 const selectedStage = ref('source')
 
@@ -3303,6 +3328,21 @@ function leaveGuard() {
 function beforeUnload(event) {
   if (sessionReady() && (dirty.value || !dagInputValid.value || pendingOperation.value || busy.value || saveUnknown.value || selectedFile.value || pendingUpload.value || fileBusy.value || (runtimeRun.value && !runtimeReconciled.value))) { event.preventDefault(); event.returnValue = '' }
 }
+function handleKeydown(event) {
+  if (!(event.ctrlKey || event.metaKey) || String(event.key || '').toLowerCase() !== 's') return
+  event.preventDefault()
+  if (!userStore.canOperate || !loaded.value || !supported.value) return
+  if (editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
+  void saveDraft()
+}
+function applyFlowTemplate(templateId) {
+  if (flow.value || editorLocked.value) return
+  const draft = buildFlowTemplate(templateId, t)
+  if (!draft) return
+  Object.assign(form, draft)
+  activeTab.value = 'design'
+  noticeMessage.value = t('jobs.templates.applied', { name: draft.name })
+}
 watch(form, () => {
   if (hydrating) return
   editRevision++
@@ -3330,7 +3370,8 @@ onBeforeRouteUpdate((to, from) => {
   return leaveGuard()
 })
 window.addEventListener('beforeunload', beforeUnload)
-onBeforeUnmount(() => { disposed = true; epoch++; clearArtifactState(); invalidateFileWork(true); window.removeEventListener('beforeunload', beforeUnload) })
+window.addEventListener('keydown', handleKeydown)
+onBeforeUnmount(() => { disposed = true; epoch++; clearArtifactState(); invalidateFileWork(true); window.removeEventListener('beforeunload', beforeUnload); window.removeEventListener('keydown', handleKeydown) })
 </script>
 
 <style scoped>
@@ -3345,6 +3386,8 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .field-hint { color: var(--workbench-text-muted); margin-top: 8px; overflow-wrap: anywhere; line-height: 1.6; font-size: 12px; }
 .designer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .designer-actions :deep(.el-button + .el-button) { margin-left: 0; }
+.template-option { display: flex; flex-direction: column; gap: 2px; line-height: 1.35; padding: 2px 0; }
+.template-desc { font-size: 12px; color: var(--workbench-text-muted); }
 .draft-state { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 4px; color: var(--workbench-text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .environment-badge { padding: 1px 8px; border: 1px solid var(--workbench-border); border-radius: 999px; background: var(--workbench-panel-muted); color: var(--workbench-text-regular); overflow-wrap: anywhere; }
 .environment-error { color: var(--el-color-danger); overflow-wrap: anywhere; }

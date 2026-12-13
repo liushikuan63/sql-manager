@@ -82,8 +82,12 @@
             <el-button v-if="userStore.canOperate && !row.isSystem" link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('typeMapping.empty')" :image-size="72" />
+        </template>
       </el-table>
       <el-pagination
+        v-if="total > 0"
         v-model:current-page="searchParams.page"
         v-model:page-size="searchParams.size"
         :total="total"
@@ -100,13 +104,12 @@
         :closable="false"
         :title="t('typeMapping.loadFailed')"
         :description="loadError"
-        style="margin-bottom: 12px"
+        style="margin-top: 12px"
       >
         <template #default>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('typeMapping.empty')" />
     </el-card>
 
     <!-- 新增/编辑规则弹窗 -->
