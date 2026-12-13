@@ -57,8 +57,7 @@ public final class DatabaseProductRegistry {
                 DatabaseProduct.Verification.L1));
 
         // DBX-02 MySQL / Oracle family: OCEANBASE / TIDB reached real-instance L1;
-        // GBASE8A / GBASE8S / OSCAR stay RESEARCHED. Their vendor drivers are not bundled:
-        // an administrator imports the vendor JAR from the driver management page.
+        // GBASE8A / GBASE8S / OSCAR stay RESEARCHED until real instances are verified.
         add(map, new DatabaseProduct("OCEANBASE", DatabaseDialectFamily.MYSQL,
                 "com.oceanbase.jdbc.Driver", "oceanbase", 2881, true, true,
                 DatabaseProduct.Verification.L1));
