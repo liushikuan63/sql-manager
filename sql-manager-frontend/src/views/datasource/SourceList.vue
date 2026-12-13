@@ -10,8 +10,20 @@
           <el-input v-model="searchParams.name" :placeholder="t('datasource.namePlaceholder')" clearable @clear="loadData" />
         </el-col>
         <el-col :span="5">
-          <el-select v-model="searchParams.dbType" :placeholder="t('datasource.type')" clearable @change="handleSearch">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+          <el-select v-model="searchParams.dbType" :placeholder="t('datasource.type')" clearable filterable style="width: 100%" @change="handleSearch">
+            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value">
+              <div class="db-type-option">
+                <span>{{ opt.label }}</span>
+                <el-tag
+                  v-if="capabilityOf(opt.value)"
+                  size="small"
+                  :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
+                  effect="plain"
+                >
+                  {{ capabilityOf(opt.value).level }}
+                </el-tag>
+              </div>
+            </el-option>
           </el-select>
         </el-col>
         <el-col :span="4">
@@ -58,8 +70,12 @@
             <el-button link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('datasource.empty')" :image-size="72" />
+        </template>
       </el-table>
       <el-pagination
+        v-if="total > 0"
         v-model:current-page="searchParams.page"
         v-model:page-size="searchParams.size"
         :total="total"
@@ -76,13 +92,12 @@
         :closable="false"
         :title="t('datasource.loadFailed')"
         :description="loadError"
-        style="margin-bottom: 12px"
+        style="margin-top: 12px"
       >
         <template #default>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
-      <el-empty v-else-if="!loading && tableData.length === 0" :description="t('datasource.empty')" />
     </el-card>
 
     <!-- 新增/编辑对话框 -->
@@ -92,8 +107,23 @@
           <el-input v-model="editForm.name" :placeholder="t('datasource.namePlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('datasource.type')" prop="dbType">
-          <el-select v-model="editForm.dbType" style="width: 100%" @change="onDbTypeChange">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+          <el-select v-model="editForm.dbType" filterable style="width: 100%" @change="onDbTypeChange">
+            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value">
+              <div class="db-type-option">
+                <span>{{ opt.label }}</span>
+                <el-tag
+                  v-if="capabilityOf(opt.value)"
+                  size="small"
+                  :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
+                  effect="plain"
+                >
+                  {{ capabilityOf(opt.value).level }} ·
+                  {{ capabilityOf(opt.value).status === 'VERIFIED'
+                    ? t('database.capability.verified')
+                    : t('database.capability.researched') }}
+                </el-tag>
+              </div>
+            </el-option>
           </el-select>
         </el-form-item>
         <el-form-item :label="t('datasource.host')" prop="host">
@@ -328,6 +358,6 @@ onMounted(() => { loadData() })
 
 <style scoped>
 .source-list { display: flex; flex-direction: column; gap: 16px; }
-.search-card :deep(.el-card__body) { padding-bottom: 0; }
 .capability-tag { margin-left: 4px; }
+.db-type-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
 </style>
