@@ -4,7 +4,7 @@
  * 所有展示文字均通过调用方传入的 t() 解析，数值和枚举值保持与后端协议一致。
  */
 
-const DB_TYPES = ['MYSQL', 'ORACLE', 'POSTGRESQL', 'HIGHGO', 'DAMENG', 'SQLSERVER', 'KINGBASE', 'OPENGAUSS', 'ANTDB', 'POLARDB_PG', 'OCEANBASE', 'TIDB', 'GBASE8A', 'OSCAR', 'GREENPLUM', 'DORIS', 'STARROCKS', 'HOLOGRES', 'CLICKHOUSE', 'TRINO', 'HIVE', 'CASSANDRA', 'TDENGINE', 'MONGODB', 'ELASTICSEARCH', 'HBASE', 'NEO4J', 'INFLUXDB']
+const DB_TYPES = ['MYSQL', 'ORACLE', 'POSTGRESQL', 'HIGHGO', 'DAMENG', 'SQLSERVER', 'KINGBASE', 'OPENGAUSS', 'ANTDB', 'POLARDB_PG', 'OCEANBASE', 'TIDB', 'GBASE8A', 'GBASE8S', 'OSCAR', 'GREENPLUM', 'DORIS', 'STARROCKS', 'HOLOGRES', 'CLICKHOUSE', 'TRINO', 'HIVE', 'CASSANDRA', 'TDENGINE', 'MONGODB', 'ELASTICSEARCH', 'HBASE', 'NEO4J', 'INFLUXDB']
 const DB_TYPE_MESSAGE_KEYS = {
   MYSQL: 'database.mysql',
   ORACLE: 'database.oracle',
@@ -19,6 +19,7 @@ const DB_TYPE_MESSAGE_KEYS = {
   OCEANBASE: 'database.oceanbase',
   TIDB: 'database.tidb',
   GBASE8A: 'database.gbase8a',
+  GBASE8S: 'database.gbase8s',
   OSCAR: 'database.oscar',
   GREENPLUM: 'database.greenplum',
   DORIS: 'database.doris',
@@ -60,6 +61,7 @@ export const DB_DEFAULT_PORTS = {
   OCEANBASE: 2881,
   TIDB: 4000,
   GBASE8A: 5258,
+  GBASE8S: 9088,
   OSCAR: 2003,
   GREENPLUM: 5432,
   DORIS: 9030,
@@ -100,6 +102,7 @@ export const DB_CAPABILITY = {
   ANTDB: { level: 'L1', status: 'RESEARCHED' },
   OCEANBASE: { level: 'L1', status: 'VERIFIED' },
   GBASE8A: { level: 'L1', status: 'RESEARCHED' },
+  GBASE8S: { level: 'L1', status: 'RESEARCHED' },
   OSCAR: { level: 'L1', status: 'RESEARCHED' },
   GREENPLUM: { level: 'L1', status: 'VERIFIED' },
   DORIS: { level: 'L1', status: 'VERIFIED' },

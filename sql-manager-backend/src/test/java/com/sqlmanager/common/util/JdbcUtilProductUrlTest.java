@@ -20,6 +20,9 @@ class JdbcUtilProductUrlTest {
         assertEquals("org.postgresql.Driver", JdbcUtil.getDriverClass("POLARDB_PG"));
         assertTrue(JdbcUtil.buildJdbcUrl("POLARDB_PG", "h", 5432, "db")
                 .startsWith("jdbc:postgresql://h:5432/db?"));
+        assertEquals("org.postgresql.Driver", JdbcUtil.getDriverClass("ANTDB"));
+        assertTrue(JdbcUtil.buildJdbcUrl("ANTDB", "h", 5432, "db")
+                .startsWith("jdbc:postgresql://h:5432/db?"));
     }
 
     @Test
@@ -30,13 +33,21 @@ class JdbcUtilProductUrlTest {
         assertTrue(JdbcUtil.buildJdbcUrl("OCEANBASE", "h", 2881, "db")
                 .startsWith("jdbc:oceanbase://h:2881/db?"));
         assertEquals("com.gbase.jdbc.Driver", JdbcUtil.getDriverClass("GBASE8A"));
+        assertTrue(JdbcUtil.buildJdbcUrl("GBASE8A", "h", 5258, "db")
+                .startsWith("jdbc:gbase://h:5258/db?"));
     }
 
     @Test
-    void unknownOrExplicitlyUnsupportedProductStillFailsClosed() {
-        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getDriverClass("GBASE8S"));
+    void gbase8sAndOscarDescriptorsAreExplicit() {
+        assertEquals("com.gbasedbt.jdbc.Driver", JdbcUtil.getDriverClass("GBASE8S"));
+        assertEquals("jdbc:gbasedbt-sqli://h:9088/db", JdbcUtil.buildJdbcUrl("GBASE8S", "h", 9088, "db"));
         assertEquals("com.oscar.Driver", JdbcUtil.getDriverClass("OSCAR"));
         assertTrue(JdbcUtil.buildJdbcUrl("OSCAR", "h", 2003, "db")
                 .startsWith("jdbc:oscar://h:2003/db?"));
+    }
+
+    @Test
+    void unknownProductStillFailsClosed() {
+        assertThrows(IllegalArgumentException.class, () -> JdbcUtil.getDriverClass("NOT_A_DB"));
     }
 }

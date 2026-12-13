@@ -32,7 +32,7 @@
 | OCEANBASE | MYSQL | `com.oceanbase.jdbc.Driver` | oceanbase | 2881 | 是 | 是 | **L1**（Community Edition 4.4.2.1） |
 | TIDB | MYSQL | `com.mysql.cj.jdbc.Driver` | mysql | 4000 | 是 | 是 | **L1**（v7.5.1） |
 | GBASE8A | MYSQL | `com.gbase.jdbc.Driver` | gbase | 5258 | 是 | 是 | RESEARCHED |
-| GBASE8S | ANSI | `com.gbase.jdbc.Driver` | gbase | 5258 | 否 | 否 | RESEARCHED |
+| GBASE8S | ANSI | `com.gbasedbt.jdbc.Driver` | gbasedbt-sqli | 9088 | 否 | 是 | RESEARCHED |
 | OSCAR | ORACLE | `com.oscar.Driver` | oscar | 2003 | 否 | 是 | RESEARCHED |
 | STARROCKS | MYSQL | `com.mysql.cj.jdbc.Driver` | mysql | 9030 | 是（专用生成器） | 是 | **L1**（3.2.16） |
 | CLICKHOUSE | ANSI | `com.clickhouse.jdbc.ClickHouseDriver` | clickhouse | 8123 | 是（专用生成器） | 是 | **L1**（23.8.16.16） |
@@ -110,14 +110,64 @@ Hive 是唯一不能按普通依赖引入的产品，原因与做法都有实测
 | **真实 HTTP 入口：CASSANDRA**（`/sources/4`，4.1.12） | 修复前：`/tables?schema=dbx` → **0 行**（`DatabaseMetaData` 全空），连带 `/columns` 404。修复后：`/tables?schema=dbx` → `code=0` COUNT=**1**（`dbx_rel`）；`/columns?schema=dbx&table=dbx_rel` → `code=0` COUNT=4，`tenant`+`id` 均 `primaryKey=true`（复合主键），`amount=decimal`、`name=text` |
 | **负向对照** | `GET /sources/3/columns?schema=dbx&table=no_such_table_dbx` → `code=404`「所选表不存在或不是普通表」（不是 200/500）；`GET /sources/3/no-such-endpoint` → HTTP 404，两者形态不同 |
 | `DataSourceControllerMetadataTest`（`/columns` + `/tables` 提取器分支） | EXIT=0，**41 项**；禁用 `/columns` 分支 → 4 项 FAILURE、EXIT=1；禁用 `/tables` 分支 → 2 项 FAILURE、EXIT=1（两次变异均已验证） |
+| `JdbcDriverStoreTest`（驱动导入/替换/重启恢复/移除/非法类名/非 JDBC 产品/超大文件/隔离策略） | EXIT=0，**13 项** |
+| `JdbcDriverControllerTest`（列表/导入/移除/未知产品/空文件/缺类名/非关系型） | EXIT=0，**7 项** |
+| `VendorJdbcDriverContractTest`（**真实厂商驱动**：GBase 8s 3.6.3.32 / OSCAR 4.1.152 的导入、隔离加载、`acceptsURL` 契约、模板覆盖、移除） | EXIT=0，**3 项**；未提供 JAR 时 2 项 skip、1 项仍断言 MISSING+导入提示；反向对照 `acceptsURL("jdbc:gbase8s://…")=false` 已断红过（早期内置 scheme 错误就是靠它暴露的） |
+| 端到端导入探针 `DriverImportProbe`（模拟厂商驱动 `com.example.antdb.Driver` → PostgreSQL 12.22） | `BEFORE status=MISSING`、`IMPORTED status=IMPORTED sha256=c1478ee3… size=1568`、`HANDLER loader=DriverClassLoader isolated=true`、`CONNECT_OK db=etl_verify`、`VERSION=PostgreSQL 12.22`、`RESTART_CONNECT_OK ok=1`、`NEGATIVE_OK 未找到数据库驱动 com.oscar.Driver…`、`AFTER_REMOVE status=MISSING`、`PROBE_EXIT=0` |
 | worker `mvn clean verify` | 3357 / 0 / 0 / 81，BUILD SUCCESS，EXIT=0（JDK 21，日志 `D:\tmp\dbx-worker-verify1.log`） |
 | frontend `npm run lint` / `check:i18n` / `npm test` / `npm run build` | 0 warning / 1493 键 / **45 文件 1693 测试全通过** / `built in 4.99s`；四项均 EXIT=0 |
 | **前端真实页面（浏览器实测）** | 登录 `admin` 后进入 `/sql-manager/datasource`：数据源列表 **共 3 条**，类型列渲染能力标签——`dbx-cassandra-http · Apache Cassandra · L1 · 已验证`、`dbx-tdengine-http · TDengine · L1 · 已验证`、`dbx-hive-http · Apache Hive · L1 · 已验证`；当轮实测“新增数据源”下拉为 23 项，后续 DBX-05 非关系型合入后 `DB_TYPES` 扩展为 **28 项**（新增 MONGODB/ELASTICSEARCH/HBASE/NEO4J/INFLUXDB，i18n 与单测已同步覆盖） |
 | 跑 verify 的坑（已写入上文） | `spring-boot-maven-plugin:repackage` 需要把 jar 重命名为 `.original`；若后端正以 `-jar` 运行并占用该文件，会误报 BUILD FAILURE。**跑 verify 前先停后端。** |
 
-## 4. 未验证
+## 4. 外部驱动导入（AntDB / GBase 8a / GBase 8s / 神通 OSCAR）
 
-- 真实 AntDB / GBase 8a / GBase 8s / 神通 OSCAR 实例连接与元数据/DDL/写入（缺公开镜像/驱动/授权；OceanBase CE 4.4.2.1 与 Greenplum 4.3.7.1 已完成真实 L1，见第 3 节与 `DBX-07-CAPABILITY-MATRIX.md` §4.2）。
+这四个产品都是闭源商业数据库，公开渠道拿不到安装包（渠道复核见 `DBX-ROUND2-20261213.md`）。**GBase 8s 与神通 OSCAR 的厂商 JDBC 驱动已从 Maven 中央仓库取得并实测契约**；AntDB / GBase 8a 的驱动仍只能从厂商官网获取。因此支持方式为「管理员导入厂商驱动」：
+
+| 环节 | 实现 | 行为 |
+|---|---|---|
+| 存储 | `JdbcDriverStore` | 驱动 JAR 存到 `sqlmanager.driver-dir`（默认 `./data/jdbc-drivers`，可用 `SQLMANAGER_DRIVER_DIR` 覆盖）；每产品一个目录 + `driver.properties` 元数据；不入源码仓库、不入构建产物 |
+| 校验 | 导入时 | 单文件 ≤ 64 MiB；类名必须匹配 `[A-Za-z_$][A-Za-z0-9_$.]*`；JAR 内必须存在该类且实现 `java.sql.Driver`；非 JDBC 产品（MongoDB/ES/HBase/Neo4j/InfluxDB）拒绝 |
+| 加载 | `DriverClassLoader`（child-first） | `java.*`/`javax.*`/`sun.*`/`com.sun.*` 与 slf4j、logback、Spring、Jackson 一律父加载，避免驱动自带的旧版本覆盖宿主 |
+| 连接 | `JdbcUtil.getConnection(ds, secret, importedDriver)` | 有导入驱动时直接调 `Driver.connect(url, props)`（绕开 `DriverManager` 的调用方类加载器校验）；无导入驱动且类不在类路径时抛 `SQLException`「请先在系统配置-驱动管理导入 …」 |
+| URL | 可选 `urlTemplate` | 支持 `{host}`/`{port}`/`{database}`；留空时用产品内置规则。GBase 8s 内置为 `jdbc:gbasedbt-sqli://{host}:{port}/{database}`（厂商驱动只接受该子协议，实测 `jdbc:gbase8s://` 会被拒绝）；需要服务器名时用模板追加 `:GBASEDBTSERVER=<name>` |
+| 替换/移除 | Windows 文件占用 | 已加载的 JAR 被类加载器持有，无法原地覆盖：替换时优先复用 `driver.jar`，失败则改用 `driver-<sha256前12位>.jar`；移除时先删 `driver.properties`（防重启复活）再尽力删文件，被占用则留到下次导入/重启清理 |
+| 管理入口 | `GET/POST/DELETE /drivers` | 仅 `ADMIN`；前端「系统管理 → 驱动管理」（`/config/drivers`）展示每个 JDBC 产品的 `BUNDLED`/`IMPORTED`/`MISSING` 状态 |
+| 元数据 | `AntDbMetadataExtractor` / `GBase8aMetadataExtractor` / `GBase8sMetadataExtractor` / `OscarMetadataExtractor` | 只用 JDBC 标准元数据接口，不猜厂商系统视图；拿到真实实例后再决定是否切换为专用采集器 |
+
+默认驱动类名与端口（可在导入时用 `driverClass` 覆盖）：
+
+| 产品 | 默认驱动类 | URL scheme | 默认端口 | 目标 DDL |
+|---|---|---|---|---|
+| ANTDB | `org.postgresql.Driver` | postgresql | 5432 | 是 |
+| GBASE8A | `com.gbase.jdbc.Driver` | gbase | 5258 | 是 |
+| GBASE8S | `com.gbasedbt.jdbc.Driver` | gbasedbt-sqli | 9088 | 否 |
+| OSCAR | `com.oscar.Driver` | oscar | 2003 | 否 |
+
+> [!IMPORTANT]
+> 导入驱动只解决「驱动可用」，不等于「已支持迁移」。四者的 `Verification` 仍为 `RESEARCHED`，前端显示「未验证」；只有拿到真实实例跑通连接/元数据/DDL/回读后，才能升级标签。
+
+### 4.1 已取得的厂商驱动（真实契约实测）
+
+| 产品 | Maven 坐标 | 文件 | 驱动类 | 实测版本 | SHA-256 |
+|---|---|---|---|---|---|
+| GBase 8s | `com.gbasedbt:jdbc:3.6.3.32` | `gbasedbtjdbc-3.6.3.32.jar` | `com.gbasedbt.jdbc.Driver` | 3.6.3_3X2_1_377ee9（server 8.8） | `d6049f4cbe04dda26456a4d31070f140d75959dc4eb47bad95b0ef3e81b88654` |
+| 神通 OSCAR | `com.shentongdata:oscarJDBC8:4.1.152` | `oscarJDBC8-4.1.152.jar` | `com.oscar.Driver` | driver 7.20 / DB 7.1 | `f53e80ec4bd1c32cd62b2bfe2f7f83b3e7608735f36c3a017f6c31263cd9b564` |
+
+两个坐标均可在 Maven 中央仓库直接下载（`repo1.maven.org/maven2/com/gbasedbt/jdbc/`、`/com/shentongdata/oscarJDBC8/`）。驱动 JAR 属闭源厂商产物，**不入仓库**：本地放到 `vendor-jdbc-drivers/` 或设 `SQLMANAGER_VENDOR_DRIVER_DIR` 后，`VendorJdbcDriverContractTest` 才会执行（缺失时自动跳过）。
+
+仍需厂商官网获取：
+
+| 产品 | 下载地址 | 典型文件 | 驱动类 | URL |
+|---|---|---|---|---|
+| AntDB | `http://www.antdb.net/download`（文件服务器 `http://120.55.76.224/files/jdbc/`） | `AntDB-2.0.4.jre8.jar` | `org.postgresql.Driver` | `jdbc:antdb://host:port/dbname?grammar=oracle` |
+| GBase 8a | `https://www.gbase.cn/download/gbase-8a?category=DRIVER_PACKAGE` | `gbase-connector-java-9.5.0.jar`（建议 ≥ 9.5.0.7） | `com.gbase.jdbc.Driver` | `jdbc:gbase://host:port/dbname?characterEncoding=utf8` |
+
+> [!IMPORTANT]
+> 导入驱动只解决「驱动可用」，不等于「已支持迁移」。四者的 `Verification` 仍为 `RESEARCHED`，前端显示「未验证」；只有拿到真实实例跑通连接/元数据/DDL/回读后，才能升级标签。
+
+## 5. 未验证
+
+- 真实 AntDB / GBase 8a / GBase 8s / 神通 OSCAR **实例**连接与元数据/DDL/写入（缺安装包与授权）。驱动导入链路已用模拟厂商驱动 + 真实 PostgreSQL 端到端验证；**GBase 8s 与 OSCAR 已用厂商真实驱动验证加载与 URL 契约（无实例，仅到 `acceptsURL`/连接拒绝层面）**；AntDB / GBase 8a 仍未用厂商真实驱动验过。
 - DBX-04 云数仓（Spark SQL/MaxCompute/Hologres/Snowflake/BigQuery/Redshift/Databricks）缺兼容驱动（Spark 需 hive-jdbc 3.1.x）或云凭据/网络。
 - DBX-05 非关系型（MongoDB/Elasticsearch/Neo4j/HBase/InfluxDB）已完成独立连接器实测，见 `DBX-07-CAPABILITY-MATRIX.md` §4.1，但尚未接入 ETL worker 编排链路。
 - **TDengine 时区口径未固化**：REST 驱动没有可用的 `timezone` 参数，瞬间正确性依赖 JVM 默认时区与服务端时区一致。部署时必须保证二者相同，否则写入会整体偏移；该约束写入能力矩阵，不作为已解决。

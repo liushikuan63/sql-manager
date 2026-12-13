@@ -25,6 +25,12 @@ spring:
   application:
     name: sql-manager-backend
 
+  servlet:
+    multipart:
+      # 驱动 JAR 通过管理页上传；业务代码另有 64 MiB 上限校验。
+      max-file-size: 64MB
+      max-request-size: 64MB
+
   # ===== 数据源配置 =====
   datasource:
     url: ${APP_DB_URL:}
@@ -212,6 +218,10 @@ migration:
   adaptive-interval-max: 5000           # 最大间隔毫秒（负载高时最多等 5 秒）
   adaptive-interval-increment: 200      # 每次调整的步进毫秒（逐步增减，避免抖动）
   adaptive-interval-slow-threshold-ms: 3000    # 慢判定阈值（毫秒），读/写任一超过此值视为慢，加大间隔
+
+# JDBC 外部驱动库目录（不随构建分发；管理员可在系统配置-驱动管理导入）
+sqlmanager:
+  driver-dir: ${SQLMANAGER_DRIVER_DIR:./data/jdbc-drivers}
 
 # 日志配置
 logging:

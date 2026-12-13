@@ -110,6 +110,12 @@ const routes = [
     meta: { titleKey: 'routes.typeMapping', icon: 'Switch' }
   },
   {
+    path: '/config/drivers',
+    name: 'JdbcDriverManagement',
+    component: () => import('@/views/config/DriverManagement.vue'),
+    meta: { titleKey: 'routes.driverManagement', icon: 'Upload', roles: ['ADMIN'] }
+  },
+  {
     path: '/config',
     name: 'SystemConfig',
     component: () => import('@/views/config/SystemConfig.vue'),

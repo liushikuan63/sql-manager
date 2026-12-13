@@ -22,6 +22,10 @@ class DataSourceCredentialWiringTest {
                     "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=", java.util.Collections.emptyMap(), true, true))
             .withBean(DataSourceCredentialReadService.class)
             .withBean(DataSourceCredentialResolver.class)
+            .withBean(com.sqlmanager.common.driver.JdbcDriverStore.class,
+                    () -> new com.sqlmanager.common.driver.JdbcDriverStore(
+                            java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"),
+                                    "sqlmanager-driver-wiring-test")))
             .withBean(JdbcConnectionFactory.class);
 
     @Test
