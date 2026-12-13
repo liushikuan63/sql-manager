@@ -458,6 +458,18 @@ export default {
       method: 'HTTP 方法',
       retryCount: '重试次数'
     },
+    p5: {
+      fieldName: '字段名',
+      addMaskField: '新增脱敏字段',
+      targetField: '目标字段',
+      expressionPlaceholder: '表达式 (如 COALESCE(a, 0) * 1.1)',
+      addExpression: '新增派生表达式',
+      sourceJsonField: '源 JSON 字段',
+      addExtraction: '新增 JSON 抽取项',
+      sourceField: '源字段',
+      delimiter: '分隔符（留空按 JSON 数组）',
+      maxExpand: '单行最大展开数'
+    },
     noFlows: '暂无作业；有操作权限的账号可以创建草稿。',
     total: '共 {total} 条',
     revision: '草稿修订号',

@@ -119,17 +119,13 @@ final class SnapshotPlan {
         long connectionId = WorkerJson.integer(node, "connectionId", 1, Long.MAX_VALUE);
         String configHash = WorkerJson.hex(node, "configurationHash");
         String dialect = WorkerJson.text(node, "dialect", 16, false);
-        JdbcDialect jdbcDialect = switch (dialect) {
-            case "MYSQL" -> JdbcDialect.MYSQL8;
-            case "TIDB", "OCEANBASE", "GBASE8A" -> JdbcDialect.MYSQL8;
-            case "POSTGRESQL" -> JdbcDialect.POSTGRESQL16;
-            case "KINGBASE", "OPENGAUSS", "ANTDB", "POLARDB_PG" -> JdbcDialect.POSTGRESQL16;
-            default -> throw WorkerJson.invalid();
-        };
+        JdbcDialect jdbcDialect = JdbcDialect.fromProtocolName(dialect);
+        if (jdbcDialect == null) throw WorkerJson.invalid();
         int major = (int) WorkerJson.integer(node, "serverMajorVersion", 1, Integer.MAX_VALUE);
-        if (major != (jdbcDialect == JdbcDialect.MYSQL8 ? 8 : 16)) throw WorkerJson.invalid();
+        if (jdbcDialect == JdbcDialect.MYSQL8 && major != 8) throw WorkerJson.invalid();
+        if (jdbcDialect == JdbcDialect.POSTGRESQL16 && major != 16) throw WorkerJson.invalid();
         String catalog = WorkerJson.identifier(node, "catalog", false);
-        String schema = WorkerJson.identifier(node, "schema", jdbcDialect == JdbcDialect.MYSQL8);
+        String schema = WorkerJson.identifier(node, "schema", jdbcDialect.usesCatalogAsSchema());
         if (jdbcDialect == JdbcDialect.MYSQL8 && !schema.isEmpty()) throw WorkerJson.invalid();
         String name = WorkerJson.identifier(node, "table", false);
         List<JdbcColumn> columns = new ArrayList<>();
@@ -162,7 +158,7 @@ final class SnapshotPlan {
             if (!key.isTextual() || !metadata.containsKey(key.textValue())) throw WorkerJson.invalid();
             keys.add(key.textValue());
         }
-        JdbcTable table = new JdbcTable(jdbcDialect, jdbcDialect == JdbcDialect.MYSQL8 ? catalog : schema, name, columns, keys);
+        JdbcTable table = new JdbcTable(jdbcDialect, jdbcDialect.usesCatalogAsSchema() ? catalog : schema, name, columns, keys);
         List<String> watermarkColumns = new ArrayList<>();
         String watermarkMode = null;
         if (source && node.has("watermarkMode")) {

@@ -174,6 +174,12 @@ public final class EtlChainContract {
             case "DATE":
                 dateOperations(config);
                 return;
+            case "MASK":
+            case "EXPRESSION":
+            case "JSON_EXTRACT":
+            case "UNNEST":
+                EtlP5TransformContract.validateConfig(kind, config);
+                return;
             case "NULL_POLICY":
                 nullPolicy(config);
                 return;

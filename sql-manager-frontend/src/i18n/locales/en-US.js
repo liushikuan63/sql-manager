@@ -458,6 +458,18 @@ export default {
       method: 'HTTP Method',
       retryCount: 'Retry Count'
     },
+    p5: {
+      fieldName: 'Field Name',
+      addMaskField: 'Add Mask Field',
+      targetField: 'Target Field',
+      expressionPlaceholder: 'Expression (e.g. COALESCE(a, 0) * 1.1)',
+      addExpression: 'Add Expression',
+      sourceJsonField: 'Source JSON Field',
+      addExtraction: 'Add Extraction',
+      sourceField: 'Source Field',
+      delimiter: 'Delimiter (blank = JSON array)',
+      maxExpand: 'Max Expand Per Row'
+    },
     noFlows: 'No jobs yet. An operator can create a draft.',
     total: '{total} records',
     revision: 'Draft revision',

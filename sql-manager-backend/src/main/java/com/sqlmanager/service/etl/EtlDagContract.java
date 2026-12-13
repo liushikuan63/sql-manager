@@ -29,7 +29,11 @@ final class EtlDagContract {
             EtlRouteOutboundContract.KAFKA_SINK,
             EtlRouteOutboundContract.RABBITMQ_SINK,
             EtlRouteOutboundContract.ROCKETMQ_SINK,
-            EtlRouteOutboundContract.HTTP_SINK));
+            EtlRouteOutboundContract.HTTP_SINK,
+            EtlP5TransformContract.MASK,
+            EtlP5TransformContract.EXPRESSION,
+            EtlP5TransformContract.JSON_EXTRACT,
+            EtlP5TransformContract.UNNEST));
 
     private EtlDagContract() { }
 

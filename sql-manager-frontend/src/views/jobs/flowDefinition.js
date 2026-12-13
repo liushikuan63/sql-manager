@@ -23,6 +23,8 @@ export function dateFieldUnits(type) {
   return ['LOCAL_DATETIME', 'INSTANT'].includes(type) ? [...dateUnits] : []
 }
 const valueTransformKinds = ['STRING', 'NUMBER', 'TEXT', 'DATE']
+export const p5TransformKinds = Object.freeze(['MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST'])
+export const maskStrategies = Object.freeze(['PHONE', 'ID_CARD', 'EMAIL', 'BANK_CARD', 'NAME', 'SHA256', 'CUSTOM'])
 export const numberActions = Object.freeze(['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE', 'ABS', 'NEGATE'])
 export const numberRoundingModes = Object.freeze(['UP', 'DOWN', 'CEILING', 'FLOOR', 'HALF_UP', 'HALF_DOWN', 'HALF_EVEN', 'UNNECESSARY'])
 export const binaryNumberAction = action => ['ADD', 'SUBTRACT', 'MULTIPLY', 'DIVIDE'].includes(action)
@@ -697,6 +699,18 @@ export function emptyFileDagConfig(kind) {
   if (kind === 'HTTP_SINK') {
     return { url: 'https://hooks.example.com/ingest', method: 'POST', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
   }
+  if (kind === 'MASK') {
+    return { fields: [{ field: 'phone', strategy: 'PHONE' }] }
+  }
+  if (kind === 'EXPRESSION') {
+    return { fields: [{ target: 'total_amount', type: 'DECIMAL', expression: 'COALESCE(amount, 0) * 1.1' }] }
+  }
+  if (kind === 'JSON_EXTRACT') {
+    return { sourceField: 'payload', onError: 'NULL', extractions: [{ path: '$.user.name', target: 'user_name', type: 'STRING' }] }
+  }
+  if (kind === 'UNNEST') {
+    return { sourceField: 'tags', targetField: 'tag', delimiter: ',', keepEmpty: false, maxExpandPerRow: 1000 }
+  }
   if (kind === 'SUBFLOW') {
     // §8: `flowId` stays empty so a draft can be created first; preflight/publish reject it until a
     // published flow id is entered, exactly like a blank-name LOOKUP draft.
@@ -729,6 +743,23 @@ export function validFileDagConfig(kind, config) {
   if (kind === 'SUBFLOW') return validSubflowConfig(config)
   if (kind === 'ROUTE') return validRouteConfig(config)
   if (outboundSinkKinds.includes(kind)) return validOutboundSinkConfig(kind, config)
+  if (kind === 'MASK') {
+    return object(config) && Array.isArray(config.fields) && config.fields.length >= 1 && config.fields.length <= 64
+      && config.fields.every(f => object(f) && typeof f.field === 'string' && f.field.trim().length > 0 && maskStrategies.includes(f.strategy))
+  }
+  if (kind === 'EXPRESSION') {
+    return object(config) && Array.isArray(config.fields) && config.fields.length >= 1 && config.fields.length <= 64
+      && config.fields.every(f => object(f) && typeof f.target === 'string' && f.target.trim().length > 0 && typeof f.expression === 'string' && f.expression.trim().length > 0)
+  }
+  if (kind === 'JSON_EXTRACT') {
+    return object(config) && typeof config.sourceField === 'string' && config.sourceField.trim().length > 0
+      && Array.isArray(config.extractions) && config.extractions.length >= 1 && config.extractions.length <= 64
+      && config.extractions.every(e => object(e) && typeof e.path === 'string' && e.path.startsWith('$.') && typeof e.target === 'string' && e.target.trim().length > 0)
+  }
+  if (kind === 'UNNEST') {
+    return object(config) && typeof config.sourceField === 'string' && config.sourceField.trim().length > 0
+      && typeof config.targetField === 'string' && config.targetField.trim().length > 0
+  }
   if (kind === 'STRING') return object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
     && config.fields.length >= 1 && config.fields.length <= 256
     && new Set(config.fields.map(field => field?.name)).size === config.fields.length

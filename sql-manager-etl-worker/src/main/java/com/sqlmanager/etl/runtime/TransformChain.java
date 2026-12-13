@@ -113,6 +113,10 @@ final class TransformChain {
                         if (!statefulEnabled) throw invalid();
                         yield groupBy(current, config, maxValueBytes);
                     }
+                    case "MASK" -> maskStage(current, config);
+                    case "EXPRESSION" -> expressionStage(current, config);
+                    case "JSON_EXTRACT" -> jsonExtractStage(current, config);
+                    case "UNNEST" -> unnestStage(current, config);
                     default -> throw invalid();
                 };
                 if (!stage.specs().equals(fields(WorkerJson.array(step, "outputFields", 1, 256)))) throw invalid();
@@ -324,6 +328,30 @@ final class TransformChain {
                 // Budget breaches are STATE_LIMIT_EXCEEDED, never a silent drop or a partial output.
                 if (metrics != null) metrics.input(bound.nodeId(), 1);
                 states.get(index).accept(row);
+                return;
+            }
+            if (stage.flatMap() != null) {
+                List<TypedRecord> expanded;
+                try {
+                    expanded = stage.flatMap().apply(row);
+                    for (TypedRecord item : expanded) {
+                        check(stage.schema(), stage.specs(), item, maxValueBytes);
+                    }
+                } catch (RuntimeException rejected) {
+                    if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
+                            new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                                    rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
+                                    rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
+                    throw valueInvalid();
+                }
+                if (expanded.isEmpty()) {
+                    if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.DROPPED, 1, null);
+                } else {
+                    if (metrics != null) metrics.record(bound.nodeId(), NodeMetrics.Outcome.OUTPUT, expanded.size(), null);
+                    for (TypedRecord item : expanded) {
+                        push(index + 1, item, out);
+                    }
+                }
                 return;
             }
             TypedRecord next;
@@ -1469,19 +1497,191 @@ final class TransformChain {
     }
 
     @FunctionalInterface private interface Operator { TypedRecord apply(TypedRecord row); }
+    @FunctionalInterface private interface FlatMapOperator { List<TypedRecord> apply(TypedRecord row); }
     @FunctionalInterface private interface Predicate { Truth test(TypedRecord row); }
     private enum Truth { TRUE, FALSE, UNKNOWN }
     private record AssertionRule(Predicate predicate, AssertionQualityPolicy policy, Integer fieldIndex) { }
     private record Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
-                         AssertionRule assertion, StateFactory stateful) {
+                         AssertionRule assertion, StateFactory stateful, FlatMapOperator flatMap) {
         private Stage { specs = List.copyOf(specs); }
         private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator) {
-            this(schema, specs, operator, null, null);
+            this(schema, specs, operator, null, null, null);
         }
         private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
                       AssertionRule assertion) {
-            this(schema, specs, operator, assertion, null);
+            this(schema, specs, operator, assertion, null, null);
         }
+        private Stage(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> specs, Operator operator,
+                      AssertionRule assertion, StateFactory stateful) {
+            this(schema, specs, operator, assertion, stateful, null);
+        }
+    }
+
+    // ---------------------------------------------------------------- P5 operators (MASK / EXPRESSION / JSON_EXTRACT / UNNEST)
+
+    private static Stage maskStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
+        WorkerJson.allowed(config, "rules");
+        ArrayNode rulesNode = WorkerJson.array(config, "rules", 1, 64);
+        RecordSchema schema = RecordSnapshotSupport.schema(input);
+        record MaskRule(int idx, TransformOperatorsP5.MaskStrategy strategy, String salt,
+                        int prefixKeep, int suffixKeep, char maskChar) { }
+        List<MaskRule> rules = new ArrayList<>();
+        for (JsonNode r : rulesNode) {
+            WorkerJson.allowed(r, "field", "strategy", "salt", "prefixKeep", "suffixKeep", "maskChar");
+            String field = WorkerJson.identifier(r, "field", false);
+            int idx = schema.indexOf(field);
+            if (idx < 0 || input.get(idx).field().type() != ValueType.STRING) throw invalid();
+            TransformOperatorsP5.MaskStrategy strategy = TransformOperatorsP5.MaskStrategy.valueOf(
+                    WorkerJson.text(r, "strategy", 32, false).toUpperCase(Locale.ROOT));
+            String salt = r.has("salt") && !r.get("salt").isNull() ? WorkerJson.text(r, "salt", 128, true) : "";
+            int prefixKeep = (int) SnapshotPlan.optionalInteger(r, "prefixKeep", 2, 0, 64);
+            int suffixKeep = (int) SnapshotPlan.optionalInteger(r, "suffixKeep", 2, 0, 64);
+            String mc = r.has("maskChar") && !r.get("maskChar").isNull() ? WorkerJson.text(r, "maskChar", 1, false) : "*";
+            char maskChar = mc.isEmpty() ? '*' : mc.charAt(0);
+            rules.add(new MaskRule(idx, strategy, salt, prefixKeep, suffixKeep, maskChar));
+        }
+        return new Stage(schema, input, row -> {
+            Object[] values = new Object[input.size()];
+            for (int i = 0; i < values.length; i++) values[i] = row.get(i);
+            for (MaskRule rule : rules) {
+                Object v = values[rule.idx];
+                if (v != null) {
+                    values[rule.idx] = TransformOperatorsP5.applyMask(
+                            v.toString(), rule.strategy, rule.salt, rule.prefixKeep, rule.suffixKeep, rule.maskChar);
+                }
+            }
+            return new TypedRecord(schema, java.util.Arrays.asList(values));
+        });
+    }
+
+    private static Stage expressionStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
+        WorkerJson.allowed(config, "rules");
+        ArrayNode rulesNode = WorkerJson.array(config, "rules", 1, 32);
+        List<RecordSnapshotSupport.FieldSpec> outSpecs = new ArrayList<>(input);
+        Map<String, Integer> nameToIdx = new LinkedHashMap<>();
+        for (int i = 0; i < outSpecs.size(); i++) nameToIdx.put(outSpecs.get(i).field().name(), i);
+
+        record ExprRule(int targetIdx, SafeExpressionEvaluator evaluator, ValueType type) { }
+        List<ExprRule> compiled = new ArrayList<>();
+        for (JsonNode r : rulesNode) {
+            WorkerJson.allowed(r, "targetField", "expression", "type", "maxLength", "precision", "scale");
+            String target = WorkerJson.identifier(r, "targetField", false);
+            String expr = WorkerJson.text(r, "expression", SafeExpressionEvaluator.MAX_EXPRESSION_LENGTH, false);
+            SafeExpressionEvaluator evaluator = SafeExpressionEvaluator.compile(expr);
+            ValueType type = ValueType.valueOf(WorkerJson.text(r, "type", 32, false).toUpperCase(Locale.ROOT));
+            Integer idx = nameToIdx.get(target);
+            if (idx == null) {
+                int maxLen = (int) SnapshotPlan.optionalInteger(r, "maxLength", 256, 1, 65536);
+                int prec = (int) SnapshotPlan.optionalInteger(r, "precision", 18, 1, 38);
+                int scale = (int) SnapshotPlan.optionalInteger(r, "scale", 4, 0, 18);
+                FieldDefinition fd = new FieldDefinition(target, type, true,
+                        type == ValueType.DECIMAL ? prec : null, type == ValueType.DECIMAL ? scale : null);
+                outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+                idx = outSpecs.size() - 1;
+                nameToIdx.put(target, idx);
+            }
+            compiled.add(new ExprRule(idx, evaluator, type));
+        }
+        RecordSchema outSchema = RecordSnapshotSupport.schema(outSpecs);
+        return new Stage(outSchema, outSpecs, row -> {
+            Object[] values = new Object[outSpecs.size()];
+            for (int i = 0; i < input.size(); i++) values[i] = row.get(i);
+            for (ExprRule rule : compiled) {
+                Object raw = rule.evaluator.evaluate(row);
+                values[rule.targetIdx] = TransformOperatorsP5.coerce(raw, rule.type);
+            }
+            return new TypedRecord(outSchema, java.util.Arrays.asList(values));
+        });
+    }
+
+    private static Stage jsonExtractStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
+        WorkerJson.allowed(config, "sourceField", "extractions", "onError");
+        String defaultSource = config.has("sourceField") && !config.get("sourceField").isNull()
+                ? WorkerJson.identifier(config, "sourceField", false) : null;
+        String defaultOnError = config.has("onError") && !config.get("onError").isNull()
+                ? WorkerJson.text(config, "onError", 16, false) : "NULL";
+        ArrayNode extNode = WorkerJson.array(config, "extractions", 1, 64);
+
+        List<RecordSnapshotSupport.FieldSpec> outSpecs = new ArrayList<>(input);
+        Map<String, Integer> nameToIdx = new LinkedHashMap<>();
+        for (int i = 0; i < outSpecs.size(); i++) nameToIdx.put(outSpecs.get(i).field().name(), i);
+
+        record ExtractRule(int srcIdx, String path, int targetIdx, ValueType type, String onError, String defaultValue) { }
+        List<ExtractRule> rules = new ArrayList<>();
+        for (JsonNode e : extNode) {
+            WorkerJson.allowed(e, "sourceField", "path", "targetField", "type", "onError", "defaultValue", "maxLength");
+            String srcField = e.has("sourceField") && !e.get("sourceField").isNull()
+                    ? WorkerJson.identifier(e, "sourceField", false) : defaultSource;
+            if (srcField == null || !nameToIdx.containsKey(srcField)) throw invalid();
+            int srcIdx = nameToIdx.get(srcField);
+            String path = WorkerJson.text(e, "path", 256, false);
+            String target = WorkerJson.identifier(e, "targetField", false);
+            ValueType type = e.has("type") && !e.get("type").isNull()
+                    ? ValueType.valueOf(WorkerJson.text(e, "type", 32, false).toUpperCase(Locale.ROOT))
+                    : ValueType.STRING;
+            String onError = e.has("onError") && !e.get("onError").isNull()
+                    ? WorkerJson.text(e, "onError", 16, false) : defaultOnError;
+            String defaultVal = e.has("defaultValue") && !e.get("defaultValue").isNull()
+                    ? WorkerJson.text(e, "defaultValue", 1024, true) : null;
+            Integer targetIdx = nameToIdx.get(target);
+            if (targetIdx == null) {
+                int maxLen = (int) SnapshotPlan.optionalInteger(e, "maxLength", 1024, 1, 65536);
+                FieldDefinition fd = new FieldDefinition(target, type, true,
+                        type == ValueType.DECIMAL ? 18 : null, type == ValueType.DECIMAL ? 4 : null);
+                outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+                targetIdx = outSpecs.size() - 1;
+                nameToIdx.put(target, targetIdx);
+            }
+            rules.add(new ExtractRule(srcIdx, path, targetIdx, type, onError, defaultVal));
+        }
+        RecordSchema outSchema = RecordSnapshotSupport.schema(outSpecs);
+        return new Stage(outSchema, outSpecs, row -> {
+            Object[] values = new Object[outSpecs.size()];
+            for (int i = 0; i < input.size(); i++) values[i] = row.get(i);
+            for (ExtractRule rule : rules) {
+                Object srcVal = row.get(rule.srcIdx);
+                String extracted = TransformOperatorsP5.extractJsonPath(
+                        srcVal == null ? null : srcVal.toString(), rule.path, rule.onError, rule.defaultValue);
+                values[rule.targetIdx] = TransformOperatorsP5.coerce(extracted, rule.type);
+            }
+            return new TypedRecord(outSchema, java.util.Arrays.asList(values));
+        });
+    }
+
+    private static Stage unnestStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
+        WorkerJson.allowed(config, "sourceField", "targetField", "indexField", "delimiter",
+                "keepEmpty", "maxExpandPerRow", "targetType", "maxLength");
+        RecordSchema inSchema = RecordSnapshotSupport.schema(input);
+        String sourceField = WorkerJson.identifier(config, "sourceField", false);
+        if (inSchema.indexOf(sourceField) < 0) throw invalid();
+        String targetField = WorkerJson.identifier(config, "targetField", false);
+        String indexField = config.has("indexField") && !config.get("indexField").isNull()
+                && !config.get("indexField").asText().isBlank()
+                ? WorkerJson.identifier(config, "indexField", false) : null;
+        String delimiter = config.has("delimiter") && !config.get("delimiter").isNull()
+                ? WorkerJson.text(config, "delimiter", 16, true) : null;
+        boolean keepEmpty = config.has("keepEmpty") && WorkerJson.bool(config, "keepEmpty");
+        int maxExpand = (int) SnapshotPlan.optionalInteger(config, "maxExpandPerRow",
+                TransformOperatorsP5.DEFAULT_MAX_UNNEST, 1, TransformOperatorsP5.MAX_UNNEST_LIMIT);
+        ValueType targetType = config.has("targetType") && !config.get("targetType").isNull()
+                ? ValueType.valueOf(WorkerJson.text(config, "targetType", 32, false).toUpperCase(Locale.ROOT))
+                : ValueType.STRING;
+        int maxLen = (int) SnapshotPlan.optionalInteger(config, "maxLength", 1024, 1, 65536);
+
+        List<RecordSnapshotSupport.FieldSpec> outSpecs = new ArrayList<>(input);
+        if (inSchema.indexOf(targetField) < 0) {
+            FieldDefinition fd = new FieldDefinition(targetField, targetType, true,
+                    targetType == ValueType.DECIMAL ? 18 : null, targetType == ValueType.DECIMAL ? 4 : null);
+            outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+        }
+        if (indexField != null && inSchema.indexOf(indexField) < 0) {
+            FieldDefinition fd = new FieldDefinition(indexField, ValueType.INT64, true, null, null);
+            outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, 0, 0));
+        }
+        RecordSchema outSchema = RecordSnapshotSupport.schema(outSpecs);
+        return new Stage(outSchema, outSpecs, null, null, null,
+                row -> TransformOperatorsP5.expandUnnest(row, outSchema, sourceField, targetField,
+                        indexField, delimiter, keepEmpty, maxExpand));
     }
     private record BoundStage(String nodeId, String kind, Stage stage) { }
     /** Numeric attribution only; never retain the operator exception or its potentially sensitive message. */

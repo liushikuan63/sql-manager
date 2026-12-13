@@ -159,6 +159,58 @@
           <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
+
+      <template v-else-if="node.kind === 'MASK'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
+          <input :value="item.field || ''" :disabled="disabled" :placeholder="t('jobs.p5.fieldName')" @input="updateListItem('fields', idx, 'field', $event.target.value)">
+          <select :value="item.strategy || 'PHONE'" :disabled="disabled" @change="updateListItem('fields', idx, 'strategy', $event.target.value)">
+            <option v-for="s in maskStrategies" :key="s" :value="s">{{ s }}</option>
+          </select>
+          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('fields', idx)">×</button>
+        </div>
+        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('fields', { field: '', strategy: 'PHONE' })">+ {{ t('jobs.p5.addMaskField') }}</button>
+      </template>
+
+      <template v-else-if="node.kind === 'EXPRESSION'">
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
+          <input :value="item.target || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('fields', idx, 'target', $event.target.value)">
+          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('fields', idx, 'type', $event.target.value)">
+            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+          </select>
+          <input :value="item.expression || ''" :disabled="disabled" :placeholder="t('jobs.p5.expressionPlaceholder')" @input="updateListItem('fields', idx, 'expression', $event.target.value)">
+          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('fields', idx)">×</button>
+        </div>
+        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('fields', { target: '', type: 'STRING', expression: '' })">+ {{ t('jobs.p5.addExpression') }}</button>
+      </template>
+
+      <template v-else-if="node.kind === 'JSON_EXTRACT'">
+        <div class="dsf-row">
+          <input :value="node.config?.sourceField || ''" :disabled="disabled" :placeholder="t('jobs.p5.sourceJsonField')" @input="updateField('sourceField', $event.target.value)">
+          <select :value="node.config?.onError || 'NULL'" :disabled="disabled" @change="updateField('onError', $event.target.value)">
+            <option value="NULL">NULL</option>
+            <option value="DEFAULT">DEFAULT</option>
+            <option value="REJECT">REJECT</option>
+          </select>
+        </div>
+        <div v-for="(item, idx) in listOf('extractions')" :key="idx" class="dsf-row">
+          <input :value="item.path || ''" :disabled="disabled" placeholder="$.user.name" @input="updateListItem('extractions', idx, 'path', $event.target.value)">
+          <input :value="item.target || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('extractions', idx, 'target', $event.target.value)">
+          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('extractions', idx, 'type', $event.target.value)">
+            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+          </select>
+          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('extractions', idx)">×</button>
+        </div>
+        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('extractions', { path: '$.', target: '', type: 'STRING' })">+ {{ t('jobs.p5.addExtraction') }}</button>
+      </template>
+
+      <template v-else-if="node.kind === 'UNNEST'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.p5.sourceField') }}<input :value="node.config?.sourceField || ''" :disabled="disabled" @input="updateField('sourceField', $event.target.value)"></label>
+          <label>{{ t('jobs.p5.targetField') }}<input :value="node.config?.targetField || ''" :disabled="disabled" @input="updateField('targetField', $event.target.value)"></label>
+          <label>{{ t('jobs.p5.delimiter') }}<input :value="node.config?.delimiter || ''" :disabled="disabled" placeholder=", (optional)" @input="updateField('delimiter', $event.target.value)"></label>
+          <label>{{ t('jobs.p5.maxExpand') }}<input type="number" min="1" max="10000" :value="node.config?.maxExpandPerRow ?? 1000" :disabled="disabled" @input="updateField('maxExpandPerRow', Number($event.target.value))"></label>
+        </div>
+      </template>
     </template>
 
     <div v-show="jsonMode || forceJson || !supportsStructured" class="dsf-json-panel">
@@ -170,7 +222,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { cloneJson, fieldTypes } from './flowDefinition'
+import { cloneJson, fieldTypes, maskStrategies } from './flowDefinition'
 
 const props = defineProps({
   node: { type: Object, required: true },
@@ -181,7 +233,7 @@ const emit = defineEmits(['update:config'])
 const { t } = useI18n()
 
 const jsonMode = ref(false)
-const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK']
+const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST']
 const filterOps = ['EQ', 'NE', 'GT', 'GE', 'LT', 'LE', 'IN', 'IS_NULL', 'IS_NOT_NULL']
 const stringActions = ['TRIM', 'UPPER', 'LOWER']
 const textActions = ['TRIM', 'UPPER', 'LOWER', 'REPLACE', 'SUBSTRING']
