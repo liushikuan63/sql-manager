@@ -3341,7 +3341,7 @@ function applyFlowTemplate(templateId) {
   if (!draft) return
   Object.assign(form, draft)
   activeTab.value = 'design'
-  noticeMessage.value = t('jobs.templates.applied', { name: draft.name })
+  noticeMessage.value = { key: 'jobs.templates.applied', params: { name: draft.name } }
 }
 watch(form, () => {
   if (hydrating) return
