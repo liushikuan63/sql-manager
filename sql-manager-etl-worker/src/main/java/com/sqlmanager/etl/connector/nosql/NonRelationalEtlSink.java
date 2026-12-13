@@ -1,0 +1,119 @@
+package com.sqlmanager.etl.connector.nosql;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.Socket;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * P7 Non-relational ETL sink helpers for Elasticsearch (_bulk NDJSON),
+ * MongoDB (HTTP Data API / proxy), and Redis (pure-Java RESP over TCP).
+ */
+public final class NonRelationalEtlSink {
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    private NonRelationalEtlSink() {
+    }
+
+    /**
+     * Writes a batch of documents to Elasticsearch using the standard _bulk NDJSON API.
+     */
+    public static int writeElasticsearchBulk(
+            String endpointUrl,
+            String indexName,
+            String idField,
+            List<Map<String, Object>> docs,
+            String bearerToken) throws IOException {
+        if (docs == null || docs.isEmpty()) {
+            return 0;
+        }
+        StringBuilder ndjson = new StringBuilder();
+        for (Map<String, Object> doc : docs) {
+            StringBuilder meta = new StringBuilder("{\"index\":{\"_index\":\"").append(indexName).append("\"");
+            if (idField != null && !idField.isEmpty() && doc.get(idField) != null) {
+                meta.append(",\"_id\":\"").append(String.valueOf(doc.get(idField)).replace("\"", "\\\"")).append("\"");
+            }
+            meta.append("}}");
+            ndjson.append(meta).append('\n');
+            ndjson.append(MAPPER.writeValueAsString(doc)).append('\n');
+        }
+        String urlStr = endpointUrl.endsWith("/") ? endpointUrl + "_bulk" : endpointUrl + "/_bulk";
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setRequestMethod("POST");
+        conn.setConnectTimeout(5000);
+        conn.setReadTimeout(15000);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/x-ndjson; charset=UTF-8");
+        if (bearerToken != null && !bearerToken.isEmpty()) {
+            conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        }
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(ndjson.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        int code = conn.getResponseCode();
+        conn.disconnect();
+        if (code < 200 || code >= 300) {
+            throw new IOException("Elasticsearch _bulk failed with HTTP " + code);
+        }
+        return docs.size();
+    }
+
+    /**
+     * Writes key-value records to Redis using pure-Java RESP protocol (SET key value [EX ttl]).
+     */
+    public static int writeRedisBatch(
+            String host,
+            int port,
+            String keyPrefix,
+            String keyField,
+            int ttlSeconds,
+            List<Map<String, Object>> records) throws IOException {
+        if (records == null || records.isEmpty()) {
+            return 0;
+        }
+        int written = 0;
+        try (Socket socket = new Socket(host, port)) {
+            socket.setSoTimeout(5000);
+            OutputStream os = socket.getOutputStream();
+            BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            for (Map<String, Object> rec : records) {
+                Object keyVal = rec.get(keyField);
+                if (keyVal == null) {
+                    continue;
+                }
+                String fullKey = (keyPrefix == null ? "" : keyPrefix) + keyVal;
+                String jsonVal = MAPPER.writeValueAsString(rec);
+                String cmd = ttlSeconds > 0
+                        ? respArray("SET", fullKey, jsonVal, "EX", String.valueOf(ttlSeconds))
+                        : respArray("SET", fullKey, jsonVal);
+                os.write(cmd.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                String resp = reader.readLine();
+                if (resp == null || !resp.startsWith("+")) {
+                    throw new IOException("Redis SET failed: " + resp);
+                }
+                written++;
+            }
+        }
+        return written;
+    }
+
+    private static String respArray(String... args) {
+        StringBuilder sb = new StringBuilder();
+        sb.append('*').append(args.length).append("\r\n");
+        for (String arg : args) {
+            byte[] b = arg.getBytes(StandardCharsets.UTF_8);
+            sb.append('$').append(b.length).append("\r\n").append(arg).append("\r\n");
+        }
+        return sb.toString();
+    }
+}

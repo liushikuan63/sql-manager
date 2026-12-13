@@ -1810,5 +1810,17 @@ export default {
     connectStream: '连接流',
     disconnectStream: '断开',
     noLogs: '暂无日志事件'
+  },
+  ecosystem: {
+    rejectDrawerTitle: '脏数据（Reject）查看与一键重放 · Run {runId}',
+    overrideField: '修正字段名（可选）',
+    overrideValue: '覆盖值',
+    replaySelected: '一键重放',
+    replaySummary: '已创建重放任务 {replayRunId}：成功 {replayed} 行，失败 {failed} 行',
+    replaySuccess: '脏数据重放任务已提交',
+    lineNo: '行号',
+    reason: '拒绝原因',
+    payload: '原始数据载荷',
+    loadFailed: '加载失败'
   }
 }

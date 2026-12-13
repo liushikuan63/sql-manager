@@ -1810,5 +1810,17 @@ export default {
     connectStream: 'Connect',
     disconnectStream: 'Disconnect',
     noLogs: 'No log events yet'
+  },
+  ecosystem: {
+    rejectDrawerTitle: 'Reject Inspection & One-Click Replay · Run {runId}',
+    overrideField: 'Override field (optional)',
+    overrideValue: 'Override value',
+    replaySelected: 'Replay Now',
+    replaySummary: 'Created replay run {replayRunId}: {replayed} replayed, {failed} failed',
+    replaySuccess: 'Reject replay submitted',
+    lineNo: 'Line',
+    reason: 'Reason',
+    payload: 'Raw Payload',
+    loadFailed: 'Load failed'
   }
 }

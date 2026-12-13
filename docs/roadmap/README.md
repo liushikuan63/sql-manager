@@ -36,7 +36,7 @@ flowchart LR
 | **P4** | [P4-sql-workbench-and-schema-governance.md](./P4-sql-workbench-and-schema-governance.md) | SQL 工作台 + 一键转 ETL + Schema Diff + 数据字典 / ER 图 | v10（查询历史/收藏表） | 无变更 | ✅ 已完成 |
 | **P5** | [P5-transforms-and-connectors.md](./P5-transforms-and-connectors.md) | `MASK` / `EXPRESSION` / `JSON_EXTRACT` / `UNNEST` + 多库 JDBC 方言 + HTTP 认证 | 无变更（复用 Secret） | `file-dag-v8` / `http-auth-v2` | ✅ 已完成 |
 | **P6** | [P6-alerting-orchestration-and-observability.md](./P6-alerting-orchestration-and-observability.md) | 告警通道与规则中心 + 作业 DAG 编排 + 自动重试 + SSE 实时日志 + 监控大盘 | v11（告警通道/规则/历史表） | Worker 事件/日志增强 | ✅ 已完成 |
-| **P7** | [P7-ecosystem-and-scale.md](./P7-ecosystem-and-scale.md) | Excel/Parquet + S3/OSS/MinIO + Mongo/ES/Redis ETL + 全链路 Reject 重放 + 磁盘溢出 | v12（可选：重放任务记录） | `file-dag-v9` / 新连接器 | 进行中 |
+| **P7** | [P7-ecosystem-and-scale.md](./P7-ecosystem-and-scale.md) | Excel/Parquet + S3/OSS/MinIO + Mongo/ES/Redis ETL + 全链路 Reject 重放 + 磁盘溢出 | 无破坏性变更（文件系统归档） | `file-dag-v9` / 新连接器 | ✅ 已完成 |
 
 ---
 
@@ -57,9 +57,8 @@ flowchart LR
 
 | 阶段 | 分支 / Worktree | 进度 | 验收证据 |
 |---|---|---|---|
-| P3 | `main` | ✅ 已完成 | 后端 JDK8 4119 绿；Worker JDK21 3360 绿（含真实 HttpServer 批处理/重试 + v7 多分支路由）；前端 lint/i18n/1701 测/build 全绿 |
-| P4 | `main` | 进行中 | 待验收 |
-| P4 | 待建 `feat/p4-sql-workbench` | 未开始 | — |
-| P5 | 待建 `feat/p5-transforms-connectors` | 未开始 | — |
-| P6 | 待建 `feat/p6-alerting-ops` | 未开始 | — |
-| P7 | 待建 `feat/p7-ecosystem-scale` | 未开始 | — |
+| P3 | `feat/p3-route-and-mq-sinks` (`5b6708f`) | ✅ 已完成 | 后端 JDK8 4119 绿；Worker JDK21 3360 绿；前端 lint/i18n/1701 测/build 全绿 |
+| P4 | `feat/p3-route-and-mq-sinks` (`21fa63f`) | ✅ 已完成 | SQL 工作台 + Schema Diff/数据字典/ER 图 + v10 迁移；三模块全量门禁全绿 |
+| P5 | `feat/p3-route-and-mq-sinks` (`0588a9f`) | ✅ 已完成 | 4 类高价值算子 + 9 方言 JDBC + HTTP Auth v2；三模块全量门禁全绿 |
+| P6 | `feat/p3-route-and-mq-sinks` (`112cff6`) | ✅ 已完成 | 告警中心 + v11 迁移 + 跨作业 DAG + SSE 实时日志 + Prometheus；后端 4135 绿，前端 1806 i18n 全绿 |
+| P7 | `feat/p3-route-and-mq-sinks` (本提交) | ✅ 已完成 | Excel/远程存储/NoSQL 连接器 + 外部溢出 + Reject 重放 API/UI；后端 4138 绿，Worker 3369 绿，前端 1816 i18n/52 套件/build 全绿 |
