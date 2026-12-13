@@ -424,7 +424,35 @@ export default {
       cleanDedupDesc: 'JDBC Source -> FILTER + STRING normalize + DEDUP -> Target JDBC Sink',
       fileDagJoinTitle: 'Multi-File Join DAG (Visual Canvas)',
       fileDagJoinName: 'Multi-File Join DAG',
-      fileDagJoinDesc: 'Two CSV file sources -> JOIN -> Target sink on the visual free canvas'
+      fileDagJoinDesc: 'Two CSV file sources -> JOIN -> Target sink on the visual free canvas',
+      routeOutboundTitle: 'Conditional Route & Multi-Channel Outbound',
+      routeOutboundName: 'Order Dispatch (Kafka / RabbitMQ / HTTP)',
+      routeOutboundDesc: 'FILE_SOURCE -> ROUTE conditional branching -> outbound delivery to Kafka, RabbitMQ and HTTP Webhook'
+    },
+    route: {
+      matchMode: 'Match Mode',
+      firstMatch: 'First Match (FIRST_MATCH)',
+      allMatch: 'All Match (ALL_MATCH)',
+      branchLabel: 'Branch Label',
+      branchPort: 'Branch Port',
+      addBranch: 'Add Branch'
+    },
+    outbound: {
+      bootstrapServers: 'Bootstrap Servers',
+      topic: 'Topic',
+      keyField: 'Key Field',
+      acks: 'Acks',
+      host: 'Host',
+      port: 'Port',
+      virtualHost: 'Virtual Host',
+      exchange: 'Exchange',
+      routingKey: 'Routing Key',
+      namesrvAddr: 'NameServer Address',
+      producerGroup: 'Producer Group',
+      tag: 'Tag',
+      url: 'Target URL',
+      method: 'HTTP Method',
+      retryCount: 'Retry Count'
     },
     noFlows: 'No jobs yet. An operator can create a draft.',
     total: '{total} records',

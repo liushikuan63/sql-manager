@@ -1122,7 +1122,7 @@ public class EtlFlowStore {
         final String id = identifier(runId);
         if (expectedGeneration < 1L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")
                 || sinkNodeId == null || !identifierText(sinkNodeId, 128)
-                || commitOrder < 1 || commitOrder > EtlDagContract.MAX_SINKS) {
+                || commitOrder < 1 || commitOrder > EtlRouteOutboundContract.MAX_V7_SINKS) {
             throw error("ETL_STATE_CONFLICT", 409);
         }
         final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
@@ -2244,7 +2244,7 @@ public class EtlFlowStore {
         if (declaredSinks.isArray()) {
             for (JsonNode sink : declaredSinks) {
                 JsonNode nodeId = sink.get("nodeId");
-                JsonNode identity = sink.get("tableIdentity");
+                JsonNode identity = sink.has("tableIdentity") ? sink.get("tableIdentity") : sink.get("targetKey");
                 if (nodeId == null || !nodeId.isTextual() || !identities.containsKey(nodeId.textValue())
                         || identity == null || !identity.isTextual() || !identity.textValue().matches("[0-9a-fA-F]{64}")) {
                     throw error(code, status);
@@ -2294,7 +2294,9 @@ public class EtlFlowStore {
         if (scope == JsonScope.DEFINITION || scope == JsonScope.FLOW) {
             if (definition.path("nodes").isArray()) {
                 for (JsonNode node : definition.path("nodes")) {
-                    if ("HTTP_SOURCE".equals(node.path("kind").textValue()) && node.path("config").isObject()) {
+                    String nodeKind = node.path("kind").textValue();
+                    if (("HTTP_SOURCE".equals(nodeKind) || EtlRouteOutboundContract.HTTP_SINK.equals(nodeKind))
+                            && node.path("config").isObject()) {
                         owners.add(node.path("config"));
                     }
                 }

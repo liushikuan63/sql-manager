@@ -22,9 +22,14 @@ final class EtlDagContract {
     static final int MAX_SOURCES = 8;
     /** EXP-11D: a v6 graph commits two to four JDBC sinks serially. */
     static final int MAX_SINKS = 4;
-    private static final Set<String> KINDS = new HashSet<>(Arrays.asList(
+    private static final Set<String> KINDS = new HashSet<String>(Arrays.asList(
             "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN",
-            "SUBFLOW", "JDBC_SINK"));
+            "SUBFLOW", "JDBC_SINK",
+            EtlRouteOutboundContract.ROUTE_KIND,
+            EtlRouteOutboundContract.KAFKA_SINK,
+            EtlRouteOutboundContract.RABBITMQ_SINK,
+            EtlRouteOutboundContract.ROCKETMQ_SINK,
+            EtlRouteOutboundContract.HTTP_SINK));
 
     private EtlDagContract() { }
 
@@ -37,14 +42,17 @@ final class EtlDagContract {
                 // EXP-11D: two or more JDBC sinks is itself the v6 trigger, with no merge node.
                 if ("JDBC_SINK".equals(kind) && ++sinks >= 2) return true;
                 if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)
-                        || EtlSubflowContract.CAPABILITY_KIND.equals(kind)) return true;
+                        || EtlSubflowContract.CAPABILITY_KIND.equals(kind)
+                        || EtlRouteOutboundContract.isRoute(kind)
+                        || EtlRouteOutboundContract.isOutboundSink(kind)) return true;
             }
         }
         return false;
     }
 
     static ObjectNode validate(JsonNode definition) {
-        return validate(definition, false, 4, 3);
+        boolean routeOutbound = definition != null && EtlRouteOutboundContract.triggersV7(definition.get("nodes"));
+        return validate(definition, false, routeOutbound ? 2 : 4, routeOutbound ? 1 : 3);
     }
 
     /**
@@ -66,24 +74,29 @@ final class EtlDagContract {
         Map<String, JsonNode> byId = new TreeMap<>();
         Map<String, Integer> in = new HashMap<>();
         Map<String, Integer> out = new HashMap<>();
-        Map<String, Set<String>> ports = new HashMap<>();
+        Map<String, Set<String>> ports = new HashMap<String, Set<String>>();
+        Map<String, Set<String>> routePorts = new HashMap<String, Set<String>>();
         int sources = 0;
         int sinks = 0;
+        int jdbcSinks = 0;
         int unions = 0;
         int lookups = 0;
         int joins = 0;
         int subflows = 0;
+        int routes = 0;
+        int outboundSinks = 0;
         // EXP-11D: the sink count decides whether this is a v6 graph, so it is counted before any
         // per-node config is interpreted; a v6 graph can never carry SUBFLOW semantics.
         int declaredSinks = 0;
         boolean declaredSubflow = false;
+        boolean routeOutbound = EtlRouteOutboundContract.triggersV7(nodes);
         for (JsonNode node : nodes) {
             String kind = node.path("kind").asText();
-            if ("JDBC_SINK".equals(kind)) declaredSinks++;
+            if ("JDBC_SINK".equals(kind) || EtlRouteOutboundContract.isOutboundSink(kind)) declaredSinks++;
             else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) declaredSubflow = true;
         }
-        boolean multiSink = declaredSinks >= 2;
-        if (multiSink && declaredSubflow) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        boolean multiSink = !routeOutbound && declaredSinks >= 2;
+        if ((multiSink || routeOutbound) && declaredSubflow) throw invalid("ETL_OPERATOR_UNAVAILABLE");
         for (JsonNode node : nodes) {
             fields(node, "id", "kind", "config");
             String id = nodeId(node, "id");
@@ -93,36 +106,49 @@ final class EtlDagContract {
             JsonNode config = node.get("config");
             if ("UNION_ALL".equals(kind)) {
                 fields(config);
-                ports.put(id, new HashSet<>());
+                ports.put(id, new HashSet<String>());
                 unions++;
             } else if ("LOOKUP".equals(kind)) {
                 EtlLookupJoinContract.validateConfig("LOOKUP", config);
-                ports.put(id, new HashSet<>());
+                ports.put(id, new HashSet<String>());
                 lookups++;
             } else if ("JOIN".equals(kind)) {
                 EtlLookupJoinContract.validateConfig("JOIN", config);
-                ports.put(id, new HashSet<>());
+                ports.put(id, new HashSet<String>());
                 joins++;
             } else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) {
                 EtlSubflowContract.validateConfig(config);
-                ports.put(id, new HashSet<>());
+                ports.put(id, new HashSet<String>());
                 subflows++;
+            } else if (EtlRouteOutboundContract.isRoute(kind)) {
+                routePorts.put(id, EtlRouteOutboundContract.validateRouteConfig(config));
+                routes++;
+            } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
+                EtlRouteOutboundContract.validateOutboundSinkConfig(kind, config);
+                outboundSinks++;
             } else EtlChainContract.config(kind, config);
             if ("FILE_SOURCE".equals(kind)) sources++;
-            if ("JDBC_SINK".equals(kind)) sinks++;
+            if ("JDBC_SINK".equals(kind)) {
+                sinks++;
+                jdbcSinks++;
+            } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
+                sinks++;
+            }
             in.put(id, 0);
             out.put(id, 0);
         }
+        int maxSinks = routeOutbound ? EtlRouteOutboundContract.MAX_V7_SINKS : MAX_SINKS;
         // EXP-11A/11B/11C: LOOKUP, JOIN and SUBFLOW are themselves explicit DAG merges or a
         // single-in single-out boundary, so UNION_ALL is mandatory only for the legacy fan-in shape.
         // EXP-11D: a v6 graph (two or more sinks) needs no merge node and forbids SUBFLOW.
-        if (sources < 1 || sources > MAX_SOURCES || sinks < 1 || sinks > MAX_SINKS
-                || (!multiSink && unions < 1 && lookups == 0 && joins == 0 && subflows == 0 && !unionOptional)) {
+        // P3 (v7): ROUTE / outbound sinks allow 1..8 heterogeneous sinks with optional branching.
+        if (sources < 1 || sources > MAX_SOURCES || sinks < 1 || sinks > maxSinks
+                || (!multiSink && !routeOutbound && unions < 1 && lookups == 0 && joins == 0 && subflows == 0 && !unionOptional)) {
             throw invalid("ETL_INVALID_GRAPH");
         }
-        if (sinks >= 2 && subflows > 0) throw invalid("ETL_OPERATOR_UNAVAILABLE");
-        Set<String> edgeIds = new HashSet<>();
-        Set<String> paths = new HashSet<>();
+        if ((sinks >= 2 || routeOutbound) && subflows > 0) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        Set<String> edgeIds = new HashSet<String>();
+        Set<String> paths = new HashSet<String>();
         for (JsonNode edge : edges) {
             fields(edge, "id", "source", "sourcePort", "target", "targetPort");
             if (!edgeIds.add(nodeId(edge, "id"))) throw invalid("ETL_DUPLICATE_EDGE");
@@ -130,13 +156,23 @@ final class EtlDagContract {
             String to = nodeId(edge, "target");
             if (!byId.containsKey(from) || !byId.containsKey(to)) throw invalid("ETL_UNKNOWN_NODE");
             if (from.equals(to)) throw invalid("ETL_CYCLE");
-            if (!paths.add(from + ":" + to)) throw invalid("ETL_DUPLICATE_EDGE");
+            String sourcePort = text(edge, "sourcePort", 16, false);
             String port = text(edge, "targetPort", 16, false);
             String sourceKind = byId.get(from).get("kind").textValue();
             String targetKind = byId.get(to).get("kind").textValue();
-            if (multiSink && "JDBC_SINK".equals(sourceKind)) throw invalid("ETL_INVALID_GRAPH");
-            if (!"out".equals(text(edge, "sourcePort", 16, false))
-                    || "JDBC_SINK".equals(sourceKind) || "FILE_SOURCE".equals(targetKind)) {
+            String edgeSignature = EtlRouteOutboundContract.isRoute(sourceKind)
+                    ? from + ":" + sourcePort + "->" + to
+                    : from + ":" + to;
+            if (!paths.add(edgeSignature)) throw invalid("ETL_DUPLICATE_EDGE");
+            if ((multiSink || routeOutbound) && EtlRouteOutboundContract.isAnySink(sourceKind)) throw invalid("ETL_INVALID_GRAPH");
+            if (EtlRouteOutboundContract.isRoute(sourceKind)) {
+                Set<String> allowedSourcePorts = routePorts.get(from);
+                if (allowedSourcePorts == null || !allowedSourcePorts.contains(sourcePort)
+                        || "FILE_SOURCE".equals(targetKind)) {
+                    throw invalid("ETL_INVALID_PORT");
+                }
+            } else if (!"out".equals(sourcePort)
+                    || EtlRouteOutboundContract.isAnySink(sourceKind) || "FILE_SOURCE".equals(targetKind)) {
                 throw invalid("ETL_INVALID_PORT");
             }
             if ("UNION_ALL".equals(targetKind)) {
@@ -160,7 +196,7 @@ final class EtlDagContract {
             int outputs = out.get(id);
             if ("FILE_SOURCE".equals(kind)) {
                 if (inputs != 0 || outputs < 1) throw invalid("ETL_INVALID_GRAPH");
-            } else if ("JDBC_SINK".equals(kind)) {
+            } else if (EtlRouteOutboundContract.isAnySink(kind)) {
                 if (inputs != 1 || outputs != 0) throw invalid("ETL_INVALID_GRAPH");
             } else if ("UNION_ALL".equals(kind)) {
                 if (inputs < 2 || inputs > MAX_SOURCES || outputs < 1) throw invalid("ETL_INVALID_GRAPH");
@@ -194,12 +230,17 @@ final class EtlDagContract {
                 }
             }
         }
-        if (multiSink) multiSinkTargets(nodes);
+        if (multiSink || jdbcSinks >= 2) multiSinkTargets(nodes);
         topological(definition);
         ObjectNode result = definition.deepCopy();
         for (JsonNode node : result.get("nodes")) {
-            if ("JDBC_SINK".equals(node.get("kind").textValue())) {
+            String kind = node.get("kind").textValue();
+            if ("JDBC_SINK".equals(kind)) {
                 EtlChainContract.sinkDefaults((ObjectNode) node.get("config"));
+            } else if (EtlRouteOutboundContract.isRoute(kind)) {
+                EtlRouteOutboundContract.routeDefaults((ObjectNode) node.get("config"));
+            } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
+                EtlRouteOutboundContract.outboundSinkDefaults(kind, (ObjectNode) node.get("config"));
             }
         }
         return (ObjectNode) canonical(result);

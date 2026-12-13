@@ -288,6 +288,93 @@ const TEMPLATES = [
       }
       return draft
     }
+  },
+  {
+    id: 'route-outbound-dispatch',
+    titleKey: 'jobs.templates.routeOutboundTitle',
+    descKey: 'jobs.templates.routeOutboundDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.routeOutboundName')
+      draft.description = t('jobs.templates.routeOutboundDesc')
+      draft.sourceKind = 'FILE_SOURCE'
+      draft.dag = {
+        enabled: true,
+        definition: {
+          protocolVersion: 2,
+          nodes: [
+            {
+              id: 'events_csv',
+              kind: 'FILE_SOURCE',
+              config: {
+                assetId: '',
+                format: 'CSV',
+                fields: [
+                  { name: 'tier', type: 'STRING', nullable: false, maxLength: 32 },
+                  { name: 'amount', type: 'INT64', nullable: false }
+                ]
+              }
+            },
+            {
+              id: 'route_1',
+              kind: 'ROUTE',
+              config: {
+                matchMode: 'FIRST_MATCH',
+                defaultPort: 'default',
+                cases: [
+                  { port: 'case_0', label: 'VIP', predicate: { op: 'EQ', field: 'tier', value: 'VIP' } },
+                  { port: 'case_1', label: 'HIGH', predicate: { op: 'GT', field: 'amount', value: 100 } }
+                ]
+              }
+            },
+            {
+              id: 'kafka_vip',
+              kind: 'KAFKA_SINK',
+              config: {
+                bootstrapServers: '127.0.0.1:9092',
+                topic: 'orders.vip',
+                keyField: 'tier',
+                acks: 'all',
+                batchSize: 100,
+                timeoutSeconds: 30,
+                format: 'JSON'
+              }
+            },
+            {
+              id: 'rabbit_high',
+              kind: 'RABBITMQ_SINK',
+              config: {
+                host: '127.0.0.1',
+                port: 5672,
+                virtualHost: '/',
+                exchange: 'orders.high',
+                routingKey: 'high',
+                timeoutSeconds: 30
+              }
+            },
+            {
+              id: 'http_default',
+              kind: 'HTTP_SINK',
+              config: {
+                url: 'https://hooks.example.com/orders',
+                method: 'POST',
+                batchSize: 50,
+                timeoutSeconds: 30,
+                retryCount: 2,
+                headers: {}
+              }
+            }
+          ],
+          edges: [
+            { id: 'e0', source: 'events_csv', sourcePort: 'out', target: 'route_1', targetPort: 'in' },
+            { id: 'e1', source: 'route_1', sourcePort: 'case_0', target: 'kafka_vip', targetPort: 'in' },
+            { id: 'e2', source: 'route_1', sourcePort: 'case_1', target: 'rabbit_high', targetPort: 'in' },
+            { id: 'e3', source: 'route_1', sourcePort: 'default', target: 'http_default', targetPort: 'in' }
+          ]
+        }
+      }
+      return draft
+    }
   }
 ]
 

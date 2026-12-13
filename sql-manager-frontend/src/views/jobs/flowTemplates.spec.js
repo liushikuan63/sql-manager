@@ -14,7 +14,8 @@ describe('flowTemplates', () => {
       'jdbc-upsert-watermark',
       'jdbc-delete-marked',
       'clean-dedup-chain',
-      'file-dag-join'
+      'file-dag-join',
+      'route-outbound-dispatch'
     ])
     for (const item of templates) {
       expect(item.title).toBeTruthy()

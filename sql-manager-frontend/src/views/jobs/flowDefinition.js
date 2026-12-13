@@ -517,14 +517,17 @@ function canEditChainDefinition(definition) {
 // §1.3: any of these kinds routes the definition to the file DAG contract instead of a linear chain.
 // LOOKUP/JOIN are the v3/v4 additions and SUBFLOW is the v5 addition; a graph with any of them
 // may omit UNION_ALL entirely.
-export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW'])
+export const outboundSinkKinds = Object.freeze(['KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK'])
+export const routeMatchModes = Object.freeze(['FIRST_MATCH', 'ALL_MATCH'])
+export const isAnyDagSink = kind => kind === 'JDBC_SINK' || outboundSinkKinds.includes(kind)
+export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'ROUTE'])
 export const lookupMissingActions = Object.freeze(['FAIL', 'NULL'])
 export const joinTypes = Object.freeze(['INNER', 'LEFT'])
-export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK'])
+export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK', ...outboundSinkKinds])
 
 export function isFileDagDefinition(definition) {
   if (definition?.protocolVersion !== 2 || !Array.isArray(definition.nodes)) return false
-  return definition.nodes.some(node => fileDagOperationalKinds.includes(node?.kind))
+  return definition.nodes.some(node => fileDagOperationalKinds.includes(node?.kind) || outboundSinkKinds.includes(node?.kind))
     || definition.nodes.filter(node => node?.kind === 'JDBC_SINK').length >= 2
 }
 
@@ -639,7 +642,61 @@ export function validSubflowConfig(config) {
  * so the placeholders are already identifier-legal; the user replaces them with real upstream fields
  * before preflight, exactly as a draft `emptyChainStep` is completed in the designer.
  */
+export function validRouteConfig(config) {
+  if (!object(config) || Object.keys(config).some(key => !['matchMode', 'defaultPort', 'cases'].includes(key))) return false
+  if (!routeMatchModes.includes(config.matchMode)) return false
+  if (config.defaultPort !== undefined && config.defaultPort !== 'default') return false
+  if (!Array.isArray(config.cases) || config.cases.length < 1 || config.cases.length > 8) return false
+  const ports = new Set()
+  return config.cases.every(item => object(item)
+    && typeof item.port === 'string' && /^case_[0-7]$/.test(item.port) && !ports.has(item.port) && (ports.add(item.port), true)
+    && (item.label === undefined || typeof item.label === 'string')
+    && object(item.predicate) && validPredicate(item.predicate))
+}
+
+export function validOutboundSinkConfig(kind, config) {
+  if (!object(config)) return false
+  if (kind === 'KAFKA_SINK') {
+    return typeof config.bootstrapServers === 'string' && config.bootstrapServers.trim().length > 0
+      && typeof config.topic === 'string' && config.topic.trim().length > 0
+  }
+  if (kind === 'RABBITMQ_SINK') {
+    return typeof config.host === 'string' && config.host.trim().length > 0
+      && typeof config.exchange === 'string' && config.exchange.trim().length > 0
+  }
+  if (kind === 'ROCKETMQ_SINK') {
+    return typeof config.namesrvAddr === 'string' && config.namesrvAddr.trim().length > 0
+      && typeof config.producerGroup === 'string' && config.producerGroup.trim().length > 0
+      && typeof config.topic === 'string' && config.topic.trim().length > 0
+  }
+  if (kind === 'HTTP_SINK') {
+    return typeof config.url === 'string' && /^https?:\/\/.+/.test(config.url.trim())
+  }
+  return false
+}
+
 export function emptyFileDagConfig(kind) {
+  if (kind === 'ROUTE') {
+    return {
+      matchMode: 'FIRST_MATCH',
+      defaultPort: 'default',
+      cases: [
+        { port: 'case_0', label: 'VIP', predicate: { op: 'EQ', field: 'tier', value: 'VIP' } }
+      ]
+    }
+  }
+  if (kind === 'KAFKA_SINK') {
+    return { bootstrapServers: '127.0.0.1:9092', topic: 'etl.events', keyField: '', acks: 'all', batchSize: 100, timeoutSeconds: 30, format: 'JSON' }
+  }
+  if (kind === 'RABBITMQ_SINK') {
+    return { host: '127.0.0.1', port: 5672, virtualHost: '/', exchange: 'etl.exchange', routingKey: 'etl.route', timeoutSeconds: 30 }
+  }
+  if (kind === 'ROCKETMQ_SINK') {
+    return { namesrvAddr: '127.0.0.1:9876', producerGroup: 'etl-producer', topic: 'etl_events', tag: '', timeoutSeconds: 30 }
+  }
+  if (kind === 'HTTP_SINK') {
+    return { url: 'https://hooks.example.com/ingest', method: 'POST', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
+  }
   if (kind === 'SUBFLOW') {
     // §8: `flowId` stays empty so a draft can be created first; preflight/publish reject it until a
     // published flow id is entered, exactly like a blank-name LOOKUP draft.
@@ -670,6 +727,8 @@ export function validFileDagConfig(kind, config) {
   if (kind === 'LOOKUP') return validLookupConfig(config)
   if (kind === 'JOIN') return validJoinConfig(config)
   if (kind === 'SUBFLOW') return validSubflowConfig(config)
+  if (kind === 'ROUTE') return validRouteConfig(config)
+  if (outboundSinkKinds.includes(kind)) return validOutboundSinkConfig(kind, config)
   if (kind === 'STRING') return object(config) && Object.keys(config).length === 1 && Array.isArray(config.fields)
     && config.fields.length >= 1 && config.fields.length <= 256
     && new Set(config.fields.map(field => field?.name)).size === config.fields.length
@@ -720,8 +779,11 @@ function jdbcBindingKey(config) {
 
 export function fileDagOrder(definition) {
   if (!isFileDagDefinition(definition) || !object(definition) || !Array.isArray(definition.edges)
-    || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))
-    || definition.nodes.length < 4 || definition.nodes.length > 32 || definition.edges.length < 3 || definition.edges.length > 64) return null
+    || Object.keys(definition).some(key => !['protocolVersion', 'nodes', 'edges', 'parameters'].includes(key))) return null
+  const hasRouteOutbound = definition.nodes.some(node => node?.kind === 'ROUTE' || outboundSinkKinds.includes(node?.kind))
+  const minNodes = hasRouteOutbound ? 2 : 4
+  const minEdges = hasRouteOutbound ? 1 : 3
+  if (definition.nodes.length < minNodes || definition.nodes.length > 32 || definition.edges.length < minEdges || definition.edges.length > 64) return null
   const nodes = new Map()
   for (const node of definition.nodes) {
     if (!object(node) || Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))
@@ -729,15 +791,19 @@ export function fileDagOrder(definition) {
     nodes.set(node.id, node)
   }
   const sources = [...nodes.values()].filter(node => node.kind === 'FILE_SOURCE')
-  const sinks = [...nodes.values()].filter(node => node.kind === 'JDBC_SINK')
-  if (!sources.length || sources.length > 8 || sinks.length < 1 || sinks.length > 4) return null
-  // §1.3: UNION_ALL is only mandatory while the graph has no LOOKUP, JOIN or SUBFLOW.
+  const sinks = [...nodes.values()].filter(node => isAnyDagSink(node.kind))
+  const maxSinks = hasRouteOutbound ? 8 : 4
+  if (!sources.length || sources.length > 8 || sinks.length < 1 || sinks.length > maxSinks) return null
+  // §1.3: UNION_ALL is only mandatory while the graph has no LOOKUP, JOIN, SUBFLOW or ROUTE/outbound.
+  const jdbcSinks = sinks.filter(node => node.kind === 'JDBC_SINK')
   const multiSink = sinks.length >= 2
   const kinds = new Set([...nodes.values()].map(node => node.kind))
-  if (multiSink) {
+  if (hasRouteOutbound) {
+    // P3 v7 allows ROUTE branching and 1..8 sinks (JDBC + Outbound)
+  } else if (multiSink) {
     // EXP-11D: a v6 graph has no merge requirement, forbids SUBFLOW, shares one database and
     // writes to distinct tables.
-    if (kinds.has('SUBFLOW') || !validMultiSinkTargets(sinks)) return null
+    if (kinds.has('SUBFLOW') || !validMultiSinkTargets(jdbcSinks)) return null
   } else if (!kinds.has('LOOKUP') && !kinds.has('JOIN') && !kinds.has('SUBFLOW') && !kinds.has('UNION_ALL')) return null
   const incoming = new Map([...nodes.keys()].map(id => [id, []]))
   const outgoing = new Map([...nodes.keys()].map(id => [id, []]))
@@ -746,9 +812,14 @@ export function fileDagOrder(definition) {
   for (const edge of definition.edges) {
     if (!object(edge) || Object.keys(edge).some(key => !['id', 'source', 'sourcePort', 'target', 'targetPort'].includes(key))
       || !validChainId(edge.id) || edgeIds.has(edge.id) || !nodes.has(edge.source) || !nodes.has(edge.target)
-      || edge.source === edge.target || edge.sourcePort !== 'out') return null
+      || edge.source === edge.target) return null
+    const srcNode = nodes.get(edge.source)
+    if (srcNode.kind === 'ROUTE') {
+      const validPorts = new Set(['default', ...(srcNode.config?.cases || []).map(c => c.port)])
+      if (!validPorts.has(edge.sourcePort)) return null
+    } else if (edge.sourcePort !== 'out') return null
     if (!validDagTargetPort(nodes.get(edge.target).kind, edge.targetPort)) return null
-    const path = JSON.stringify([edge.source, edge.target])
+    const path = JSON.stringify([edge.source, edge.sourcePort, edge.target])
     if (paths.has(path)) return null
     paths.add(path)
     edgeIds.add(edge.id)
@@ -770,7 +841,7 @@ export function fileDagOrder(definition) {
       if (inputs.length < 2 || inputs.length > 8) return null
       if (inputs.map(edge => edge.targetPort).sort().some((port, index) => port !== `in${index}`)) return null
     } else if (inputs.length !== 1) return null
-    if (node.kind === 'JDBC_SINK' ? outgoing.get(node.id).length !== 0 : outgoing.get(node.id).length === 0) return null
+    if (isAnyDagSink(node.kind) ? outgoing.get(node.id).length !== 0 : outgoing.get(node.id).length === 0) return null
   }
   const remaining = new Map([...incoming].map(([id, entries]) => [id, entries.length]))
   const ready = [...nodes.keys()].filter(id => remaining.get(id) === 0).sort()

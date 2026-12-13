@@ -517,8 +517,9 @@ final class WorkerStart {
                 : http ? httpPlan.connectionHashes : jdbcChain ? jdbcChainPlan.connectionHashes
                 : jdbcFileOutput ? jdbcFileOutputPlan.connectionHashes : fileOutput ? Map.of() : plan.connectionHashes;
         Map<Long, Credentials> connections = new HashMap<>();
-        int minimumConnections = fileOutput ? 0 : 1;
-        int maximumConnections = fileOutput ? 0 : file || fileDag || http || jdbcFileOutput ? 1 : 2;
+        int minimumConnections = fileOutput || (fileDag && fileDagPlan.connectionHashes.isEmpty()) ? 0 : 1;
+        int maximumConnections = fileOutput ? 0 : file || http || jdbcFileOutput ? 1
+                : fileDag ? Math.max(1, fileDagPlan.connectionHashes.size()) : 2;
         for (JsonNode connection : WorkerJson.array(frame, "connections", minimumConnections, maximumConnections)) {
             WorkerJson.fields(connection, "id", "url", "username", "password");
             long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
@@ -533,10 +534,15 @@ final class WorkerStart {
                 if (id != filePlan.sink.connectionId) throw WorkerJson.invalid();
                 dialect = filePlan.sink.jdbc.dialect();
             } else if (fileDag) {
-                // EXP-11D: a v6 snapshot freezes one shared connection for every sink.
-                SnapshotPlan.FrozenTable frozenSink = fileDagPlan.multiSink()
-                        ? fileDagPlan.sinks.values().iterator().next().table : fileDagPlan.sink;
-                if (id != frozenSink.connectionId) throw WorkerJson.invalid();
+                SnapshotPlan.FrozenTable frozenSink = null;
+                if (fileDagPlan.multiSink()) {
+                    for (FileDagSnapshotPlan.Sink s : fileDagPlan.sinks.values()) {
+                        if (s.table != null && s.table.connectionId == id) { frozenSink = s.table; break; }
+                    }
+                } else {
+                    frozenSink = fileDagPlan.sink;
+                }
+                if (frozenSink == null || id != frozenSink.connectionId) throw WorkerJson.invalid();
                 dialect = frozenSink.jdbc.dialect();
             } else if (jdbcChain) {
                 if (id == jdbcChainPlan.source.connectionId) dialect = jdbcChainPlan.source.jdbc.dialect();
@@ -559,6 +565,7 @@ final class WorkerStart {
         // widen cardinality to 2 (an expanded v5 graph may contain JOIN).
         int cardinalityVersion = "file-dag-v4".equals(capability) || FileDagProgram.SUBFLOW_CAPABILITY.equals(capability)
                 || FileDagProgram.MULTI_SINK_CAPABILITY.equals(capability)
+                || FileDagProgram.ROUTE_OUTBOUND_CAPABILITY.equals(capability)
                 ? 2 : ChainSnapshotSupport.stateful(capability) ? 1 : 0;
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,

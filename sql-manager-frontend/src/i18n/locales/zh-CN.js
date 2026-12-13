@@ -424,7 +424,35 @@ export default {
       cleanDedupDesc: 'JDBC 源表 → FILTER 过滤 + STRING 规范化 + DEDUP 去重 → 写入目标表',
       fileDagJoinTitle: '多文件关联入库（DAG 自由画布）',
       fileDagJoinName: '多文件关联入库 DAG',
-      fileDagJoinDesc: '双 CSV 文件源 → JOIN 关联 → 目标表，直接进入可视化自由画布'
+      fileDagJoinDesc: '双 CSV 文件源 → JOIN 关联 → 目标表，直接进入可视化自由画布',
+      routeOutboundTitle: '条件分流与多通道外发',
+      routeOutboundName: '订单分流推送（Kafka / RabbitMQ / HTTP）',
+      routeOutboundDesc: 'FILE_SOURCE → ROUTE 条件分流 → 按分支外发至 Kafka、RabbitMQ 与 HTTP Webhook'
+    },
+    route: {
+      matchMode: '匹配模式',
+      firstMatch: '首条命中 (FIRST_MATCH)',
+      allMatch: '全量命中 (ALL_MATCH)',
+      branchLabel: '分支名称',
+      branchPort: '分支端口',
+      addBranch: '新增分支'
+    },
+    outbound: {
+      bootstrapServers: 'Bootstrap Servers',
+      topic: 'Topic 主题',
+      keyField: '分区 Key 字段',
+      acks: '确认策略 (acks)',
+      host: '主机地址',
+      port: '端口',
+      virtualHost: 'Virtual Host',
+      exchange: 'Exchange 交换机',
+      routingKey: 'Routing Key',
+      namesrvAddr: 'NameServer 地址',
+      producerGroup: 'Producer Group',
+      tag: '消息 Tag',
+      url: '目标 URL',
+      method: 'HTTP 方法',
+      retryCount: '重试次数'
     },
     noFlows: '暂无作业；有操作权限的账号可以创建草稿。',
     total: '共 {total} 条',

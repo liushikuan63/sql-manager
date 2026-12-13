@@ -118,7 +118,8 @@ final class EtlWorkerProtocol {
         // EXP-11C: a v5 inline graph may contain JOIN, so it keeps the widened expectation.
         // EXP-11D: a v6 multi-sink plan keeps the same cardinality expectation.
         if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability) || EtlDagPlanner.SUBFLOW_CAPABILITY.equals(capability)
-                || EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(capability)) return 2;
+                || EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(capability)
+                || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) return 2;
         return EtlJdbcCompiler.statefulChainCapability(capability) ? 1 : 0;
     }
 

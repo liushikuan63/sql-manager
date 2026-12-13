@@ -73,12 +73,24 @@
             </div>
 
             <Handle
-              v-if="nodeProps.data.hasOutput"
-              id="out"
+              v-if="nodeProps.data.outputs.length === 1"
+              :id="nodeProps.data.outputs[0]"
               type="source"
               :position="Position.Right"
               class="vfc-handle"
             />
+            <template v-else-if="nodeProps.data.outputs.length > 1">
+              <Handle
+                v-for="(port, idx) in nodeProps.data.outputs"
+                :key="port"
+                :id="port"
+                type="source"
+                :position="Position.Right"
+                :style="{ top: `${Math.round(((idx + 1) / (nodeProps.data.outputs.length + 1)) * 100)}%` }"
+                class="vfc-handle is-route-port"
+                :title="port"
+              />
+            </template>
           </div>
         </template>
       </VueFlow>
@@ -131,12 +143,24 @@ const manualPositions = reactive({})
 const flowNodes = ref([])
 const flowEdges = ref([])
 
+const SINK_KINDS = new Set(['JDBC_SINK', 'FILE_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK'])
+
 function nodeRole(kind) {
   if (kind === 'JDBC_SOURCE' || kind === 'FILE_SOURCE' || kind === 'HTTP_SOURCE') return 'source'
-  if (kind === 'JDBC_SINK' || kind === 'FILE_SINK') return 'sink'
+  if (SINK_KINDS.has(kind)) return 'sink'
+  if (kind === 'ROUTE') return 'route'
   if (kind === 'JOIN' || kind === 'LOOKUP' || kind === 'UNION_ALL') return 'merge'
   if (kind === 'SUBFLOW') return 'subflow'
   return 'transform'
+}
+
+function outputPorts(node) {
+  if (SINK_KINDS.has(node.kind)) return []
+  if (node.kind === 'ROUTE') {
+    const cases = Array.isArray(node.outputs) && node.outputs.length ? node.outputs : ['case_0', 'default']
+    return cases
+  }
+  return ['out']
 }
 
 function inputPorts(kind) {
@@ -187,7 +211,7 @@ function syncGraph() {
       badge: node.badge || '',
       role: nodeRole(node.kind),
       inputs: inputPorts(node.kind),
-      hasOutput: node.kind !== 'JDBC_SINK' && node.kind !== 'FILE_SINK'
+      outputs: outputPorts(node)
     }
   }))
   flowEdges.value = props.edges.map(edge => ({
@@ -196,7 +220,7 @@ function syncGraph() {
     target: edge.target,
     sourceHandle: edge.sourcePort || 'out',
     targetHandle: edge.targetPort || 'in',
-    label: edge.targetPort && edge.targetPort !== 'in' ? edge.targetPort : '',
+    label: [edge.sourcePort && edge.sourcePort !== 'out' ? edge.sourcePort : '', edge.targetPort && edge.targetPort !== 'in' ? edge.targetPort : ''].filter(Boolean).join(' → '),
     animated: edge.source === props.selectedId || edge.target === props.selectedId,
     markerEnd: MarkerType.ArrowClosed,
     style: { stroke: edge.source === props.selectedId || edge.target === props.selectedId ? '#4f46e5' : '#64748b', strokeWidth: 1.8 }
@@ -308,6 +332,7 @@ function fitCanvas() {
 .vfc-node.role-transform { border-left-color: #4f46e5; }
 .vfc-node.role-merge { border-left-color: #7c3aed; }
 .vfc-node.role-subflow { border-left-color: #d97706; }
+.vfc-node.role-route { border-left-color: #ea580c; }
 .vfc-node.role-sink { border-left-color: #059669; }
 .vfc-node.is-selected {
   border-color: #4f46e5;

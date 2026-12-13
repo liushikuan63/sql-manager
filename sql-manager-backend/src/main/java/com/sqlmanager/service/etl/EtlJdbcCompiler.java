@@ -330,8 +330,85 @@ public class EtlJdbcCompiler {
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
 
+    /**
+     * P3 (file-dag-v7): freezes conditional ROUTE nodes and mixed JDBC / outbound MQ+HTTP sinks.
+     */
+    private ObjectNode compileRouteOutboundDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+        ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
+        Map<String, JsonNode> inputs = new TreeMap<String, JsonNode>();
+        Map<String, JsonNode> sinkNodes = new TreeMap<String, JsonNode>();
+        for (JsonNode node : graph.get("nodes")) {
+            String kind = node.get("kind").textValue();
+            if ("FILE_SOURCE".equals(kind)) inputs.put(node.get("id").textValue(), node);
+            if (EtlRouteOutboundContract.isAnySink(kind)) sinkNodes.put(node.get("id").textValue(), node);
+        }
+        Map<Long, String> references = new TreeMap<Long, String>();
+        ObjectNode plan = JSON.createObjectNode();
+        ArrayNode sources = plan.putArray("sources");
+        for (JsonNode node : inputs.values()) sources.add(inspectFile(node));
+        ArrayNode sinks = plan.putArray("sinks");
+        java.util.List<String> identities = new java.util.ArrayList<String>();
+        for (JsonNode derivedSink : derived.get("sinks")) {
+            String nodeId = derivedSink.get("nodeId").textValue();
+            String kind = derivedSink.get("kind").textValue();
+            JsonNode sinkNode = sinkNodes.get(nodeId);
+            if (sinkNode == null || !kind.equals(sinkNode.get("kind").textValue())) {
+                throw failure(422, "ETL_CHAIN_SCHEMA_INVALID");
+            }
+            ArrayNode outputFields = (ArrayNode) derivedSink.get("outputFields");
+            ArrayNode mappings = EtlChainPlanner.identityMappings(outputFields);
+            if ("JDBC_SINK".equals(kind)) {
+                ObjectNode sink = inspect(sinkNode, true, references);
+                ObjectNode output = JSON.createObjectNode();
+                output.set("fields", outputFields.deepCopy());
+                validateRecordMappings(output, sink, mappings);
+                ObjectNode entry = sinks.addObject();
+                entry.put("kind", kind);
+                for (java.util.Iterator<Map.Entry<String, JsonNode>> fields = sink.fields(); fields.hasNext(); ) {
+                    Map.Entry<String, JsonNode> field = fields.next();
+                    entry.set(field.getKey(), field.getValue().deepCopy());
+                }
+                entry.set("outputFields", outputFields.deepCopy());
+                entry.set("mappings", mappings);
+                entry.set("budgets", sinkNode.get("config").deepCopy());
+                identities.add(sink.get("tableIdentity").textValue());
+            } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
+                String targetKey = EtlRouteOutboundContract.targetKey(kind, sinkNode.get("config"));
+                ObjectNode entry = sinks.addObject();
+                entry.put("nodeId", nodeId);
+                entry.put("kind", kind);
+                entry.put("targetKey", targetKey);
+                entry.set("config", sinkNode.get("config").deepCopy());
+                entry.set("outputFields", outputFields.deepCopy());
+                entry.set("mappings", mappings);
+                identities.add(targetKey);
+            } else {
+                throw failure(422, "ETL_CHAIN_SCHEMA_INVALID");
+            }
+        }
+        plan.set("steps", derived.get("steps"));
+        ObjectNode snapshot = JSON.createObjectNode().put("protocolVersion", 2)
+                .put("capabilityVersion", EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY);
+        snapshot.set("definition", definition.deepCopy());
+        snapshot.set("plan", plan);
+        ArrayNode refs = snapshot.putArray("connections");
+        for (Map.Entry<Long, String> ref : references.entrySet()) {
+            refs.addObject().put("id", ref.getKey()).put("configurationHash", ref.getValue())
+                    .put("credentialRef", "datasource:" + ref.getKey());
+        }
+        ArrayNode targets = snapshot.putArray("targetKeys");
+        for (String identity : identities) targets.add(identity);
+        EtlDagPlanner.validateSnapshot(snapshot, resolver);
+        gate.assertReady();
+        return (ObjectNode) EtlGraphContract.canonical(snapshot);
+    }
+
     private ObjectNode compileDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
-        if (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(EtlDagPlanner.capability(graph))) {
+        String cap = EtlDagPlanner.capability(graph);
+        if (EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(cap)) {
+            return compileRouteOutboundDag(definition, graph, resolver);
+        }
+        if (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(cap)) {
             return compileMultiSinkDag(definition, graph, resolver);
         }
         ObjectNode derived = EtlDagPlanner.compile(graph, resolver);

@@ -28,29 +28,56 @@ final class FileDagSnapshotPlan {
     /** One sink's independently committed tour: its own subgraph, source factory and write plan. */
     static final class Sink {
         final String nodeId;
+        final String kind;
         final SnapshotPlan.FrozenTable table;
         final RecordJdbcPlan records;
+        final JsonNode outboundConfig;
+        final com.sqlmanager.etl.core.RecordSchema outboundSchema;
+        final JdbcBudgets outboundBudgets;
         final FileDagProgram program;
         private final Map<String, FileSnapshotPlan> inputs;
 
         private Sink(String nodeId, SnapshotPlan.FrozenTable table, RecordJdbcPlan records,
                      FileDagProgram program, Map<String, FileSnapshotPlan> inputs) {
             this.nodeId = nodeId;
+            this.kind = "JDBC_SINK";
             this.table = table;
             this.records = records;
+            this.outboundConfig = null;
+            this.outboundSchema = null;
+            this.outboundBudgets = null;
             this.program = program;
             this.inputs = Collections.unmodifiableMap(new TreeMap<>(inputs));
         }
 
+        private Sink(String nodeId, String kind, JsonNode outboundConfig,
+                     com.sqlmanager.etl.core.RecordSchema outboundSchema, JdbcBudgets outboundBudgets,
+                     FileDagProgram program, Map<String, FileSnapshotPlan> inputs) {
+            this.nodeId = nodeId;
+            this.kind = kind;
+            this.table = null;
+            this.records = null;
+            this.outboundConfig = outboundConfig;
+            this.outboundSchema = outboundSchema;
+            this.outboundBudgets = outboundBudgets;
+            this.program = program;
+            this.inputs = Collections.unmodifiableMap(new TreeMap<>(inputs));
+        }
+
+        boolean isOutbound() {
+            return table == null;
+        }
+
         RecordSource source(Map<String, String> roots, ExecutionHooks hooks, long started, NodeMetrics metrics) {
-            if (roots == null || !roots.keySet().equals(inputs.keySet())) {
+            if (roots == null || !roots.keySet().containsAll(inputs.keySet())) {
                 throw new IllegalArgumentException("DAG_SOURCE_ARGUMENT");
             }
             Map<String, RecordSource> sources = new LinkedHashMap<>();
             for (Map.Entry<String, FileSnapshotPlan> entry : inputs.entrySet()) {
                 sources.put(entry.getKey(), entry.getValue().source(roots.get(entry.getKey()), hooks, started));
             }
-            return new FileDagRecordSource(program, sources, records.budgets(), hooks, started, metrics);
+            JdbcBudgets budgets = isOutbound() ? outboundBudgets : records.budgets();
+            return new FileDagRecordSource(program, sources, budgets, hooks, started, metrics);
         }
     }
 
@@ -61,10 +88,17 @@ final class FileDagSnapshotPlan {
         this.records = records;
         this.inputs = Collections.unmodifiableMap(new TreeMap<>(inputs));
         this.sinks = Collections.unmodifiableMap(new TreeMap<>(sinks));
-        this.connectionHashes = sink == null
-                ? Map.of(sinks.values().iterator().next().table.connectionId,
-                        sinks.values().iterator().next().table.configurationHash)
-                : Map.of(sink.connectionId, sink.configurationHash);
+        if (sink != null) {
+            this.connectionHashes = Map.of(sink.connectionId, sink.configurationHash);
+        } else {
+            Map<Long, String> hashes = new LinkedHashMap<>();
+            for (Sink s : sinks.values()) {
+                if (s.table != null) {
+                    hashes.put(s.table.connectionId, s.table.configurationHash);
+                }
+            }
+            this.connectionHashes = Collections.unmodifiableMap(hashes);
+        }
     }
 
     static FileDagSnapshotPlan parse(JsonNode snapshot) throws IOException {
@@ -107,20 +141,67 @@ final class FileDagSnapshotPlan {
      */
     private static FileDagSnapshotPlan parseMultiSink(JsonNode snapshot, JsonNode plan, FileDagProgram program)
             throws IOException {
-        ArrayNode declared = WorkerJson.array(plan, "sinks", 2, 4);
+        String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
+        boolean routeOutbound = FileDagProgram.ROUTE_OUTBOUND_CAPABILITY.equals(capability);
+        ArrayNode declared = WorkerJson.array(plan, "sinks", routeOutbound ? 1 : 2, routeOutbound ? 8 : 4);
         if (declared.size() != program.sinkNodes.size()) throw WorkerJson.invalid();
-        JsonNode ref = WorkerJson.array(snapshot, "connections", 1, 1).get(0);
-        WorkerJson.fields(ref, "id", "configurationHash", "credentialRef");
-        long connectionId = WorkerJson.integer(ref, "id", 1, Long.MAX_VALUE);
-        String configurationHash = WorkerJson.hex(ref, "configurationHash");
+        Map<Long, String> declaredConns = new LinkedHashMap<>();
+        ArrayNode connArray = WorkerJson.array(snapshot, "connections", routeOutbound ? 0 : 1, routeOutbound ? 8 : 1);
+        for (JsonNode ref : connArray) {
+            WorkerJson.fields(ref, "id", "configurationHash", "credentialRef");
+            long cid = WorkerJson.integer(ref, "id", 1, Long.MAX_VALUE);
+            String chash = WorkerJson.hex(ref, "configurationHash");
+            if (!("datasource:" + cid).equals(WorkerJson.text(ref, "credentialRef", 64, false))) throw WorkerJson.invalid();
+            declaredConns.put(cid, chash);
+        }
         ArrayNode targets = WorkerJson.array(snapshot, "targetKeys", declared.size(), declared.size());
         Map<String, Sink> sinks = new TreeMap<>();
         String previous = "";
         for (int index = 0; index < declared.size(); index++) {
             JsonNode entry = declared.get(index);
-            WorkerJson.fields(entry, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
-                    "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
-                    "columns", "primaryKeys", "outputFields", "mappings", "budgets");
+            String entryKind = routeOutbound ? WorkerJson.text(entry, "kind", 32, false) : "JDBC_SINK";
+            if (OutboundSinkExecutor.isOutboundKind(entryKind)) {
+                WorkerJson.fields(entry, "nodeId", "kind", "targetKey", "config", "outputFields", "mappings");
+                String nodeId = SnapshotPlan.nodeId(entry, "nodeId");
+                if (previous.compareTo(nodeId) >= 0) throw WorkerJson.invalid();
+                previous = nodeId;
+                JsonNode sinkNode = program.sinkNodes.get(nodeId);
+                List<RecordSnapshotSupport.FieldSpec> outputFields = program.sinkOutputs.get(nodeId);
+                if (sinkNode == null || outputFields == null || !entryKind.equals(sinkNode.get("kind").textValue())) {
+                    throw WorkerJson.invalid();
+                }
+                if (!outputFields.equals(RecordSnapshotSupport.fields(WorkerJson.array(entry, "outputFields", 1, 256)))) {
+                    throw WorkerJson.invalid();
+                }
+                String targetKey = WorkerJson.hex(entry, "targetKey");
+                JsonNode target = targets.get(index);
+                if (!target.isTextual() || !targetKey.equals(target.textValue())) throw WorkerJson.invalid();
+                JsonNode sinkCfg = WorkerJson.object(entry, "config");
+                int batchSize = (int) SnapshotPlan.optionalInteger(sinkCfg, "batchSize", 100, 1, 500);
+                int timeoutSeconds = (int) SnapshotPlan.optionalInteger(sinkCfg, "timeoutSeconds", 30, 1, 300);
+                JdbcBudgets budgets = new JdbcBudgets(batchSize, 100_000L, timeoutSeconds, 65_536, JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
+                FileDagProgram projected = program.project(nodeId);
+                Map<String, FileSnapshotPlan> inputs = new TreeMap<>();
+                for (JsonNode source : WorkerJson.array(plan, "sources", 1, 8)) {
+                    String id = SnapshotPlan.nodeId(source, "nodeId");
+                    JsonNode node = projected.sources.get(id);
+                    if (node == null) continue;
+                    inputs.put(id, FileSnapshotPlan.outboundInput(source, node, outputFields, budgets));
+                }
+                if (!inputs.keySet().equals(projected.sources.keySet())) throw WorkerJson.invalid();
+                sinks.put(nodeId, new Sink(nodeId, entryKind, sinkCfg,
+                        RecordSnapshotSupport.schema(outputFields), budgets, projected, inputs));
+                continue;
+            }
+            if (routeOutbound) {
+                WorkerJson.fields(entry, "kind", "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                        "columns", "primaryKeys", "outputFields", "mappings", "budgets");
+            } else {
+                WorkerJson.fields(entry, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                        "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion",
+                        "columns", "primaryKeys", "outputFields", "mappings", "budgets");
+            }
             String nodeId = SnapshotPlan.nodeId(entry, "nodeId");
             if (previous.compareTo(nodeId) >= 0) throw WorkerJson.invalid();
             previous = nodeId;
@@ -131,7 +212,8 @@ final class FileDagSnapshotPlan {
                 throw WorkerJson.invalid();
             }
             SnapshotPlan.FrozenTable table = FileSnapshotPlan.sinkEntry(entry, sinkNode);
-            if (table.connectionId != connectionId || !table.configurationHash.equals(configurationHash)) {
+            String expectedHash = declaredConns.get(table.connectionId);
+            if (expectedHash == null || !table.configurationHash.equals(expectedHash)) {
                 throw WorkerJson.invalid();
             }
             if (!WorkerJson.bindsConnection(WorkerJson.object(sinkNode, "config"), table.connectionId)) throw WorkerJson.invalid();
@@ -146,10 +228,14 @@ final class FileDagSnapshotPlan {
             FileDagProgram projected = program.project(nodeId);
             Map<String, FileSnapshotPlan> inputs = new TreeMap<>();
             String previousSource = "";
-            for (JsonNode source : WorkerJson.array(plan, "sources", projected.sources.size(), projected.sources.size())) {
+            for (JsonNode source : WorkerJson.array(plan, "sources", projected.sources.size(), 8)) {
                 String id = SnapshotPlan.nodeId(source, "nodeId");
                 JsonNode node = projected.sources.get(id);
-                if (node == null || previousSource.compareTo(id) >= 0) throw WorkerJson.invalid();
+                if (node == null) {
+                    if (routeOutbound) continue;
+                    throw WorkerJson.invalid();
+                }
+                if (previousSource.compareTo(id) >= 0) throw WorkerJson.invalid();
                 inputs.put(id, FileSnapshotPlan.input(source, node, outputFields, table, mappings, budgets));
                 previousSource = id;
             }

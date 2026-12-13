@@ -408,6 +408,10 @@ public final class EtlChainContract {
         }
     }
 
+    static void validatePredicate(JsonNode predicate) {
+        predicate(predicate, 1, new int[1]);
+    }
+
     private static void predicate(JsonNode predicate, int depth, int[] budget) {
         if (depth > MAX_FILTER_DEPTH) throw invalid("ETL_FILTER_DEPTH");
         if (++budget[0] > MAX_FILTER_NODES) throw invalid("ETL_FILTER_NODES");

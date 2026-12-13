@@ -46,8 +46,8 @@ final class FileSnapshotPlan {
         this.sourceFields = List.copyOf(sourceFields);
         this.schema = RecordSnapshotSupport.schema(sourceFields);
         this.sink = sink;
-        this.records = new RecordJdbcPlan(RecordSnapshotSupport.schema(outputFields), sink.jdbc, mappings, budgets);
-        this.connectionHashes = Map.of(sink.connectionId, sink.configurationHash);
+        this.records = sink == null ? null : new RecordJdbcPlan(RecordSnapshotSupport.schema(outputFields), sink.jdbc, mappings, budgets);
+        this.connectionHashes = sink == null ? Map.of() : Map.of(sink.connectionId, sink.configurationHash);
         this.transform = transform;
     }
 
@@ -137,6 +137,19 @@ final class FileSnapshotPlan {
                 || !source.get("fields").equals(config.get("fields"))) throw WorkerJson.invalid();
         List<FieldSpec> fields = RecordSnapshotSupport.fields(WorkerJson.array(source, "fields", 1, 256));
         return new FileSnapshotPlan(source, fields, outputFields, sink, mappings, budgets, null);
+    }
+
+    /** P3: file input bound to an outbound sink (no JDBC FrozenTable). */
+    static FileSnapshotPlan outboundInput(JsonNode source, JsonNode node, List<FieldSpec> outputFields,
+                                          JdbcBudgets budgets) throws IOException {
+        WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        JsonNode config = WorkerJson.object(node, "config");
+        if (!SnapshotPlan.nodeId(source, "nodeId").equals(SnapshotPlan.nodeId(node, "id"))
+                || !assetId(source).equals(assetId(config))
+                || !WorkerJson.text(source, "format", 32, false).equals(WorkerJson.text(config, "format", 32, false))
+                || !source.get("fields").equals(config.get("fields"))) throw WorkerJson.invalid();
+        List<FieldSpec> fields = RecordSnapshotSupport.fields(WorkerJson.array(source, "fields", 1, 256));
+        return new FileSnapshotPlan(source, fields, outputFields, null, null, budgets, null);
     }
 
     static SnapshotPlan.FrozenTable sink(JsonNode plan, JsonNode sinkNode) throws IOException {

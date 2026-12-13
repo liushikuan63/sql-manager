@@ -94,6 +94,71 @@
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('keys', '')">{{ t('jobs.chain.addDedupKey') }}</el-button>
       </template>
+
+      <template v-else-if="node.kind === 'ROUTE'">
+        <div class="dsf-row">
+          <label class="dsf-inline-label">
+            {{ t('jobs.route.matchMode') }}
+            <select :value="node.config?.matchMode || 'FIRST_MATCH'" :disabled="disabled" data-testid="route-match-mode" @change="updateField('matchMode', $event.target.value)">
+              <option value="FIRST_MATCH">{{ t('jobs.route.firstMatch') }}</option>
+              <option value="ALL_MATCH">{{ t('jobs.route.allMatch') }}</option>
+            </select>
+          </label>
+        </div>
+        <div v-for="(item, idx) in listOf('cases')" :key="item.port || idx" class="dsf-row dsf-row-4">
+          <code class="dsf-port-tag">{{ item.port }}</code>
+          <input :value="item.label || ''" :placeholder="t('jobs.route.branchLabel')" :disabled="disabled" @input="updateRouteCase(idx, 'label', $event.target.value)">
+          <input :value="item.predicate?.field || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateRoutePredicate(idx, 'field', $event.target.value)">
+          <select :value="item.predicate?.op || 'EQ'" :disabled="disabled" @change="updateRoutePredicate(idx, 'op', $event.target.value)">
+            <option v-for="op in filterOps" :key="op" :value="op">{{ op }}</option>
+          </select>
+          <input v-if="item.predicate?.op !== 'IS_NULL' && item.predicate?.op !== 'IS_NOT_NULL'" :value="item.predicate?.value ?? ''" :placeholder="t('jobs.chain.value')" :disabled="disabled" @input="updateRoutePredicate(idx, 'value', $event.target.value)">
+          <el-button size="small" :disabled="disabled || listOf('cases').length <= 1" @click="removeRouteCase(idx)">{{ t('common.delete') }}</el-button>
+        </div>
+        <el-button size="small" :disabled="disabled || listOf('cases').length >= 8" data-testid="route-add-case" @click="addRouteCase">{{ t('jobs.route.addBranch') }}</el-button>
+      </template>
+
+      <template v-else-if="node.kind === 'KAFKA_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.bootstrapServers') }}<input :value="node.config?.bootstrapServers || ''" :disabled="disabled" data-testid="kafka-bootstrap" @input="updateField('bootstrapServers', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.topic') }}<input :value="node.config?.topic || ''" :disabled="disabled" data-testid="kafka-topic" @input="updateField('topic', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.keyField') }}<input :value="node.config?.keyField || ''" :disabled="disabled" @input="updateField('keyField', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.acks') }}<select :value="node.config?.acks || 'all'" :disabled="disabled" @change="updateField('acks', $event.target.value)"><option value="all">all</option><option value="1">1</option><option value="0">0</option></select></label>
+          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="500" :value="node.config?.batchSize ?? 100" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'RABBITMQ_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.host') }}<input :value="node.config?.host || ''" :disabled="disabled" data-testid="rabbit-host" @input="updateField('host', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.port') }}<input type="number" min="1" max="65535" :value="node.config?.port ?? 5672" :disabled="disabled" @input="updateField('port', Number($event.target.value))"></label>
+          <label>{{ t('jobs.outbound.virtualHost') }}<input :value="node.config?.virtualHost || '/'" :disabled="disabled" @input="updateField('virtualHost', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.exchange') }}<input :value="node.config?.exchange || ''" :disabled="disabled" data-testid="rabbit-exchange" @input="updateField('exchange', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.routingKey') }}<input :value="node.config?.routingKey || ''" :disabled="disabled" @input="updateField('routingKey', $event.target.value)"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'ROCKETMQ_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.namesrvAddr') }}<input :value="node.config?.namesrvAddr || ''" :disabled="disabled" data-testid="rocket-namesrv" @input="updateField('namesrvAddr', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.producerGroup') }}<input :value="node.config?.producerGroup || ''" :disabled="disabled" data-testid="rocket-group" @input="updateField('producerGroup', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.topic') }}<input :value="node.config?.topic || ''" :disabled="disabled" data-testid="rocket-topic" @input="updateField('topic', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.tag') }}<input :value="node.config?.tag || ''" :disabled="disabled" @input="updateField('tag', $event.target.value)"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'HTTP_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.url') }}<input :value="node.config?.url || ''" :disabled="disabled" data-testid="http-sink-url" @input="updateField('url', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.method') }}<select :value="node.config?.method || 'POST'" :disabled="disabled" @change="updateField('method', $event.target.value)"><option value="POST">POST</option><option value="PUT">PUT</option><option value="PATCH">PATCH</option></select></label>
+          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="500" :value="node.config?.batchSize ?? 50" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
+          <label>{{ t('jobs.outbound.retryCount') }}<input type="number" min="0" max="5" :value="node.config?.retryCount ?? 2" :disabled="disabled" @input="updateField('retryCount', Number($event.target.value))"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
     </template>
 
     <div v-show="jsonMode || forceJson || !supportsStructured" class="dsf-json-panel">
@@ -116,7 +181,7 @@ const emit = defineEmits(['update:config'])
 const { t } = useI18n()
 
 const jsonMode = ref(false)
-const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP']
+const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK']
 const filterOps = ['EQ', 'NE', 'GT', 'GE', 'LT', 'LE', 'IN', 'IS_NULL', 'IS_NOT_NULL']
 const stringActions = ['TRIM', 'UPPER', 'LOWER']
 const textActions = ['TRIM', 'UPPER', 'LOWER', 'REPLACE', 'SUBSTRING']
@@ -156,6 +221,45 @@ function patchConfig(mutator) {
   const next = cloneJson(props.node.config || {})
   mutator(next)
   emit('update:config', next)
+}
+
+function updateField(key, value) {
+  patchConfig(cfg => { cfg[key] = value })
+}
+
+function updateRouteCase(index, field, value) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg.cases) || !cfg.cases[index]) return
+    cfg.cases[index][field] = value
+  })
+}
+
+function updateRoutePredicate(index, field, value) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg.cases) || !cfg.cases[index]) return
+    const next = { field: '', op: 'EQ', ...(cfg.cases[index].predicate || {}) }
+    next[field] = value
+    if (next.op === 'IS_NULL' || next.op === 'IS_NOT_NULL') delete next.value
+    cfg.cases[index].predicate = next
+  })
+}
+
+function addRouteCase() {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg.cases)) cfg.cases = []
+    if (cfg.cases.length >= 8) return
+    const used = new Set(cfg.cases.map(c => c.port))
+    let idx = 0
+    while (used.has(`case_${idx}`) && idx < 8) idx++
+    cfg.cases.push({ port: `case_${idx}`, label: `Branch ${idx + 1}`, predicate: { op: 'EQ', field: '', value: '' } })
+  })
+}
+
+function removeRouteCase(index) {
+  patchConfig(cfg => {
+    if (!Array.isArray(cfg.cases) || cfg.cases.length <= 1) return
+    cfg.cases.splice(index, 1)
+  })
 }
 
 function addListItem(key, item) {

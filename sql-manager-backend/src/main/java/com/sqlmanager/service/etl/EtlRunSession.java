@@ -81,18 +81,22 @@ final class EtlRunSession {
         }
         this.fileOutputSnapshot = fileOutput || reject ? snapshot.deepCopy() : null;
         this.artifacts = fileOutput || reject ? artifacts : null;
-        this.sinkNodeIds = snapshot != null && EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(
-                snapshot.path("capabilityVersion").asText()) ? sinkNodeIds(snapshot) : null;
+        String cap = snapshot == null ? "" : snapshot.path("capabilityVersion").asText();
+        this.sinkNodeIds = (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(cap)
+                || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(cap)) ? sinkNodeIds(snapshot, cap) : null;
         this.protocol = new EtlWorkerProtocol(runId, generation, snapshotHash, nonce,
                 reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
                 EtlWorkerProtocol.cardinalityExpectation(snapshot), sinkNodeIds,
                 snapshot != null && snapshot.path("plan").path("source").has("watermarkMode"));
     }
 
-    /** The trusted v6 plan freezes two to four sinks in ascending nodeId order; nothing is guessed. */
-    private static java.util.List<String> sinkNodeIds(JsonNode snapshot) {
+    /** The trusted v6/v7 plan freezes sinks in ascending nodeId order; nothing is guessed. */
+    private static java.util.List<String> sinkNodeIds(JsonNode snapshot, String capability) {
         JsonNode sinks = snapshot.path("plan").path("sinks");
-        if (!sinks.isArray() || sinks.size() < 2 || sinks.size() > EtlDagContract.MAX_SINKS) {
+        boolean v7 = EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability);
+        int minSinks = v7 ? 1 : 2;
+        int maxSinks = v7 ? EtlRouteOutboundContract.MAX_V7_SINKS : EtlDagContract.MAX_SINKS;
+        if (!sinks.isArray() || sinks.size() < minSinks || sinks.size() > maxSinks) {
             throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
         }
         java.util.List<String> ids = new java.util.ArrayList<>();

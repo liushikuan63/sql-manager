@@ -30,6 +30,9 @@ final class FileDagProgram {
     /** EXP-11D: two to four JDBC sinks committed serially, one independent transaction each. */
     static final String MULTI_SINK_CAPABILITY = "file-dag-v6";
 
+    /** P3: conditional ROUTE branching and outbound sinks (Kafka/RabbitMQ/RocketMQ/HTTP). */
+    static final String ROUTE_OUTBOUND_CAPABILITY = "file-dag-v7";
+
     /** The capability function over the expanded graph can only ever derive one of these. */
     private static final Set<String> INLINE_CAPABILITIES = Set.of(
             "file-dag-v1", "file-dag-v2", "file-dag-v3", "file-dag-v4");
@@ -58,11 +61,11 @@ final class FileDagProgram {
         }
     }
 
-    record Edge(String target, Port port) { }
+    record Edge(String sourcePort, String target, Port port) { }
 
     record Node(String id, String kind, List<Edge> next, List<RecordSnapshotSupport.FieldSpec> fields,
                 RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> stateFields, RecordSchema stateSchema,
-                TransformChain transform, LookupOperator lookup, JoinOperator join) {
+                TransformChain transform, LookupOperator lookup, JoinOperator join, RouteOperator route) {
         List<RecordSnapshotSupport.FieldSpec> fieldsFor(Port port) {
             return stateFields != null && (("LOOKUP".equals(kind) && port == Port.LOOKUP)
                     || ("JOIN".equals(kind) && port == Port.RIGHT)) ? stateFields : fields;
@@ -113,14 +116,20 @@ final class FileDagProgram {
     static boolean supports(String capability) {
         return "file-dag-v1".equals(capability) || "file-dag-v2".equals(capability)
                 || "file-dag-v3".equals(capability) || "file-dag-v4".equals(capability)
-                || SUBFLOW_CAPABILITY.equals(capability) || MULTI_SINK_CAPABILITY.equals(capability);
+                || SUBFLOW_CAPABILITY.equals(capability) || MULTI_SINK_CAPABILITY.equals(capability)
+                || ROUTE_OUTBOUND_CAPABILITY.equals(capability);
+    }
+
+    static boolean isSinkKind(String kind) {
+        return "JDBC_SINK".equals(kind) || OutboundSinkExecutor.isOutboundKind(kind);
     }
 
     static FileDagProgram parse(JsonNode snapshot) throws IOException {
         // The capability decides the snapshot shape, so it is read before any key-count rule.
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
         boolean subflow = SUBFLOW_CAPABILITY.equals(capability);
-        boolean multiSink = MULTI_SINK_CAPABILITY.equals(capability);
+        boolean routeOutbound = ROUTE_OUTBOUND_CAPABILITY.equals(capability);
+        boolean multiSink = MULTI_SINK_CAPABILITY.equals(capability) || routeOutbound;
         if (subflow) {
             WorkerJson.fields(snapshot, "protocolVersion", "capabilityVersion", "definition", "plan",
                     "connections", "targetKeys", "expandedDefinition", "subflowRefs");
@@ -159,7 +168,7 @@ final class FileDagProgram {
         boolean hasLookup = false;
         boolean hasJoin = false;
         boolean hasString = false;
-        for (JsonNode node : WorkerJson.array(graph, "nodes", 4, 32)) {
+        for (JsonNode node : WorkerJson.array(graph, "nodes", routeOutbound ? 2 : 4, 32)) {
             WorkerJson.fields(node, "id", "kind", "config");
             String id = SnapshotPlan.nodeId(node, "id");
             String kind = WorkerJson.text(node, "kind", 32, false);
@@ -218,6 +227,13 @@ final class FileDagProgram {
                 case "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING" -> {
                     if ("STRING".equals(kind)) hasString = true;
                 }
+                case "ROUTE" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
+                }
+                case "KAFKA_SINK", "RABBITMQ_SINK", "ROCKETMQ_SINK", "HTTP_SINK" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
+                    if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
+                }
                 default -> throw WorkerJson.invalid();
             }
         }
@@ -228,7 +244,9 @@ final class FileDagProgram {
                 : hasString ? "file-dag-v2" : "file-dag-v1";
         if (!INLINE_CAPABILITIES.contains(expected)) throw WorkerJson.invalid();
         if (!subflow && !multiSink && !expected.equals(capability)) throw WorkerJson.invalid();
-        if (multiSink) {
+        if (routeOutbound) {
+            if (sinkNodes.isEmpty() || sinkNodes.size() > 8) throw WorkerJson.invalid();
+        } else if (multiSink) {
             if (sinkNodes.size() < 2 || sinkNodes.size() > 4) throw WorkerJson.invalid();
         } else if (sinkNodes.size() != 1) throw WorkerJson.invalid();
         // v5 is the only capability whose inline graph may be a plain linear chain: a subflow already
@@ -239,16 +257,22 @@ final class FileDagProgram {
         Set<String> edgeIds = new HashSet<>();
         Set<String> paths = new HashSet<>();
         Map<String, Set<Integer>> ports = new HashMap<>();
-        for (JsonNode edge : WorkerJson.array(graph, "edges", 3, 64)) {
+        for (JsonNode edge : WorkerJson.array(graph, "edges", routeOutbound ? 1 : 3, 64)) {
             WorkerJson.fields(edge, "id", "source", "sourcePort", "target", "targetPort");
             String from = SnapshotPlan.nodeId(edge, "source");
             String to = SnapshotPlan.nodeId(edge, "target");
+            String sourcePort = WorkerJson.text(edge, "sourcePort", 16, false);
             if (!edgeIds.add(SnapshotPlan.nodeId(edge, "id")) || !declarations.containsKey(from) || !declarations.containsKey(to)
-                    || from.equals(to) || !paths.add(from + "\u0000" + to)
-                    || !"out".equals(WorkerJson.text(edge, "sourcePort", 16, false))) throw WorkerJson.invalid();
+                    || from.equals(to) || !paths.add(from + "\u0000" + sourcePort + "\u0000" + to)) throw WorkerJson.invalid();
+            String sourceKind = declarations.get(from).get("kind").textValue();
+            if ("ROUTE".equals(sourceKind)) {
+                if (!"default".equals(sourcePort) && !sourcePort.matches("case_[0-7]")) throw WorkerJson.invalid();
+            } else if (!"out".equals(sourcePort)) {
+                throw WorkerJson.invalid();
+            }
             String port = WorkerJson.text(edge, "targetPort", 16, false);
             String targetKind = declarations.get(to).get("kind").textValue();
-            if (multiSink && "JDBC_SINK".equals(declarations.get(from).get("kind").textValue())) throw WorkerJson.invalid();
+            if (multiSink && isSinkKind(sourceKind)) throw WorkerJson.invalid();
             if ("UNION_ALL".equals(targetKind)) {
                 if (!port.matches("in[0-7]") || !ports.computeIfAbsent(to, ignored -> new HashSet<>()).add(port.charAt(2) - '0')) throw WorkerJson.invalid();
             }
@@ -258,7 +282,7 @@ final class FileDagProgram {
                 if (same != 0) throw WorkerJson.invalid();
             }
             incoming.get(to).add(new Incoming(from, port));
-            children.get(from).add(new Edge(to, kind));
+            children.get(from).add(new Edge(sourcePort, to, kind));
         }
         for (Map.Entry<String, JsonNode> item : declarations.entrySet()) {
             String id = item.getKey();
@@ -267,7 +291,7 @@ final class FileDagProgram {
             int outgoing = children.get(id).size();
             if ("FILE_SOURCE".equals(kind)) {
                 if (!inputs.isEmpty() || outgoing == 0) throw WorkerJson.invalid();
-            } else if ("JDBC_SINK".equals(kind)) {
+            } else if (isSinkKind(kind)) {
                 if (inputs.size() != 1 || !"in".equals(inputs.getFirst().port()) || outgoing != 0) throw WorkerJson.invalid();
             } else if ("LOOKUP".equals(kind) || "JOIN".equals(kind)) {
                 String mainPort = "LOOKUP".equals(kind) ? "main" : "left";
@@ -312,11 +336,13 @@ final class FileDagProgram {
             for (Edge to : children.get(id)) if (remaining.compute(to.target(), (ignored, count) -> count - 1) == 0) ready.add(to.target());
         }
         if (ordered.size() != declarations.size()) throw WorkerJson.invalid();
-        ArrayNode steps = WorkerJson.array(plan, "steps", 1, 30);
+        ArrayNode steps = WorkerJson.array(plan, "steps", routeOutbound ? 0 : 1, 30);
         int index = 0;
-        int maximum = 0;
+        int maximum = 65536;
         for (JsonNode sinkNode : sinkNodes.values()) {
-            maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"), "maxValueBytes", 65536, 1024, 1048576));
+            if ("JDBC_SINK".equals(sinkNode.get("kind").textValue())) {
+                maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"), "maxValueBytes", 65536, 1024, 1048576));
+            }
         }
         Map<String, List<RecordSnapshotSupport.FieldSpec>> outputs = new HashMap<>();
         Map<String, Node> compiled = new LinkedHashMap<>();
@@ -351,7 +377,7 @@ final class FileDagProgram {
                     outputs.put(id, output);
                     compiled.put(id, new Node(id, kind, List.copyOf(children.get(id)), List.copyOf(mainFields),
                             RecordSnapshotSupport.schema(mainFields), List.copyOf(lookupFields),
-                            RecordSnapshotSupport.schema(lookupFields), null, lookupOperator, null));
+                            RecordSnapshotSupport.schema(lookupFields), null, lookupOperator, null, null));
                     continue;
                 }
                 if ("JOIN".equals(kind)) {
@@ -372,11 +398,12 @@ final class FileDagProgram {
                     outputs.put(id, output);
                     compiled.put(id, new Node(id, kind, List.copyOf(children.get(id)), List.copyOf(leftFields),
                             RecordSnapshotSupport.schema(leftFields), List.copyOf(rightFields),
-                            RecordSnapshotSupport.schema(rightFields), null, null, joinOperator));
+                            RecordSnapshotSupport.schema(rightFields), null, null, joinOperator, null));
                     continue;
                 }
                 input = outputs.get(parents.getFirst().from());
-                if ("JDBC_SINK".equals(kind)) {
+                RouteOperator routeOperator = null;
+                if (isSinkKind(kind)) {
                     finalFields = input;
                     sinkOutputs.put(id, input);
                     output = input;
@@ -391,16 +418,27 @@ final class FileDagProgram {
                         for (Incoming parent : parents) if (!input.equals(outputs.get(parent.from()))) throw WorkerJson.invalid();
                         output = RecordSnapshotSupport.fields(WorkerJson.array(step, "outputFields", 1, 256));
                         if (!input.equals(output)) throw WorkerJson.invalid();
+                    } else if ("ROUTE".equals(kind)) {
+                        routeOperator = RouteOperator.compile(node.get("config"), input, maximum);
+                        for (Edge edge : children.get(id)) {
+                            if (!routeOperator.isValidPort(edge.sourcePort())) throw WorkerJson.invalid();
+                        }
+                        output = RecordSnapshotSupport.fields(WorkerJson.array(step, "outputFields", 1, 256));
+                        if (!input.equals(output)) throw WorkerJson.invalid();
                     } else {
                         transform = TransformChain.compile(WorkerJson.JSON.createArrayNode().addAll((ArrayNode) step.get("inputFields")),
                                 WorkerJson.JSON.createArrayNode().add(step), maximum);
                         output = transform.outputSpecs();
                     }
                 }
+                outputs.put(id, output);
+                compiled.put(id, new Node(id, kind, List.copyOf(children.get(id)), List.copyOf(input),
+                        RecordSnapshotSupport.schema(input), null, null, transform, null, null, routeOperator));
+                continue;
             }
             outputs.put(id, output);
             compiled.put(id, new Node(id, kind, List.copyOf(children.get(id)), List.copyOf(input),
-                    RecordSnapshotSupport.schema(input), null, null, transform, null, null));
+                    RecordSnapshotSupport.schema(input), null, null, transform, null, null, null));
         }
         if (index != steps.size() || sinkOutputs.size() != sinkNodes.size()) throw WorkerJson.invalid();
         if (!multiSink) {
@@ -449,7 +487,7 @@ final class FileDagProgram {
             List<Edge> next = new ArrayList<>();
             for (Edge edge : node.next()) if (keep.contains(edge.target())) next.add(edge);
             restricted.put(node.id(), new Node(node.id(), node.kind(), List.copyOf(next), node.fields(), node.schema(),
-                    node.stateFields(), node.stateSchema(), node.transform(), node.lookup(), node.join()));
+                    node.stateFields(), node.stateSchema(), node.transform(), node.lookup(), node.join(), node.route()));
         }
         Map<String, JsonNode> selected = new TreeMap<>();
         for (Map.Entry<String, JsonNode> entry : sources.entrySet()) if (keep.contains(entry.getKey())) selected.put(entry.getKey(), entry.getValue());

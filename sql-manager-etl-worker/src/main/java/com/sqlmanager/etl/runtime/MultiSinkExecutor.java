@@ -19,6 +19,15 @@ import java.util.List;
  * AFTER_COMMIT was acknowledged. There is no compensation, retry, XA or parallel commit.
  */
 final class MultiSinkExecutor {
+    private final OutboundSinkExecutor outboundExecutor;
+
+    MultiSinkExecutor() {
+        this(new OutboundSinkExecutor());
+    }
+
+    MultiSinkExecutor(OutboundSinkExecutor outboundExecutor) {
+        this.outboundExecutor = outboundExecutor == null ? new OutboundSinkExecutor() : outboundExecutor;
+    }
     /** Opens one frozen target connection by its trusted connection id. */
     interface Connections { Connection open(long connectionId) throws Exception; }
 
@@ -94,6 +103,19 @@ final class MultiSinkExecutor {
             if (abort) {
                 // Nothing after the first failure starts: no connection, no write, zero counters.
                 observed = Observed.notStarted();
+            } else if (sink.isOutbound()) {
+                ExecutionResult executed;
+                try {
+                    selection.selectSink(nodeId);
+                    RecordSource records = sources.open(sink);
+                    executed = outboundExecutor.execute(nodeId, sink.kind, sink.outboundConfig,
+                            sink.outboundSchema, records, sink.outboundBudgets, hooks, started, metrics);
+                } catch (Exception failure) {
+                    executed = notStarted(failure, started);
+                } finally {
+                    selection.clearSink();
+                }
+                observed = Observed.of(executed);
             } else {
                 Connection target = null;
                 ExecutionResult executed;

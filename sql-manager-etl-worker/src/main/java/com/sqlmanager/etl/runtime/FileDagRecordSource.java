@@ -139,6 +139,19 @@ final class FileDagRecordSource implements RecordSource {
                     for (TypedRecord output : outputs) dispatch(node, output, consumer);
                 } else throw new IllegalStateException("DAG_SOURCE_STATE");
             }
+            case "ROUTE" -> {
+                checkpoint();
+                List<String> matchedPorts = node.route().evaluate(delivery.row());
+                if (metrics != null) {
+                    metrics.record(node.id(), matchedPorts.isEmpty()
+                            ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
+                }
+                for (FileDagProgram.Edge edge : node.next()) {
+                    if (matchedPorts.contains(edge.sourcePort())) {
+                        enqueue(edge.target(), edge.port(), delivery.row());
+                    }
+                }
+            }
             default -> {
                 TypedRecord output = node.transform() == null ? delivery.row() : node.transform().apply(delivery.row(), metrics);
                 if (metrics != null && "UNION_ALL".equals(node.kind())) {
@@ -152,7 +165,7 @@ final class FileDagRecordSource implements RecordSource {
     }
 
     private void dispatch(FileDagProgram.Node node, TypedRecord output, RowConsumer consumer) throws Exception {
-        if ("JDBC_SINK".equals(node.kind())) consumer.accept(output);
+        if (FileDagProgram.isSinkKind(node.kind())) consumer.accept(output);
         else for (FileDagProgram.Edge edge : node.next()) enqueue(edge.target(), edge.port(), output);
     }
 

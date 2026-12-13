@@ -1,0 +1,65 @@
+# 智汇数工坊（DataForge）演进规划与规格总览（P3 ～ P7）
+
+> **强度**：大（跨 `sql-manager-backend` / `sql-manager-etl-worker` / `sql-manager-frontend` 三模块，含 Schema 迁移、协议演进与多批次交付）
+> **基线提交**：`e7f5b24`（已完成 P0–P2：管理库 v9、草稿诊断、运行时指标、Vue Flow 可视化画布与模板库）
+> **编制日期**：2026-12-13
+
+---
+
+## 一、演进目标与全景定位
+
+将「智汇数工坊（DataForge）」从“单链条/基础多汇 ETL + 数据源管理”升级为一款**完整的数据库管理与企业级数据工坊工具**，补齐以下五大核心短板：
+
+1. **流程表达与外发闭环（P3）**：打破单向汇聚限制，支持条件分支路由（`ROUTE`）与 Kafka/RabbitMQ/RocketMQ/HTTP 实时外发。
+2. **数据库日常开发与治理（P4）**：补齐交互式 SQL 工作台（支持一键转 ETL 作业）、跨库表结构对比（Schema Diff + 同步 DDL）、在线数据字典与 ER 图。
+3. **加工算子与多库接入破局（P5）**：补齐脱敏/表达式/JSON 解析展开算子，打破 ETL Worker 仅支持 MySQL/PG 的硬编码限制，升级 HTTP Source 企业级认证与分页。
+4. **生产级运维、告警与编排（P6）**：告警多通道持久化与作业级规则、跨作业依赖 DAG 可视化、自动重试策略、实时运行日志流与监控趋势大盘。
+5. **异构生态与大规模处理（P7）**：Excel/Parquet、对象存储（S3/OSS/MinIO）、非关系型（Mongo/ES/Redis）接入 ETL、全链路脏数据重放与有状态算子磁盘溢出。
+
+---
+
+## 二、分期路线与依赖关系
+
+```mermaid
+flowchart LR
+    P02["P0-P2 基线 (已完成 e7f5b24)"] --> P3["P3 条件分支 + 外发通道\n(file-dag-v7)"]
+    P02 --> P4["P4 交互式 SQL 工作台\n+ 库表治理"]
+    P3 --> P5["P5 高价值算子\n+ ETL 多库方言 / HTTP 认证"]
+    P4 --> P5
+    P5 --> P6["P6 多通道告警中心\n+ 作业编排 DAG / 实时日志"]
+    P6 --> P7["P7 异构生态与规模化\n(Parquet/OSS/NoSQL/溢出)"]
+```
+
+| 阶段 | 规格文档 | 核心能力 | 管理库 Schema | Worker 协议 / 能力 | 当前状态 |
+|---|---|---|---|---|---|
+| **P3** | [P3-route-and-outbound-sinks.md](./P3-route-and-outbound-sinks.md) | `ROUTE` 分支 + 4 类外发 Sink | 无变更（沿用 v9） | `file-dag-v7` | ✅ 已完成 |
+| **P4** | [P4-sql-workbench-and-schema-governance.md](./P4-sql-workbench-and-schema-governance.md) | SQL 工作台 + 一键转 ETL + Schema Diff + 数据字典 / ER 图 | v10（查询历史/收藏表） | 无变更 | 进行中 |
+| **P5** | [P5-transforms-and-connectors.md](./P5-transforms-and-connectors.md) | `MASK` / `EXPRESSION` / `JSON_EXTRACT` / `UNNEST` + 多库 JDBC 方言 + HTTP 认证 | 无变更（复用 Secret） | `file-dag-v8` / `http-auth-v2` | 待确认范围 |
+| **P6** | [P6-alerting-orchestration-and-observability.md](./P6-alerting-orchestration-and-observability.md) | 告警通道与规则中心 + 作业 DAG 编排 + 自动重试 + SSE 实时日志 + 监控大盘 | v11（告警通道/规则/历史表） | Worker 事件/日志增强 | 待确认范围 |
+| **P7** | [P7-ecosystem-and-scale.md](./P7-ecosystem-and-scale.md) | Excel/Parquet + S3/OSS/MinIO + Mongo/ES/Redis ETL + 全链路 Reject 重放 + 磁盘溢出 | v12（可选：重放任务记录） | `file-dag-v9` / 新连接器 | 待确认范围 |
+
+---
+
+## 三、全局工程红线（所有阶段强制遵守）
+
+1. **向后兼容**：既有 `file-dag-v1` ～ `file-dag-v6` 图定义、旧版管理库（v9）与现有 API 契约必须零破坏；新增能力按能力版本或独立路由演进。
+2. **离线与依赖可控**：本地 `.m2` 无外网拉包条件时，新增协议/驱动优先采用轻量零外部重依赖方案或已打包依赖（如 `httpclient5`、`jackson`），禁止引入导致离线编译失败的未缓存传递依赖。
+3. **安全与凭据隔离**：所有外部认证（MQ、HTTP、SMTP、对象存储、Webhook 签名密钥）必须通过 `SecretService` 引用 `secretRef`，禁止明文落库、禁止入日志或响应体。
+4. **防回归三模块门禁**（每批合并前必须全部退出码 0）：
+   - 后端（JDK 8）：`mvn -f sql-manager-backend/pom.xml test`
+   - Worker（JDK 21）：`mvn -f sql-manager-etl-worker/pom.xml clean test`
+   - 前端：`npm --prefix sql-manager-frontend run lint && npm --prefix sql-manager-frontend run test && npm --prefix sql-manager-frontend run build`
+   - 用户可见改动必须起真实本轮服务并在浏览器完成交互/截图验收，高危改动（Schema 迁移、鉴权、SQL 执行护栏）必须通过独立只读对抗审查。
+
+---
+
+## 四、执行台账
+
+| 阶段 | 分支 / Worktree | 进度 | 验收证据 |
+|---|---|---|---|
+| P3 | `main` | ✅ 已完成 | 后端 JDK8 4119 绿；Worker JDK21 3360 绿（含真实 HttpServer 批处理/重试 + v7 多分支路由）；前端 lint/i18n/1701 测/build 全绿 |
+| P4 | `main` | 进行中 | 待验收 |
+| P4 | 待建 `feat/p4-sql-workbench` | 未开始 | — |
+| P5 | 待建 `feat/p5-transforms-connectors` | 未开始 | — |
+| P6 | 待建 `feat/p6-alerting-ops` | 未开始 | — |
+| P7 | 待建 `feat/p7-ecosystem-scale` | 未开始 | — |

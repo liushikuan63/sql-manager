@@ -1,0 +1,353 @@
+package com.sqlmanager.service.etl;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+
+import static com.sqlmanager.service.etl.EtlGraphContract.*;
+
+/**
+ * Contract for file-dag-v7 conditional branching ({@code ROUTE}) and outbound message/webhook sinks
+ * ({@code KAFKA_SINK}, {@code RABBITMQ_SINK}, {@code ROCKETMQ_SINK}, {@code HTTP_SINK}).
+ */
+final class EtlRouteOutboundContract {
+    static final String ROUTE_KIND = "ROUTE";
+    static final String KAFKA_SINK = "KAFKA_SINK";
+    static final String RABBITMQ_SINK = "RABBITMQ_SINK";
+    static final String ROCKETMQ_SINK = "ROCKETMQ_SINK";
+    static final String HTTP_SINK = "HTTP_SINK";
+
+    static final int MAX_V7_SINKS = 8;
+    static final int MAX_ROUTE_CASES = 8;
+
+    static final Set<String> OUTBOUND_SINK_KINDS = Collections.unmodifiableSet(new HashSet<String>(Arrays.asList(
+            KAFKA_SINK, RABBITMQ_SINK, ROCKETMQ_SINK, HTTP_SINK)));
+
+    private EtlRouteOutboundContract() { }
+
+    static boolean isRoute(String kind) {
+        return ROUTE_KIND.equals(kind);
+    }
+
+    static boolean isOutboundSink(String kind) {
+        return OUTBOUND_SINK_KINDS.contains(kind);
+    }
+
+    static boolean isAnySink(String kind) {
+        return "JDBC_SINK".equals(kind) || isOutboundSink(kind);
+    }
+
+    static boolean triggersV7(JsonNode nodes) {
+        if (nodes == null || !nodes.isArray()) return false;
+        for (JsonNode node : nodes) {
+            String kind = node.path("kind").asText();
+            if (isRoute(kind) || isOutboundSink(kind)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Validates a ROUTE node config and returns the exact set of declared output port names
+     * ({@code case_0..case_7} plus optional {@code default}).
+     */
+    static Set<String> validateRouteConfig(JsonNode config) {
+        fields(config, "matchMode", "cases", "defaultPort");
+        if (config.has("matchMode")) {
+            String mode = text(config, "matchMode", 16, false);
+            if (!"FIRST_MATCH".equals(mode) && !"ALL_MATCH".equals(mode)) {
+                throw invalid("ETL_ROUTE_INVALID");
+            }
+        }
+        JsonNode casesNode = config.get("cases");
+        if (casesNode == null || !casesNode.isArray() || casesNode.size() < 1 || casesNode.size() > MAX_ROUTE_CASES) {
+            throw invalid("ETL_ROUTE_INVALID");
+        }
+        Set<String> declaredPorts = new LinkedHashSet<String>();
+        for (JsonNode branch : casesNode) {
+            fields(branch, "port", "label", "predicate");
+            String port = text(branch, "port", 16, false);
+            if (!port.matches("case_[0-7]") || !declaredPorts.add(port)) {
+                throw invalid("ETL_ROUTE_INVALID");
+            }
+            if (branch.has("label")) {
+                text(branch, "label", 64, true);
+            }
+            JsonNode predicate = branch.get("predicate");
+            if (predicate == null || !predicate.isObject()) {
+                throw invalid("ETL_ROUTE_INVALID");
+            }
+            EtlChainContract.validatePredicate(predicate);
+        }
+        if (config.has("defaultPort")) {
+            String defaultPort = text(config, "defaultPort", 16, false);
+            if (!"default".equals(defaultPort)) {
+                throw invalid("ETL_ROUTE_INVALID");
+            }
+            declaredPorts.add(defaultPort);
+        }
+        return declaredPorts;
+    }
+
+    static void routeDefaults(ObjectNode config) {
+        if (!config.has("matchMode")) {
+            config.put("matchMode", "FIRST_MATCH");
+        }
+    }
+
+    static void validateOutboundSinkConfig(String kind, JsonNode config) {
+        if (config == null || !config.isObject()) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        switch (kind) {
+            case KAFKA_SINK:
+                validateKafka(config);
+                return;
+            case RABBITMQ_SINK:
+                validateRabbitMq(config);
+                return;
+            case ROCKETMQ_SINK:
+                validateRocketMq(config);
+                return;
+            case HTTP_SINK:
+                validateHttp(config);
+                return;
+            default:
+                throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        }
+    }
+
+    static void outboundSinkDefaults(String kind, ObjectNode config) {
+        if (!config.has("batchSize")) config.put("batchSize", HTTP_SINK.equals(kind) ? 50 : 100);
+        if (!config.has("maxRows")) config.put("maxRows", 10000);
+        if (!config.has("timeoutSeconds")) config.put("timeoutSeconds", HTTP_SINK.equals(kind) ? 30 : 60);
+        if (!config.has("maxValueBytes")) config.put("maxValueBytes", 65536);
+        switch (kind) {
+            case KAFKA_SINK:
+                if (!config.has("format")) config.put("format", "JSON");
+                if (!config.has("acks")) config.put("acks", "all");
+                break;
+            case RABBITMQ_SINK:
+                if (!config.has("port")) config.put("port", 5672);
+                if (!config.has("virtualHost")) config.put("virtualHost", "/");
+                if (!config.has("deliveryMode")) config.put("deliveryMode", "PERSISTENT");
+                break;
+            case ROCKETMQ_SINK:
+                if (!config.has("producerGroup")) config.put("producerGroup", "dataforge-etl-producer");
+                break;
+            case HTTP_SINK:
+                if (!config.has("method")) config.put("method", "POST");
+                if (!config.has("batchMode")) config.put("batchMode", "JSON_ARRAY");
+                if (!config.has("retryCount")) config.put("retryCount", 2);
+                break;
+            default:
+                break;
+        }
+    }
+
+    private static void validateKafka(JsonNode config) {
+        fields(config, "bootstrapServers", "topic", "keyField", "format", "acks", "headers",
+                "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String brokers = text(config, "bootstrapServers", 512, false).trim();
+        if (brokers.isEmpty()) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        for (String endpoint : brokers.split(",")) {
+            if (!endpoint.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        }
+        String topic = text(config, "topic", 249, false);
+        if (!topic.matches("[A-Za-z0-9._-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        if (config.has("keyField")) text(config, "keyField", 128, true);
+        if (config.has("format")) {
+            String format = text(config, "format", 16, false);
+            if (!"JSON".equals(format) && !"NDJSON".equals(format)) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        if (config.has("acks")) {
+            String acks = text(config, "acks", 8, false);
+            if (!"all".equals(acks) && !"1".equals(acks) && !"0".equals(acks)) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        validateCommonOutbound(config);
+    }
+
+    private static void validateRabbitMq(JsonNode config) {
+        fields(config, "host", "port", "virtualHost", "exchange", "routingKey", "routingKeyField",
+                "deliveryMode", "headers", "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String host = text(config, "host", 255, false).trim();
+        if (!host.matches("[A-Za-z0-9._:-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        optionalInteger(config, "port", 1, 65535);
+        if (config.has("virtualHost")) text(config, "virtualHost", 128, false);
+        String exchange = text(config, "exchange", 255, true);
+        String routingKey = config.has("routingKey") ? text(config, "routingKey", 255, true) : "";
+        String routingKeyField = config.has("routingKeyField") ? text(config, "routingKeyField", 128, true) : "";
+        if (exchange.isEmpty() && routingKey.isEmpty() && routingKeyField.isEmpty()) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        if (config.has("deliveryMode")) {
+            String mode = text(config, "deliveryMode", 16, false);
+            if (!"PERSISTENT".equals(mode) && !"TRANSIENT".equals(mode)) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        validateCommonOutbound(config);
+    }
+
+    private static void validateRocketMq(JsonNode config) {
+        fields(config, "namesrvAddr", "topic", "tag", "tagField", "keyField", "producerGroup",
+                "headers", "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String namesrv = text(config, "namesrvAddr", 512, false).trim();
+        if (namesrv.isEmpty()) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        for (String endpoint : namesrv.split("[;,]")) {
+            if (!endpoint.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        }
+        String topic = text(config, "topic", 255, false);
+        if (!topic.matches("[A-Za-z0-9._%-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        if (config.has("tag")) text(config, "tag", 128, true);
+        if (config.has("tagField")) text(config, "tagField", 128, true);
+        if (config.has("keyField")) text(config, "keyField", 128, true);
+        if (config.has("producerGroup")) {
+            String group = text(config, "producerGroup", 128, false);
+            if (!group.matches("[A-Za-z0-9._%-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        validateCommonOutbound(config);
+    }
+
+    private static void validateHttp(JsonNode config) {
+        fields(config, "url", "method", "batchMode", "headers", "secretRef", "retryCount",
+                "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+        String url = text(config, "url", 2048, false).trim();
+        try {
+            URI uri = URI.create(url);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if ((!"http".equals(scheme) && !"https".equals(scheme)) || uri.getHost() == null || uri.getHost().isEmpty()) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        } catch (IllegalArgumentException badUri) {
+            throw invalid("ETL_OUTBOUND_SINK_INVALID");
+        }
+        if (config.has("method")) {
+            String method = text(config, "method", 16, false).toUpperCase(Locale.ROOT);
+            if (!"POST".equals(method) && !"PUT".equals(method) && !"PATCH".equals(method)) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        }
+        if (config.has("batchMode")) {
+            String batchMode = text(config, "batchMode", 32, false);
+            if (!"SINGLE_RECORD".equals(batchMode) && !"JSON_ARRAY".equals(batchMode) && !"NDJSON".equals(batchMode)) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        }
+        optionalInteger(config, "retryCount", 0, 5);
+        validateCommonOutbound(config);
+    }
+
+    private static void validateCommonOutbound(JsonNode config) {
+        if (config.has("secretRef")) {
+            String secretRef = text(config, "secretRef", 128, true);
+            if (!secretRef.isEmpty() && !secretRef.matches("[A-Za-z0-9._:/-]+")) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+        }
+        if (config.has("headers")) {
+            JsonNode headers = config.get("headers");
+            if (headers == null || !headers.isObject() || headers.size() > 32) {
+                throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+            for (Iterator<Map.Entry<String, JsonNode>> it = headers.fields(); it.hasNext(); ) {
+                Map.Entry<String, JsonNode> entry = it.next();
+                String key = entry.getKey();
+                JsonNode val = entry.getValue();
+                if (key == null || !key.matches("[A-Za-z0-9_.-]{1,64}") || val == null || !val.isTextual()
+                        || val.textValue().length() > 512) {
+                    throw invalid("ETL_OUTBOUND_SINK_INVALID");
+                }
+            }
+        }
+        optionalInteger(config, "batchSize", 1, 1000);
+        optionalInteger(config, "maxRows", 1, 100000);
+        optionalInteger(config, "timeoutSeconds", 1, 600);
+        optionalInteger(config, "maxValueBytes", 1024, 1048576);
+    }
+
+    private static void optionalInteger(JsonNode config, String field, long min, long max) {
+        if (config.has(field)) {
+            integer(config, field, min, max);
+        }
+    }
+
+    /**
+     * Validates that every case predicate inside a ROUTE node references valid fields in {@code inputFields}
+     * by delegating each branch predicate to {@link EtlChainPlanner}'s FILTER schema validator.
+     */
+    static void validateRouteAgainstSchema(String nodeId, JsonNode config, ArrayNode inputFields, int maxValueBytes) {
+        JsonNode cases = config.get("cases");
+        if (cases == null || !cases.isArray() || cases.size() < 1) {
+            throw invalid("ETL_ROUTE_INVALID");
+        }
+        for (int i = 0; i < cases.size(); i++) {
+            JsonNode predicate = cases.get(i).get("predicate");
+            ObjectNode syntheticFilter = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+            syntheticFilter.put("id", nodeId + "__case_" + i);
+            syntheticFilter.put("kind", "FILTER");
+            syntheticFilter.putObject("config").set("predicate", predicate.deepCopy());
+            EtlChainPlanner.step(syntheticFilter, inputFields, maxValueBytes);
+        }
+    }
+
+    /**
+     * Deterministic 64-hex target reservation key for an outbound sink.
+     */
+    static String targetKey(String kind, JsonNode config) {
+        String descriptor;
+        switch (kind) {
+            case KAFKA_SINK:
+                descriptor = "KAFKA|" + config.path("bootstrapServers").asText("").trim()
+                        + "|" + config.path("topic").asText("").trim();
+                break;
+            case RABBITMQ_SINK:
+                descriptor = "RABBITMQ|" + config.path("host").asText("").trim()
+                        + ":" + config.path("port").asInt(5672)
+                        + "|" + config.path("virtualHost").asText("/")
+                        + "|" + config.path("exchange").asText("")
+                        + "|" + config.path("routingKey").asText("");
+                break;
+            case ROCKETMQ_SINK:
+                descriptor = "ROCKETMQ|" + config.path("namesrvAddr").asText("").trim()
+                        + "|" + config.path("topic").asText("").trim()
+                        + "|" + config.path("tag").asText("");
+                break;
+            case HTTP_SINK:
+                descriptor = "HTTP|" + config.path("method").asText("POST").toUpperCase(Locale.ROOT)
+                        + "|" + config.path("url").asText("").trim();
+                break;
+            default:
+                throw invalid("ETL_OPERATOR_UNAVAILABLE");
+        }
+        return sha256Hex(descriptor);
+    }
+
+    private static String sha256Hex(String input) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] bytes = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(64);
+            for (byte b : bytes) {
+                hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+                hex.append(Character.forDigit(b & 0xF, 16));
+            }
+            return hex.toString();
+        } catch (Exception fatal) {
+            throw new IllegalStateException("SHA-256 unavailable", fatal);
+        }
+    }
+}

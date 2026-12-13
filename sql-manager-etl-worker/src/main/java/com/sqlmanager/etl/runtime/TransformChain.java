@@ -935,6 +935,13 @@ final class TransformChain {
                 row -> predicate.test(row) == Truth.TRUE ? row : null);
     }
 
+    /** P3: package-private predicate compiler reused by RouteOperator for branch evaluation. */
+    static java.util.function.Predicate<TypedRecord> compilePredicate(
+            JsonNode node, List<RecordSnapshotSupport.FieldSpec> fields, int budget) throws IOException {
+        Predicate compiled = predicate(node, fields, budget, 1, new int[1]);
+        return row -> compiled.test(row) == Truth.TRUE;
+    }
+
     private static Predicate predicate(JsonNode node, List<RecordSnapshotSupport.FieldSpec> fields, int budget,
                                        int depth, int[] count) throws IOException {
         if (depth > 8 || ++count[0] > 128) throw invalid();

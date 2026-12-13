@@ -145,7 +145,8 @@
       <ul class="dag-edges">
         <li v-for="(edge, index) in definition.edges" :key="edge.id" class="dag-edge" :data-edge-id="edge.id">
           <code>{{ edge.id }}</code>
-          <label>{{ t('jobs.dag.from') }}<select :value="edge.source" :aria-label="`${t('jobs.dag.from')} ${edge.id}`" @change="updateEdge(index, 'source', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => item.kind !== 'JDBC_SINK')" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
+          <label>{{ t('jobs.dag.from') }}<select :value="edge.source" :aria-label="`${t('jobs.dag.from')} ${edge.id}`" @change="updateEdge(index, 'source', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => !isAnyDagSink(item.kind))" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
+          <label v-if="sourcePorts(edge.source).length > 1">{{ t('jobs.route.branchPort') }}<select :value="edge.sourcePort || 'default'" :aria-label="`${t('jobs.route.branchPort')} ${edge.id}`" @change="updateEdge(index, 'sourcePort', $event.target.value)"><option v-for="port in sourcePorts(edge.source)" :key="port" :value="port">{{ port }}</option></select></label>
           <label>{{ t('jobs.dag.to') }}<select :value="edge.target" :aria-label="`${t('jobs.dag.to')} ${edge.id}`" @change="updateEdge(index, 'target', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => item.kind !== 'FILE_SOURCE')" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
           <label>{{ t('jobs.dag.port') }}<select :value="edge.targetPort" :aria-label="`${t('jobs.dag.port')} ${edge.id}`" @change="updateEdge(index, 'targetPort', $event.target.value)"><option v-for="port in ports(edge.target)" :key="port" :value="port">{{ port }}</option></select></label>
           <el-button :disabled="disabled" :aria-label="`${t('common.delete')} ${edge.id}`" @click="removeEdge(index)">{{ t('common.delete') }}</el-button>
@@ -160,7 +161,7 @@
 <script setup>
 import { computed, getCurrentInstance, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, isAnyDagSink, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
 import VisualFlowCanvas from './VisualFlowCanvas.vue'
 import DagNodeConfigForm from './DagNodeConfigForm.vue'
 
@@ -179,8 +180,8 @@ const jsonErrorId = `dag-json-error-${instanceId}`
 const sourceErrorId = `dag-source-error-${instanceId}`
 // EXP-11D: a second to fourth JDBC sink is addable; the DAG is created with the first one.
 const addKinds = fileDagNodeKinds
-const maxSinks = 4
-const sinkCount = computed(() => props.definition.nodes.filter(node => node.kind === 'JDBC_SINK').length)
+const maxSinks = 8
+const sinkCount = computed(() => props.definition.nodes.filter(node => isAnyDagSink(node.kind)).length)
 const budgetKeys = ['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 const historyLimit = 50
 const undoStack = ref([])
@@ -228,12 +229,33 @@ const canvasNodes = computed(() => props.definition.nodes.map(node => ({
   id: node.id,
   kind: node.kind,
   label: node.id,
+  outputs: node.kind === 'ROUTE'
+    ? [...(node.config?.cases || []).map(c => c.port), node.config?.defaultPort || 'default']
+    : undefined,
   summary: node.kind === 'JDBC_SINK'
     ? [node.config?.schema, node.config?.table].filter(Boolean).join('.') || node.config?.writeMode || 'INSERT'
     : node.kind === 'FILE_SOURCE'
       ? (node.config?.format || 'CSV')
-      : ''
+      : node.kind === 'ROUTE'
+        ? `${node.config?.matchMode || 'FIRST_MATCH'} · ${(node.config?.cases || []).length} branches`
+        : node.kind === 'KAFKA_SINK'
+          ? (node.config?.topic || 'Kafka')
+          : node.kind === 'RABBITMQ_SINK'
+            ? (node.config?.exchange || 'RabbitMQ')
+            : node.kind === 'ROCKETMQ_SINK'
+              ? (node.config?.topic || 'RocketMQ')
+              : node.kind === 'HTTP_SINK'
+                ? (node.config?.url || 'HTTP')
+                : ''
 })))
+
+function sourcePorts(nodeId) {
+  const node = props.definition.nodes.find(item => item.id === nodeId)
+  if (node?.kind === 'ROUTE') {
+    return [...(node.config?.cases || []).map(c => c.port), node.config?.defaultPort || 'default']
+  }
+  return ['out']
+}
 const topologyValid = computed(() => fileDagOrder(props.definition) !== null)
 const editorValid = computed(() => topologyValid.value && Object.keys(parseErrors).length === 0)
 const layout = computed(() => {
