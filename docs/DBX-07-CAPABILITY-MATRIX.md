@@ -22,7 +22,7 @@
 | POLARDB_PG | URL/驱动、PG 族元数据/DDL 别名 | PolarDB PG 17.11 连接、读元数据、执行生成 DDL | **L1** |
 | KINGBASE | 专用 `KingbaseMetadataExtractor` + `KingbaseDDLGenerator`；URL 加 `preferQueryMode=simple` | KingbaseES V008R003C002B0320 连接/元数据/DDL/复制行/回读 | **L1** |
 | OPENGAUSS | URL/驱动、PG 族别名；openGauss JDBC jar | openGauss 5.0.0 连接/元数据/DDL | **L1** |
-| ANTDB | URL/驱动、PG 族别名 | 无 | RESEARCHED |
+| ANTDB | URL/驱动、PG 族别名；`AntDbMetadataExtractor`（仅 JDBC 标准接口，不猜 `pg_catalog`） | 无（无公开实例/安装包） | RESEARCHED；驱动可导入 |
 
 ## 3. DBX-02 MySQL/Oracle 族
 
@@ -30,9 +30,9 @@
 |---|---|---|---|
 | TIDB | URL/驱动、MySQL 族别名 | TiDB v7.5.1 连接/元数据/DDL | **L1** |
 | OCEANBASE | URL/驱动、MySQL 族别名、元数据/DDL/逐行复制 | OceanBase CE 4.4.2.1（`dbx-oceanbase`，12881）连接/元数据/DDL/复制均通过 | **L1**（4.4.2.1） |
-| GBASE8A | URL/驱动、MySQL 族别名 | 无公开镜像 | RESEARCHED |
-| GBASE8S | 仅目录 | 无 | RESEARCHED（不可输入） |
-| OSCAR | URL/驱动、Oracle 族元数据别名 | 无 | RESEARCHED（无目标 DDL） |
+| GBASE8A | URL/驱动、MySQL 族别名；`GBase8aMetadataExtractor`（仅 JDBC 标准接口） | 无公开镜像 | RESEARCHED；驱动可导入 |
+| GBASE8S | 仅目录；`GBase8sMetadataExtractor`（Informix 系，仅 JDBC 标准接口） | 无 | RESEARCHED；驱动可导入，目标 DDL 未开启 |
+| OSCAR | URL/驱动、Oracle 族元数据别名；`OscarMetadataExtractor`（仅 JDBC 标准接口） | 无 | RESEARCHED（无目标 DDL）；驱动可导入 |
 
 ## 4. DBX-03 分析型数仓
 

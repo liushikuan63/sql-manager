@@ -1,9 +1,11 @@
 package com.sqlmanager.common.util;
 
+import com.sqlmanager.common.driver.ImportedJdbcDriver;
 import com.sqlmanager.entity.DataSource;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 
 /**
  * JDBC 连接工具类
@@ -32,7 +34,17 @@ public class JdbcUtil {
      * @throws Exception 驱动加载失败、连接超时或认证失败
      */
     public static Connection getConnection(DataSource ds, String password) throws Exception {
-        String url = buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
+        return getConnection(ds, password, null);
+    }
+
+    /**
+     * 使用当前数据源获取连接；{@code importedDriver} 非空时优先使用管理员导入的隔离驱动。
+     */
+    public static Connection getConnection(DataSource ds, String password,
+                                           ImportedJdbcDriver importedDriver) throws Exception {
+        String url = importedDriver != null
+                ? importedDriver.buildUrl(ds.getHost(), ds.getPort(), ds.getDbName())
+                : buildJdbcUrl(ds.getDbType(), ds.getHost(), ds.getPort(), ds.getDbName());
         // 登录超时是 JVM 全局设置，每次取连接前刷新；多线程并发下相同取值，幂等无害
         DriverManager.setLoginTimeout(DEFAULT_LOGIN_TIMEOUT_SECONDS);
 
@@ -49,8 +61,17 @@ public class JdbcUtil {
         if ("HIVE".equalsIgnoreCase(ds.getDbType()) || "SPARK".equalsIgnoreCase(ds.getDbType())) {
             return HiveDriverClassLoader.connect(url, props);
         }
+        if (importedDriver != null) {
+            return importedDriver.connect(url, props);
+        }
 
-        Class.forName(getDriverClass(ds.getDbType()));
+        String driverClass = getDriverClass(ds.getDbType());
+        try {
+            Class.forName(driverClass);
+        } catch (ClassNotFoundException e) {
+            throw new SQLException("未找到数据库驱动 " + driverClass
+                    + "，请先在「系统配置 - 驱动管理」导入 " + ds.getDbType() + " 的 JDBC 驱动 JAR", e);
+        }
         if ("ORACLE".equalsIgnoreCase(ds.getDbType())) {
             props.setProperty("oracle.net.CONNECT_TIMEOUT", String.valueOf(DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000));
         }
@@ -120,6 +141,11 @@ public class JdbcUtil {
             case "GBASE8A":
                 return String.format("jdbc:gbase://%s:%d/%s?connectTimeout=%d",
                         host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
+            case "GBASE8S":
+                // GBase 8s 的厂商驱动（com.gbasedbt.jdbc.Driver）只接受 gbasedbt-sqli 子协议：
+                // 实测 acceptsURL("jdbc:gbase8s://...") 抛“无效的子协议”。部分部署还要求
+                // 追加 ":GBASEDBTSERVER=<name>"，驱动管理页的 URL 模板可用于补齐。
+                return String.format("jdbc:gbasedbt-sqli://%s:%d/%s", host, port, dbName);
             case "OSCAR":
                 return String.format("jdbc:oscar://%s:%d/%s?connectTimeout=%d",
                         host, port, dbName, DEFAULT_LOGIN_TIMEOUT_SECONDS * 1000);
@@ -190,6 +216,7 @@ public class JdbcUtil {
             case "OCEANBASE": return "com.oceanbase.jdbc.Driver";
             case "TIDB": case "DORIS": case "STARROCKS": return "com.mysql.cj.jdbc.Driver";
             case "GBASE8A": return "com.gbase.jdbc.Driver";
+            case "GBASE8S": return "com.gbasedbt.jdbc.Driver";
             case "OSCAR": return "com.oscar.Driver";
             case "CLICKHOUSE": return "com.clickhouse.jdbc.ClickHouseDriver";
             case "TRINO": return "io.trino.jdbc.TrinoDriver";

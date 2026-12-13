@@ -10,7 +10,6 @@ import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -45,13 +44,14 @@ class DatabaseProductRegistryTest {
             assertEquals(DatabaseProduct.Verification.L2,
                     DatabaseProductRegistry.require(code).getVerification(), code);
         }
-        List<String> researchedAccepted = Arrays.asList("ANTDB", "GBASE8A", "OSCAR");
+        List<String> researchedAccepted = Arrays.asList("ANTDB", "GBASE8A", "GBASE8S", "OSCAR");
         for (String code : researchedAccepted) {
             assertTrue(DatabaseProductRegistry.acceptsDataSource(code), code);
             assertEquals(DatabaseProduct.Verification.RESEARCHED,
                     DatabaseProductRegistry.require(code).getVerification(), code);
         }
-        assertFalse(DatabaseProductRegistry.acceptsDataSource("GBASE8S"));
+        assertEquals("com.gbasedbt.jdbc.Driver", DatabaseProductRegistry.require("GBASE8S").getDriverClass());
+        assertEquals(9088, DatabaseProductRegistry.require("GBASE8S").getDefaultPort());
         assertEquals(DatabaseDialectFamily.POSTGRESQL, DatabaseProductRegistry.familyOf("KINGBASE"));
         assertEquals(DatabaseDialectFamily.MYSQL, DatabaseProductRegistry.familyOf("OCEANBASE"));
         assertEquals(DatabaseDialectFamily.ORACLE, DatabaseProductRegistry.familyOf("OSCAR"));

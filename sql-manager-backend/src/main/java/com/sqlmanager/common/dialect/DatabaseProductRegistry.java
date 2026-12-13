@@ -68,7 +68,7 @@ public final class DatabaseProductRegistry {
                 "com.gbase.jdbc.Driver", "gbase", 5258, true, true,
                 DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("GBASE8S", DatabaseDialectFamily.ANSI,
-                "com.gbase.jdbc.Driver", "gbase", 5258, false, false,
+                "com.gbasedbt.jdbc.Driver", "gbasedbt-sqli", 9088, false, true,
                 DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("OSCAR", DatabaseDialectFamily.ORACLE,
                 "com.oscar.Driver", "oscar", 2003, false, true,
