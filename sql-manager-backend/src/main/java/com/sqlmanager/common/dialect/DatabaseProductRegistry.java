@@ -106,8 +106,8 @@ public final class DatabaseProductRegistry {
                 "org.apache.hive.jdbc.HiveDriver", "hive2", 10000, true, true,
                 DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("SPARK", DatabaseDialectFamily.ANSI,
-                "org.apache.hive.jdbc.HiveDriver", "hive2", 10000, true, true,
-                DatabaseProduct.Verification.L1));
+                "org.apache.hive.jdbc.HiveDriver", "hive2", 10000, true, false,
+                DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("MAXCOMPUTE", DatabaseDialectFamily.ANSI,
                 "com.aliyun.odps.jdbc.OdpsDriver", "odps", 0, false, false,
                 DatabaseProduct.Verification.RESEARCHED));
