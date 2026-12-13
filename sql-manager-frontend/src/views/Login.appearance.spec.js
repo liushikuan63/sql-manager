@@ -34,6 +34,9 @@ describe('public sign-in appearance and accessible controls', () => {
     await renderLogin()
     expect(wrapper.find('main').exists()).toBe(true)
     expect(wrapper.find('h1').text()).toBe(translate('app.name'))
+    expect(wrapper.find('#story-title').text()).toContain(translate('auth.landing.headlineAccent'))
+    expect(wrapper.find('[aria-label="' + translate('auth.landing.pipeline') + '"]').exists()).toBe(true)
+    expect(wrapper.findAll('.login-capabilities li')).toHaveLength(3)
     expect(wrapper.find('input[autocomplete="username"]').attributes('aria-label')).toBe(translate('auth.username'))
     expect(wrapper.find('input[autocomplete="current-password"]').attributes('aria-label')).toBe(translate('auth.password'))
     expect(wrapper.findAll('.el-form-item__label').map(label => label.text())).toEqual([
@@ -45,6 +48,7 @@ describe('public sign-in appearance and accessible controls', () => {
   // These jsdom checks intentionally cover only appearance and public theme behavior.
   it('offers a public theme toggle with localized labels and persists the choice', async () => {
     await renderLogin()
+    expect(wrapper.findComponent({ name: 'ElForm' }).props('validateOnRuleChange')).toBe(false)
     expect(wrapper.find('.login-style').attributes('aria-label')).toBe(translate('app.visualStyle'))
     const toggle = wrapper.find('.login-theme')
     expect(toggle.attributes('aria-label')).toBe(translate('app.themeToDark'))
@@ -56,5 +60,6 @@ describe('public sign-in appearance and accessible controls', () => {
     await flushPromises()
     expect(toggle.attributes('aria-label')).toBe('Switch to light theme')
     expect(wrapper.findAll('.el-form-item__label').map(label => label.text())).toEqual(['Username', 'Password'])
+    expect(wrapper.findAll('.el-form-item__error')).toHaveLength(0)
   })
 })
