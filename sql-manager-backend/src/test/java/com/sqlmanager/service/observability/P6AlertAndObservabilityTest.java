@@ -68,12 +68,50 @@ class P6AlertAndObservabilityTest {
             String hookUrl = "http://127.0.0.1:" + server.getAddress().getPort() + "/hook";
             AlertCenterService alertService = new AlertCenterService(jdbc, new ObjectMapper());
 
+            // Default SSRF policy must block loopback & cloud metadata webhooks
+            Map<String, Object> metaChReq = new LinkedHashMap<>();
+            metaChReq.put("name", "Metadata Probe");
+            metaChReq.put("channelType", "WEBHOOK");
+            metaChReq.put("config", Collections.singletonMap("webhookUrl", "http://169.254.169.254/latest/meta-data/"));
+            Map<String, Object> metaCh = alertService.saveChannel(metaChReq, "tester");
+            Map<String, Object> metaRes = alertService.testChannel(String.valueOf(metaCh.get("id")), "ssrf");
+            assertEquals("FAILED", metaRes.get("status"));
+            assertTrue(String.valueOf(metaRes.get("errorMessage")).contains("Blocked webhook"));
+
             Map<String, Object> chReq = new LinkedHashMap<>();
             chReq.put("name", "Ops Webhook");
             chReq.put("channelType", "WEBHOOK");
             chReq.put("config", Collections.singletonMap("webhookUrl", hookUrl));
             Map<String, Object> ch = alertService.saveChannel(chReq, "tester");
             String chId = String.valueOf(ch.get("id"));
+
+            // Default policy rejects 127.0.0.1 until private webhooks are explicitly enabled
+            Map<String, Object> blockedLoopback = alertService.testChannel(chId, "blocked-loopback");
+            assertEquals("FAILED", blockedLoopback.get("status"));
+            assertEquals(0, hits.get());
+
+            // Explicitly allow private webhooks for local test server (metadata, IPv6 ULA & CGNAT remain blocked)
+            alertService.setAllowPrivateWebhooks(true);
+            Map<String, Object> metaStillBlocked = alertService.testChannel(String.valueOf(metaCh.get("id")), "ssrf2");
+            assertEquals("FAILED", metaStillBlocked.get("status"));
+
+            Map<String, Object> ipv6UlaChReq = new LinkedHashMap<>();
+            ipv6UlaChReq.put("name", "IPv6 IMDSv2 Probe");
+            ipv6UlaChReq.put("channelType", "WEBHOOK");
+            ipv6UlaChReq.put("config", Collections.singletonMap("webhookUrl", "http://[fd00:ec2::254]/latest/meta-data/"));
+            Map<String, Object> ipv6UlaCh = alertService.saveChannel(ipv6UlaChReq, "tester");
+            Map<String, Object> ipv6Res = alertService.testChannel(String.valueOf(ipv6UlaCh.get("id")), "ssrf-v6");
+            assertEquals("FAILED", ipv6Res.get("status"));
+            assertTrue(String.valueOf(ipv6Res.get("errorMessage")).contains("Blocked webhook"));
+
+            Map<String, Object> cgnatChReq = new LinkedHashMap<>();
+            cgnatChReq.put("name", "CGNAT Probe");
+            cgnatChReq.put("channelType", "WEBHOOK");
+            cgnatChReq.put("config", Collections.singletonMap("webhookUrl", "http://100.64.0.1/internal"));
+            Map<String, Object> cgnatCh = alertService.saveChannel(cgnatChReq, "tester");
+            Map<String, Object> cgnatRes = alertService.testChannel(String.valueOf(cgnatCh.get("id")), "ssrf-cgnat");
+            assertEquals("FAILED", cgnatRes.get("status"));
+            assertTrue(String.valueOf(cgnatRes.get("errorMessage")).contains("Blocked webhook"));
 
             Map<String, Object> ruleReq = new LinkedHashMap<>();
             ruleReq.put("name", "Global Run Fail");

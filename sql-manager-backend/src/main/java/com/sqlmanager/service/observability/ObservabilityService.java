@@ -28,12 +28,20 @@ import java.util.regex.Pattern;
 public class ObservabilityService {
 
     private static final int MAX_BUFFERED_LINES_PER_RUN = 500;
+    private static final int MAX_TRACKED_RUN_BUFFERS = 256;
     private static final Pattern SECRET_PATTERN = Pattern.compile(
             "(?i)(password|passwd|pwd|secret|token|apikey|api_key|authorization)\\s*([=:]\\s*)([^\\s,;\"']+)"
     );
 
     private final JdbcTemplate jdbcTemplate;
-    private final Map<String, List<Map<String, Object>>> runLogBuffers = new ConcurrentHashMap<>();
+    private final Map<String, List<Map<String, Object>>> runLogBuffers = Collections.synchronizedMap(
+            new LinkedHashMap<String, List<Map<String, Object>>>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<Map<String, Object>>> eldest) {
+                    return size() > MAX_TRACKED_RUN_BUFFERS;
+                }
+            }
+    );
     private final Map<String, CopyOnWriteArrayList<SseEmitter>> runEmitters = new ConcurrentHashMap<>();
 
     public ObservabilityService(JdbcTemplate jdbcTemplate) {
@@ -55,7 +63,7 @@ public class ObservabilityService {
         emitter.onError(ex -> cleanup.run());
 
         // Replay existing buffered events for late joiners
-        List<Map<String, Object>> history = runLogBuffers.getOrDefault(runId, Collections.emptyList());
+        List<Map<String, Object>> history = getRunLogs(runId);
         for (Map<String, Object> evt : history) {
             try {
                 emitter.send(SseEmitter.event().name("log").data(evt));
@@ -75,7 +83,14 @@ public class ObservabilityService {
         evt.put("message", redactSecrets(message == null ? "" : message));
         evt.put("timestamp", Instant.now().toString());
 
-        List<Map<String, Object>> buf = runLogBuffers.computeIfAbsent(runId, k -> Collections.synchronizedList(new ArrayList<>()));
+        List<Map<String, Object>> buf;
+        synchronized (runLogBuffers) {
+            buf = runLogBuffers.get(runId);
+            if (buf == null) {
+                buf = Collections.synchronizedList(new ArrayList<>());
+                runLogBuffers.put(runId, buf);
+            }
+        }
         synchronized (buf) {
             if (buf.size() >= MAX_BUFFERED_LINES_PER_RUN) {
                 buf.remove(0);
@@ -97,7 +112,10 @@ public class ObservabilityService {
     }
 
     public List<Map<String, Object>> getRunLogs(String runId) {
-        List<Map<String, Object>> buf = runLogBuffers.get(runId);
+        List<Map<String, Object>> buf;
+        synchronized (runLogBuffers) {
+            buf = runLogBuffers.get(runId);
+        }
         if (buf == null) {
             return Collections.emptyList();
         }

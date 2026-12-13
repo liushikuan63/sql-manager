@@ -1,6 +1,7 @@
 package com.sqlmanager.controller;
 
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.service.observability.ObservabilityService;
 import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -38,6 +39,7 @@ public class ObservabilityController {
     }
 
     @PostMapping("/runs/{runId}/logs")
+    @RequireRoles({"ADMIN", "OPERATOR"})
     public Result<Map<String, Object>> publishRunLog(
             @PathVariable String runId,
             @RequestBody Map<String, Object> body) {

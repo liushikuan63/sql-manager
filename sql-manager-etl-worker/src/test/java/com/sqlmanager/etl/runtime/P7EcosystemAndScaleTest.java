@@ -172,5 +172,20 @@ class P7EcosystemAndScaleTest {
             assertEquals(2, written);
             assertEquals(2, redisSetCalls.get());
         }
+
+        // 3. SSRF metadata / IPv6 ULA / CGNAT / Redis TCP metadata endpoints must be rejected
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () ->
+                com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.getObject("http://169.254.169.254/latest/meta-data/", null));
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () ->
+                com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.getObject("http://[fd00:ec2::254]/latest/meta-data/", null));
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () ->
+                NonRelationalEtlSink.writeElasticsearchBulk(
+                        "http://169.254.169.254", "idx", "id", List.of(Map.of("id", "1")), null));
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () ->
+                NonRelationalEtlSink.writeElasticsearchBulk(
+                        "http://100.64.0.1", "idx", "id", List.of(Map.of("id", "1")), null));
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class, () ->
+                NonRelationalEtlSink.writeRedisBatch(
+                        "169.254.169.254", 6379, "k:", "id", 60, List.of(Map.of("id", "1"))));
     }
 }

@@ -110,10 +110,15 @@ const erDatasourceId = ref(null)
 const erSchema = ref('')
 const erGraph = ref(null)
 
+function unwrap(res) {
+  return res && typeof res === 'object' && 'code' in res && 'data' in res ? res.data : res
+}
+
 async function loadDatasources() {
   try {
     const res = await getSourceList({ page: 1, size: 100 }, { silent: true })
-    const records = res?.data?.records || res?.data || []
+    const payload = unwrap(res)
+    const records = payload?.records || payload || []
     datasources.value = Array.isArray(records) ? records : []
   } catch {
     datasources.value = []
@@ -133,7 +138,7 @@ async function executeDiff() {
       targetDatasourceId: dstDatasourceId.value,
       targetSchema: dstSchema.value
     })
-    if (res?.code === 0) diffResult.value = res.data
+    diffResult.value = unwrap(res) || null
   } finally {
     loading.value = false
   }
@@ -148,7 +153,8 @@ async function loadDictionary() {
       schemaName: dictSchema.value,
       format: 'MARKDOWN'
     })
-    if (res?.code === 0) dictMarkdown.value = res.data?.markdown || ''
+    const payload = unwrap(res)
+    dictMarkdown.value = typeof payload === 'string' ? payload : (payload?.markdown || '')
   } finally {
     loading.value = false
   }
@@ -172,7 +178,7 @@ async function loadErGraph() {
       datasourceId: erDatasourceId.value,
       schemaName: erSchema.value
     })
-    if (res?.code === 0) erGraph.value = res.data
+    erGraph.value = unwrap(res) || null
   } finally {
     loading.value = false
   }

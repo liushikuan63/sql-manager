@@ -25,6 +25,7 @@ import org.apache.hc.core5.util.Timeout;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.math.BigDecimal;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
@@ -33,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -165,10 +167,11 @@ final class OutboundSinkExecutor {
         } catch (IllegalArgumentException ex) {
             throw new IOException("HTTP_SINK_INVALID_URL", ex);
         }
-        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase();
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
         if (!"http".equals(scheme) && !"https".equals(scheme)) {
             throw new IOException("HTTP_SINK_INVALID_SCHEME");
         }
+        validateOutboundHttpHost(uri);
         String method = config.path("method").asText("POST").toUpperCase();
         int timeoutSeconds = Math.max(1, Math.min(300, config.path("timeoutSeconds").asInt(30)));
         int retryCount = Math.max(0, Math.min(5, config.path("retryCount").asInt(2)));
@@ -188,7 +191,10 @@ final class OutboundSinkExecutor {
 
         IOException lastError = null;
         for (int attempt = 0; attempt <= retryCount; attempt++) {
-            try (CloseableHttpClient client = HttpClients.custom().setDefaultRequestConfig(reqCfg).build()) {
+            try (CloseableHttpClient client = HttpClients.custom()
+                    .disableRedirectHandling()
+                    .setDefaultRequestConfig(reqCfg)
+                    .build()) {
                 HttpUriRequestBase request = switch (method) {
                     case "PUT" -> new HttpPut(uri);
                     case "PATCH" -> new HttpPatch(uri);
@@ -305,12 +311,17 @@ final class OutboundSinkExecutor {
     }
 
     private static void postJson(String url, String jsonBody, int timeoutSeconds, String mime) throws IOException {
+        URI uri = URI.create(url);
+        validateOutboundHttpHost(uri);
         RequestConfig reqCfg = RequestConfig.custom()
                 .setConnectTimeout(Timeout.ofSeconds(timeoutSeconds))
                 .setResponseTimeout(Timeout.ofSeconds(timeoutSeconds))
                 .build();
-        try (CloseableHttpClient client = HttpClients.custom().setDefaultRequestConfig(reqCfg).build()) {
-            HttpPost post = new HttpPost(URI.create(url));
+        try (CloseableHttpClient client = HttpClients.custom()
+                .disableRedirectHandling()
+                .setDefaultRequestConfig(reqCfg)
+                .build()) {
+            HttpPost post = new HttpPost(uri);
             post.setEntity(new StringEntity(jsonBody, ContentType.create(mime, StandardCharsets.UTF_8)));
             int status = client.execute(post, response -> {
                 int code = response.getCode();
@@ -325,6 +336,7 @@ final class OutboundSinkExecutor {
 
     private static void sendTcpFrames(String host, int port, int timeoutSeconds, String protocol, String target,
                                       List<OutboundTransport.Message> batch) throws IOException {
+        WorkerNetworkGuard.validateHost(host, "OUTBOUND_TCP_SINK");
         int timeoutMs = timeoutSeconds * 1000;
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), timeoutMs);
@@ -340,5 +352,9 @@ final class OutboundSinkExecutor {
             }
             out.flush();
         }
+    }
+
+    private static void validateOutboundHttpHost(URI uri) throws IOException {
+        WorkerNetworkGuard.validateHttpUrl(uri.toString(), "HTTP_SINK");
     }
 }

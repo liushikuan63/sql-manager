@@ -176,7 +176,7 @@ beforeEach(() => {
     snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [] } }
   }))
   api.getFlowRuns.mockResolvedValue(page([]))
-  api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle unsupported', dbType: 'ORACLE' }], total: 4 })
+  api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle source', dbType: 'ORACLE' }, { id: 5, name: 'Redis unsupported', dbType: 'REDIS' }], total: 5 })
   api.getSourceSchemas.mockImplementation(id => Promise.resolve(id === 3 ? ['archive', 'public'] : id === 2 ? ['catalog_b'] : ['mysql_catalog']))
   api.getSourceTables.mockImplementation((_id, schema) => Promise.resolve([{ tableName: schema === 'archive' ? 'orders_copy' : 'orders', schema }]))
   api.getSourceColumns.mockImplementation(id => Promise.resolve(cloneJson(id === 3 ? targetColumns : columns)))
@@ -665,7 +665,7 @@ describe('P1 designer role and exact draft contract', () => {
   it('loads real namespaces, tables and columns without inventing public or accepting unsupported source types', async () => {
     const vm = await render()
     expect(api.getSourceList).toHaveBeenCalledWith({ page: 1, size: 100 }, { silent: true })
-    expect(vm.sources.map(source => source.id)).toEqual([1, 2, 3])
+    expect(vm.sources.map(source => source.id)).toEqual([1, 2, 3, 4])
     expect(api.getSourceTables).toHaveBeenCalledWith(1, 'mysql_catalog')
     expect(api.getSourceColumns).toHaveBeenCalledWith(3, 'archive', 'orders_copy')
     expect(vm.metadata.source.columns).toEqual(columns)

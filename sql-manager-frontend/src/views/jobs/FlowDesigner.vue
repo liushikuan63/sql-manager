@@ -1754,6 +1754,49 @@ function applyFlow(result) {
   saveUnknown.value = false
   hydrating = false
 }
+function hydrateWorkbenchDraft() {
+  if (typeof sessionStorage === 'undefined') return
+  const raw = sessionStorage.getItem('workbench_etl_draft')
+  if (!raw) return
+  sessionStorage.removeItem('workbench_etl_draft')
+  try {
+    const draft = JSON.parse(raw)
+    if (!draft || typeof draft !== 'object') return
+    hydrating = true
+    if (typeof draft.name === 'string' && draft.name.trim()) form.name = draft.name.trim()
+    const sourceNode = Array.isArray(draft.nodes)
+      ? draft.nodes.find(node => node?.kind === 'JDBC_SOURCE')
+      : null
+    const cfg = sourceNode?.config || {}
+    form.sourceKind = 'JDBC_SOURCE'
+    if (cfg.datasourceId != null && cfg.datasourceId !== '') {
+      const numericId = Number(cfg.datasourceId)
+      form.source.dataSourceId = Number.isFinite(numericId) ? numericId : cfg.datasourceId
+      form.source.bindingMode = 'ID'
+    }
+    if (typeof cfg.schemaName === 'string' && cfg.schemaName.trim()) {
+      form.source.schema = cfg.schemaName.trim()
+    }
+    if (typeof cfg.querySql === 'string' && cfg.querySql.trim()) {
+      const sql = cfg.querySql.trim()
+      form.description = `SQL Workbench: ${sql.slice(0, 240)}`
+      const fromMatch = sql.match(/\bfrom\s+(?:[`"[]?([A-Za-z0-9_]+)[`"\]]?\.)?[`"[]?([A-Za-z0-9_]+)[`"\]]?/i)
+      if (fromMatch && fromMatch[2]) {
+        if (fromMatch[1] && !form.source.schema) form.source.schema = fromMatch[1]
+        form.source.table = fromMatch[2]
+      }
+      const whereMatch = sql.match(/\bwhere\s+([\s\S]+?)(?:\border\s+by\b|\bgroup\s+by\b|\blimit\b|;|$)/i)
+      if (whereMatch && whereMatch[1]) {
+        form.source.whereCondition = whereMatch[1].trim()
+      }
+    }
+    activeTab.value = 'design'
+    selectedStage.value = 'source'
+    hydrating = false
+  } catch {
+    hydrating = false
+  }
+}
 async function initialize() {
   ++epoch
   activeTab.value = routeTab()
@@ -1815,6 +1858,8 @@ async function initialize() {
       assertFlow(result, route.params.id)
       applyFlow(result)
       activeTab.value = routeTab(supported.value)
+    } else {
+      hydrateWorkbenchDraft()
     }
     if (!current()) return
     loaded.value = true
@@ -1845,7 +1890,12 @@ async function loadSources(query = '') {
     const result = await getSourceList({ page: 1, size: 100, ...(query ? { name: query } : {}) }, { silent: true })
     if (!current() || seq !== sourceRequest) return
     if (!Array.isArray(result?.records)) throw new Error(t('jobs.invalidResponse'))
-    sources.value = result.records.filter(source => ['MYSQL', 'POSTGRESQL'].includes(source.dbType?.toUpperCase()))
+    const supportedDialects = [
+      'MYSQL', 'TIDB', 'OCEANBASE', 'GBASE8A',
+      'POSTGRESQL', 'OPENGAUSS', 'GAUSSDB', 'ANTDB', 'POLARDB_PG', 'KINGBASE',
+      'ORACLE', 'SQLSERVER', 'MSSQL', 'CLICKHOUSE', 'DORIS', 'STARROCKS', 'DAMENG', 'DM'
+    ]
+    sources.value = result.records.filter(source => supportedDialects.includes(source.dbType?.toUpperCase()))
     sourcesTotal.value = result.total ?? result.records.length
   } catch (error) {
     if (current() && seq === sourceRequest) sourcesError.value = diagnosticText(error, t('common.loadingFailed'))

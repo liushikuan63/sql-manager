@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.Files;
@@ -76,7 +77,9 @@ public final class RemoteObjectStorageClient {
             return;
         }
         if (loc.scheme() == Scheme.HTTP || loc.scheme() == Scheme.HTTPS) {
+            validateHttpEndpoint(uriOrEndpoint);
             HttpURLConnection conn = (HttpURLConnection) new URL(uriOrEndpoint).openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("PUT");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(30000);
@@ -108,7 +111,9 @@ public final class RemoteObjectStorageClient {
             return Files.readAllBytes(Path.of(loc.objectKey()));
         }
         if (loc.scheme() == Scheme.HTTP || loc.scheme() == Scheme.HTTPS) {
+            validateHttpEndpoint(uriOrEndpoint);
             HttpURLConnection conn = (HttpURLConnection) new URL(uriOrEndpoint).openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(30000);
@@ -134,5 +139,9 @@ public final class RemoteObjectStorageClient {
         }
         throw new IllegalStateException("Direct network transfer for scheme " + loc.scheme()
                 + " requires resolved HTTP/HTTPS endpoint or gateway URL");
+    }
+
+    private static void validateHttpEndpoint(String rawUrl) throws IOException {
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHttpUrl(rawUrl, "Storage endpoint");
     }
 }

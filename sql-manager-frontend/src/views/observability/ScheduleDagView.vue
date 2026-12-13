@@ -100,11 +100,19 @@ function disconnectSse() {
   }
 }
 
-function connectSse() {
+async function connectSse() {
   disconnectSse()
   if (!runIdInput.value.trim()) return
   logLines.value = []
-  const url = observabilityApi.getRunLogsStreamUrl(runIdInput.value.trim())
+  let ticket = ''
+  try {
+    const res = await observabilityApi.issueStreamTicket()
+    const payload = res?.data ?? res
+    ticket = payload?.ticket || ''
+  } catch {
+    ticket = ''
+  }
+  const url = observabilityApi.getRunLogsStreamUrl(runIdInput.value.trim(), ticket)
   eventSource = new EventSource(url)
   eventSource.addEventListener('log', (evt) => {
     try {
@@ -114,6 +122,10 @@ function connectSse() {
       logLines.value.push(evt.data)
     }
   })
+  eventSource.onerror = () => {
+    // One-time SSE ticket cannot be reused by browser auto-reconnect; close cleanly to stop 401 loops.
+    disconnectSse()
+  }
 }
 
 onMounted(loadAll)

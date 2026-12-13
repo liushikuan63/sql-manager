@@ -30,6 +30,9 @@ public class JwtInterceptor implements HandlerInterceptor {
     @Autowired(required = false)
     private I18nMessageService messages;
 
+    @Autowired(required = false)
+    private WebSocketTicketService webSocketTicketService;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Override
@@ -45,6 +48,9 @@ public class JwtInterceptor implements HandlerInterceptor {
 
         String authHeader = request.getHeader("Authorization");
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            if (authenticateSseTicket(request)) {
+                return true;
+            }
             return reject(response, "auth.token.missing", "未登录或 Token 已过期");
         }
 
@@ -67,6 +73,29 @@ public class JwtInterceptor implements HandlerInterceptor {
         } catch (Exception e) {
             return reject(response, "auth.token.invalid", "Token 无效或已过期");
         }
+    }
+
+    private static final java.util.regex.Pattern SSE_RUN_LOGS_PATH =
+            java.util.regex.Pattern.compile("^/observability/runs/[^/]+/logs/stream$");
+
+    private boolean authenticateSseTicket(HttpServletRequest request) {
+        if (webSocketTicketService == null || !"GET".equalsIgnoreCase(request.getMethod())) {
+            return false;
+        }
+        String path = PublicEndpointPaths.lookupPath(request);
+        if (!SSE_RUN_LOGS_PATH.matcher(path).matches()) {
+            return false;
+        }
+        String ticketValue = request.getParameter("ticket");
+        WebSocketTicketService.Ticket ticket = webSocketTicketService.consume(ticketValue);
+        if (ticket == null) {
+            return false;
+        }
+        request.setAttribute("userId", ticket.getUserId());
+        request.setAttribute("username", ticket.getUsername());
+        request.setAttribute("role", ticket.getRole());
+        request.setAttribute("tokenExpiresAt", ticket.getSessionExpiresAtMillis());
+        return true;
     }
 
     private boolean reject(HttpServletResponse response, String key, String fallback) throws IOException {

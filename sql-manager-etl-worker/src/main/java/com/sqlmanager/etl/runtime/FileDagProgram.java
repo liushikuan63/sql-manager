@@ -224,7 +224,8 @@ final class FileDagProgram {
                     SnapshotPlan.optionalInteger(config, "maxBufferBytes", 8_388_608L, 1024, 67_108_864);
                     SnapshotPlan.optionalInteger(config, "maxFanoutPerKey", 100, 1, 1000);
                 }
-                case "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING" -> {
+                case "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
+                        "MASK", "EXPRESSION", "JSON_EXTRACT", "UNNEST" -> {
                     if ("STRING".equals(kind)) hasString = true;
                 }
                 case "ROUTE" -> {

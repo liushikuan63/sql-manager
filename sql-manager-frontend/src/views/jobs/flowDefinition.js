@@ -46,6 +46,10 @@ export function emptyChainStep(kind = 'MAP', index = 1) {
   if (kind === 'DEDUP') return { id, kind, config: { keys: [''], keep: 'FIRST', maxRows: 10000, maxBufferBytes: 8388608 } }
   if (kind === 'GROUP_BY') return { id, kind, config: { groupBy: [], aggregates: [{ name: 'row_count', function: 'COUNT' }], maxGroups: 10000, maxStateBytes: 8388608 } }
   if (kind === 'NULL_POLICY' || valueTransformKinds.includes(kind)) return { id, kind, config: { fields: [] } }
+  if (kind === 'MASK') return { id, kind, config: { rules: [{ field: '', strategy: 'PHONE' }] } }
+  if (kind === 'EXPRESSION') return { id, kind, config: { rules: [{ targetField: '', type: 'STRING', expression: '' }] } }
+  if (kind === 'JSON_EXTRACT') return { id, kind, config: { sourceField: '', onError: 'NULL', extractions: [{ path: '$.', targetField: '', type: 'STRING' }] } }
+  if (kind === 'UNNEST') return { id, kind, config: { sourceField: '', targetField: '', delimiter: '', keepEmpty: false, maxExpandPerRow: 1000 } }
   return { id, kind: 'MAP', config: { mappings: [{ source: '', target: '' }] } }
 }
 
@@ -189,7 +193,7 @@ const object = value => value && typeof value === 'object' && !Array.isArray(val
 const chainSinkKinds = ['JDBC_SINK', 'FILE_SINK']
 const fileSinkKeys = ['format', 'maxRows', 'timeoutSeconds', 'maxValueBytes', 'maxBytes']
 // Recognize the complete supported linear graph before exposing it to editing.
-const chainNodeKinds = [...known.source, ...chainStepKinds, ...statefulChainStepKinds, ...valueTransformKinds, 'ASSERT', ...chainSinkKinds]
+const chainNodeKinds = [...known.source, ...chainStepKinds, ...statefulChainStepKinds, ...valueTransformKinds, ...p5TransformKinds, 'ASSERT', ...chainSinkKinds]
 const scalar = value => value === null || typeof value === 'string' || typeof value === 'boolean' || isEtlExactNumber(value) || (typeof value === 'number' && Number.isFinite(value))
 const validChainId = value => typeof value === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,127}$/.test(value)
 
@@ -418,6 +422,7 @@ function validChainConfig(kind, config) {
   if (kind === 'NUMBER') return validNumberConfig(config)
   if (kind === 'TEXT') return validTextConfig(config)
   if (kind === 'DATE') return validDateConfig(config)
+  if (p5TransformKinds.includes(kind)) return validFileDagConfig(kind, config)
   if (explicitSourceKinds.includes(kind)) return canEditExplicitSource(kind, config)
   if (kind === 'JDBC_SOURCE') {
     if (Object.keys(config).some(key => !configKeys.source.includes(key))) return false
@@ -525,7 +530,7 @@ export const isAnyDagSink = kind => kind === 'JDBC_SINK' || outboundSinkKinds.in
 export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'ROUTE'])
 export const lookupMissingActions = Object.freeze(['FAIL', 'NULL'])
 export const joinTypes = Object.freeze(['INNER', 'LEFT'])
-export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...fileDagOperationalKinds, 'JDBC_SINK', ...outboundSinkKinds])
+export const fileDagNodeKinds = Object.freeze(['FILE_SOURCE', ...chainStepKinds, 'STRING', ...p5TransformKinds, ...fileDagOperationalKinds, 'JDBC_SINK', ...outboundSinkKinds])
 
 export function isFileDagDefinition(definition) {
   if (definition?.protocolVersion !== 2 || !Array.isArray(definition.nodes)) return false
@@ -700,13 +705,13 @@ export function emptyFileDagConfig(kind) {
     return { url: 'https://hooks.example.com/ingest', method: 'POST', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
   }
   if (kind === 'MASK') {
-    return { fields: [{ field: 'phone', strategy: 'PHONE' }] }
+    return { rules: [{ field: 'phone', strategy: 'PHONE' }] }
   }
   if (kind === 'EXPRESSION') {
-    return { fields: [{ target: 'total_amount', type: 'DECIMAL', expression: 'COALESCE(amount, 0) * 1.1' }] }
+    return { rules: [{ targetField: 'total_amount', type: 'DECIMAL', expression: 'COALESCE(amount, 0) * 1.1' }] }
   }
   if (kind === 'JSON_EXTRACT') {
-    return { sourceField: 'payload', onError: 'NULL', extractions: [{ path: '$.user.name', target: 'user_name', type: 'STRING' }] }
+    return { sourceField: 'payload', onError: 'NULL', extractions: [{ path: '$.user.name', targetField: 'user_name', type: 'STRING' }] }
   }
   if (kind === 'UNNEST') {
     return { sourceField: 'tags', targetField: 'tag', delimiter: ',', keepEmpty: false, maxExpandPerRow: 1000 }
@@ -744,17 +749,17 @@ export function validFileDagConfig(kind, config) {
   if (kind === 'ROUTE') return validRouteConfig(config)
   if (outboundSinkKinds.includes(kind)) return validOutboundSinkConfig(kind, config)
   if (kind === 'MASK') {
-    return object(config) && Array.isArray(config.fields) && config.fields.length >= 1 && config.fields.length <= 64
-      && config.fields.every(f => object(f) && typeof f.field === 'string' && f.field.trim().length > 0 && maskStrategies.includes(f.strategy))
+    return object(config) && Array.isArray(config.rules) && config.rules.length >= 1 && config.rules.length <= 64
+      && config.rules.every(r => object(r) && typeof r.field === 'string' && r.field.trim().length > 0 && maskStrategies.includes(r.strategy))
   }
   if (kind === 'EXPRESSION') {
-    return object(config) && Array.isArray(config.fields) && config.fields.length >= 1 && config.fields.length <= 64
-      && config.fields.every(f => object(f) && typeof f.target === 'string' && f.target.trim().length > 0 && typeof f.expression === 'string' && f.expression.trim().length > 0)
+    return object(config) && Array.isArray(config.rules) && config.rules.length >= 1 && config.rules.length <= 32
+      && config.rules.every(r => object(r) && typeof r.targetField === 'string' && r.targetField.trim().length > 0 && typeof r.expression === 'string' && r.expression.trim().length > 0 && typeof r.type === 'string' && r.type.trim().length > 0)
   }
   if (kind === 'JSON_EXTRACT') {
     return object(config) && typeof config.sourceField === 'string' && config.sourceField.trim().length > 0
       && Array.isArray(config.extractions) && config.extractions.length >= 1 && config.extractions.length <= 64
-      && config.extractions.every(e => object(e) && typeof e.path === 'string' && e.path.startsWith('$.') && typeof e.target === 'string' && e.target.trim().length > 0)
+      && config.extractions.every(e => object(e) && typeof e.path === 'string' && e.path.startsWith('$.') && typeof e.targetField === 'string' && e.targetField.trim().length > 0)
   }
   if (kind === 'UNNEST') {
     return object(config) && typeof config.sourceField === 'string' && config.sourceField.trim().length > 0
@@ -1026,7 +1031,7 @@ function statefulInputsBound(step, fields) {
 function chainNodeConfig(step, allowedKinds) {
   if (!allowedKinds.includes(step?.kind) || !object(step?.config)) throw new TypeError('Unsupported chain step')
   const config = cloneJson(step.config)
-  if (valueTransformKinds.includes(step.kind)) {
+  if (valueTransformKinds.includes(step.kind) || p5TransformKinds.includes(step.kind)) {
     if (!validChainConfig(step.kind, config)) throw new TypeError(`Unsupported chain ${step.kind.toLowerCase()} rule`)
     return config
   }

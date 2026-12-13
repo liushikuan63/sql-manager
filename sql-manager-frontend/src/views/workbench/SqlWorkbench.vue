@@ -229,10 +229,15 @@ function applySql(sql) {
   }
 }
 
+function unwrap(res) {
+  return res && typeof res === 'object' && 'code' in res && 'data' in res ? res.data : res
+}
+
 async function loadDatasources() {
   try {
     const res = await getSourceList({ page: 1, size: 100 }, { silent: true })
-    const records = res?.data?.records || res?.data || []
+    const payload = unwrap(res)
+    const records = payload?.records || payload || []
     datasources.value = Array.isArray(records) ? records : []
     if (!selectedDatasourceId.value && datasources.value.length > 0) {
       selectedDatasourceId.value = datasources.value[0].id
@@ -249,8 +254,10 @@ async function loadSidePanels() {
       listWorkbenchSnippets({ datasourceId: selectedDatasourceId.value }),
       listWorkbenchHistory({ datasourceId: selectedDatasourceId.value, page: 1, pageSize: 20 })
     ])
-    snippets.value = Array.isArray(snipRes?.data) ? snipRes.data : []
-    history.value = Array.isArray(histRes?.data?.records) ? histRes.data.records : []
+    const snipData = unwrap(snipRes)
+    const histData = unwrap(histRes)
+    snippets.value = Array.isArray(snipData) ? snipData : []
+    history.value = Array.isArray(histData?.records) ? histData.records : []
   } catch {
     snippets.value = []
     history.value = []
@@ -273,8 +280,9 @@ async function runSql(explain = false) {
       maxRows: maxRows.value,
       explain
     })
-    if (res?.code === 0) {
-      result.value = res.data
+    const payload = unwrap(res)
+    if (payload && typeof payload === 'object') {
+      result.value = payload
       await loadSidePanels()
     } else {
       errorMessage.value = res?.message || 'Execution failed'
@@ -298,12 +306,13 @@ async function exportResult(format) {
       sql: activeTab.value?.sql || '',
       format
     })
-    if (res?.code === 0 && res.data?.content != null) {
-      const blob = new Blob([res.data.content], { type: res.data.contentType || 'text/plain;charset=utf-8' })
+    const payload = unwrap(res)
+    if (payload?.content != null) {
+      const blob = new Blob([payload.content], { type: payload.contentType || 'text/plain;charset=utf-8' })
       const url = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = url
-      a.download = res.data.fileName || `export.${format.toLowerCase()}`
+      a.download = payload.fileName || `export.${format.toLowerCase()}`
       a.click()
       URL.revokeObjectURL(url)
       ElMessage.success(t('workbench.exportSuccess'))
@@ -343,8 +352,9 @@ async function convertToEtl() {
     schemaName: schemaName.value,
     sql: activeTab.value?.sql || ''
   })
-  if (res?.code === 0 && res.data) {
-    sessionStorage.setItem('workbench_etl_draft', JSON.stringify(res.data))
+  const payload = unwrap(res)
+  if (payload && typeof payload === 'object') {
+    sessionStorage.setItem('workbench_etl_draft', JSON.stringify(payload))
     ElMessage.success(t('workbench.draftReady'))
     router.push('/jobs/new')
   }

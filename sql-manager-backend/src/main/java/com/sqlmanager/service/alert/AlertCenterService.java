@@ -8,6 +8,8 @@ import org.springframework.stereotype.Service;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
@@ -43,10 +45,17 @@ public class AlertCenterService {
 
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
+    private volatile boolean allowPrivateWebhooks;
 
     public AlertCenterService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setAllowPrivateWebhooks(
+            @org.springframework.beans.factory.annotation.Value("${sql-manager.alerts.allow-private-webhooks:false}") boolean allowPrivateWebhooks) {
+        this.allowPrivateWebhooks = allowPrivateWebhooks;
     }
 
     public List<Map<String, Object>> listChannels() {
@@ -326,9 +335,11 @@ public class AlertCenterService {
         }
 
         try {
+            validateWebhookTarget(webhookUrl);
             String payload = buildChannelPayload(channelType, eventType, message);
             URL url = new URL(webhookUrl);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(8000);
@@ -347,6 +358,66 @@ public class AlertCenterService {
         } catch (Exception ex) {
             return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, ex.getMessage());
         }
+    }
+
+    private void validateWebhookTarget(String rawUrl) {
+        URI uri;
+        try {
+            uri = URI.create(rawUrl);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid webhookUrl: " + e.getMessage());
+        }
+        String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new IllegalArgumentException("Blocked webhook scheme (only http/https allowed): " + scheme);
+        }
+        String host = uri.getHost();
+        if (host == null || host.trim().isEmpty()) {
+            throw new IllegalArgumentException("Webhook URL missing host");
+        }
+        String lowerHost = host.toLowerCase(Locale.ROOT);
+        if ("metadata.google.internal".equals(lowerHost) || "169.254.169.254".equals(lowerHost)
+                || "169.254.170.2".equals(lowerHost) || "0.0.0.0".equals(lowerHost)
+                || lowerHost.contains("fd00:ec2::254")) {
+            throw new IllegalArgumentException("Blocked webhook target (cloud metadata / unspecified host)");
+        }
+        try {
+            InetAddress[] resolved = InetAddress.getAllByName(host);
+            for (InetAddress addr : resolved) {
+                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()
+                        || isIpv6UniqueLocal(addr) || isCgnatAddress(addr)) {
+                    throw new IllegalArgumentException("Blocked webhook target (link-local / ULA / CGNAT / metadata / multicast address)");
+                }
+                if (!allowPrivateWebhooks && (addr.isLoopbackAddress() || addr.isSiteLocalAddress())) {
+                    throw new IllegalArgumentException("Blocked webhook target (private/loopback address disallowed by policy)");
+                }
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException("Failed to resolve webhook host: " + host);
+        }
+    }
+
+    private static boolean isIpv6UniqueLocal(InetAddress addr) {
+        byte[] bytes = addr.getAddress();
+        if (bytes == null || bytes.length != 16) {
+            return false;
+        }
+        int first = bytes[0] & 0xFF;
+        // fc00::/7 (includes fd00::/8 such as AWS IMDSv2 IPv6 fd00:ec2::254)
+        return (first & 0xFE) == 0xFC;
+    }
+
+    private static boolean isCgnatAddress(InetAddress addr) {
+        byte[] bytes = addr.getAddress();
+        if (bytes == null || bytes.length != 4) {
+            return false;
+        }
+        int b0 = bytes[0] & 0xFF;
+        int b1 = bytes[1] & 0xFF;
+        // 100.64.0.0/10 (RFC 6598 Shared Address Space)
+        return b0 == 100 && (b1 & 0xC0) == 64;
     }
 
     private String buildChannelPayload(String channelType, String eventType, String message) {

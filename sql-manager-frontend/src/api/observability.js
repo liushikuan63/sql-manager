@@ -17,5 +17,9 @@ export const observabilityApi = {
   getPrometheusMetrics: () => request.get('/observability/metrics/prometheus', { responseType: 'text' }),
   getDashboardTrends: () => request.get('/observability/dashboard/trends'),
   getScheduleDag: () => request.get('/observability/schedules/dag'),
-  getRunLogsStreamUrl: (runId) => `/api/observability/runs/${encodeURIComponent(runId)}/logs/stream`
+  issueStreamTicket: () => request.post('/auth/ws-ticket'),
+  getRunLogsStreamUrl: (runId, ticket) => {
+    const base = `/api/observability/runs/${encodeURIComponent(runId)}/logs/stream`
+    return ticket ? `${base}?ticket=${encodeURIComponent(ticket)}` : base
+  }
 }

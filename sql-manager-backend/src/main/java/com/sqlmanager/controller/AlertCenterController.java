@@ -1,6 +1,7 @@
 package com.sqlmanager.controller;
 
 import com.sqlmanager.common.result.Result;
+import com.sqlmanager.config.RequireRoles;
 import com.sqlmanager.service.alert.AlertCenterService;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
+import javax.servlet.http.HttpServletRequest;
 import java.util.List;
 import java.util.Map;
 
@@ -33,21 +35,29 @@ public class AlertCenterController {
     }
 
     @PostMapping("/channels")
-    public Result<Map<String, Object>> saveChannel(@RequestBody Map<String, Object> body) {
+    @RequireRoles({"ADMIN", "OPERATOR"})
+    public Result<Map<String, Object>> saveChannel(@RequestBody Map<String, Object> body,
+                                                   HttpServletRequest request) {
         try {
-            return Result.success(alertCenterService.saveChannel(body, "admin"));
+            Object rawUser = request == null ? null : request.getAttribute("username");
+            String actor = rawUser instanceof String && !((String) rawUser).trim().isEmpty()
+                    ? ((String) rawUser).trim()
+                    : "system";
+            return Result.success(alertCenterService.saveChannel(body, actor));
         } catch (IllegalArgumentException e) {
             return Result.fail(400, e.getMessage());
         }
     }
 
     @DeleteMapping("/channels/{id}")
+    @RequireRoles({"ADMIN", "OPERATOR"})
     public Result<Void> deleteChannel(@PathVariable String id) {
         alertCenterService.deleteChannel(id);
         return Result.success(null);
     }
 
     @PostMapping("/channels/{id}/test")
+    @RequireRoles({"ADMIN", "OPERATOR"})
     public Result<Map<String, Object>> testChannel(
             @PathVariable String id,
             @RequestBody(required = false) Map<String, Object> body) {
@@ -65,6 +75,7 @@ public class AlertCenterController {
     }
 
     @PostMapping("/rules")
+    @RequireRoles({"ADMIN", "OPERATOR"})
     public Result<Map<String, Object>> saveRule(@RequestBody Map<String, Object> body) {
         try {
             return Result.success(alertCenterService.saveRule(body));
@@ -74,6 +85,7 @@ public class AlertCenterController {
     }
 
     @DeleteMapping("/rules/{id}")
+    @RequireRoles({"ADMIN", "OPERATOR"})
     public Result<Void> deleteRule(@PathVariable String id) {
         alertCenterService.deleteRule(id);
         return Result.success(null);

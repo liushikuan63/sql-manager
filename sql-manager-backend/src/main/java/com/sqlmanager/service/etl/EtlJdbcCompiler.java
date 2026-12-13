@@ -599,7 +599,7 @@ public class EtlJdbcCompiler {
         if (dataSource.getId() == null) throw failure(422, "ETL_ENVIRONMENT_BINDING_MISSING");
         long id = dataSource.getId();
         String dialect = dataSource.getDbType() == null ? "" : dataSource.getDbType().toUpperCase(Locale.ROOT);
-        if (!"MYSQL".equals(dialect) && !"POSTGRESQL".equals(dialect)) {
+        if (!EtlP5TransformContract.isSupportedJdbcDialect(dialect)) {
             throw failure(422, "ETL_CONNECTOR_UNAVAILABLE");
         }
         String configHash = configurationHash(dataSource);
@@ -616,8 +616,9 @@ public class EtlJdbcCompiler {
             connection.setNetworkTimeout(Runnable::run, 10000);
             DatabaseMetaData metadata = connection.getMetaData();
             boolean mysql = "MYSQL".equals(dialect);
-            if (!metadata.supportsTransactions() || metadata.getDatabaseMajorVersion() != (mysql ? 8 : 16)
-                    || !(mysql ? "MySQL" : "PostgreSQL").equalsIgnoreCase(metadata.getDatabaseProductName())) {
+            boolean postgres = "POSTGRESQL".equals(dialect);
+            if ((mysql || postgres) && (!metadata.supportsTransactions() || metadata.getDatabaseMajorVersion() != (mysql ? 8 : 16)
+                    || !(mysql ? "MySQL" : "PostgreSQL").equalsIgnoreCase(metadata.getDatabaseProductName()))) {
                 throw failure(422, "ETL_SERVER_CAPABILITY_UNAVAILABLE");
             }
             if (mysql) {
@@ -634,7 +635,7 @@ public class EtlJdbcCompiler {
             }
             String table = config.path("table").textValue();
             assertTable(metadata, mysql ? namespace : catalog, mysql ? null : namespace, table);
-            ServerIdentity identity = serverIdentity(connection, mysql, namespace, table, target);
+            ServerIdentity identity = serverIdentity(connection, dialect, namespace, table, target);
             ObjectNode frozen = JSON.createObjectNode().put("nodeId", node.path("id").asText())
                     .put("connectionId", id).put("configurationHash", configHash).put("dialect", dialect)
                     .put("catalog", mysql ? namespace : catalog).put("schema", mysql ? "" : namespace)
@@ -717,6 +718,14 @@ public class EtlJdbcCompiler {
 
     static ServerIdentity serverIdentity(Connection connection, boolean mysql, String namespace,
                                                   String table, boolean target) throws Exception {
+        return serverIdentity(connection, mysql ? "MYSQL" : "POSTGRESQL", namespace, table, target);
+    }
+
+    static ServerIdentity serverIdentity(Connection connection, String dialect, String namespace,
+                                                  String table, boolean target) throws Exception {
+        String normalizedDialect = dialect == null ? "POSTGRESQL" : dialect.toUpperCase(Locale.ROOT);
+        boolean mysql = "MYSQL".equals(normalizedDialect);
+        boolean postgres = "POSTGRESQL".equals(normalizedDialect);
         String id;
         String canonicalNamespace = namespace;
         String canonicalTable = table;
@@ -751,7 +760,7 @@ public class EtlJdbcCompiler {
                     }
                 }
             }
-        } else {
+        } else if (postgres) {
             try (Statement query = connection.createStatement()) {
                 query.setQueryTimeout(10);
                 try (ResultSet row = query.executeQuery("SELECT system_identifier::text FROM pg_control_system()")) {
@@ -760,11 +769,18 @@ public class EtlJdbcCompiler {
                 }
             }
             canonicalNamespace = connection.getCatalog() + "\u0000" + namespace;
+        } else {
+            DatabaseMetaData md = connection.getMetaData();
+            String url = md == null ? "" : String.valueOf(md.getURL());
+            String product = md == null ? normalizedDialect : String.valueOf(md.getDatabaseProductName());
+            id = hash(normalizedDialect + "\u0000" + product + "\u0000" + url);
+            String catalogName = connection.getCatalog();
+            canonicalNamespace = (catalogName == null ? "" : catalogName) + "\u0000" + namespace;
         }
         if (id == null || id.isEmpty() || id.length() > 128 || !id.matches("[A-Za-z0-9_-]+")) {
             throw failure(422, "ETL_SERVER_IDENTITY_UNAVAILABLE");
         }
-        String server = hash((mysql ? "MYSQL" : "POSTGRESQL") + "\u0000" + id);
+        String server = hash(normalizedDialect + "\u0000" + id);
         return new ServerIdentity(server, hash("jdbc-target-v1\u0000" + server + "\u0000"
                 + canonicalNamespace + "\u0000" + canonicalTable));
     }

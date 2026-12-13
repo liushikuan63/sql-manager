@@ -7,10 +7,13 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.Socket;
+import java.net.URI;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -38,16 +41,19 @@ public final class NonRelationalEtlSink {
         }
         StringBuilder ndjson = new StringBuilder();
         for (Map<String, Object> doc : docs) {
-            StringBuilder meta = new StringBuilder("{\"index\":{\"_index\":\"").append(indexName).append("\"");
+            java.util.LinkedHashMap<String, Object> indexMeta = new java.util.LinkedHashMap<>();
+            indexMeta.put("_index", indexName);
             if (idField != null && !idField.isEmpty() && doc.get(idField) != null) {
-                meta.append(",\"_id\":\"").append(String.valueOf(doc.get(idField)).replace("\"", "\\\"")).append("\"");
+                indexMeta.put("_id", String.valueOf(doc.get(idField)));
             }
-            meta.append("}}");
-            ndjson.append(meta).append('\n');
+            java.util.Map<String, Object> actionLine = java.util.Collections.singletonMap("index", indexMeta);
+            ndjson.append(MAPPER.writeValueAsString(actionLine)).append('\n');
             ndjson.append(MAPPER.writeValueAsString(doc)).append('\n');
         }
         String urlStr = endpointUrl.endsWith("/") ? endpointUrl + "_bulk" : endpointUrl + "/_bulk";
+        validateHttpTarget(urlStr);
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod("POST");
         conn.setConnectTimeout(5000);
         conn.setReadTimeout(15000);
@@ -80,6 +86,7 @@ public final class NonRelationalEtlSink {
         if (records == null || records.isEmpty()) {
             return 0;
         }
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHost(host, "Redis target");
         int written = 0;
         try (Socket socket = new Socket(host, port)) {
             socket.setSoTimeout(5000);
@@ -115,5 +122,9 @@ public final class NonRelationalEtlSink {
             sb.append('$').append(b.length).append("\r\n").append(arg).append("\r\n");
         }
         return sb.toString();
+    }
+
+    private static void validateHttpTarget(String rawUrl) throws IOException {
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHttpUrl(rawUrl, "NoSQL endpoint");
     }
 }

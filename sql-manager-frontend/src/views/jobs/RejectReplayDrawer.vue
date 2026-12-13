@@ -47,8 +47,8 @@
       <el-table-column prop="lineNumber" :label="t('ecosystem.lineNo')" width="80" />
       <el-table-column prop="reason" :label="t('ecosystem.reason')" width="180" show-overflow-tooltip />
       <el-table-column :label="t('ecosystem.payload')">
-        <template #default="{ row }">
-          <code class="payload-code">{{ JSON.stringify(row.payload || row) }}</code>
+        <template #default="scope">
+          <code class="payload-code">{{ JSON.stringify(scope?.row?.payload || scope?.row || {}) }}</code>
         </template>
       </el-table-column>
     </el-table>
@@ -118,7 +118,8 @@ watch(
       lastReplayResult.value = null
       loadRejects()
     }
-  }
+  },
+  { immediate: true }
 )
 </script>
 

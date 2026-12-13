@@ -91,6 +91,11 @@ public class EtlRunService {
         return snap;
     }
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor(daemonThreads("etl-deadline-"));
+    private final ThreadPoolExecutor postRunNotifier = new ThreadPoolExecutor(
+            1, 2, 30L, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(64),
+            daemonThreads("etl-post-run-"),
+            new ThreadPoolExecutor.DiscardOldestPolicy());
     private final SecureRandom random = new SecureRandom();
     private final Object lifecycle = new Object();
     private volatile boolean recovered;
@@ -98,6 +103,9 @@ public class EtlRunService {
     private EtlWatermarkStore watermarks;
     /** EXP-16A: optional read-only target evidence; a failure never blocks a run. */
     private EtlRunEvidenceService evidence;
+    /** P6: optional alert center & observability hooks; failures never block run teardown. */
+    private com.sqlmanager.service.alert.AlertCenterService alertCenterService;
+    private com.sqlmanager.service.observability.ObservabilityService observabilityService;
     /** EXP-13A: the cursor each run loaded at START, used as the advance CAS expectation. */
     private final java.util.Map<String, java.util.Map<String, Object>> expectedWatermarks = new java.util.concurrent.ConcurrentHashMap<>();
     /** EXP-13C: bounded read-only memory of the cursor each run loaded at START, kept for audit. */
@@ -191,6 +199,12 @@ public class EtlRunService {
 
     @Autowired(required = false)
     public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
+
+    @Autowired(required = false)
+    public void setAlertCenterService(com.sqlmanager.service.alert.AlertCenterService value) { this.alertCenterService = value; }
+
+    @Autowired(required = false)
+    public void setObservabilityService(com.sqlmanager.service.observability.ObservabilityService value) { this.observabilityService = value; }
 
     /** EXP-15B: binds exact secret versions inside the same run-creation transaction. */
     @Autowired(required = false)
@@ -518,6 +532,49 @@ public class EtlRunService {
             }
             if (stderr != null) stderr.interrupt();
             active.remove(execution.runId, execution);
+            schedulePostRunNotify(execution.runId);
+        }
+    }
+
+    private void schedulePostRunNotify(String runId) {
+        if (alertCenterService == null && observabilityService == null) {
+            return;
+        }
+        try {
+            postRunNotifier.execute(() -> notifyRunFinished(runId));
+        } catch (RuntimeException ex) {
+            LOG.warn("P6 post-run notification skipped for runId={}: {}", runId, ex.getMessage());
+        }
+    }
+
+    private void notifyRunFinished(String runId) {
+        if (alertCenterService == null && observabilityService == null) {
+            return;
+        }
+        try {
+            Map<String, Object> finalRun = store.getRun(runId);
+            if (finalRun == null) {
+                return;
+            }
+            String status = finalRun.get("status") == null ? "UNKNOWN" : String.valueOf(finalRun.get("status"));
+            String flowId = finalRun.get("flowId") == null ? "" : String.valueOf(finalRun.get("flowId"));
+            if (observabilityService != null) {
+                String level = "SUCCEEDED".equals(status) ? "INFO" : "ERROR";
+                observabilityService.publishRunLog(runId, level, "supervisor", "Run finished with status=" + status);
+            }
+            if (alertCenterService != null && ("FAILED".equals(status)
+                    || "COMMIT_OUTCOME_UNKNOWN".equals(status)
+                    || "PARTIALLY_COMMITTED".equals(status))) {
+                alertCenterService.evaluateAndDispatch(
+                        "RUN_FAILED",
+                        "FLOW",
+                        flowId,
+                        runId,
+                        "ETL run " + runId + " (flow=" + flowId + ") finished with status " + status
+                );
+            }
+        } catch (RuntimeException ex) {
+            LOG.warn("P6 post-run observability/alert hook failed for runId={}: {}", runId, ex.getMessage());
         }
     }
 
@@ -845,6 +902,7 @@ public class EtlRunService {
         try { workers.awaitTermination(5L, TimeUnit.SECONDS); }
         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
         deadlines.shutdownNow();
+        postRunNotifier.shutdownNow();
     }
 
     private String nonce() {

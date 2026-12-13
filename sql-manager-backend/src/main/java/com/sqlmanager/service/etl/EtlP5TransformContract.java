@@ -34,7 +34,7 @@ public final class EtlP5TransformContract {
     public static final Set<String> SUPPORTED_JDBC_DIALECTS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList(
                     "MYSQL", "TIDB", "OCEANBASE", "GBASE8A",
-                    "POSTGRESQL", "OPENGAUSS", "ANTDB", "POLARDB_PG", "KINGBASE",
+                    "POSTGRESQL", "OPENGAUSS", "GAUSSDB", "ANTDB", "POLARDB_PG", "KINGBASE",
                     "ORACLE", "SQLSERVER", "MSSQL", "CLICKHOUSE", "DORIS", "STARROCKS", "DAMENG", "DM")));
 
     public static final Set<String> HTTP_AUTH_TYPES = Collections.unmodifiableSet(

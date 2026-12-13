@@ -161,26 +161,26 @@
       </template>
 
       <template v-else-if="node.kind === 'MASK'">
-        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
-          <input :value="item.field || ''" :disabled="disabled" :placeholder="t('jobs.p5.fieldName')" @input="updateListItem('fields', idx, 'field', $event.target.value)">
-          <select :value="item.strategy || 'PHONE'" :disabled="disabled" @change="updateListItem('fields', idx, 'strategy', $event.target.value)">
+        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-row">
+          <input :value="item.field || ''" :disabled="disabled" :placeholder="t('jobs.p5.fieldName')" @input="updateListItem('rules', idx, 'field', $event.target.value)">
+          <select :value="item.strategy || 'PHONE'" :disabled="disabled" @change="updateListItem('rules', idx, 'strategy', $event.target.value)">
             <option v-for="s in maskStrategies" :key="s" :value="s">{{ s }}</option>
           </select>
-          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('fields', idx)">×</button>
+          <el-button size="small" :disabled="disabled" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
         </div>
-        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('fields', { field: '', strategy: 'PHONE' })">+ {{ t('jobs.p5.addMaskField') }}</button>
+        <el-button size="small" :disabled="disabled" @click="addListItem('rules', { field: '', strategy: 'PHONE' })">+ {{ t('jobs.p5.addMaskField') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'EXPRESSION'">
-        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
-          <input :value="item.target || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('fields', idx, 'target', $event.target.value)">
-          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('fields', idx, 'type', $event.target.value)">
+        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-row">
+          <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('rules', idx, 'targetField', $event.target.value)">
+          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('rules', idx, 'type', $event.target.value)">
             <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
           </select>
-          <input :value="item.expression || ''" :disabled="disabled" :placeholder="t('jobs.p5.expressionPlaceholder')" @input="updateListItem('fields', idx, 'expression', $event.target.value)">
-          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('fields', idx)">×</button>
+          <input :value="item.expression || ''" :disabled="disabled" :placeholder="t('jobs.p5.expressionPlaceholder')" @input="updateListItem('rules', idx, 'expression', $event.target.value)">
+          <el-button size="small" :disabled="disabled" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
         </div>
-        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('fields', { target: '', type: 'STRING', expression: '' })">+ {{ t('jobs.p5.addExpression') }}</button>
+        <el-button size="small" :disabled="disabled" @click="addListItem('rules', { targetField: '', type: 'STRING', expression: '' })">+ {{ t('jobs.p5.addExpression') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'JSON_EXTRACT'">
@@ -194,13 +194,13 @@
         </div>
         <div v-for="(item, idx) in listOf('extractions')" :key="idx" class="dsf-row">
           <input :value="item.path || ''" :disabled="disabled" placeholder="$.user.name" @input="updateListItem('extractions', idx, 'path', $event.target.value)">
-          <input :value="item.target || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('extractions', idx, 'target', $event.target.value)">
+          <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('extractions', idx, 'targetField', $event.target.value)">
           <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('extractions', idx, 'type', $event.target.value)">
             <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
           </select>
-          <button v-if="!disabled" type="button" class="btn btn-sm btn-danger" @click="removeListItem('extractions', idx)">×</button>
+          <el-button size="small" :disabled="disabled" @click="removeListItem('extractions', idx)">{{ t('common.delete') }}</el-button>
         </div>
-        <button v-if="!disabled" type="button" class="btn btn-sm" @click="addListItem('extractions', { path: '$.', target: '', type: 'STRING' })">+ {{ t('jobs.p5.addExtraction') }}</button>
+        <el-button size="small" :disabled="disabled" @click="addListItem('extractions', { path: '$.', targetField: '', type: 'STRING' })">+ {{ t('jobs.p5.addExtraction') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'UNNEST'">
