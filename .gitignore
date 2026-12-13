@@ -9,6 +9,7 @@
 **/*.jar
 
 # ===== IDE / 工具 =====
+/.claude/
 /.idea/
 /.qoder/
 /.vscode/

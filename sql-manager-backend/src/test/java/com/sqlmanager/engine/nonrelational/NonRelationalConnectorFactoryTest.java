@@ -132,10 +132,14 @@ class NonRelationalConnectorFactoryTest {
     }
 
     @Test
-    void registryAcceptsAllFiveAndMarksThemL1() {
+    void registryAcceptsAllFiveWithVerifiedLevels() {
         for (String type : EXPECTED_TYPES) {
             assertTrue(com.sqlmanager.common.dialect.DatabaseProductRegistry.acceptsDataSource(type), type);
-            assertEquals(com.sqlmanager.common.dialect.DatabaseProduct.Verification.L1,
+            com.sqlmanager.common.dialect.DatabaseProduct.Verification expected =
+                    ("MONGODB".equals(type) || "ELASTICSEARCH".equals(type) || "NEO4J".equals(type))
+                            ? com.sqlmanager.common.dialect.DatabaseProduct.Verification.L2
+                            : com.sqlmanager.common.dialect.DatabaseProduct.Verification.L1;
+            assertEquals(expected,
                     com.sqlmanager.common.dialect.DatabaseProductRegistry.require(type).getVerification(), type);
         }
     }

@@ -41,32 +41,35 @@ public final class DatabaseProductRegistry {
                 "com.microsoft.sqlserver.jdbc.SQLServerDriver", "sqlserver", 1433, true, true,
                 DatabaseProduct.Verification.L1));
 
-        // DBX-01 PostgreSQL family candidates: known, but not accepted before real-instance tests.
+        // DBX-01 PostgreSQL family: KINGBASE / OPENGAUSS / POLARDB_PG reached real-instance L1;
+        // ANTDB stays RESEARCHED until a real instance is verified.
         add(map, new DatabaseProduct("KINGBASE", DatabaseDialectFamily.POSTGRESQL,
                 "com.kingbase8.Driver", "kingbase8", 54321, true, true,
-                DatabaseProduct.Verification.RESEARCHED));
+                DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("OPENGAUSS", DatabaseDialectFamily.POSTGRESQL,
                 "org.postgresql.Driver", "postgresql", 8000, true, true,
-                DatabaseProduct.Verification.RESEARCHED));
+                DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("ANTDB", DatabaseDialectFamily.POSTGRESQL,
                 "org.postgresql.Driver", "postgresql", 5432, true, true,
                 DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("POLARDB_PG", DatabaseDialectFamily.POSTGRESQL,
                 "org.postgresql.Driver", "postgresql", 5432, true, true,
-                DatabaseProduct.Verification.RESEARCHED));
+                DatabaseProduct.Verification.L1));
 
-        // DBX-02 MySQL / Oracle family candidates.
+        // DBX-02 MySQL / Oracle family: OCEANBASE / TIDB reached real-instance L1;
+        // GBASE8A / GBASE8S / OSCAR stay RESEARCHED. Their vendor drivers are not bundled:
+        // an administrator imports the vendor JAR from the driver management page.
         add(map, new DatabaseProduct("OCEANBASE", DatabaseDialectFamily.MYSQL,
                 "com.oceanbase.jdbc.Driver", "oceanbase", 2881, true, true,
-                DatabaseProduct.Verification.RESEARCHED));
+                DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("TIDB", DatabaseDialectFamily.MYSQL,
                 "com.mysql.cj.jdbc.Driver", "mysql", 4000, true, true,
-                DatabaseProduct.Verification.RESEARCHED));
+                DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("GBASE8A", DatabaseDialectFamily.MYSQL,
                 "com.gbase.jdbc.Driver", "gbase", 5258, true, true,
                 DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("GBASE8S", DatabaseDialectFamily.ANSI,
-                "com.gbase.jdbc.Driver", "gbase", 5258, false, false,
+                "com.gbasedbt.jdbc.Driver", "gbase8s", 9088, false, true,
                 DatabaseProduct.Verification.RESEARCHED));
         add(map, new DatabaseProduct("OSCAR", DatabaseDialectFamily.ORACLE,
                 "com.oscar.Driver", "oscar", 2003, false, true,
@@ -133,10 +136,10 @@ public final class DatabaseProductRegistry {
         // 键空间/指纹/抽样口径由各连接器 describeCapabilities() 显式声明。
         add(map, new DatabaseProduct("MONGODB", DatabaseDialectFamily.ANSI,
                 "org.mongodb.client.MongoClients", "mongodb", 27017, true, true,
-                DatabaseProduct.Verification.L1));
+                DatabaseProduct.Verification.L2));
         add(map, new DatabaseProduct("ELASTICSEARCH", DatabaseDialectFamily.ANSI,
                 "rest:http", "http", 9200, true, true,
-                DatabaseProduct.Verification.L1));
+                DatabaseProduct.Verification.L2));
         // CASSANDRA reached L1 on 4.1.12 via cassandra-jdbc-wrapper 4.14.0: real connection,
         // system_schema metadata, CQL DDL with compound primary key and row upsert/read-back.
         // No JOIN, no cross-partition transaction, no secondary index migration.
@@ -148,7 +151,7 @@ public final class DatabaseProductRegistry {
                 DatabaseProduct.Verification.L1));
         add(map, new DatabaseProduct("NEO4J", DatabaseDialectFamily.ANSI,
                 "org.neo4j.driver.GraphDatabase", "bolt", 7687, true, true,
-                DatabaseProduct.Verification.L1));
+                DatabaseProduct.Verification.L2));
         add(map, new DatabaseProduct("INFLUXDB", DatabaseDialectFamily.ANSI,
                 "rest:http", "http", 8086, true, true,
                 DatabaseProduct.Verification.L1));

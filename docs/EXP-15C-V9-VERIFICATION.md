@@ -73,9 +73,10 @@ H2 服务测试：`EtlAssetServiceTest` 9 项、`OperationEventServiceTest` 8 �
 ## 6. 仍未验证（不得据此声称完成）
 
 - 逐端点统一状态码/DTO 白名单/分页上限的可执行矩阵。
-- 15B 独立评审 GO 与 v9 自身独立评审（合同放行条件）。
+- 15B 独立评审 GO 与 v9 自身独立评审（合同放行条件）；`ManagementSchemaManager` 运行期版本上限当前保持 v8，v9 迁移脚本尚未接入启动自动迁移。
 - 索引字节预算的逐索引核对（v9 最宽索引为 `(asset_id, consumer_revision_id, ref_slot)`）。
-- 运行密钥绑定（`t_etl_run_secret_binding`）尚未接入 `EtlRunService` 的建运行事务。
+- `ProjectMemberController`、`SecretController`、`EtlAssetController` 当前仅完成后端 API 与服务测试，尚无前端页面入口。
+- 运行密钥绑定（`t_etl_run_secret_binding`）：代码已通过 `EtlRunSecretBindingService` 接入 `EtlRunService` / `EtlFlowStore.insertRun` 同一事务；但 `EtlRunSecretBindingServiceTest` 目前仅直接调用 `afterRunInserted(...)` 覆盖服务逻辑，尚未补测经 `EtlRunService` / `EtlFlowStore.createRun` 的 Spring 装配与绑定失败时建运行事务原子回滚。
 
 ## 7. 复现命令
 

@@ -27,7 +27,7 @@ async function renderApp() {
   wrapper = shallowMount(App, { global: {
     plugins: [pinia, i18n],
     stubs: { ElConfigProvider: Slot, ElContainer: Slot, ElAside: Slot, ElHeader: Slot, ElMain: Slot,
-      ElMenu: Slot, ElMenuItem: Slot, ElIcon: Slot, ElDropdown: Slot, ElDropdownItem: true, ElDropdownMenu: true, RouterView: true,
+      ElMenu: Slot, ElMenuItem: Slot, ElMenuItemGroup: Slot, ElIcon: Slot, ElDropdown: Slot, ElDropdownItem: true, ElDropdownMenu: true, RouterView: true,
       IdentityRecovery: true, ElDrawer: true, ElButton: true, ElBreadcrumb: true,
       ElBreadcrumbItem: true, ElSelect: true, ElOption: true,
       Coin: true, Odometer: true, Connection: true, FolderOpened: true, Position: true, Switch: true, Setting: true,

@@ -31,10 +31,22 @@ class DatabaseProductRegistryTest {
     }
 
     @Test
-    void sameFamilyDbxCandidatesAreAcceptedButStayResearched() {
-        List<String> acceptedCandidates = Arrays.asList("KINGBASE", "OPENGAUSS", "ANTDB", "POLARDB_PG",
-                "OCEANBASE", "TIDB", "GBASE8A", "OSCAR");
-        for (String code : acceptedCandidates) {
+    void dbxProductsReflectVerifiedAndResearchedLevels() {
+        List<String> verifiedL1 = Arrays.asList("KINGBASE", "OPENGAUSS", "POLARDB_PG",
+                "OCEANBASE", "TIDB", "GREENPLUM", "HBASE", "INFLUXDB");
+        for (String code : verifiedL1) {
+            assertTrue(DatabaseProductRegistry.acceptsDataSource(code), code);
+            assertEquals(DatabaseProduct.Verification.L1,
+                    DatabaseProductRegistry.require(code).getVerification(), code);
+        }
+        List<String> verifiedL2 = Arrays.asList("MONGODB", "ELASTICSEARCH", "NEO4J");
+        for (String code : verifiedL2) {
+            assertTrue(DatabaseProductRegistry.acceptsDataSource(code), code);
+            assertEquals(DatabaseProduct.Verification.L2,
+                    DatabaseProductRegistry.require(code).getVerification(), code);
+        }
+        List<String> researchedAccepted = Arrays.asList("ANTDB", "GBASE8A", "OSCAR");
+        for (String code : researchedAccepted) {
             assertTrue(DatabaseProductRegistry.acceptsDataSource(code), code);
             assertEquals(DatabaseProduct.Verification.RESEARCHED,
                     DatabaseProductRegistry.require(code).getVerification(), code);

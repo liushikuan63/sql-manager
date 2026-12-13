@@ -42,7 +42,7 @@
 | DORIS | 专用 `DorisMetadataExtractor` + `DorisDDLGenerator` | Doris 2.1.8（FE+BE）：连接/元数据/OLAP DDL/复制行/回读 | **L1** | 二级索引迁移、多语句事务、跨表原子性、`PRIMARY KEY` 表模型（产品不存在） |
 | CLICKHOUSE | 专用 `ClickHouseMetadataExtractor` + `ClickHouseDDLGenerator`；`clickhouse-jdbc:0.4.6:all` | ClickHouse 23.8.16.16：连接/元数据/MergeTree DDL/复制行/可空类型回读 | **L1** | 唯一约束（排序键允许重复）、多语句事务、数据跳过索引迁移 |
 | TRINO | `TrinoMetadataExtractor`（catalog 取自连接）+ `trino-jdbc` | Trino 435：连接/查询/元数据 | **L1（只读源）** | 目标 DDL（联邦引擎，不是存储） |
-| GREENPLUM | URL/驱动、PG 族别名 | 仅同族 PG 证据（`greenplum/greenplum`、`projectairbyte/greenplum` 被镜像白名单拒绝） | RESEARCHED | — |
+| GREENPLUM | URL/驱动、PG 族元数据/DDL 别名 | Greenplum Database 4.3.7.1（见 §4.2）：连接/元数据/DDL | **L1** | 依赖 PG 族别名；分布键等 Greenplum 专有语法未独立建模 |
 | HIVE | 专用 `HiveMetadataExtractor`（兼容 `IS_AUTO_INCREMENT` 标签）+ `HiveDDLGenerator`（`STORED AS ORC`）；驱动**不进应用类路径**，由 `HiveDriverClassLoader` 从 `target/hive-driver/` 隔离加载 | Apache Hive 4.0.0：连接/元数据/ORC DDL/复制行/回读 | **L1** | 二级索引（Hive 3 已移除）、事务、主键强制（`DISABLE NOVALIDATE` 仅信息性）、`TEXT`/`BLOB`/`DATETIME`/`JSON` 类型；**部署必须提供驱动目录**（`-Dsqlmanager.hive.driverDir` 或 `SQLMANAGER_HIVE_DRIVER_DIR`），否则连接报 `SQLException` 而非静默降级 |
 
 ## 4.1 DBX-05 非关系型（2026-12-13 §4.4 限制解除后全部真实验证）
@@ -77,9 +77,9 @@
 
 `sql-manager-frontend/src/constants/index.js`：
 
-- `DB_TYPES` 23 项：MYSQL、ORACLE、POSTGRESQL、HIGHGO、DAMENG、SQLSERVER、KINGBASE、OPENGAUSS、ANTDB、POLARDB_PG、OCEANBASE、TIDB、GBASE8A、OSCAR、GREENPLUM、DORIS、STARROCKS、HOLOGRES、CLICKHOUSE、TRINO、HIVE、CASSANDRA、TDENGINE。
-- `DB_TYPE_MESSAGE_KEYS` 与 `DB_DEFAULT_PORTS` 覆盖全部 23 项。
-- `DB_CAPABILITY` 按产品标注 `level`（L1/L3）与 `status`（VERIFIED/RESEARCHED）；`SourceList.vue` 在类型列旁渲染 `L1 · 已验证` / `L1 · 未验证` 标签，未验证项不得显示成已支持。
+- `DB_TYPES` 28 项：MYSQL、ORACLE、POSTGRESQL、HIGHGO、DAMENG、SQLSERVER、KINGBASE、OPENGAUSS、ANTDB、POLARDB_PG、OCEANBASE、TIDB、GBASE8A、OSCAR、GREENPLUM、DORIS、STARROCKS、HOLOGRES、CLICKHOUSE、TRINO、HIVE、CASSANDRA、TDENGINE、MONGODB、ELASTICSEARCH、HBASE、NEO4J、INFLUXDB。
+- `DB_TYPE_MESSAGE_KEYS` 与 `DB_DEFAULT_PORTS` 覆盖全部 28 项。
+- `DB_CAPABILITY` 按产品标注 `level`（L1/L2/L3）与 `status`（VERIFIED/RESEARCHED）；`SourceList.vue` 在类型列旁渲染 `L1 · 已验证` / `L2 · 已验证` / `L1 · 未验证` 标签，未验证项不得显示成已支持。
 - 中英 i18n 键一致（`npm run check:i18n` EXIT=0），`npm run lint` 0 warning。
 
 **能力标签已实现**（`DB_CAPABILITY` + `SourceList.vue`），但仍需注意：上表 L1 只代表连接/元数据/DDL，不等于“已支持完整迁移”；ETL worker 数据迁移仍只接受 MYSQL / POSTGRESQL 方言。

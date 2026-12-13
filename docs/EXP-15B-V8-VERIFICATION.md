@@ -287,7 +287,7 @@ IllegalStateException: audit chain did not verify at startup;
 
 同时修正了接入条件：原先排除了 `COMPATIBLE` 分支，而该分支正是“已迁移库”走的路径，
 等于把校验放到了永远不会执行的代码里。
-## 4.1 v8 审计链与密钥服务实现（2026-12-13 第三轮）
+## 4.11 v8 审计链与密钥服务实现（2026-12-13 第三轮）
 
 新增产品代码：
 - `service/audit/OperationEventService.java`：唯一审计写路径，业务事务内 append，DENIED 独立事务，链校验与脱敏白名单；
@@ -319,9 +319,9 @@ MySQL 5.7.44 与 PostgreSQL 12.22 均输出 `SECRET_OK`（创建→轮换→旧�
 - 两连接并发交错：锁序、死锁重试、`SERIALIZABLE` 幻读防护。
 - 迁移游标崩溃/重启续跑，以及 `(8,7)` 标记 CAS 的并发行为。
 - 回填 golden vectors 与指纹稳定性。
-- 索引字节预算（MySQL 5.7 前缀限制）与 `t_etl_flow_project` 在其他引擎的 UUID 类型证明。
+- `t_etl_flow_project` 在 MySQL 5.7 / PostgreSQL 12 以外其他引擎的 UUID 类型证明。
 - 独立只读计划评审（合同 GO 条件，尚未获得）。
-- 迁移执行器代码本身：本轮只冻结并验证了 DDL 与授权，未实现 runner。
+- 应用启停灰度接入与长期压测（注：v8 DDL、授权、runner `ManagementSchemaV8Migrator`、审计链启动校验及 MySQL 5.7 索引字节预算已在 §4.1–§4.11 完成真实库与单元测试验证）。
 
 ## 6. 复现命令
 

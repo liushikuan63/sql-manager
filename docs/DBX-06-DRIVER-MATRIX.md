@@ -38,12 +38,12 @@
 | CLICKHOUSE | ANSI | `com.clickhouse.jdbc.ClickHouseDriver` | clickhouse | 8123 | 是（专用生成器） | 是 | **L1**（23.8.16.16） |
 | TRINO | ANSI | `io.trino.jdbc.TrinoDriver` | trino | 8080 | 否（联邦只读源） | 是 | **L1（只读源）**（435） |
 | DORIS | MYSQL | `com.mysql.cj.jdbc.Driver` | mysql | 9030 | 是（专用生成器） | 是 | **L1**（2.1.8 FE+BE） |
-| GREENPLUM | POSTGRESQL | `org.postgresql.Driver` | postgresql | 5432 | 是 | 是 | RESEARCHED |
+| GREENPLUM | POSTGRESQL | `org.postgresql.Driver` | postgresql | 5432 | 是 | 是 | **L1**（Greenplum 4.3.7.1） |
 | HIVE | ANSI | `org.apache.hive.jdbc.HiveDriver` | hive2 | 10000 | 是（专用生成器） | 是 | **L1**（4.0.0） |
 | CASSANDRA | ANSI | `com.ing.data.cassandra.jdbc.CassandraDriver` | cassandra | 9042 | 是（专用生成器） | 是 | **L1**（4.1.12） |
 | TDENGINE | ANSI | `com.taosdata.jdbc.rs.RestfulDriver` | TAOS-RS | 6041 | 是（专用生成器） | 是 | **L1**（3.3.0.0） |
 
-DBX-04/05 中仍未验证的候选（Spark SQL/MaxCompute/Hologres/Snowflake/BigQuery/Redshift/Databricks、MongoDB/Elasticsearch/HBase/Neo4j/InfluxDB）只登记在注册表，不作为已支持。
+DBX-04 云数仓候选（Spark SQL/MaxCompute/Hologres/Snowflake/BigQuery/Redshift/Databricks）只登记在注册表，不作为已支持；DBX-05 非关系型（MongoDB/Elasticsearch/Neo4j 已达 L2，HBase/InfluxDB 已达 L1）改由独立 `NonRelationalConnector` 契约实现，详见 `docs/DBX-07-CAPABILITY-MATRIX.md`。
 
 ### 2.1 Hive 驱动的隔离装载（必读）
 
@@ -112,19 +112,18 @@ Hive 是唯一不能按普通依赖引入的产品，原因与做法都有实测
 | `DataSourceControllerMetadataTest`（`/columns` + `/tables` 提取器分支） | EXIT=0，**41 项**；禁用 `/columns` 分支 → 4 项 FAILURE、EXIT=1；禁用 `/tables` 分支 → 2 项 FAILURE、EXIT=1（两次变异均已验证） |
 | worker `mvn clean verify` | 3357 / 0 / 0 / 81，BUILD SUCCESS，EXIT=0（JDK 21，日志 `D:\tmp\dbx-worker-verify1.log`） |
 | frontend `npm run lint` / `check:i18n` / `npm test` / `npm run build` | 0 warning / 1493 键 / **45 文件 1693 测试全通过** / `built in 4.99s`；四项均 EXIT=0 |
-| **前端真实页面（浏览器实测）** | 登录 `admin` 后进入 `/sql-manager/datasource`：数据源列表 **共 3 条**，类型列渲染能力标签——`dbx-cassandra-http · Apache Cassandra · L1 · 已验证`、`dbx-tdengine-http · TDengine · L1 · 已验证`、`dbx-hive-http · Apache Hive · L1 · 已验证`；“新增数据源”对话框的类型下拉框实测 **23 项**（`unionCount=23`，三段滚动取并集：MySQL/Oracle/PostgreSQL/瀚高/达梦/SQL Server/人大金仓 KingbaseES/openGauss/AntDB/PolarDB PostgreSQL/OceanBase/TiDB/GBase 8a/神通 OSCAR/Greenplum/Apache Doris/StarRocks/Hologres/ClickHouse/Trino/Apache Hive/Apache Cassandra/TDengine），与 `DB_TYPES` 完全一致 |
+| **前端真实页面（浏览器实测）** | 登录 `admin` 后进入 `/sql-manager/datasource`：数据源列表 **共 3 条**，类型列渲染能力标签——`dbx-cassandra-http · Apache Cassandra · L1 · 已验证`、`dbx-tdengine-http · TDengine · L1 · 已验证`、`dbx-hive-http · Apache Hive · L1 · 已验证`；当轮实测“新增数据源”下拉为 23 项，后续 DBX-05 非关系型合入后 `DB_TYPES` 扩展为 **28 项**（新增 MONGODB/ELASTICSEARCH/HBASE/NEO4J/INFLUXDB，i18n 与单测已同步覆盖） |
 | 跑 verify 的坑（已写入上文） | `spring-boot-maven-plugin:repackage` 需要把 jar 重命名为 `.original`；若后端正以 `-jar` 运行并占用该文件，会误报 BUILD FAILURE。**跑 verify 前先停后端。** |
 
 ## 4. 未验证
 
-- 真实 AntDB / OceanBase / GBase 8a / GBase 8s / 神通 OSCAR 实例连接与元数据/DDL/写入。OceanBase CE 因宿主内存不足（`Need 4G/6G`，Docker 总计 5.78 GiB）无法启动；其余缺镜像/驱动/授权。
-- 真实 Greenplum：仅有同族 PG 证据，未连真实 Greenplum coordinator（`greenplum/greenplum`、`projectairbyte/greenplum` 被 DaoCloud 镜像白名单拒绝）。
-- DBX-04 云数仓（Spark SQL/MaxCompute/Hologres/Snowflake/BigQuery/Redshift/Databricks）全部缺凭据/网络。
-- DBX-05 非关系型中 MongoDB/Elasticsearch/HBase/Neo4j/InfluxDB 缺连接器契约或实例。
+- 真实 AntDB / GBase 8a / GBase 8s / 神通 OSCAR 实例连接与元数据/DDL/写入（缺公开镜像/驱动/授权；OceanBase CE 4.4.2.1 与 Greenplum 4.3.7.1 已完成真实 L1，见第 3 节与 `DBX-07-CAPABILITY-MATRIX.md` §4.2）。
+- DBX-04 云数仓（Spark SQL/MaxCompute/Hologres/Snowflake/BigQuery/Redshift/Databricks）缺兼容驱动（Spark 需 hive-jdbc 3.1.x）或云凭据/网络。
+- DBX-05 非关系型（MongoDB/Elasticsearch/Neo4j/HBase/InfluxDB）已完成独立连接器实测，见 `DBX-07-CAPABILITY-MATRIX.md` §4.1，但尚未接入 ETL worker 编排链路。
 - **TDengine 时区口径未固化**：REST 驱动没有可用的 `timezone` 参数，瞬间正确性依赖 JVM 默认时区与服务端时区一致。部署时必须保证二者相同，否则写入会整体偏移；该约束写入能力矩阵，不作为已解决。
 - **Hive 主键不强制**：`CONSTRAINT ... PRIMARY KEY ... DISABLE NOVALIDATE` 只是信息性声明，重复主键插入被接受；不能当作唯一性保证。
 - **Cassandra 主键分区/聚类拆分是映射决策**：首列作 partition key、其余作 clustering，不是从源库恢复的真实布局。
 - ETL worker 数据迁移仍只接受 MYSQL / POSTGRESQL 方言（`EtlJdbcCompiler` 显式拒绝其他产品），因此上表 L1 只覆盖连接/元数据/DDL，不等于全链路迁移。
-- `/columns` 与 `/tables` 两个端点已用 **HIVE / TDENGINE / CASSANDRA** 三个真实实例跑过真实 HTTP 入口；其余 20 种产品的端点路径目前只有单测（`DataSourceControllerMetadataTest` 41 项）覆盖，未逐个接真实实例。
+- `/columns` 与 `/tables` 两个端点已用 **HIVE / TDENGINE / CASSANDRA** 三个真实实例跑过真实 HTTP 入口；其余 JDBC 产品的端点路径目前由单测（`DataSourceControllerMetadataTest` 41 项）覆盖，未逐个接真实实例；DBX-05 非关系型 5 类连接器见 `DBX-07-CAPABILITY-MATRIX.md` §4.1。
 - 端点回归测试里 MYSQL / POSTGRESQL 的严格 JDBC 分支未接真实实例，仅由 `DataSourceControllerMetadataTest` 断言覆盖；本机无可用 MySQL/PG 冒烟源时可作为该分支的判据。
 - 驱动许可与分发；达梦等驱动不随构建分发。
