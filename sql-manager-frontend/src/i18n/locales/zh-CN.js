@@ -1,7 +1,7 @@
 export default {
   app: {
-    name: 'SQL 管理系统',
-    tagline: '跨库迁移工具',
+    name: '智汇数工坊',
+    tagline: '多源数据集成与 ETL 编排工作台',
     language: '语言',
     userMenu: '打开用户菜单',
     role: '角色：{role}',
@@ -217,7 +217,7 @@ export default {
       export: '导出定义',
       definitionFile: '流程定义 JSON 文件',
       importHint: '导入后创建独立草稿。数据源 ID、文件资产 ID 和 HTTP 端点沿用文件中的引用，请检查引用并重新预检后发布。最大 1 MiB。',
-      invalidFile: '请选择有效的 SQL Manager ETL 定义文件，格式版本须为 1，大小不超过 1 MiB。',
+      invalidFile: '请选择有效的智汇数工坊（DataForge）ETL 定义文件，格式版本须为 1，大小不超过 1 MiB。',
       restore: '恢复为草稿',
       restoreConfirm: '将版本 {version} 的定义恢复为新的草稿修订。当前页面尚未保存的编辑将被替换，恢复后需要重新预检和发布。',
       restored: '版本定义已恢复为新的草稿修订，请重新预检后发布。',

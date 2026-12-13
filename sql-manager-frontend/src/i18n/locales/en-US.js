@@ -1,7 +1,7 @@
 export default {
   app: {
-    name: 'SQL Manager',
-    tagline: 'Cross-database migration tool',
+    name: 'DataForge',
+    tagline: 'Multi-source data integration & ETL workbench',
     language: 'Language',
     userMenu: 'Open user menu',
     role: 'Role: {role}',
@@ -217,7 +217,7 @@ export default {
       export: 'Export definition',
       definitionFile: 'Flow definition JSON file',
       importHint: 'Import creates an independent draft. Data source IDs, file asset IDs and HTTP endpoints retain their references from the file. Review them and validate before publishing. Maximum 1 MiB.',
-      invalidFile: 'Choose a valid SQL Manager ETL definition with format version 1 and a size of at most 1 MiB.',
+      invalidFile: 'Choose a valid DataForge ETL definition with format version 1 and a size of at most 1 MiB.',
       restore: 'Restore to draft',
       restoreConfirm: 'Restore the definition from version {version} into a new draft revision. Unsaved edits on this page will be replaced. Validate and publish the restored draft before running it.',
       restored: 'The version definition was restored into a new draft revision. Validate before publishing.',
