@@ -5,12 +5,12 @@ import request from '@/utils/request'
  */
 export const ecosystemApi = {
   getCapabilities() {
-    return request.get('/api/ecosystem/capabilities')
+    return request.get('/ecosystem/capabilities')
   },
   listRejects(runId, params = {}) {
-    return request.get(`/api/ecosystem/runs/${runId}/rejects`, { params })
+    return request.get(`/ecosystem/runs/${runId}/rejects`, { params })
   },
   replayRejects(runId, payload = {}) {
-    return request.post(`/api/ecosystem/runs/${runId}/rejects/replay`, payload)
+    return request.post(`/ecosystem/runs/${runId}/rejects/replay`, payload)
   }
 }

@@ -23,7 +23,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/schema")
 @Api(tags = "Schema 治理与对比")
-@RequireRoles({"ADMIN", "DBA", "USER"})
+@RequireRoles({"ADMIN", "DBA", "VIEWER"})
 public class SchemaGovernanceController {
 
     private final SchemaGovernanceService schemaService;

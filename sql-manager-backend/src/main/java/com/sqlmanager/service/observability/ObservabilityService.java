@@ -247,14 +247,17 @@ public class ObservabilityService {
             // empty
         }
 
-        // Include scheduled dependency edges if t_etl_schedule exists (schema v9+)
+        // Include scheduled dependency edges if t_etl_schedule_dependency exists
         try {
             List<Map<String, Object>> deps = jdbcTemplate.queryForList(
-                    "SELECT id, flow_id, trigger_on_flow_id FROM t_etl_schedule WHERE trigger_on_flow_id IS NOT NULL"
+                    "SELECT u.flow_id AS source_flow_id, d.flow_id AS target_flow_id "
+                            + "FROM t_etl_schedule_dependency dep "
+                            + "JOIN t_etl_schedule u ON dep.upstream_schedule_id = u.id "
+                            + "JOIN t_etl_schedule d ON dep.downstream_schedule_id = d.id"
             );
             for (Map<String, Object> dep : deps) {
-                String targetFlow = String.valueOf(val(dep, "flow_id"));
-                String sourceFlow = String.valueOf(val(dep, "trigger_on_flow_id"));
+                String sourceFlow = String.valueOf(val(dep, "source_flow_id"));
+                String targetFlow = String.valueOf(val(dep, "target_flow_id"));
                 Map<String, Object> edge = new LinkedHashMap<>();
                 edge.put("id", "dep-" + sourceFlow + "-" + targetFlow);
                 edge.put("source", "flow-" + sourceFlow);
@@ -263,7 +266,7 @@ public class ObservabilityService {
                 edges.add(edge);
             }
         } catch (Exception ignored) {
-            // table or column may not exist in older schemas
+            // table may not exist in older schemas
         }
 
         Map<String, Object> graph = new LinkedHashMap<>();

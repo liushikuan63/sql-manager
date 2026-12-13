@@ -210,13 +210,23 @@ const userStore = useUserStore()
 const { t, te } = useI18n()
 // Both navigation surfaces use the same permitted entries and ordering.
 const navigationGroups = computed(() => [
-  { key: 'development', items: [{ path: '/jobs', key: 'jobs', icon: Position }, { path: '/project', key: 'project', icon: FolderOpened }] },
+  { key: 'development', items: [
+    { path: '/jobs', key: 'jobs', icon: Position },
+    { path: '/project', key: 'project', icon: FolderOpened },
+    { path: '/workbench', key: 'sqlWorkbench', icon: Document },
+    { path: '/schema-governance', key: 'schemaGovernance', icon: Switch }
+  ] },
   { key: 'resources', items: [
     ...(userStore.canOperate ? [{ path: '/datasource', key: 'datasource', icon: Connection }] : []),
     { path: '/assets', key: 'assets', icon: Collection },
     { path: '/typemapping', key: 'typeMapping', icon: Switch }
   ] },
-  { key: 'operations', items: [{ path: '/operations', key: 'operations', icon: Monitor }, { path: '/operations/schedules', key: 'schedules', icon: Timer }] },
+  { key: 'operations', items: [
+    { path: '/operations', key: 'operations', icon: Monitor },
+    { path: '/operations/schedules', key: 'schedules', icon: Timer },
+    { path: '/observability', key: 'observability', icon: Position },
+    { path: '/alerts', key: 'alertCenter', icon: Setting }
+  ] },
   { key: 'administration', items: [
     ...(userStore.isAdmin ? [{ path: '/config/drivers', key: 'driverManagement', icon: Upload }] : []),
     { path: '/config', key: 'config', icon: Setting },

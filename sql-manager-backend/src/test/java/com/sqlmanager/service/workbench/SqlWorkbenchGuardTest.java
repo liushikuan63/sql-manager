@@ -59,4 +59,18 @@ class SqlWorkbenchGuardTest {
         assertThrows(IllegalArgumentException.class, () ->
                 SqlWorkbenchGuard.validate("SELECT 1; DELETE FROM users WHERE id = 1", true, null, null, false));
     }
+
+    @Test
+    void blocksConditionalCommentsExplainWritePragmaAndCteDeleteWithoutWhere() {
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlWorkbenchGuard.validate("/*!50000 DELETE FROM users WHERE id = 1 */", false, null, null, false));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlWorkbenchGuard.validate("EXPLAIN ANALYZE DELETE FROM users WHERE id = 1", false, null, null, false));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlWorkbenchGuard.validate("PRAGMA writable_schema = ON", false, null, null, false));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlWorkbenchGuard.validate("WITH x AS (SELECT 1) DELETE FROM users", true, null, null, false));
+        assertThrows(IllegalArgumentException.class, () ->
+                SqlWorkbenchGuard.validate("UPDATE users SET a = 1 WHERE 2 = 2 OR id = 0", true, null, null, false));
+    }
 }

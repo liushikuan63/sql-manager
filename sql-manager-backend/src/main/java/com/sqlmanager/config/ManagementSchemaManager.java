@@ -169,7 +169,7 @@ public class ManagementSchemaManager {
                 throw new SQLException("schema preflight must complete before validation/recording");
             }
             Integer version = readVersion(connection);
-            if (version != null && (version == 8 || version == 9) && SUPPORTS_SCHEMA_8_COMPAT) {
+            if (version != null && (version >= 8 && version <= 11) && SUPPORTS_SCHEMA_8_COMPAT) {
                 if (!schema8CredentialCompatibilityEnabled) {
                     throw new SQLException("schema8-compatible-read is disabled for this runtime");
                 }
@@ -249,7 +249,7 @@ public class ManagementSchemaManager {
             throw new SQLException("schema8-compatible-read is disabled for this runtime");
         }
         try (PreparedStatement statement = connection.prepareStatement("SELECT minimum_runtime_version FROM "
-                + VERSION_TABLE + " WHERE scope='management' AND schema_version IN (8, 9)");
+                + VERSION_TABLE + " WHERE scope='management' AND schema_version IN (8, 9, 10, 11)");
              ResultSet rows = statement.executeQuery()) {
             if (!rows.next()) return false;
             int minimum = rows.getInt(1);
@@ -313,7 +313,7 @@ public class ManagementSchemaManager {
             }
             if (version <= CURRENT_VERSION) {
                 if (minimum != version) throw new SQLException("incompatible schema ledger");
-            } else if ((version == 8 || version == 9) && SUPPORTS_SCHEMA_8_COMPAT) {
+            } else if ((version >= 8 && version <= 11) && SUPPORTS_SCHEMA_8_COMPAT) {
                 if (minimum != 7) throw new SQLException("incompatible schema ledger");
             } else {
                 throw new SQLException("unsupported schema version");

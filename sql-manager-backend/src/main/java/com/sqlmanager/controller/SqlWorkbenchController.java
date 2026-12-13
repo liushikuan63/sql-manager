@@ -25,7 +25,7 @@ import java.util.Map;
 @RestController
 @RequestMapping("/workbench")
 @Api(tags = "SQL工作台")
-@RequireRoles({"ADMIN", "DBA", "USER"})
+@RequireRoles({"ADMIN", "DBA", "VIEWER"})
 public class SqlWorkbenchController {
 
     private final SqlWorkbenchService workbenchService;

@@ -17,7 +17,7 @@ import java.util.Map;
  * P7 Ecosystem capabilities and Reject Replay controller.
  */
 @RestController
-@RequestMapping("/api/ecosystem")
+@RequestMapping("/ecosystem")
 public class EcosystemController {
 
     private final EcosystemService ecosystemService;

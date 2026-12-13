@@ -28,11 +28,14 @@ public final class SqlWorkbenchGuard {
     public static final int HARD_TIMEOUT_SECONDS = 120;
 
     private static final Set<String> READ_ONLY_KEYWORDS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "PRAGMA"
+            "SELECT", "WITH", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES"
     )));
 
     private static final Pattern TRIVIAL_WHERE = Pattern.compile(
-            "(?i)\\bWHERE\\s+(?:1\\s*=\\s*1|TRUE|'1'\\s*=\\s*'1')\\s*(?:;)?\\s*$");
+            "(?i)\\bWHERE\\s+(?:(\\d+)\\s*=\\s*\\1|TRUE|1\\b|'([^']*)'\\s*=\\s*'\\2')(?:\\s+(?:OR|LIMIT)\\b|\\s*;?\\s*$)");
+
+    private static final Pattern WRITE_VERBS = Pattern.compile(
+            "(?i)\\b(INSERT|UPDATE|DELETE|MERGE|DROP|TRUNCATE|ALTER|CREATE|GRANT|REVOKE)\\b");
 
     private static final Pattern HAS_WHERE = Pattern.compile("(?i)\\bWHERE\\b");
 
@@ -60,6 +63,9 @@ public final class SqlWorkbenchGuard {
         if (rawSql == null || rawSql.trim().isEmpty()) {
             throw new IllegalArgumentException("SQL statement must not be empty");
         }
+        if (rawSql.contains("/*!")) {
+            throw new IllegalArgumentException("MySQL conditional comments (/*! ... */) are forbidden in SQL Workbench");
+        }
         String stripped = stripCommentsAndLiteralsForInspection(rawSql).trim();
         if (stripped.isEmpty()) {
             throw new IllegalArgumentException("SQL statement must not contain only comments");
@@ -84,16 +90,15 @@ public final class SqlWorkbenchGuard {
         String firstToken = extractFirstKeyword(strippedNoTrailingSemi);
         String upper = firstToken.toUpperCase(Locale.ROOT);
         boolean isReadOnly = READ_ONLY_KEYWORDS.contains(upper);
-        if ("WITH".equals(upper)) {
-            // CTE may wrap INSERT/UPDATE/DELETE in PostgreSQL/SQL Server
-            String upperStripped = strippedNoTrailingSemi.toUpperCase(Locale.ROOT);
-            if (upperStripped.matches("(?s).*\\b(INSERT|UPDATE|DELETE|MERGE|DROP|TRUNCATE)\\b.*")) {
+        String upperStripped = strippedNoTrailingSemi.toUpperCase(Locale.ROOT);
+        if ("WITH".equals(upper) || "EXPLAIN".equals(upper)) {
+            if (WRITE_VERBS.matcher(upperStripped).find()) {
                 isReadOnly = false;
             }
         }
 
-        if ("DROP".equals(upper) || "TRUNCATE".equals(upper)) {
-            throw new IllegalArgumentException("High-risk DDL (" + upper + ") is blocked in SQL Workbench");
+        if ("DROP".equals(upper) || "TRUNCATE".equals(upper) || upperStripped.matches("(?s).*\\b(DROP|TRUNCATE)\\b.*")) {
+            throw new IllegalArgumentException("High-risk DDL (DROP/TRUNCATE) is blocked in SQL Workbench");
         }
 
         if (exportMode && !isReadOnly) {
@@ -105,7 +110,8 @@ public final class SqlWorkbenchGuard {
                     + ") requires explicit allowWrite=true confirmation");
         }
 
-        if ("DELETE".equals(upper) || "UPDATE".equals(upper)) {
+        if ("DELETE".equals(upper) || "UPDATE".equals(upper)
+                || ("WITH".equals(upper) && upperStripped.matches("(?s).*\\b(DELETE|UPDATE)\\b.*"))) {
             if (!HAS_WHERE.matcher(strippedNoTrailingSemi).find()) {
                 throw new IllegalArgumentException(upper + " without WHERE clause is strictly forbidden");
             }
