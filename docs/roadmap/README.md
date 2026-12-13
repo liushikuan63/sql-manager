@@ -33,8 +33,8 @@ flowchart LR
 | 阶段 | 规格文档 | 核心能力 | 管理库 Schema | Worker 协议 / 能力 | 当前状态 |
 |---|---|---|---|---|---|
 | **P3** | [P3-route-and-outbound-sinks.md](./P3-route-and-outbound-sinks.md) | `ROUTE` 分支 + 4 类外发 Sink | 无变更（沿用 v9） | `file-dag-v7` | ✅ 已完成 |
-| **P4** | [P4-sql-workbench-and-schema-governance.md](./P4-sql-workbench-and-schema-governance.md) | SQL 工作台 + 一键转 ETL + Schema Diff + 数据字典 / ER 图 | v10（查询历史/收藏表） | 无变更 | 进行中 |
-| **P5** | [P5-transforms-and-connectors.md](./P5-transforms-and-connectors.md) | `MASK` / `EXPRESSION` / `JSON_EXTRACT` / `UNNEST` + 多库 JDBC 方言 + HTTP 认证 | 无变更（复用 Secret） | `file-dag-v8` / `http-auth-v2` | 待确认范围 |
+| **P4** | [P4-sql-workbench-and-schema-governance.md](./P4-sql-workbench-and-schema-governance.md) | SQL 工作台 + 一键转 ETL + Schema Diff + 数据字典 / ER 图 | v10（查询历史/收藏表） | 无变更 | ✅ 已完成 |
+| **P5** | [P5-transforms-and-connectors.md](./P5-transforms-and-connectors.md) | `MASK` / `EXPRESSION` / `JSON_EXTRACT` / `UNNEST` + 多库 JDBC 方言 + HTTP 认证 | 无变更（复用 Secret） | `file-dag-v8` / `http-auth-v2` | 进行中 |
 | **P6** | [P6-alerting-orchestration-and-observability.md](./P6-alerting-orchestration-and-observability.md) | 告警通道与规则中心 + 作业 DAG 编排 + 自动重试 + SSE 实时日志 + 监控大盘 | v11（告警通道/规则/历史表） | Worker 事件/日志增强 | 待确认范围 |
 | **P7** | [P7-ecosystem-and-scale.md](./P7-ecosystem-and-scale.md) | Excel/Parquet + S3/OSS/MinIO + Mongo/ES/Redis ETL + 全链路 Reject 重放 + 磁盘溢出 | v12（可选：重放任务记录） | `file-dag-v9` / 新连接器 | 待确认范围 |
 

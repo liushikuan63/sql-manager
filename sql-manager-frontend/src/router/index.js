@@ -110,6 +110,18 @@ const routes = [
     meta: { titleKey: 'routes.typeMapping', icon: 'Switch' }
   },
   {
+    path: '/workbench',
+    name: 'SqlWorkbench',
+    component: () => import('@/views/workbench/SqlWorkbench.vue'),
+    meta: { titleKey: 'routes.sqlWorkbench', icon: 'EditPen' }
+  },
+  {
+    path: '/schema-governance',
+    name: 'SchemaGovernance',
+    component: () => import('@/views/schema/SchemaGovernance.vue'),
+    meta: { titleKey: 'routes.schemaGovernance', icon: 'Connection' }
+  },
+  {
     path: '/config/drivers',
     name: 'JdbcDriverManagement',
     component: () => import('@/views/config/DriverManagement.vue'),

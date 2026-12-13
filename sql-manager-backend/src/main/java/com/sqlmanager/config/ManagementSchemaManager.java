@@ -26,7 +26,7 @@ public class ManagementSchemaManager {
     static final int CURRENT_RUNTIME_VERSION = 7;
     /** This binary may read schema-8 datasource credential versions in read-only compatibility mode. */
     static final boolean SUPPORTS_SCHEMA_8_COMPAT = true;
-    public static final int MAX_COMPATIBLE_SCHEMA_VERSION = 9;
+    public static final int MAX_COMPATIBLE_SCHEMA_VERSION = 10;
     static final int PREVIOUS_VERSION = 6;
     private static final String VERSION_TABLE = "t_management_schema_version";
     private static final String MEMBER_TABLE = "t_project_member";
@@ -87,7 +87,7 @@ public class ManagementSchemaManager {
         try (Connection connection = dataSource.getConnection()) {
             Integer version = readVersion(connection);
             boolean anyBusinessTable = anyBusinessTable(connection);
-            if (version != null && (version == 8 || version == 9)) {
+            if (version != null && (version == 8 || version == 9 || version == 10)) {
                 if (!SUPPORTS_SCHEMA_8_COMPAT || !schema8CredentialCompatibilityEnabled
                         || !isCompatibleRuntime(connection)) {
                     throw new SQLException("schema v8 requires schema8-compatible-read=true in a v7-compatible runtime");
