@@ -143,7 +143,7 @@ const manualPositions = reactive({})
 const flowNodes = ref([])
 const flowEdges = ref([])
 
-const SINK_KINDS = new Set(['JDBC_SINK', 'FILE_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK'])
+const SINK_KINDS = new Set(['JDBC_SINK', 'FILE_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK'])
 
 function nodeRole(kind) {
   if (kind === 'JDBC_SOURCE' || kind === 'FILE_SOURCE' || kind === 'HTTP_SOURCE') return 'source'

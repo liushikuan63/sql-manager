@@ -142,7 +142,7 @@
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { alertApi } from '@/api/observability'
 
 const { t } = useI18n()
@@ -183,31 +183,46 @@ function openChannelDialog() {
 }
 
 async function submitChannel() {
-  const config = channelForm.channelType === 'EMAIL'
-    ? { to: channelForm.endpoint }
-    : { webhookUrl: channelForm.endpoint }
-  await alertApi.saveChannel({
-    name: channelForm.name,
-    channelType: channelForm.channelType,
-    config,
-    secretRef: channelForm.secretRef,
-    enabled: true
-  })
-  channelDialogVisible.value = false
-  ElMessage.success(t('alerts.saved'))
-  await reloadAll()
+  try {
+    const config = channelForm.channelType === 'EMAIL'
+      ? { to: channelForm.endpoint }
+      : { webhookUrl: channelForm.endpoint }
+    await alertApi.saveChannel({
+      name: channelForm.name,
+      channelType: channelForm.channelType,
+      config,
+      secretRef: channelForm.secretRef,
+      enabled: true
+    })
+    channelDialogVisible.value = false
+    ElMessage.success(t('alerts.saved'))
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
+  }
 }
 
 async function handleTestChannel(row) {
-  const res = await alertApi.testChannel(row.id)
-  const data = res?.data || res
-  ElMessage.info(`${data?.status || 'DONE'}`)
-  await reloadAll()
+  try {
+    const res = await alertApi.testChannel(row.id)
+    const data = res?.data || res
+    ElMessage.info(`${data?.status || 'DONE'}`)
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
+  }
 }
 
 async function handleDeleteChannel(row) {
-  await alertApi.deleteChannel(row.id)
-  await reloadAll()
+  try {
+    await ElMessageBox.confirm(t('common.confirmDelete'), t('common.warning'), { type: 'warning' })
+    await alertApi.deleteChannel(row.id)
+    await reloadAll()
+  } catch (e) {
+    if (e !== 'cancel') {
+      ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
+    }
+  }
 }
 
 function openRuleDialog() {
@@ -220,15 +235,26 @@ function openRuleDialog() {
 }
 
 async function submitRule() {
-  await alertApi.saveRule({ ...ruleForm, enabled: true })
-  ruleDialogVisible.value = false
-  ElMessage.success(t('alerts.saved'))
-  await reloadAll()
+  try {
+    await alertApi.saveRule({ ...ruleForm, enabled: true })
+    ruleDialogVisible.value = false
+    ElMessage.success(t('alerts.saved'))
+    await reloadAll()
+  } catch (e) {
+    ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
+  }
 }
 
 async function handleDeleteRule(row) {
-  await alertApi.deleteRule(row.id)
-  await reloadAll()
+  try {
+    await ElMessageBox.confirm(t('common.confirmDelete'), t('common.warning'), { type: 'warning' })
+    await alertApi.deleteRule(row.id)
+    await reloadAll()
+  } catch (e) {
+    if (e !== 'cancel') {
+      ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
+    }
+  }
 }
 
 onMounted(reloadAll)

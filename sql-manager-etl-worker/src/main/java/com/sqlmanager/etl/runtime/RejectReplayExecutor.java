@@ -46,20 +46,20 @@ public final class RejectReplayExecutor {
                     continue;
                 }
                 total++;
-                Map<String, Object> entry = MAPPER.readValue(trimmed, MAP_TYPE);
-                Map<String, Object> record;
-                if (entry.get("record") instanceof Map<?, ?> nested) {
-                    record = new LinkedHashMap<>();
-                    for (Map.Entry<?, ?> e : nested.entrySet()) {
-                        record.put(String.valueOf(e.getKey()), e.getValue());
-                    }
-                } else {
-                    record = new LinkedHashMap<>(entry);
-                }
-                if (fieldOverrides != null && !fieldOverrides.isEmpty()) {
-                    record.putAll(fieldOverrides);
-                }
                 try {
+                    Map<String, Object> entry = MAPPER.readValue(trimmed, MAP_TYPE);
+                    Map<String, Object> record;
+                    if (entry.get("record") instanceof Map<?, ?> nested) {
+                        record = new LinkedHashMap<>();
+                        for (Map.Entry<?, ?> e : nested.entrySet()) {
+                            record.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    } else {
+                        record = new LinkedHashMap<>(entry);
+                    }
+                    if (fieldOverrides != null && !fieldOverrides.isEmpty()) {
+                        record.putAll(fieldOverrides);
+                    }
                     boolean ok = Boolean.TRUE.equals(targetProcessor.apply(record));
                     if (ok) {
                         succeeded++;

@@ -55,6 +55,7 @@
     </footer>
 
     <el-dialog v-model="dialogVisible" :title="t('schedules.createTitle')" width="640px">
+      <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" style="margin-bottom: 12px" />
       <el-form label-position="top" @submit.prevent>
         <el-form-item :label="t('schedules.form.name')">
           <el-input v-model="form.name" maxlength="120" />
@@ -87,6 +88,24 @@
             <el-option v-for="value in overlapPolicies" :key="value" :label="policyLabel(value)" :value="value" />
           </el-select>
         </el-form-item>
+        <el-form-item :label="t('schedules.form.retryMaxRetries')">
+          <el-input-number v-model="form.retryMaxRetries" :min="0" :max="10" />
+        </el-form-item>
+        <template v-if="form.retryMaxRetries > 0">
+          <el-form-item :label="t('schedules.form.retryBackoffMode')">
+            <el-select v-model="form.retryBackoffMode">
+              <el-option value="EXPONENTIAL" label="EXPONENTIAL" />
+              <el-option value="LINEAR" label="LINEAR" />
+              <el-option value="FIXED" label="FIXED" />
+            </el-select>
+          </el-form-item>
+          <el-form-item :label="t('schedules.form.retryInitialDelayMs')">
+            <el-input-number v-model="form.retryInitialDelayMs" :min="1000" :max="3600000" :step="1000" />
+          </el-form-item>
+          <el-form-item :label="t('schedules.form.retryMaxDelayMs')">
+            <el-input-number v-model="form.retryMaxDelayMs" :min="1000" :max="86400000" :step="5000" />
+          </el-form-item>
+        </template>
         <el-form-item :label="t('schedules.form.parameters')">
           <el-input v-model="form.parametersText" type="textarea" :rows="4" :placeholder="t('schedules.form.parametersPlaceholder')" />
         </el-form-item>
@@ -122,7 +141,9 @@ const dialogVisible = ref(false)
 const saving = ref(false)
 const form = reactive({
   name: '', flowId: '', versionId: '', cronExpr: '0 0 2 * * *', timezone: 'Asia/Shanghai',
-  misfirePolicy: 'SKIP', maxCatchupSlots: 10, misfireGraceSeconds: 60, overlapPolicy: 'SKIP', parametersText: ''
+  misfirePolicy: 'SKIP', maxCatchupSlots: 10, misfireGraceSeconds: 60, overlapPolicy: 'SKIP',
+  retryMaxRetries: 0, retryBackoffMode: 'EXPONENTIAL', retryInitialDelayMs: 5000, retryMaxDelayMs: 300000,
+  parametersText: ''
 })
 let request = 0
 let disposed = false
@@ -190,6 +211,17 @@ async function submitCreate() {
     } catch {
       actionError.value = t('schedules.invalidParameters')
       return
+    }
+  }
+  if (form.retryMaxRetries > 0) {
+    parameters = {
+      ...(parameters && typeof parameters === 'object' && !Array.isArray(parameters) ? parameters : {}),
+      retryPolicy: {
+        maxRetries: form.retryMaxRetries,
+        backoffMode: form.retryBackoffMode,
+        initialDelayMs: form.retryInitialDelayMs,
+        maxDelayMs: form.retryMaxDelayMs
+      }
     }
   }
   saving.value = true

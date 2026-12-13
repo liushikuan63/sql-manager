@@ -67,6 +67,10 @@ public final class RemoteObjectStorageClient {
      * or writes directly to local path when scheme is LOCAL.
      */
     public static void putObject(String uriOrEndpoint, byte[] content, String contentType, String authHeader) throws IOException {
+        putObject(uriOrEndpoint, content, contentType, authHeader, 30_000);
+    }
+
+    public static void putObject(String uriOrEndpoint, byte[] content, String contentType, String authHeader, int timeoutMs) throws IOException {
         StorageLocation loc = parseUri(uriOrEndpoint);
         if (loc.scheme() == Scheme.LOCAL) {
             Path target = Path.of(loc.objectKey());
@@ -81,8 +85,9 @@ public final class RemoteObjectStorageClient {
             HttpURLConnection conn = (HttpURLConnection) new URL(uriOrEndpoint).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("PUT");
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(30000);
+            int effectiveTimeoutMs = Math.max(1000, timeoutMs);
+            conn.setConnectTimeout(Math.min(effectiveTimeoutMs, 10_000));
+            conn.setReadTimeout(effectiveTimeoutMs);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", contentType == null ? "application/octet-stream" : contentType);
             if (authHeader != null && !authHeader.isEmpty()) {
@@ -106,6 +111,10 @@ public final class RemoteObjectStorageClient {
      * Downloads bytes from an HTTP/HTTPS object storage endpoint or reads from local path.
      */
     public static byte[] getObject(String uriOrEndpoint, String authHeader) throws IOException {
+        return getObject(uriOrEndpoint, authHeader, 30_000);
+    }
+
+    public static byte[] getObject(String uriOrEndpoint, String authHeader, int timeoutMs) throws IOException {
         StorageLocation loc = parseUri(uriOrEndpoint);
         if (loc.scheme() == Scheme.LOCAL) {
             return Files.readAllBytes(Path.of(loc.objectKey()));
@@ -115,8 +124,9 @@ public final class RemoteObjectStorageClient {
             HttpURLConnection conn = (HttpURLConnection) new URL(uriOrEndpoint).openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(30000);
+            int effectiveTimeoutMs = Math.max(1000, timeoutMs);
+            conn.setConnectTimeout(Math.min(effectiveTimeoutMs, 10_000));
+            conn.setReadTimeout(effectiveTimeoutMs);
             if (authHeader != null && !authHeader.isEmpty()) {
                 conn.setRequestProperty("Authorization", authHeader);
             }

@@ -216,9 +216,10 @@ final class OutboundSinkExecutor {
         String endpoint = config.path("endpointUrl").asText("");
         String indexName = config.path("indexName").asText("dataforge");
         String idField = config.path("idField").asText("");
-        String bearerToken = extractBearerToken(config);
+        String authHeader = resolveAuthHeader(config);
+        int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(15)) * 1000;
         com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeElasticsearchBulk(
-                endpoint, indexName, idField, toDocList(batch), bearerToken);
+                endpoint, indexName, idField, toDocList(batch), authHeader, timeoutMs);
     }
 
     private static void sendRedis(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
@@ -227,9 +228,10 @@ final class OutboundSinkExecutor {
         String keyPrefix = config.path("keyPrefix").asText("");
         String keyField = config.path("keyField").asText("id");
         int ttlSeconds = config.path("ttlSeconds").asInt(0);
+        int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(15)) * 1000;
         List<Map<String, Object>> docs = toDocList(batch);
         int written = com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeRedisBatch(
-                host, port, keyPrefix, keyField, ttlSeconds, docs);
+                host, port, keyPrefix, keyField, ttlSeconds, docs, timeoutMs);
         if (written != docs.size()) {
             throw new IOException("REDIS_SINK skipped " + (docs.size() - written)
                     + " rows with null keyField '" + keyField + "'");
@@ -257,8 +259,9 @@ final class OutboundSinkExecutor {
         }
         byte[] payload = ndjson.toString().getBytes(StandardCharsets.UTF_8);
         String authHeader = resolveAuthHeader(config);
+        int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(30)) * 1000;
         com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.putObject(
-                targetUri, payload, "application/x-ndjson", authHeader);
+                targetUri, payload, "application/x-ndjson", authHeader, timeoutMs);
     }
 
     private static void sendHttp(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {

@@ -53,6 +53,8 @@ export default {
     unknownError: '未知错误',
     notApplicable: '不适用',
     operationFailed: '操作失败',
+    warning: '提示',
+    confirmDelete: '确认删除该项吗？此操作不可撤销。',
     saved: '保存成功',
     created: '创建成功',
     updated: '更新成功',
@@ -226,7 +228,12 @@ export default {
     form: {
       name: '调度名称', flowId: '作业 ID', versionId: '版本 ID', cronExpr: 'Cron 表达式', timezone: '时区（IANA）',
       misfirePolicy: '补算策略', maxCatchupSlots: '最大补算槽位数', misfireGraceSeconds: '错过宽限（秒）',
-      overlapPolicy: '重叠策略', parameters: '运行参数（JSON，可选）', parametersPlaceholder: '{"window":"2026-12-01"}'
+      overlapPolicy: '重叠策略',
+      retryMaxRetries: '失败自动重试次数',
+      retryBackoffMode: '重试退避模式',
+      retryInitialDelayMs: '初始退避毫秒',
+      retryMaxDelayMs: '最大退避毫秒',
+      parameters: '运行参数（JSON，可选）', parametersPlaceholder: "{'{'}\"window\":\"2026-12-01\"{'}'}"
     }
   },
   jobs: {
@@ -460,7 +467,14 @@ export default {
       tag: '消息 Tag',
       url: '目标 URL',
       method: 'HTTP 方法',
-      retryCount: '重试次数'
+      retryCount: '重试次数',
+      endpointUrl: 'Elasticsearch 端点 URL',
+      indexName: '索引名称',
+      idField: '文档 ID 字段',
+      secretRef: '凭据引用 (secretRef)',
+      keyPrefix: 'Key 前缀',
+      ttlSeconds: '过期时间 (秒)',
+      storageUri: '目标对象存储 URI'
     },
     p5: {
       fieldName: '字段名',
@@ -1815,6 +1829,10 @@ export default {
     capExternalSpill: '磁盘溢出引擎',
     capRejectReplay: '脏数据重放',
     capUnavailable: '暂无法获取生态能力信息',
+    emptyDag: '暂无已配置的调度依赖图',
+    sseConnected: '已连接实时日志流',
+    sseDisconnected: '日志流已断开',
+    enterRunId: '请先输入运行 ID',
     runIdPlaceholder: '输入 Run ID 订阅实时日志',
     connectStream: '连接流',
     disconnectStream: '断开',

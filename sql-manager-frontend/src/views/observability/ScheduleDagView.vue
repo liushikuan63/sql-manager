@@ -29,9 +29,10 @@
 
     <el-tabs v-model="activeTab" type="border-card">
       <el-tab-pane :label="t('observability.dagTab')" name="dag">
-        <div class="dag-container">
+        <div v-if="dagNodes.length" class="dag-container">
           <VueFlow :nodes="dagNodes" :edges="dagEdges" fit-view-on-init />
         </div>
+        <el-empty v-else :description="t('observability.emptyDag')" />
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.liveLogsTab')" name="logs">
@@ -39,6 +40,8 @@
           <el-input v-model="runIdInput" :placeholder="t('observability.runIdPlaceholder')" style="width: 260px" size="small" />
           <el-button type="primary" size="small" @click="connectSse">{{ t('observability.connectStream') }}</el-button>
           <el-button size="small" @click="disconnectSse">{{ t('observability.disconnectStream') }}</el-button>
+          <el-tag v-if="sseStatus === 'connected'" type="success" size="small">{{ t('observability.sseConnected') }}</el-tag>
+          <el-tag v-else type="info" size="small">{{ t('observability.sseDisconnected') }}</el-tag>
         </div>
         <pre class="log-console">{{ logLines.join('\n') || t('observability.noLogs') }}</pre>
       </el-tab-pane>
@@ -91,6 +94,7 @@
 <script setup>
 import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { ElMessage } from 'element-plus'
 import { VueFlow } from '@vue-flow/core'
 import { observabilityApi } from '@/api/observability'
 import { ecosystemApi } from '@/api/ecosystem'
@@ -104,6 +108,7 @@ const prometheusText = ref('')
 const capabilities = ref(null)
 const runIdInput = ref('')
 const logLines = ref([])
+const sseStatus = ref('idle')
 let eventSource = null
 
 async function loadAll() {
@@ -142,12 +147,16 @@ function disconnectSse() {
   if (eventSource) {
     eventSource.close()
     eventSource = null
+    sseStatus.value = 'disconnected'
   }
 }
 
 async function connectSse() {
   disconnectSse()
-  if (!runIdInput.value.trim()) return
+  if (!runIdInput.value.trim()) {
+    ElMessage.warning(t('observability.enterRunId'))
+    return
+  }
   logLines.value = []
   let ticket = ''
   try {
@@ -159,6 +168,9 @@ async function connectSse() {
   }
   const url = observabilityApi.getRunLogsStreamUrl(runIdInput.value.trim(), ticket)
   eventSource = new EventSource(url)
+  eventSource.onopen = () => {
+    sseStatus.value = 'connected'
+  }
   eventSource.addEventListener('log', (evt) => {
     try {
       const parsed = JSON.parse(evt.data)

@@ -38,7 +38,10 @@ public final class ExternalSpillEngine implements Closeable {
     private int spillCount = 0;
     private long totalSpilledBytes = 0L;
 
+    private final boolean ownedTempDir;
+
     public ExternalSpillEngine(Path spillDir, long maxMemoryBytes, Comparator<Map<String, Object>> comparator) throws IOException {
+        this.ownedTempDir = (spillDir == null);
         this.spillDir = spillDir != null ? spillDir : Files.createTempDirectory("dataforge-spill-");
         Files.createDirectories(this.spillDir);
         this.maxMemoryBytes = Math.max(1024L, maxMemoryBytes);
@@ -150,6 +153,9 @@ public final class ExternalSpillEngine implements Closeable {
         }
         spillFiles.clear();
         inMemoryBuffer.clear();
+        if (ownedTempDir) {
+            Files.deleteIfExists(spillDir);
+        }
     }
 
     private record ChunkEntry(int chunkIndex, Map<String, Object> record) {

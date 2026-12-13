@@ -211,6 +211,37 @@
           <label>{{ t('jobs.p5.maxExpand') }}<input type="number" min="1" max="10000" :value="node.config?.maxExpandPerRow ?? 1000" :disabled="disabled" @input="updateField('maxExpandPerRow', Number($event.target.value))"></label>
         </div>
       </template>
+
+      <template v-else-if="node.kind === 'ELASTICSEARCH_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.endpointUrl') }}<input :value="node.config?.endpointUrl || ''" :disabled="disabled" placeholder="https://es.example.com:9200" @input="updateField('endpointUrl', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.indexName') }}<input :value="node.config?.indexName || ''" :disabled="disabled" placeholder="dataforge_idx" @input="updateField('indexName', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.idField') }}<input :value="node.config?.idField || ''" :disabled="disabled" placeholder="id" @input="updateField('idField', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :disabled="disabled" @input="updateField('secretRef', $event.target.value)"></label>
+          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="1000" :value="node.config?.batchSize ?? 100" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 15" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'REDIS_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.host') }}<input :value="node.config?.host || ''" :disabled="disabled" placeholder="redis.example.com" @input="updateField('host', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.port') }}<input type="number" min="1" max="65535" :value="node.config?.port ?? 6379" :disabled="disabled" @input="updateField('port', Number($event.target.value))"></label>
+          <label>{{ t('jobs.outbound.keyPrefix') }}<input :value="node.config?.keyPrefix || ''" :disabled="disabled" @input="updateField('keyPrefix', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.keyField') }}<input :value="node.config?.keyField || ''" :disabled="disabled" placeholder="id" @input="updateField('keyField', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.ttlSeconds') }}<input type="number" min="0" max="2592000" :value="node.config?.ttlSeconds ?? 0" :disabled="disabled" @input="updateField('ttlSeconds', Number($event.target.value))"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 15" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
+
+      <template v-else-if="node.kind === 'OBJECT_STORAGE_SINK'">
+        <div class="dsf-grid">
+          <label>{{ t('jobs.outbound.storageUri') }}<input :value="node.config?.uri || ''" :disabled="disabled" placeholder="https://storage.example.com/exports/batch-{batch}.ndjson" @input="updateField('uri', $event.target.value)"></label>
+          <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :disabled="disabled" @input="updateField('secretRef', $event.target.value)"></label>
+          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="1000" :value="node.config?.batchSize ?? 500" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
+          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
+        </div>
+      </template>
     </template>
 
     <div v-show="jsonMode || forceJson || !supportsStructured" class="dsf-json-panel">
@@ -233,7 +264,7 @@ const emit = defineEmits(['update:config'])
 const { t } = useI18n()
 
 const jsonMode = ref(false)
-const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST']
+const structuredKinds = ['MAP', 'PROJECT', 'FILTER', 'TYPE_CAST', 'STRING', 'TEXT', 'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST']
 const filterOps = ['EQ', 'NE', 'GT', 'GE', 'LT', 'LE', 'IN', 'IS_NULL', 'IS_NOT_NULL']
 const stringActions = ['TRIM', 'UPPER', 'LOWER']
 const textActions = ['TRIM', 'UPPER', 'LOWER', 'REPLACE', 'SUBSTRING']

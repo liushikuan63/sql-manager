@@ -391,7 +391,7 @@ describe('file DAG editor LOOKUP and JOIN nodes', () => {
   it('adds and removes LOOKUP and JOIN from the contract draft', async () => {
     render()
     expect(wrapper.get('[data-testid="dag-new-kind"]').findAll('option').map(option => option.text()))
-      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST', 'UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'ROUTE', 'JDBC_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK'])
+      .toEqual(['FILE_SOURCE', 'MAP', 'FILTER', 'TYPE_CAST', 'NULL_POLICY', 'STRING', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST', 'UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'ROUTE', 'JDBC_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK'])
     await wrapper.get('[data-testid="dag-new-kind"]').setValue('LOOKUP')
     await wrapper.get('[data-testid="dag-add-node"]').trigger('click')
     await flushPromises()

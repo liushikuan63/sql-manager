@@ -524,7 +524,7 @@ function canEditChainDefinition(definition) {
 // §1.3: any of these kinds routes the definition to the file DAG contract instead of a linear chain.
 // LOOKUP/JOIN are the v3/v4 additions and SUBFLOW is the v5 addition; a graph with any of them
 // may omit UNION_ALL entirely.
-export const outboundSinkKinds = Object.freeze(['KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK'])
+export const outboundSinkKinds = Object.freeze(['KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK'])
 export const routeMatchModes = Object.freeze(['FIRST_MATCH', 'ALL_MATCH'])
 export const isAnyDagSink = kind => kind === 'JDBC_SINK' || outboundSinkKinds.includes(kind)
 export const fileDagOperationalKinds = Object.freeze(['UNION_ALL', 'LOOKUP', 'JOIN', 'SUBFLOW', 'ROUTE'])
@@ -679,6 +679,17 @@ export function validOutboundSinkConfig(kind, config) {
   if (kind === 'HTTP_SINK') {
     return typeof config.url === 'string' && /^https?:\/\/.+/.test(config.url.trim())
   }
+  if (kind === 'ELASTICSEARCH_SINK') {
+    return typeof config.endpointUrl === 'string' && /^https?:\/\/.+/.test(config.endpointUrl.trim())
+      && typeof config.indexName === 'string' && config.indexName.trim().length > 0
+  }
+  if (kind === 'REDIS_SINK') {
+    return typeof config.host === 'string' && config.host.trim().length > 0
+      && typeof config.keyField === 'string' && config.keyField.trim().length > 0
+  }
+  if (kind === 'OBJECT_STORAGE_SINK') {
+    return typeof config.uri === 'string' && /^https?:\/\/.+/.test(config.uri.trim())
+  }
   return false
 }
 
@@ -703,6 +714,15 @@ export function emptyFileDagConfig(kind) {
   }
   if (kind === 'HTTP_SINK') {
     return { url: 'https://hooks.example.com/ingest', method: 'POST', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
+  }
+  if (kind === 'ELASTICSEARCH_SINK') {
+    return { endpointUrl: 'https://es.example.com:9200', indexName: 'dataforge_idx', idField: 'id', batchSize: 100, timeoutSeconds: 15, headers: {} }
+  }
+  if (kind === 'REDIS_SINK') {
+    return { host: 'redis.example.com', port: 6379, keyPrefix: '', keyField: 'id', ttlSeconds: 0, batchSize: 100, timeoutSeconds: 15 }
+  }
+  if (kind === 'OBJECT_STORAGE_SINK') {
+    return { uri: 'https://storage.example.com/exports/batch-{batch}.ndjson', batchSize: 500, timeoutSeconds: 30, headers: {} }
   }
   if (kind === 'MASK') {
     return { rules: [{ field: 'phone', strategy: 'PHONE' }] }

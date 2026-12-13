@@ -36,6 +36,16 @@ public final class NonRelationalEtlSink {
             String idField,
             List<Map<String, Object>> docs,
             String bearerToken) throws IOException {
+        return writeElasticsearchBulk(endpointUrl, indexName, idField, docs, bearerToken, 15_000);
+    }
+
+    public static int writeElasticsearchBulk(
+            String endpointUrl,
+            String indexName,
+            String idField,
+            List<Map<String, Object>> docs,
+            String authOrBearerToken,
+            int timeoutMs) throws IOException {
         if (docs == null || docs.isEmpty()) {
             return 0;
         }
@@ -55,12 +65,15 @@ public final class NonRelationalEtlSink {
         HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setRequestMethod("POST");
-        conn.setConnectTimeout(5000);
-        conn.setReadTimeout(15000);
+        int effectiveTimeoutMs = Math.max(1000, timeoutMs);
+        conn.setConnectTimeout(Math.min(effectiveTimeoutMs, 10_000));
+        conn.setReadTimeout(effectiveTimeoutMs);
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/x-ndjson; charset=UTF-8");
-        if (bearerToken != null && !bearerToken.isEmpty()) {
-            conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+        String trimmedAuth = authOrBearerToken == null ? "" : authOrBearerToken.trim();
+        if (!trimmedAuth.isEmpty()) {
+            String headerVal = trimmedAuth.contains(" ") ? trimmedAuth : "Bearer " + trimmedAuth;
+            conn.setRequestProperty("Authorization", headerVal);
         }
         try (OutputStream os = conn.getOutputStream()) {
             os.write(ndjson.toString().getBytes(StandardCharsets.UTF_8));
@@ -107,20 +120,35 @@ public final class NonRelationalEtlSink {
             String keyField,
             int ttlSeconds,
             List<Map<String, Object>> records) throws IOException {
+        return writeRedisBatch(host, port, keyPrefix, keyField, ttlSeconds, records, 5_000);
+    }
+
+    public static int writeRedisBatch(
+            String host,
+            int port,
+            String keyPrefix,
+            String keyField,
+            int ttlSeconds,
+            List<Map<String, Object>> records,
+            int timeoutMs) throws IOException {
         if (records == null || records.isEmpty()) {
             return 0;
         }
-        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHost(host, "Redis target");
+        if (keyField == null || keyField.trim().isEmpty()) {
+            throw new IllegalArgumentException("REDIS_SINK keyField must not be blank");
+        }
         for (Map<String, Object> rec : records) {
             Object keyVal = rec == null ? null : rec.get(keyField);
             if (keyVal == null || String.valueOf(keyVal).isEmpty()) {
                 throw new IOException("REDIS_SINK row missing non-empty keyField '" + keyField + "'");
             }
         }
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHost(host, "Redis target");
         int written = 0;
+        int effectiveTimeoutMs = Math.max(1000, timeoutMs);
         try (Socket socket = new Socket()) {
-            socket.connect(new java.net.InetSocketAddress(host, port), 5000);
-            socket.setSoTimeout(5000);
+            socket.connect(new java.net.InetSocketAddress(host, port), Math.min(effectiveTimeoutMs, 10_000));
+            socket.setSoTimeout(effectiveTimeoutMs);
             OutputStream os = socket.getOutputStream();
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
             for (Map<String, Object> rec : records) {

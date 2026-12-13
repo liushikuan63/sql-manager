@@ -52,11 +52,11 @@
       <legend>{{ t('jobs.dag.nodes') }}</legend>
       <div class="dag-toolbar">
         <label>{{ t('jobs.dag.nodeKind') }}<select v-model="newKind" data-testid="dag-new-kind"><option v-for="kind in addKinds" :key="kind" :value="kind">{{ kind }}</option></select></label>
-        <el-button :disabled="disabled || definition.nodes.length >= 32 || (newKind === 'FILE_SOURCE' && sourceCount >= 8) || (newKind === 'JDBC_SINK' && sinkCount >= maxSinks)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
+        <el-button :disabled="disabled || definition.nodes.length >= 32 || (newKind === 'FILE_SOURCE' && sourceCount >= 8) || (isAnyDagSink(newKind) && sinkCount >= maxSinks)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
         <label>{{ t('jobs.dag.selectedNode') }}<select v-model="selectedId" data-testid="dag-selected-node"><option v-for="node in definition.nodes" :key="node.id" :value="node.id">{{ node.id }} · {{ node.kind }}</option></select></label>
       </div>
       <section v-if="selectedNode" class="dag-node-panel" :aria-label="selectedNode.id">
-        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || (selectedNode.kind === 'JDBC_SINK' && sinkCount <= 1)" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
+        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || (isAnyDagSink(selectedNode.kind) && sinkCount <= 1)" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
         <template v-if="selectedNode.kind === 'FILE_SOURCE'">
           <div class="dag-input-grid">
             <label>{{ t('jobs.file.assetId') }}<input :value="selectedNode.config.assetId || ''" data-testid="dag-file-asset" autocomplete="off" @input="updateConfig('assetId', $event.target.value)"></label>
@@ -246,7 +246,13 @@ const canvasNodes = computed(() => props.definition.nodes.map(node => ({
               ? (node.config?.topic || 'RocketMQ')
               : node.kind === 'HTTP_SINK'
                 ? (node.config?.url || 'HTTP')
-                : ''
+                : node.kind === 'ELASTICSEARCH_SINK'
+                  ? (node.config?.indexName || 'Elasticsearch')
+                  : node.kind === 'REDIS_SINK'
+                    ? (node.config?.host ? `${node.config.host}:${node.config?.port ?? 6379}` : 'Redis')
+                    : node.kind === 'OBJECT_STORAGE_SINK'
+                      ? (node.config?.uri || 'ObjectStorage')
+                      : ''
 })))
 
 function sourcePorts(nodeId) {

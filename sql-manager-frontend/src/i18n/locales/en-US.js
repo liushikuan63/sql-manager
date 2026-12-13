@@ -53,6 +53,8 @@ export default {
     unknownError: 'Unknown error',
     notApplicable: 'Not applicable',
     operationFailed: 'Operation failed',
+    warning: 'Warning',
+    confirmDelete: 'Are you sure you want to delete this item? This action cannot be undone.',
     saved: 'Saved',
     created: 'Created',
     updated: 'Updated',
@@ -226,7 +228,12 @@ export default {
     form: {
       name: 'Schedule name', flowId: 'Job ID', versionId: 'Version ID', cronExpr: 'Cron expression', timezone: 'Timezone (IANA)',
       misfirePolicy: 'Misfire policy', maxCatchupSlots: 'Maximum catch-up slots', misfireGraceSeconds: 'Misfire grace (seconds)',
-      overlapPolicy: 'Overlap policy', parameters: 'Run parameters (JSON, optional)', parametersPlaceholder: '{"window":"2026-12-01"}'
+      overlapPolicy: 'Overlap policy',
+      retryMaxRetries: 'Auto Retry Count',
+      retryBackoffMode: 'Retry Backoff Mode',
+      retryInitialDelayMs: 'Initial Backoff (ms)',
+      retryMaxDelayMs: 'Max Backoff (ms)',
+      parameters: 'Run parameters (JSON, optional)', parametersPlaceholder: "{'{'}\"window\":\"2026-12-01\"{'}'}"
     }
   },
   jobs: {
@@ -460,7 +467,14 @@ export default {
       tag: 'Tag',
       url: 'Target URL',
       method: 'HTTP Method',
-      retryCount: 'Retry Count'
+      retryCount: 'Retry Count',
+      endpointUrl: 'Elasticsearch Endpoint URL',
+      indexName: 'Index Name',
+      idField: 'Document ID Field',
+      secretRef: 'Secret Reference (secretRef)',
+      keyPrefix: 'Key Prefix',
+      ttlSeconds: 'TTL (seconds)',
+      storageUri: 'Object Storage URI'
     },
     p5: {
       fieldName: 'Field Name',
@@ -1815,6 +1829,10 @@ export default {
     capExternalSpill: 'External Spill',
     capRejectReplay: 'Reject Replay',
     capUnavailable: 'Ecosystem capabilities unavailable',
+    emptyDag: 'No schedule dependency DAG configured yet',
+    sseConnected: 'Live log stream connected',
+    sseDisconnected: 'Log stream disconnected',
+    enterRunId: 'Please enter a run ID first',
     runIdPlaceholder: 'Enter Run ID to stream logs',
     connectStream: 'Connect',
     disconnectStream: 'Disconnect',

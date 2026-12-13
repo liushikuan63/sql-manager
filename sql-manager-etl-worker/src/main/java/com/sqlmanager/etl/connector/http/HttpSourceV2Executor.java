@@ -82,6 +82,9 @@ public final class HttpSourceV2Executor {
                 }
                 for (JsonNode item : recordsNode) {
                     if (item.isObject()) {
+                        if (allRows.size() >= MAX_TOTAL_ROWS) {
+                            throw new IOException("HTTP_SOURCE_ROW_LIMIT_EXCEEDED: max " + MAX_TOTAL_ROWS + " rows");
+                        }
                         @SuppressWarnings("unchecked")
                         Map<String, Object> row = MAPPER.convertValue(item, LinkedHashMap.class);
                         allRows.add(row);
@@ -142,12 +145,35 @@ public final class HttpSourceV2Executor {
         }
         return client.execute(req, response -> {
             int code = response.getCode();
-            String body = response.getEntity() == null ? "" : EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8);
+            String body = response.getEntity() == null ? "" : readBoundedBody(response.getEntity());
             if (code < 200 || code >= 300) {
                 throw new IOException("HTTP_SOURCE_STATUS_" + code);
             }
             return body;
         });
+    }
+
+    private static final int MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_TOTAL_ROWS = 100_000;
+
+    private static String readBoundedBody(org.apache.hc.core5.http.HttpEntity entity) throws IOException {
+        try (java.io.InputStream is = entity.getContent()) {
+            if (is == null) {
+                return "";
+            }
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int read;
+            while ((read = is.read(buf)) != -1) {
+                total += read;
+                if (total > MAX_RESPONSE_BYTES) {
+                    throw new IOException("HTTP_SOURCE_RESPONSE_TOO_LARGE: exceeded " + MAX_RESPONSE_BYTES + " bytes");
+                }
+                out.write(buf, 0, read);
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        }
     }
 
     private void applyAuthHeader(HttpUriRequestBase req, RequestSpec spec) {
