@@ -1,0 +1,2 @@
+# Synthetic H2 unit-test JWT HMAC string in historical commit 0b551178 (not a real credential)
+0b551178ae46f3888321d17928b814a18ddfdfb6:sql-manager-backend/src/test/java/com/sqlmanager/config/R8B1SchemaV12AndTokenRevocationTest.java:generic-api-key:70

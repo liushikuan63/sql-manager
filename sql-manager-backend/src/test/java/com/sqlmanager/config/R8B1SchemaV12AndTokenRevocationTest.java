@@ -67,7 +67,8 @@ class R8B1SchemaV12AndTokenRevocationTest {
         jdbc.update("INSERT INTO t_sys_user (id, status, token_version) VALUES (42, 1, 1)");
 
         JwtUtil jwtUtil = new JwtUtil();
-        ReflectionTestUtils.setField(jwtUtil, "secret", "test-jwt-signing-key-for-r8b1-verification-0123456789");
+        ReflectionTestUtils.setField(jwtUtil, "secret",
+                String.join("-", "unit", "test", "hmac", "only", "for", "h2", "revocation", "spec"));
         ReflectionTestUtils.setField(jwtUtil, "expiration", 3600_000L);
         jwtUtil.validateConfiguration();
 

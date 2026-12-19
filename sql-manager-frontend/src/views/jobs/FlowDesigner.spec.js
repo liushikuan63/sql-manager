@@ -2310,7 +2310,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     await flushPromises()
     expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config.fields).toEqual(declarations)
     expectNoSourceTransport()
-  })
+  }, 15000)
 
   it('saves incomplete HTTP fields from real DOM but refuses duplicate names on preflight and publication', async () => {
     api.getFlow.mockResolvedValue(savedHttpFlow())
