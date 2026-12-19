@@ -1,12 +1,16 @@
-# syntax=docker/dockerfile:1
 #
 # 智汇数工坊（DataForge）双 JRE 生产后端 + ETL Worker 一体化镜像
 # - 主控制面（sql-manager-backend）：Eclipse Temurin JRE 8
 # - 隔离数据面（sql-manager-etl-worker）：Eclipse Temurin JRE 21（/opt/java21）
 #
 
+ARG BACKEND_BUILD_IMAGE=maven:3.9-eclipse-temurin-8
+ARG WORKER_BUILD_IMAGE=maven:3.9-eclipse-temurin-21
+ARG JRE21_IMAGE=eclipse-temurin:21-jre
+ARG JRE8_IMAGE=eclipse-temurin:8-jre
+
 # ===== 阶段 1：构建 Backend（JDK 8） =====
-FROM maven:3.8-eclipse-temurin-8 AS build-backend
+FROM ${BACKEND_BUILD_IMAGE} AS build-backend
 WORKDIR /build-backend
 COPY sql-manager-backend/pom.xml ./
 RUN mvn -B -ntp dependency:go-offline
@@ -14,7 +18,7 @@ COPY sql-manager-backend/src ./src
 RUN mvn -B -ntp -DskipTests package
 
 # ===== 阶段 2：构建 ETL Worker（JDK 21） =====
-FROM maven:3.9-eclipse-temurin-21 AS build-worker
+FROM ${WORKER_BUILD_IMAGE} AS build-worker
 WORKDIR /build-worker
 COPY sql-manager-etl-worker/pom.xml ./
 RUN mvn -B -ntp dependency:go-offline
@@ -22,10 +26,10 @@ COPY sql-manager-etl-worker/src ./src
 RUN mvn -B -ntp -DskipTests package
 
 # ===== 阶段 3：提取独立 JRE 21 运行时 =====
-FROM eclipse-temurin:21-jre AS jre21
+FROM ${JRE21_IMAGE} AS jre21
 
 # ===== 阶段 4：最终运行镜像（JRE 8 主进程 + JRE 21 Worker 子进程） =====
-FROM eclipse-temurin:8-jre
+FROM ${JRE8_IMAGE}
 
 LABEL org.opencontainers.image.title="DataForge Backend + ETL Worker" \
       org.opencontainers.image.description="智汇数工坊（DataForge）跨库迁移管理后端与 JDK 21 ETL Worker" \
@@ -33,7 +37,10 @@ LABEL org.opencontainers.image.title="DataForge Backend + ETL Worker" \
 
 RUN groupadd --system --gid 10001 sqlmanager \
  && useradd --system --uid 10001 --gid sqlmanager --create-home --home-dir /app \
-      --shell /usr/sbin/nologin sqlmanager
+      --shell /usr/sbin/nologin sqlmanager \
+ && mkdir -p /app/data/etl-files /app/data/etl-artifacts \
+ && chmod 700 /app/data/etl-files /app/data/etl-artifacts \
+ && chown -R sqlmanager:sqlmanager /app/data
 
 WORKDIR /app
 COPY --from=jre21 /opt/java/openjdk /opt/java21

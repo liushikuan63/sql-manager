@@ -95,6 +95,12 @@ public class ManagementSchemaV13Migrator {
             String currentSchema;
             try { currentSchema = connection.getSchema(); }
             catch (java.sql.SQLFeatureNotSupportedException unsupported) { currentSchema = null; }
+            if (ManagementDatabasePlatform.POSTGRESQL == platform && (currentSchema == null || currentSchema.trim().isEmpty())) {
+                try (java.sql.Statement st = connection.createStatement();
+                     ResultSet rs = st.executeQuery("SELECT current_schema()")) {
+                    if (rs.next()) currentSchema = rs.getString(1);
+                } catch (Exception ignored) { }
+            }
             String expectedSchema = ManagementDatabasePlatform.MYSQL == platform ? null : currentSchema;
             String expectedCatalog = ManagementDatabasePlatform.POSTGRESQL == platform ? null : connection.getCatalog();
             java.util.List<TableIdentity> matches = new java.util.ArrayList<>();
@@ -168,6 +174,7 @@ public class ManagementSchemaV13Migrator {
                 java.util.Map<String, IndexShape> uniqueIndexes = new java.util.HashMap<>();
                 while (indexes.next()) {
                     if (!sameTableIdentity(table, indexes.getString("TABLE_CAT"), indexes.getString("TABLE_SCHEM"), indexes.getString("TABLE_NAME"))) continue;
+                    if (indexes.getBoolean("NON_UNIQUE")) continue;
                     String indexName = indexes.getString("INDEX_NAME");
                     if (indexName == null) continue;
                     String group = String.valueOf(indexes.getString("TABLE_CAT")) + "|"
@@ -206,14 +213,16 @@ public class ManagementSchemaV13Migrator {
         if (size == null || size < minimumSize) throw new IllegalStateException("V13 replay receipt column is too short: " + column + "=" + size);
     }
 
-    private static void assertTextColumn(Map<String, Integer> types, Map<String, Integer> sizes, String column, ManagementDatabasePlatform platform) {
+    static void assertTextColumn(Map<String, Integer> types, Map<String, Integer> sizes, String column, ManagementDatabasePlatform platform) {
         Integer type = types.get(column);
         Integer size = sizes.get(column);
         if (type == null) throw new IllegalStateException("V13 replay receipt text column is missing: " + column);
         if (type == java.sql.Types.VARCHAR) {
             if (size == null || size < 65535) throw new IllegalStateException("V13 replay receipt text column is too short: " + column + "=" + size);
         } else if (type == java.sql.Types.LONGVARCHAR || type == java.sql.Types.LONGNVARCHAR) {
-            long minimum = platform == ManagementDatabasePlatform.MYSQL ? Integer.MAX_VALUE : 65535L;
+            // MySQL Connector/J reports LONGTEXT COLUMN_SIZE in characters under utf8mb4 (e.g. 536870911 or 1073741823)
+            // rather than 2147483647; > 16_777_215 strictly enforces LONGTEXT over TEXT(65535)/MEDIUMTEXT(16777215).
+            long minimum = platform == ManagementDatabasePlatform.MYSQL ? 16_777_216L : 65535L;
             if (size == null || size < minimum) throw new IllegalStateException("V13 replay receipt long text column is too short: " + column + "=" + size);
         } else if (type != java.sql.Types.CLOB && type != java.sql.Types.NCLOB) {
             throw new IllegalStateException("V13 replay receipt text column has incompatible SQL type: " + column + "=" + type);

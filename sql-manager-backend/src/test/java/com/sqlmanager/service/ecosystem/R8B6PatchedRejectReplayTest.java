@@ -406,6 +406,13 @@ public class R8B6PatchedRejectReplayTest {
         assertEquals(88, targetJdbc.queryForObject("SELECT amount FROM app.target_orders WHERE id=202", Integer.class));
 
         // 4b) Controlled receipt listing & ADMIN-only resolution of UNKNOWN receipt
+        EtlFlowException nonPrivilegedMissingRun = assertThrows(EtlFlowException.class, () ->
+                service.listReplayReceipts("run-does-not-exist", 7L, "VIEWER"));
+        assertEquals(403, nonPrivilegedMissingRun.getStatus());
+        EtlFlowException invalidRunId = assertThrows(EtlFlowException.class, () ->
+                service.listReplayReceipts("../bad", 7L, "ADMIN"));
+        assertEquals(400, invalidRunId.getStatus());
+
         Map<String, Object> ackReceiptResult = service.listReplayReceipts("run-bi-ack", 7L, "DBA");
         @SuppressWarnings("unchecked")
         java.util.List<Map<String, Object>> ackReceipts = (java.util.List<Map<String, Object>>) ackReceiptResult.get("receipts");

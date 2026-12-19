@@ -254,4 +254,21 @@ class ManagementSchemaV13MigratorTest {
         ManagementSchemaV13Migrator migrator = new ManagementSchemaV13Migrator(dataSource, ManagementDatabasePlatform.H2);
         assertThrows(IllegalStateException.class, () -> migrator.migrate(13));
     }
+
+    @Test
+    void mysqlLongTextAllowsUtf8mb4CharacterSizesAndRejectsMediumText() {
+        java.util.Map<String, Integer> types = java.util.Collections.singletonMap("response_json", java.sql.Types.LONGVARCHAR);
+        // utf8mb4 LONGTEXT reported by Connector/J 8.x (Integer.MAX_VALUE / 4) and full byte max
+        ManagementSchemaV13Migrator.assertTextColumn(types, java.util.Collections.singletonMap("response_json", 536_870_911),
+                "response_json", ManagementDatabasePlatform.MYSQL);
+        ManagementSchemaV13Migrator.assertTextColumn(types, java.util.Collections.singletonMap("response_json", Integer.MAX_VALUE),
+                "response_json", ManagementDatabasePlatform.MYSQL);
+        // MEDIUMTEXT (16_777_215) and TEXT (65535) must still fail closed on MySQL
+        assertThrows(IllegalStateException.class, () -> ManagementSchemaV13Migrator.assertTextColumn(
+                types, java.util.Collections.singletonMap("response_json", 16_777_215),
+                "response_json", ManagementDatabasePlatform.MYSQL));
+        assertThrows(IllegalStateException.class, () -> ManagementSchemaV13Migrator.assertTextColumn(
+                types, java.util.Collections.singletonMap("response_json", 65_535),
+                "response_json", ManagementDatabasePlatform.MYSQL));
+    }
 }

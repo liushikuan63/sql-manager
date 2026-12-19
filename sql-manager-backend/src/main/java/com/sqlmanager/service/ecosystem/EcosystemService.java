@@ -441,19 +441,19 @@ public class EcosystemService {
     }
 
     public Map<String, Object> listReplayReceipts(String parentRunId, long actorId, String role) {
-        String safeParent = sanitizeRunId(parentRunId);
         if (actorId < 1L || role == null || role.trim().isEmpty()) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_AUTH_REQUIRED", 401);
         }
+        if (!"ADMIN".equalsIgnoreCase(role.trim()) && !"DBA".equalsIgnoreCase(role.trim())) {
+            throw new com.sqlmanager.service.etl.EtlFlowException("ETL_FORBIDDEN", 403);
+        }
+        String safeParent = requireValidRunId(parentRunId);
         if (replayReceiptStore == null || etlFlowStore == null) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_STORE_UNAVAILABLE", 503);
         }
         Map<String, Object> parentRun = etlFlowStore.getRun(safeParent);
         if (parentRun == null) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_RUN_NOT_FOUND", 404);
-        }
-        if (!"ADMIN".equalsIgnoreCase(role.trim()) && !"DBA".equalsIgnoreCase(role.trim())) {
-            throw new com.sqlmanager.service.etl.EtlFlowException("ETL_FORBIDDEN", 403);
         }
         List<Map<String, Object>> receipts = replayReceiptStore.listReceipts(safeParent);
         Map<String, Object> out = new LinkedHashMap<>();
@@ -465,13 +465,13 @@ public class EcosystemService {
 
     public Map<String, Object> resolveReplayReceipt(String parentRunId, String replayId, String targetState,
                                                     String reason, long actorId, String role) {
-        String safeParent = sanitizeRunId(parentRunId);
         if (actorId < 1L || role == null || role.trim().isEmpty()) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_AUTH_REQUIRED", 401);
         }
         if (!"ADMIN".equalsIgnoreCase(role.trim())) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_FORBIDDEN", 403);
         }
+        String safeParent = requireValidRunId(parentRunId);
         if (replayReceiptStore == null || etlFlowStore == null) {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_STORE_UNAVAILABLE", 503);
         }
@@ -480,6 +480,13 @@ public class EcosystemService {
             throw new com.sqlmanager.service.etl.EtlFlowException("ETL_RUN_NOT_FOUND", 404);
         }
         return replayReceiptStore.resolveReceipt(safeParent, replayId, targetState, reason, actorId);
+    }
+
+    private String requireValidRunId(String runId) {
+        if (runId == null || !runId.matches("[A-Za-z0-9._-]{1,128}")) {
+            throw new com.sqlmanager.service.etl.EtlFlowException("ETL_INVALID_ARGUMENT", 400);
+        }
+        return runId;
     }
 
     private static boolean isReplayableJdbcCapability(String capabilityVersion) {

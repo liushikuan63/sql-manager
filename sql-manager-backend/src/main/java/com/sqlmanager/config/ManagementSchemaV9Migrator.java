@@ -122,42 +122,150 @@ public class ManagementSchemaV9Migrator {
 
     static List<String> splitPostgresScript(String script) {
         List<String> statements = new ArrayList<>();
+        if (script == null || script.isEmpty()) {
+            return statements;
+        }
         StringBuilder current = new StringBuilder();
-        boolean inDollarQuote = false;
-        for (String rawLine : script.split("\\r?\\n", -1)) {
-            String trimmed = rawLine.trim();
-            if (!inDollarQuote && (trimmed.isEmpty() || trimmed.startsWith("--"))) {
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        boolean inLineComment = false;
+        int blockCommentDepth = 0;
+        String dollarTag = null;
+        int len = script.length();
+        for (int i = 0; i < len; ) {
+            char c = script.charAt(i);
+            char next = (i + 1 < len) ? script.charAt(i + 1) : '\0';
+
+            if (inLineComment) {
+                if (c == '\n') {
+                    inLineComment = false;
+                    if (current.length() > 0) current.append('\n');
+                }
+                i++;
                 continue;
             }
-            int idx = 0;
-            while (idx < rawLine.length()) {
-                if (idx + 1 < rawLine.length() && rawLine.charAt(idx) == '$' && rawLine.charAt(idx + 1) == '$') {
-                    inDollarQuote = !inDollarQuote;
-                    current.append("$$");
-                    idx += 2;
+            if (blockCommentDepth > 0) {
+                if (c == '/' && next == '*') {
+                    blockCommentDepth++;
+                    i += 2;
                     continue;
                 }
-                char c = rawLine.charAt(idx);
-                if (!inDollarQuote && c == ';') {
-                    String statement = current.toString().trim();
-                    if (!statement.isEmpty()) {
-                        statements.add(statement);
-                    }
-                    current.setLength(0);
-                } else {
-                    current.append(c);
+                if (c == '*' && next == '/') {
+                    blockCommentDepth--;
+                    i += 2;
+                    continue;
                 }
-                idx++;
+                i++;
+                continue;
             }
-            if (current.length() > 0) {
-                current.append('\n');
+            if (dollarTag != null) {
+                if (c == '$' && script.startsWith(dollarTag, i)) {
+                    current.append(dollarTag);
+                    i += dollarTag.length();
+                    dollarTag = null;
+                    continue;
+                }
+                current.append(c);
+                i++;
+                continue;
             }
+            if (inSingleQuote) {
+                current.append(c);
+                if (c == '\'' && next == '\'') {
+                    current.append(next);
+                    i += 2;
+                    continue;
+                }
+                if (c == '\'') {
+                    inSingleQuote = false;
+                }
+                i++;
+                continue;
+            }
+            if (inDoubleQuote) {
+                current.append(c);
+                if (c == '"' && next == '"') {
+                    current.append(next);
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    inDoubleQuote = false;
+                }
+                i++;
+                continue;
+            }
+
+            if (c == '-' && next == '-') {
+                inLineComment = true;
+                i += 2;
+                continue;
+            }
+            if (c == '/' && next == '*') {
+                blockCommentDepth = 1;
+                i += 2;
+                continue;
+            }
+            if (c == '\'') {
+                inSingleQuote = true;
+                current.append(c);
+                i++;
+                continue;
+            }
+            if (c == '"') {
+                inDoubleQuote = true;
+                current.append(c);
+                i++;
+                continue;
+            }
+            if (c == '$') {
+                String tag = matchDollarQuoteTag(script, i);
+                if (tag != null) {
+                    dollarTag = tag;
+                    current.append(tag);
+                    i += tag.length();
+                    continue;
+                }
+            }
+            if (c == ';') {
+                String statement = current.toString().trim();
+                if (!statement.isEmpty()) {
+                    statements.add(statement);
+                }
+                current.setLength(0);
+                i++;
+                continue;
+            }
+            if (c != '\r') {
+                current.append(c);
+            }
+            i++;
         }
         String trailing = current.toString().trim();
         if (!trailing.isEmpty()) {
             statements.add(trailing);
         }
         return statements;
+    }
+
+    private static String matchDollarQuoteTag(String script, int start) {
+        int len = script.length();
+        if (start + 1 >= len || script.charAt(start) != '$') return null;
+        if (script.charAt(start + 1) == '$') return "$$";
+        char first = script.charAt(start + 1);
+        if (!Character.isLetter(first) && first != '_') return null;
+        int j = start + 2;
+        while (j < len) {
+            char ch = script.charAt(j);
+            if (ch == '$') {
+                return script.substring(start, j + 1);
+            }
+            if (!Character.isLetterOrDigit(ch) && ch != '_') {
+                return null;
+            }
+            j++;
+        }
+        return null;
     }
 
     private static String readResource(String resourcePath) throws SQLException {

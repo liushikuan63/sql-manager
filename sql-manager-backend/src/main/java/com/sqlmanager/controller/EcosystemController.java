@@ -98,6 +98,12 @@ public class EcosystemController {
                 .body(Result.localizedFail(ex.getStatus(), ex.getCode(), "etl.error." + ex.getCode()));
     }
 
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Result<?>> handleIllegalArgument(IllegalArgumentException ex) {
+        return ResponseEntity.status(400)
+                .body(Result.localizedFail(400, "ETL_INVALID_ARGUMENT", "etl.error.ETL_INVALID_ARGUMENT"));
+    }
+
     private static long requireActor(HttpServletRequest request) {
         if (request == null) {
             throw new EtlFlowException("ETL_AUTH_REQUIRED", 401);
