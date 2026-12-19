@@ -16,7 +16,10 @@ final class NodeMetrics {
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = Set.of("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE",
             "FILE_SINK", "JDBC_SINK", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
-            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL", "SORT", "DEDUP", "GROUP_BY", "LOOKUP", "JOIN");
+            "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL", "SORT", "DEDUP", "GROUP_BY", "LOOKUP", "JOIN",
+            "ROUTE", "MASK", "EXPRESSION", "JSON_EXTRACT", "UNNEST",
+            "KAFKA_SINK", "RABBITMQ_SINK", "ROCKETMQ_SINK", "HTTP_SINK",
+            "ELASTICSEARCH_SINK", "REDIS_SINK", "OBJECT_STORAGE_SINK");
 
     enum Outcome { OUTPUT, DROPPED, REJECTED }
     enum ErrorCode { TRANSFORM_VALUE_INVALID, SOURCE_READ_FAILED, SINK_WRITE_FAILED, CANCELLED, TIMEOUT,
@@ -119,10 +122,10 @@ final class NodeMetrics {
         if (error != null) log(error.code(), nodeId, error.ruleIndex(), error.fieldIndex());
     }
 
-    /** JOIN is the only operator whose output cardinality may exceed its left input cardinality. */
+    /** JOIN and UNNEST may emit more output rows than input rows. */
     synchronized void recordJoin(String nodeId, long input, long output, long dropped) {
         Counter node = nodes.get(nodeId);
-        if (node == null || !"JOIN".equals(node.kind) || input < 0 || output < 0 || dropped < 0) throw invalid();
+        if (node == null || (!"JOIN".equals(node.kind) && !"UNNEST".equals(node.kind)) || input < 0 || output < 0 || dropped < 0) throw invalid();
         node.input = add(node.input, input);
         node.output = add(node.output, output);
         node.dropped = add(node.dropped, dropped);

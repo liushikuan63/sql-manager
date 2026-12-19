@@ -2,9 +2,13 @@ package com.sqlmanager.etl.connector.file;
 
 import com.sqlmanager.etl.connector.jdbc.PreviewLimitReached;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
+import com.sqlmanager.etl.core.FieldDefinition;
 import com.sqlmanager.etl.core.RecordSchema;
+import com.sqlmanager.etl.core.TypedRecord;
+import com.sqlmanager.etl.connector.jdbc.FailureCode;
 
 import java.io.BufferedInputStream;
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InterruptedIOException;
@@ -12,10 +16,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 
 public final class FileRecordSource implements RecordSource {
-    public enum Format { CSV, JSON_ARRAY, NDJSON }
+    public enum Format { CSV, JSON_ARRAY, NDJSON, XLSX }
 
     private final Path root;
     private final String assetId;
@@ -69,6 +76,7 @@ public final class FileRecordSource implements RecordSource {
                 case CSV -> new CsvRecordCodec().read(input, schema, limits, consumer::accept);
                 case JSON_ARRAY -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.ARRAY, consumer::accept);
                 case NDJSON -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.NDJSON, consumer::accept);
+                case XLSX -> readXlsx(input, schema, limits, consumer::accept);
             }
         } catch (PreviewLimitReached stopped) {
             previewStopped = stopped;
@@ -97,6 +105,46 @@ public final class FileRecordSource implements RecordSource {
         catch (IOException failure) {
             closeFailure = failure;
             throw failure;
+        }
+    }
+
+    public static void readXlsx(InputStream input, RecordSchema schema, RecordFileLimits limits,
+                                RowConsumer consumer) throws Exception {
+        InputStream nonClosing = new FilterInputStream(input) {
+            @Override public void close() { /* Keep outer CheckedInput / CountedInput open for EOF & digest check. */ }
+        };
+        List<Map<String, String>> rows = ExcelXlsxCodec.readRowsAsMaps(nonClosing);
+        // Drain any remaining ZIP EOCD bytes so counted stream reaches exact EOF.
+        byte[] drain = new byte[4096];
+        while (input.read(drain) != -1) {
+            interrupted();
+        }
+        long count = 0;
+        for (Map<String, String> row : rows) {
+            interrupted();
+            if (++count > limits.maxRows()) {
+                throw new RecordSource.LimitExceeded(FailureCode.ROW_LIMIT_EXCEEDED);
+            }
+            List<Object> values = new ArrayList<>(schema.size());
+            long recordBytes = 0;
+            for (int i = 0; i < schema.size(); i++) {
+                FieldDefinition field = schema.field(i);
+                String raw = row.get(field.name());
+                if (raw != null && raw.isEmpty() && field.nullable()
+                        && field.type() != com.sqlmanager.etl.core.ValueType.STRING) {
+                    raw = null;
+                }
+                if (raw != null && raw.getBytes(StandardCharsets.UTF_8).length > limits.maxFieldBytes()) {
+                    throw new RecordSource.LimitExceeded(FailureCode.VALUE_LIMIT_EXCEEDED);
+                }
+                Object parsed = TextValueCodec.parse(field, raw);
+                if (raw != null) recordBytes += raw.getBytes(StandardCharsets.UTF_8).length;
+                if (recordBytes > limits.maxRecordBytes()) {
+                    throw new RecordSource.LimitExceeded(FailureCode.VALUE_LIMIT_EXCEEDED);
+                }
+                values.add(parsed);
+            }
+            consumer.accept(new TypedRecord(schema, values));
         }
     }
 

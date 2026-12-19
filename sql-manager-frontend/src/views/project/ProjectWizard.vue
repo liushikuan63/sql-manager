@@ -1490,7 +1490,7 @@ async function submitProject() {
 </script>
 
 <style scoped>
-.project-wizard { padding: 0; padding-bottom: 100px; }
+.project-wizard { padding: 0; padding-bottom: 24px; }
 .card-header { display: flex; align-items: center; font-size: 16px; font-weight: 600; gap: 16px; }
 .step-content { padding: 20px 0; min-height: 300px; }
 .wizard-field,
@@ -1501,15 +1501,15 @@ async function submitProject() {
 .schema-mapping-table { margin-bottom: 16px; }
 .preflight-panel { display: grid; gap: 12px; padding-bottom: 20px; }
 .wizard-footer {
-  position: fixed;
+  position: sticky;
   bottom: 0;
-  left: 0;
-  right: 0;
-  z-index: 100;
+  z-index: 20;
+  margin-top: 16px;
   background: var(--el-bg-color);
-  padding: 16px 0 calc(16px + env(safe-area-inset-bottom));
+  padding: 14px 16px calc(14px + env(safe-area-inset-bottom));
   text-align: center;
   border-top: 1px solid var(--el-border-color-lighter);
+  border-radius: 0 0 8px 8px;
   box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.06);
 }
 

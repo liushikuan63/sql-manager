@@ -1122,7 +1122,7 @@ public class EtlFlowStore {
         final String id = identifier(runId);
         if (expectedGeneration < 1L || expectedSnapshotHash == null || !expectedSnapshotHash.matches("[0-9a-fA-F]{64}")
                 || sinkNodeId == null || !identifierText(sinkNodeId, 128)
-                || commitOrder < 1 || commitOrder > EtlDagContract.MAX_SINKS) {
+                || commitOrder < 1 || commitOrder > EtlRouteOutboundContract.MAX_V7_SINKS) {
             throw error("ETL_STATE_CONFLICT", 409);
         }
         final String hash = expectedSnapshotHash.toLowerCase(Locale.ROOT);
@@ -1275,7 +1275,10 @@ public class EtlFlowStore {
      * completion is a conflict; the same value written twice stays idempotent.
      */
     private void completeSinkObservations(String runId, long generation, String hash, JsonNode snapshot, JsonNode sinks) {
-        if (!sinks.isArray() || sinks.size() < 2 || sinks.size() > EtlDagContract.MAX_SINKS) {
+        boolean v7 = EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(snapshot.path("capabilityVersion").asText());
+        int minSinks = v7 ? 1 : 2;
+        int maxSinks = v7 ? EtlRouteOutboundContract.MAX_V7_SINKS : EtlDagContract.MAX_SINKS;
+        if (!sinks.isArray() || sinks.size() < minSinks || sinks.size() > maxSinks) {
             throw error("ETL_WORKER_PROTOCOL_FAILED", 422);
         }
         Map<String, String> targets = inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503).sinkTargets;
@@ -2244,7 +2247,7 @@ public class EtlFlowStore {
         if (declaredSinks.isArray()) {
             for (JsonNode sink : declaredSinks) {
                 JsonNode nodeId = sink.get("nodeId");
-                JsonNode identity = sink.get("tableIdentity");
+                JsonNode identity = sink.has("tableIdentity") ? sink.get("tableIdentity") : sink.get("targetKey");
                 if (nodeId == null || !nodeId.isTextual() || !identities.containsKey(nodeId.textValue())
                         || identity == null || !identity.isTextual() || !identity.textValue().matches("[0-9a-fA-F]{64}")) {
                     throw error(code, status);
@@ -2294,7 +2297,12 @@ public class EtlFlowStore {
         if (scope == JsonScope.DEFINITION || scope == JsonScope.FLOW) {
             if (definition.path("nodes").isArray()) {
                 for (JsonNode node : definition.path("nodes")) {
-                    if ("HTTP_SOURCE".equals(node.path("kind").textValue()) && node.path("config").isObject()) {
+                    String nodeKind = node.path("kind").textValue();
+                    if (("HTTP_SOURCE".equals(nodeKind)
+                            || EtlRouteOutboundContract.HTTP_SINK.equals(nodeKind)
+                            || EtlRouteOutboundContract.ELASTICSEARCH_SINK.equals(nodeKind)
+                            || EtlRouteOutboundContract.OBJECT_STORAGE_SINK.equals(nodeKind))
+                            && node.path("config").isObject()) {
                         owners.add(node.path("config"));
                     }
                 }
@@ -2318,6 +2326,45 @@ public class EtlFlowStore {
             }
             owners.add(matching);
             owners.add(source);
+        } else if (scope == JsonScope.SNAPSHOT
+                && EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(value.path("capabilityVersion").textValue())) {
+            Map<String, JsonNode> defNodes = new LinkedHashMap<String, JsonNode>();
+            if (definition.path("nodes").isArray()) {
+                for (JsonNode node : definition.path("nodes")) {
+                    if (node.path("id").isTextual()) defNodes.put(node.path("id").textValue(), node);
+                }
+            }
+            JsonNode planSources = value.path("plan").path("sources");
+            if (planSources.isArray()) {
+                for (JsonNode source : planSources) {
+                    if (!"HTTP_SOURCE".equals(source.path("kind").textValue())) continue;
+                    JsonNode defNode = defNodes.get(source.path("nodeId").asText(""));
+                    if (defNode == null || !"HTTP_SOURCE".equals(defNode.path("kind").textValue())
+                            || !defNode.path("config").isObject()
+                            || !httpUrl(defNode.path("config").path("url")).equals(httpUrl(source.path("url")))) {
+                        throw error("ETL_UNSAFE_JSON", 400);
+                    }
+                    owners.add(defNode.path("config"));
+                    owners.add(source);
+                }
+            }
+            JsonNode planSinks = value.path("plan").path("sinks");
+            if (planSinks.isArray()) {
+                for (JsonNode sink : planSinks) {
+                    String sinkKind = sink.path("kind").textValue();
+                    if (!EtlRouteOutboundContract.HTTP_SINK.equals(sinkKind)
+                            && !EtlRouteOutboundContract.ELASTICSEARCH_SINK.equals(sinkKind)
+                            && !EtlRouteOutboundContract.OBJECT_STORAGE_SINK.equals(sinkKind)) continue;
+                    JsonNode defNode = defNodes.get(sink.path("nodeId").asText(""));
+                    JsonNode sinkCfg = sink.path("config");
+                    if (defNode == null || !sinkKind.equals(defNode.path("kind").textValue())
+                            || !defNode.path("config").isObject() || !sinkCfg.isObject()) {
+                        throw error("ETL_UNSAFE_JSON", 400);
+                    }
+                    owners.add(defNode.path("config"));
+                    owners.add(sinkCfg);
+                }
+            }
         }
         return owners;
     }
@@ -2611,6 +2658,14 @@ public class EtlFlowStore {
         ObjectNode describe() {
             return JsonNodeFactory.instance.objectNode().put("kind", kind).put("ref", ref).put("commit", commit).put("exportHash", exportHash);
         }
+    }
+
+    /** Returns the bound project id for a flow, or null for a GLOBAL flow. */
+    Long flowProjectId(String flowId) {
+        if (flowId == null || flowId.trim().isEmpty()) return null;
+        List<Long> rows = jdbc.queryForList("SELECT project_id FROM t_etl_flow_project WHERE flow_id=?",
+                Long.class, flowId);
+        return rows.isEmpty() ? null : rows.get(0);
     }
 
     /** Resolved parameter identity supplied by the HTTP layer; already schema-checked and hashed. */

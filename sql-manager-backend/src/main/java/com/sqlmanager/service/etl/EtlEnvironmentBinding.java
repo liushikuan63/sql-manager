@@ -119,6 +119,8 @@ public final class EtlEnvironmentBinding {
         putTable(tables, plan.path("sink"));
         JsonNode sources = plan.path("sources");
         if (sources.isArray()) for (JsonNode source : sources) putTable(tables, source);
+        JsonNode sinks = plan.path("sinks");
+        if (sinks.isArray()) for (JsonNode sink : sinks) putTable(tables, sink);
         return tables;
     }
 

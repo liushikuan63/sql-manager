@@ -55,6 +55,11 @@ public class ProjectAccessService {
         if (!isOperator(globalRole)) throw ProjectAccessException.forbidden();
     }
 
+    /** Global collections and GLOBAL alert resources require the global administrator. */
+    public void requireAdmin(String globalRole) {
+        if (!isAdmin(globalRole)) throw ProjectAccessException.forbidden();
+    }
+
     /** Read access: ADMIN or any active member (OWNER/EDITOR/VIEWER). */
     public ProjectMember requireRead(Long projectId, Long userId, String globalRole) {
         requireActiveProject(projectId);
@@ -99,6 +104,69 @@ public class ProjectAccessService {
             else requireWrite(projectId, userId, globalRole);
         }
     }
+
+    /**
+     * Resolve the one project scope that owns every requested datasource and is readable by caller.
+     * A body-supplied project id is never used to create this relationship.
+     */
+    public Long resolveReadableProjectForDataSources(java.util.Collection<Long> datasourceIds,
+                                                      Long userId, String globalRole) {
+        if (datasourceIds == null || datasourceIds.isEmpty()) return null;
+        java.util.Set<Long> requested = new java.util.LinkedHashSet<>(datasourceIds);
+        if (requested.contains(null) || requested.stream().anyMatch(id -> id <= 0L)) {
+            throw ProjectAccessException.notFound();
+        }
+        String marks = requested.stream().map(id -> "?").collect(java.util.stream.Collectors.joining(","));
+        java.util.List<Object> args = new java.util.ArrayList<>(requested);
+        args.addAll(requested);
+        java.util.List<Long> candidates = jdbc.queryForList(
+                "SELECT DISTINCT id FROM t_migration_project WHERE deleted=0 AND "
+                        + "(src_source_id IN (" + marks + ") OR dest_source_id IN (" + marks + ")) ORDER BY id",
+                Long.class, args.toArray());
+        boolean anyReferenced = false;
+        if (candidates.isEmpty()) {
+            requireOperator(globalRole);
+            return null;
+        }
+        for (Long candidate : candidates) {
+            long[] pair = jdbc.query("SELECT src_source_id,dest_source_id FROM t_migration_project"
+                            + " WHERE id=? AND deleted=0",
+                    rows -> rows.next() ? new long[]{rows.getLong(1), rows.getLong(2)} : null, candidate);
+            if (pair == null) continue;
+            java.util.Set<Long> owned = new java.util.HashSet<>(java.util.Arrays.asList(pair[0], pair[1]));
+            if (requested.stream().anyMatch(owned::contains)) anyReferenced = true;
+            if (!owned.containsAll(requested)) continue;
+            try {
+                requireRead(candidate, userId, globalRole);
+                return candidate;
+            } catch (ProjectAccessException denied) {
+                // Try other projects referencing the same datasource pair. Never infer access from
+                // datasource identity alone when the caller has no readable project membership.
+            }
+        }
+        if (anyReferenced) throw ProjectAccessException.notFound();
+        requireOperator(globalRole);
+        return null;
+    }
+
+    /**
+     * Require every referenced datasource to belong to this active project.
+     */
+    public ProjectMember requireDataSourcesInProject(Long projectId, java.util.Collection<Long> datasourceIds,
+                                                     Long userId, String globalRole) {
+        ProjectMember membership = requireRead(projectId, userId, globalRole);
+        if (datasourceIds == null || datasourceIds.isEmpty()) return membership;
+        long[] pair = jdbc.query("SELECT src_source_id, dest_source_id FROM t_migration_project"
+                        + " WHERE id=? AND deleted=0",
+                rows -> {
+                    if (!rows.next()) throw ProjectAccessException.notFound();
+                    return new long[]{rows.getLong(1), rows.getLong(2)};
+                }, projectId);
+        java.util.Set<Long> allowed = new java.util.HashSet<>(java.util.Arrays.asList(pair[0], pair[1]));
+        if (!allowed.containsAll(datasourceIds)) throw ProjectAccessException.notFound();
+        return membership;
+    }
+
 
     /** True when the current identity may see the project's full (non-minimal) representation. */
     public boolean seesFullDetail(Long projectId, Long userId, String globalRole) {

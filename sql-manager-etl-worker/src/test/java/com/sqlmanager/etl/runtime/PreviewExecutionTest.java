@@ -15,7 +15,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -169,13 +168,12 @@ class PreviewExecutionTest {
             assertEquals(0, res.path("sampleRows").asInt());
             return;
         }
-        Files.setPosixFilePermissions(dir, PosixFilePermissions.fromString("rwx------"));
+        Path root = FileRuntimeTestSupport.posixRoot(dir);
         String content = "[{\"id\":1,\"amount\":1.10000000},{\"id\":2,\"amount\":2.20000000},{\"id\":3,\"amount\":3.30000000}]";
-        Path assetFile = dir.resolve(FileRuntimeTestSupport.ASSET);
-        Files.writeString(assetFile, content, StandardCharsets.UTF_8);
-        Files.setPosixFilePermissions(assetFile, PosixFilePermissions.fromString("rw-------"));
+        FileRuntimeTestSupport.writeAsset(root, content);
+        Path assetFile = root.resolve(FileRuntimeTestSupport.ASSET + ".blob");
 
-        ObjectNode frame = filePreviewStart(dir.toAbsolutePath().normalize().toString(), content, 1);
+        ObjectNode frame = filePreviewStart(root.toString(), content, 1);
         ByteArrayOutputStream outOk = new ByteArrayOutputStream(), errOk = new ByteArrayOutputStream();
         int exitOk = EtlWorkerMain.run(new ParentPipe(frame, outOk, req -> "ACKNOWLEDGED"),
                 outOk, EtlWorkerMainTestPrint(errOk), creds -> { throw new AssertionError(); }, true, false, true);

@@ -518,10 +518,20 @@ class FileRecordSourceTest {
     }
 
     private static byte[] oneId(FileRecordSource.Format format) {
+        if (format == FileRecordSource.Format.XLSX) {
+            try {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                ExcelXlsxCodec.writeRows(out, List.of("id"), List.of(List.of(1)));
+                return out.toByteArray();
+            } catch (IOException ex) {
+                throw new RuntimeException(ex);
+            }
+        }
         return bytes(switch (format) {
             case CSV -> "id\n1\n";
             case JSON_ARRAY -> "[{\"id\":1}]";
             case NDJSON -> "{\"id\":1}\n";
+            case XLSX -> throw new AssertionError();
         });
     }
 

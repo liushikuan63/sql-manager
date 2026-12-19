@@ -9,11 +9,11 @@ import com.sqlmanager.etl.core.TypedRecord;
 
 import java.io.IOException;
 import java.sql.SQLTimeoutException;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ArrayBlockingQueue;
 
 /**
  * Two-phase DAG read: phase 1 drains every state source in node-id order and builds LOOKUP /
@@ -28,8 +28,10 @@ final class FileDagRecordSource implements RecordSource {
     private final long started;
     private final NodeMetrics metrics;
     private final Map<String, ChainRecordSource> inputs = new LinkedHashMap<>();
+    private final Map<String, TransformChain.Execution> executions = new LinkedHashMap<>();
     private final Map<String, Long> arrivals = new HashMap<>();
-    private final ArrayBlockingQueue<Delivery> queue = new ArrayBlockingQueue<>(1024);
+    private static final int MAX_QUEUE_ITEMS = 65536;
+    private final ArrayDeque<Delivery> queue = new ArrayDeque<>(1024);
     private long queuedBytes;
     private long rawRows;
     private boolean closeAttempted;
@@ -53,9 +55,15 @@ final class FileDagRecordSource implements RecordSource {
         this.metrics = metrics;
         if (metrics != null) for (FileDagProgram.Node node : program.nodes.values()) metrics.register(node.id(), node.kind());
         for (String id : program.sources.keySet()) {
-            inputs.put(id, ChainRecordSource.route(ObservedRecordSource.wrap(sources.get(id), metrics, id, "FILE_SOURCE"),
+            String srcKind = program.sources.get(id).get("kind").textValue();
+            inputs.put(id, ChainRecordSource.route(ObservedRecordSource.wrap(sources.get(id), metrics, id, srcKind),
                     (row, consumer) -> route(id, row, consumer),
                     hooks, started, budgets.timeoutSeconds()));
+        }
+        for (FileDagProgram.Node node : program.nodes.values()) {
+            if (node.transform() != null && (node.transform().isStateful() || node.transform().hasAssertion())) {
+                executions.put(node.id(), node.transform().execution(metrics));
+            }
         }
     }
 
@@ -70,6 +78,31 @@ final class FileDagRecordSource implements RecordSource {
         }
         // Phase 2 (stream): all remaining sources, in node-id order.
         for (String id : program.streamSources) inputs.get(id).read(consumer);
+        // Phase 3 (flush stateful/quality nodes in topological order).
+        if (!executions.isEmpty()) {
+            for (Map.Entry<String, TransformChain.Execution> entry : executions.entrySet()) {
+                FileDagProgram.Node node = program.nodes.get(entry.getKey());
+                entry.getValue().finish(outRow -> {
+                    checkpoint();
+                    dispatch(node, outRow, consumer);
+                    drainQueue(consumer);
+                });
+            }
+        }
+    }
+
+    private void drainQueue(RowConsumer consumer) throws Exception {
+        try {
+            Delivery delivery;
+            while ((delivery = queue.poll()) != null) {
+                queuedBytes -= delivery.bytes();
+                checkpoint();
+                process(delivery, consumer);
+            }
+        } finally {
+            queue.clear();
+            queuedBytes = 0;
+        }
     }
 
     private void route(String source, TypedRecord row, RowConsumer consumer) throws Exception {
@@ -139,11 +172,46 @@ final class FileDagRecordSource implements RecordSource {
                     for (TypedRecord output : outputs) dispatch(node, output, consumer);
                 } else throw new IllegalStateException("DAG_SOURCE_STATE");
             }
-            default -> {
-                TypedRecord output = node.transform() == null ? delivery.row() : node.transform().apply(delivery.row(), metrics);
-                if (metrics != null && "UNION_ALL".equals(node.kind())) {
-                    metrics.record(node.id(), NodeMetrics.Outcome.OUTPUT, 1, null);
+            case "ROUTE" -> {
+                checkpoint();
+                List<String> matchedPorts = node.route().evaluate(delivery.row());
+                if (metrics != null) {
+                    metrics.record(node.id(), matchedPorts.isEmpty()
+                            ? NodeMetrics.Outcome.DROPPED : NodeMetrics.Outcome.OUTPUT, 1, null);
                 }
+                for (FileDagProgram.Edge edge : node.next()) {
+                    if (matchedPorts.contains(edge.sourcePort())) {
+                        enqueue(edge.target(), edge.port(), delivery.row());
+                    }
+                }
+            }
+            default -> {
+                TransformChain chain = node.transform();
+                if (chain == null) {
+                    if (metrics != null && "UNION_ALL".equals(node.kind())) {
+                        metrics.record(node.id(), NodeMetrics.Outcome.OUTPUT, 1, null);
+                    }
+                    checkpoint();
+                    dispatch(node, delivery.row(), consumer);
+                    return;
+                }
+                TransformChain.Execution exec = executions.get(node.id());
+                if (exec != null) {
+                    exec.accept(delivery.row(), outRow -> {
+                        checkpoint();
+                        dispatch(node, outRow, consumer);
+                    });
+                    return;
+                }
+                if (chain.hasFlatMap()) {
+                    List<TypedRecord> expanded = chain.applyExpanded(delivery.row(), metrics);
+                    for (TypedRecord outRow : expanded) {
+                        checkpoint();
+                        dispatch(node, outRow, consumer);
+                    }
+                    return;
+                }
+                TypedRecord output = chain.apply(delivery.row(), metrics);
                 if (output == null) return;
                 checkpoint();
                 dispatch(node, output, consumer);
@@ -152,16 +220,17 @@ final class FileDagRecordSource implements RecordSource {
     }
 
     private void dispatch(FileDagProgram.Node node, TypedRecord output, RowConsumer consumer) throws Exception {
-        if ("JDBC_SINK".equals(node.kind())) consumer.accept(output);
+        if (FileDagProgram.isSinkKind(node.kind())) consumer.accept(output);
         else for (FileDagProgram.Edge edge : node.next()) enqueue(edge.target(), edge.port(), output);
     }
 
     private void enqueue(String id, FileDagProgram.Port port, TypedRecord row) throws Exception {
         FileDagProgram.Node node = program.nodes.get(id);
         long bytes = TransformChain.check(node.schemaFor(port), node.fieldsFor(port), row, budgets.maxValueBytes());
-        if (queuedBytes + bytes > budgets.maxBatchBytes() || !queue.offer(new Delivery(id, port, row, bytes))) {
+        if (queuedBytes + bytes > budgets.maxBatchBytes() || queue.size() >= MAX_QUEUE_ITEMS) {
             throw new RecordSource.LimitExceeded(FailureCode.BATCH_LIMIT_EXCEEDED);
         }
+        queue.addLast(new Delivery(id, port, row, bytes));
         queuedBytes += bytes;
     }
 

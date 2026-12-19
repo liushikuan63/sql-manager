@@ -13,10 +13,12 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.temporal.TemporalAccessor;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -114,6 +116,22 @@ final class EtlChainPlanner {
                 EtlChainContract.config(kind, node.get("config"));
                 output = groupBy(fields, node.get("config"));
                 break;
+            case EtlP5TransformContract.MASK:
+                EtlP5TransformContract.validateConfig(kind, node.get("config"));
+                output = maskStep(fields, node.get("config"));
+                break;
+            case EtlP5TransformContract.EXPRESSION:
+                EtlP5TransformContract.validateConfig(kind, node.get("config"));
+                output = expressionStep(fields, node.get("config"));
+                break;
+            case EtlP5TransformContract.JSON_EXTRACT:
+                EtlP5TransformContract.validateConfig(kind, node.get("config"));
+                output = jsonExtractStep(fields, node.get("config"));
+                break;
+            case EtlP5TransformContract.UNNEST:
+                EtlP5TransformContract.validateConfig(kind, node.get("config"));
+                output = unnestStep(fields, node.get("config"));
+                break;
             default:
                 throw invalid();
         }
@@ -124,6 +142,111 @@ final class EtlChainPlanner {
         step.set("inputFields", fields.deepCopy());
         step.set("outputFields", output.deepCopy());
         return step;
+    }
+
+    private static ArrayNode maskStep(ArrayNode fields, JsonNode config) {
+        Map<String, JsonNode> named = fieldsByName(fields);
+        for (JsonNode rule : config.get("rules")) {
+            String name = EtlGraphContract.identifier(rule, "field", false);
+            if (!named.containsKey(name)) throw invalid();
+        }
+        return fields.deepCopy();
+    }
+
+    private static ArrayNode expressionStep(ArrayNode fields, JsonNode config) {
+        ArrayNode output = fields.deepCopy();
+        Map<String, JsonNode> named = fieldsByName(output);
+        for (JsonNode rule : config.get("rules")) {
+            String target = EtlGraphContract.identifier(rule, "targetField", false);
+            String type = EtlGraphContract.text(rule, "type", 32, false).toUpperCase(java.util.Locale.ROOT);
+            if (!named.containsKey(target)) {
+                ObjectNode field = p5Field(target, type, rule, 256);
+                output.add(field);
+                named.put(target, field);
+            }
+        }
+        return output;
+    }
+
+    private static ArrayNode jsonExtractStep(ArrayNode fields, JsonNode config) {
+        ArrayNode output = fields.deepCopy();
+        Map<String, JsonNode> named = fieldsByName(output);
+        String defaultSrc = config.has("sourceField") && !config.get("sourceField").isNull()
+                ? EtlGraphContract.identifier(config, "sourceField", false) : null;
+        for (JsonNode ext : config.get("extractions")) {
+            String src = ext.has("sourceField") && !ext.get("sourceField").isNull()
+                    ? EtlGraphContract.identifier(ext, "sourceField", false) : defaultSrc;
+            if (src == null || !named.containsKey(src)) throw invalid();
+            String target = EtlGraphContract.identifier(ext, "targetField", false);
+            String type = ext.has("type") && !ext.get("type").isNull()
+                    ? EtlGraphContract.text(ext, "type", 32, false).toUpperCase(java.util.Locale.ROOT)
+                    : "STRING";
+            if (!named.containsKey(target)) {
+                ObjectNode field = p5Field(target, type, ext, 1024);
+                output.add(field);
+                named.put(target, field);
+            }
+        }
+        return output;
+    }
+
+    private static ArrayNode unnestStep(ArrayNode fields, JsonNode config) {
+        ArrayNode output = fields.deepCopy();
+        Map<String, JsonNode> named = fieldsByName(output);
+        String sourceField = EtlGraphContract.identifier(config, "sourceField", false);
+        if (!named.containsKey(sourceField)) throw invalid();
+        String targetField = EtlGraphContract.identifier(config, "targetField", false);
+        String targetType = config.has("targetType") && !config.get("targetType").isNull()
+                ? EtlGraphContract.text(config, "targetType", 32, false).toUpperCase(java.util.Locale.ROOT)
+                : "STRING";
+        if (!named.containsKey(targetField)) {
+            ObjectNode field = p5Field(targetField, targetType, config, 1024);
+            output.add(field);
+            named.put(targetField, field);
+        }
+        if (config.has("indexField") && !config.get("indexField").isNull()
+                && !config.get("indexField").asText().trim().isEmpty()) {
+            String indexField = EtlGraphContract.identifier(config, "indexField", false);
+            if (!named.containsKey(indexField)) {
+                ObjectNode idx = JsonNodeFactory.instance.objectNode()
+                        .put("name", indexField).put("type", "INT64").put("nullable", true);
+                output.add(idx);
+                named.put(indexField, idx);
+            }
+        }
+        return output;
+    }
+
+    private static ObjectNode p5Field(String name, String type, JsonNode config, int defaultMaxLength) {
+        ObjectNode field = JsonNodeFactory.instance.objectNode()
+                .put("name", name).put("type", type).put("nullable", true);
+        switch (type) {
+            case "DECIMAL":
+                long precision = config.has("precision") ? EtlGraphContract.integer(config, "precision", 1, 38) : 18;
+                long scale = config.has("scale") ? EtlGraphContract.integer(config, "scale", 0, Math.min(18, precision)) : 4;
+                field.put("precision", precision).put("scale", scale);
+                break;
+            case "STRING":
+            case "BINARY":
+                long maxLen = config.has("maxLength")
+                        ? EtlGraphContract.integer(config, "maxLength", 1, 65536) : defaultMaxLength;
+                field.put("maxLength", maxLen);
+                break;
+            case "TIME":
+            case "LOCAL_DATETIME":
+            case "INSTANT":
+                long frac = config.has("fractionalSecondPrecision")
+                        ? EtlGraphContract.integer(config, "fractionalSecondPrecision", 0, 9) : 3;
+                field.put("fractionalSecondPrecision", frac);
+                break;
+            case "BOOLEAN":
+            case "INT64":
+            case "DATE":
+                break;
+            default:
+                throw invalid();
+        }
+        return field;
     }
 
     static ArrayNode identityMappings(JsonNode fields) {
@@ -188,6 +311,7 @@ final class EtlChainPlanner {
         boolean jdbcWatermark = false;
         String writeMode = "INSERT";
         boolean deleteFlag = false;
+        boolean querySource = false;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
             if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind)) sourceKind = kind;
@@ -196,9 +320,19 @@ final class EtlChainPlanner {
             if (EtlChainContract.stateful(kind)) hasStateful = true;
             if ("JDBC_SOURCE".equals(kind) && node.path("config").has("watermarkMode")) jdbcWatermark = true;
             if ("JDBC_SOURCE".equals(kind) && node.path("config").has("deleteFlagColumn")) deleteFlag = true;
+            if ("JDBC_SOURCE".equals(kind) && "QUERY".equals(node.path("config").path("sourceMode").asText())) {
+                querySource = true;
+            }
             if ("JDBC_SINK".equals(kind) && node.path("config").has("writeMode")) {
                 writeMode = node.path("config").path("writeMode").asText();
             }
+        }
+        if (querySource) {
+            if (!"INSERT".equals(writeMode) || deleteFlag || jdbcWatermark) throw invalid();
+            if (hasStateful) return EtlJdbcCompiler.QUERY_JDBC_STATEFUL_CHAIN_CAPABILITY_VERSION;
+            if (hasAdvancedTransforms(graph)) return EtlJdbcCompiler.QUERY_JDBC_ADVANCED_CHAIN_CAPABILITY_VERSION;
+            if (hasString || hasNumber) return EtlJdbcCompiler.QUERY_JDBC_EXTENDED_CHAIN_CAPABILITY_VERSION;
+            return EtlJdbcCompiler.QUERY_JDBC_CHAIN_CAPABILITY_VERSION;
         }
         // EXP-13B: the upsert capability is the only one that admits a non-INSERT target write.
         if (!"INSERT".equals(writeMode) || deleteFlag) {
@@ -276,7 +410,11 @@ final class EtlChainPlanner {
         String expectedCapability = capability(graph);
         if (!expectedCapability.equals(declaredCapability)) throw invalid();
         Map<Long, String> expectedReferences = new LinkedHashMap<>();
-        if ("FILE_SOURCE".equals(kind)) {
+        boolean querySource = EtlJdbcCompiler.queryChainCapability(declaredCapability);
+        if (querySource && !"JDBC_SOURCE".equals(kind)) throw invalid();
+        if (querySource) {
+            validateQuerySource(source, sourceNode, sinkNode, graph, plan.get("budgets"), expectedReferences);
+        } else if ("FILE_SOURCE".equals(kind)) {
             EtlGraphContract.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
             if (source.size() != 7) throw invalid();
             for (String key : Arrays.asList("assetId", "format", "fields")) {
@@ -357,6 +495,118 @@ final class EtlChainPlanner {
                         EtlQualityContract.baseCapability(declaredCapability))) {
             throw EtlGraphContract.invalid("ETL_WRITE_MODE_UNAVAILABLE");
         }
+    }
+
+    private static void validateQuerySource(JsonNode source, JsonNode sourceNode, JsonNode sinkNode,
+                                            JsonNode graph, JsonNode sinkBudget, Map<Long, String> references) {
+        EtlGraphContract.fields(source, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema",
+                "sourceMode", "querySql", "queryHash", "parameterSchema", "parameterOrder", "parameterSchemaHash",
+                "outputSchemaHash", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns",
+                "queryBudget");
+        if (source.size() != 19 || !"QUERY".equals(EtlGraphContract.text(source, "sourceMode", 16, false))
+                || !sourceNode.path("id").equals(source.get("nodeId"))
+                || !"QUERY".equals(EtlGraphContract.text(sourceNode.get("config"), "sourceMode", 16, false))) throw invalid();
+        long connectionId = EtlGraphContract.integer(source, "connectionId", 1, Long.MAX_VALUE);
+        String configurationHash = EtlGraphContract.text(source, "configurationHash", 64, false);
+        String dialect = EtlGraphContract.text(source, "dialect", 16, false);
+        if (!configurationHash.matches("[0-9a-f]{64}")
+                || !("MYSQL".equals(dialect) || "POSTGRESQL".equals(dialect))
+                || !EtlGraphContract.text(source, "serverIdentity", 64, false).matches("[0-9a-f]{64}")
+                || EtlGraphContract.text(source, "driverName", 256, false).trim().isEmpty()
+                || EtlGraphContract.text(source, "driverVersion", 256, false).trim().isEmpty()) throw invalid();
+        int expectedMajor = "MYSQL".equals(dialect) ? 8 : 16;
+        if (EtlGraphContract.integer(source, "serverMajorVersion", expectedMajor, expectedMajor) != expectedMajor) throw invalid();
+        String catalog = EtlGraphContract.text(source, "catalog", 256, false);
+        String schema = EtlGraphContract.text(source, "schema", 256, true);
+        if (catalog.trim().isEmpty() || ("MYSQL".equals(dialect) ? !schema.isEmpty() : schema.trim().isEmpty())) throw invalid();
+        JsonNode config = sourceNode.get("config");
+        if (!EtlGraphContract.text(config, "querySql", 16384, false).trim()
+                .equals(EtlGraphContract.text(source, "querySql", 16384, false))) throw invalid();
+        QuerySqlContract.Validated query;
+        try { query = QuerySqlContract.validate(source.path("querySql").asText()); }
+        catch (RuntimeException rejected) { throw invalid(); }
+        if (!EtlJdbcCompiler.hash(query.normalizedSql).equals(EtlGraphContract.text(source, "queryHash", 64, false))
+                || !query.parameterOrder.equals(textArray(source.get("parameterOrder"), 4096))) throw invalid();
+
+        ArrayNode expectedParameters = JsonNodeFactory.instance.arrayNode();
+        JsonNode definitionParameters = graph.get("parameters");
+        if (definitionParameters != null) {
+            if (!definitionParameters.isArray() || definitionParameters.size() > 64) throw invalid();
+            for (JsonNode parameter : definitionParameters) expectedParameters.add(parameter.deepCopy());
+        }
+        JsonNode frozenParameters = source.get("parameterSchema");
+        if (frozenParameters == null || !frozenParameters.isArray() || frozenParameters.size() > 64
+                || !same(expectedParameters, frozenParameters)) throw invalid();
+        Set<String> parameterNames = new HashSet<>();
+        for (JsonNode parameter : frozenParameters) {
+            String name = EtlGraphContract.identifier(parameter, "name", false);
+            if (!parameterNames.add(name)) throw invalid();
+        }
+        if (!parameterNames.equals(query.parameterNames)
+                || !EtlJdbcCompiler.hash(EtlGraphContract.canonical(expectedParameters).toString())
+                .equals(EtlGraphContract.text(source, "parameterSchemaHash", 64, false))) throw invalid();
+        ArrayNode expectedColumns = array(source, "columns");
+        if (expectedColumns.size() < 1 || expectedColumns.size() > 256) throw invalid();
+        validateQueryColumns(expectedColumns);
+        if (!EtlJdbcCompiler.hash(EtlGraphContract.canonical(expectedColumns).toString())
+                .equals(EtlGraphContract.text(source, "outputSchemaHash", 64, false))) throw invalid();
+        ObjectNode expectedBudget = EtlJdbcCompiler.queryBudget(sinkNode.get("config"));
+        if (!same(expectedBudget, source.get("queryBudget")) || !same(sinkNode.get("config"), sinkBudget)) throw invalid();
+        bindQuery(source, sourceNode, references);
+    }
+
+    private static void validateQueryColumns(ArrayNode columns) {
+        Set<String> names = new HashSet<>();
+        for (JsonNode column : columns) {
+            EtlGraphContract.fields(column, "name", "sqlType", "typeName", "precision", "scale", "nullable",
+                    "autoIncrement", "generated", "defaultPresent", "unsigned", "type");
+            String name = EtlGraphContract.identifier(column, "name", false);
+            String type = EtlGraphContract.text(column, "type", 32, false);
+            if (!names.add(name.toLowerCase(java.util.Locale.ROOT))
+                    || !Arrays.asList("INT64", "DECIMAL", "STRING", "BINARY", "BOOLEAN", "DATE", "TIME",
+                    "LOCAL_DATETIME", "INSTANT").contains(type)
+                    || EtlGraphContract.integer(column, "sqlType", Integer.MIN_VALUE, Integer.MAX_VALUE) == 0
+                    || EtlGraphContract.integer(column, "precision", 0, Integer.MAX_VALUE) < 0
+                    || EtlGraphContract.integer(column, "scale", 0, Integer.MAX_VALUE) < 0
+                    || EtlGraphContract.text(column, "typeName", 256, false).trim().isEmpty()
+                    || column.get("unsigned") == null || !column.get("unsigned").isBoolean()
+                    || column.get("unsigned").booleanValue()) throw invalid();
+            if ("DECIMAL".equals(type)) {
+                EtlGraphContract.integer(column, "precision", 1, 1000);
+                EtlGraphContract.integer(column, "scale", 0, 1000);
+            } else if ("STRING".equals(type) || "BINARY".equals(type)) {
+                EtlGraphContract.integer(column, "precision", 1, Integer.MAX_VALUE);
+            }
+            for (String flag : Arrays.asList("nullable", "autoIncrement", "generated", "defaultPresent")) {
+                if (column.get(flag) == null || !column.get(flag).isBoolean()) throw invalid();
+            }
+            for (String unsupported : Arrays.asList("autoIncrement", "generated", "defaultPresent")) {
+                if (column.get(unsupported).booleanValue()) throw invalid();
+            }
+        }
+    }
+
+    private static List<String> textArray(JsonNode node, int maximum) {
+        if (node == null || !node.isArray() || node.size() > maximum) throw invalid();
+        List<String> values = new ArrayList<>();
+        for (JsonNode item : node) {
+            if (!item.isTextual() || item.textValue().trim().isEmpty()) throw invalid();
+            values.add(item.textValue());
+        }
+        return values;
+    }
+
+    private static void bindQuery(JsonNode query, JsonNode node, Map<Long, String> references) {
+        JsonNode config = node.get("config");
+        long id = EtlGraphContract.integer(query, "connectionId", 1, Long.MAX_VALUE);
+        if (config.has("dataSourceRef")) {
+            EtlGraphContract.identifier(config, "dataSourceRef", false);
+        } else if (id != EtlGraphContract.integer(config, "dataSourceId", 1, Long.MAX_VALUE)) {
+            throw invalid();
+        }
+        String hash = EtlGraphContract.text(query, "configurationHash", 64, false);
+        String previous = references.put(id, hash);
+        if (previous != null && !previous.equals(hash)) throw invalid();
     }
 
     static void bindTable(JsonNode table, JsonNode node, Map<Long, String> references) {

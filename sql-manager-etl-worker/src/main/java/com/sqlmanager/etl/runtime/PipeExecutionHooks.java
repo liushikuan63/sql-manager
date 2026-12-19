@@ -73,6 +73,60 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
     @Override public void afterRollback() throws Exception { acknowledged("AFTER_ROLLBACK", null); }
     @Override public void outcomeUnknown() throws Exception { acknowledged("OUTCOME_UNKNOWN", null); }
 
+    /** R8-B5: emits a real-time LOG telemetry frame bound to this run's protocol sequence. */
+    void emitLog(String level, String nodeId, String message) throws IOException {
+        ObjectNode extra = WorkerJson.JSON.createObjectNode();
+        String safeLevel = (level == null || level.isBlank()) ? "INFO" : level.trim().toUpperCase(java.util.Locale.ROOT);
+        String safeNode = nodeId == null ? "" : (nodeId.length() > 128 ? nodeId.substring(0, 128) : nodeId);
+        String safeMsg = message == null ? "" : (message.length() > 2048 ? message.substring(0, 2048) : message);
+        extra.put("level", safeLevel);
+        extra.put("nodeId", safeNode);
+        extra.put("message", safeMsg);
+        sendTelemetryFrame("LOG", extra);
+    }
+
+    /** R8-B5: emits a real-time PROGRESS telemetry frame with per-node counters and duration. */
+    void emitProgress(String nodeId, long rowsRead, long rowsWritten, long durationMs) throws IOException {
+        ObjectNode extra = WorkerJson.JSON.createObjectNode();
+        String safeNode = (nodeId == null || nodeId.isBlank()) ? "pipeline" : (nodeId.length() > 128 ? nodeId.substring(0, 128) : nodeId);
+        extra.put("nodeId", safeNode);
+        extra.put("rowsRead", Math.max(0L, rowsRead));
+        extra.put("rowsWritten", Math.max(0L, rowsWritten));
+        extra.put("durationMs", Math.max(0L, durationMs));
+        sendTelemetryFrame("PROGRESS", extra);
+    }
+
+    private synchronized void sendTelemetryFrame(String type, ObjectNode payload) throws IOException {
+        if (sequence == Long.MAX_VALUE) throw WorkerJson.invalid();
+        long seq = sequence + 1;
+        ObjectNode frame = WorkerJson.JSON.createObjectNode()
+                .put("protocolVersion", 1)
+                .put("type", type)
+                .put("runId", runId)
+                .put("generation", generation)
+                .put("snapshotHash", snapshotHash)
+                .put("nonce", nonce)
+                .put("seq", seq);
+        frame.setAll(payload);
+        byte[] bytes = frame.toString().getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > WorkerJson.FRAME_BYTES) throw WorkerJson.invalid();
+        sequence = seq;
+        output.write(bytes);
+        output.write('\n');
+        output.flush();
+        ObjectNode ack = WorkerJson.readFrame(input, WorkerJson.FRAME_BYTES);
+        WorkerJson.fields(ack, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "decision");
+        boolean valid = WorkerJson.same(WorkerJson.integer(ack, "protocolVersion", 1, Long.MAX_VALUE), 1L);
+        valid &= WorkerJson.same(WorkerJson.text(ack, "type", 32, false), "ACK");
+        valid &= WorkerJson.same(WorkerJson.text(ack, "runId", 36, false), runId);
+        valid &= WorkerJson.same(WorkerJson.integer(ack, "generation", 1, Long.MAX_VALUE), generation);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "snapshotHash"), snapshotHash);
+        valid &= WorkerJson.same(WorkerJson.hex(ack, "nonce"), nonce);
+        valid &= WorkerJson.same(WorkerJson.integer(ack, "seq", 1, Long.MAX_VALUE), seq);
+        String decision = WorkerJson.text(ack, "decision", 32, false);
+        if (!valid || !"ACKNOWLEDGED".equals(decision)) throw WorkerJson.invalid();
+    }
+
     /** EXP-11D: every BEFORE_COMMIT/AFTER_COMMIT names the sink whose transaction is at its boundary. */
     @Override public void selectSink(String sinkNodeId) {
         if (sinkNodeId == null || sinkNodeId.isEmpty()) throw new IllegalArgumentException("DAG_SINK_ARGUMENT");
@@ -86,17 +140,28 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
     void fileOutputCommitted(ObjectNode artifact) throws Exception {
         if (!fileOutputEnabled() || artifact == null) throw WorkerJson.invalid();
         WorkerJson.fields(artifact, "artifactId", "nodeId", "format", "sizeBytes", "sha256", "rowCount");
+        FileDagSnapshotPlan.Sink dagFileSink = (start.fileDagPlan != null && currentSink != null
+                && start.fileDagOutputs != null && start.fileDagOutputs.containsKey(currentSink))
+                ? start.fileDagPlan.sinks.get(currentSink) : null;
+        FileArtifactExecutor.OutputSpec dagSpec = dagFileSink != null && dagFileSink.isFileSink()
+                ? dagFileSink.fileOutputSpec : null;
         FileArtifactExecutor.OutputSpec rejectPrimary = start.rejectExecutionPlan == null ? null : start.rejectExecutionPlan.output();
-        String artifactId = rejectPrimary != null ? rejectPlan.identity().path("mainArtifactId").textValue()
+        String artifactId = dagSpec != null ? start.fileDagOutputs.get(currentSink).artifactId()
+                : rejectPrimary != null ? rejectPlan.identity().path("mainArtifactId").textValue()
                 : start.fileOutputPlan != null ? start.fileOutputArtifactId : start.jdbcFileOutputArtifactId;
-        String nodeId = rejectPrimary != null ? rejectPrimary.nodeId()
+        String nodeId = dagSpec != null ? dagSpec.nodeId()
+                : rejectPrimary != null ? rejectPrimary.nodeId()
                 : start.fileOutputPlan != null ? start.fileOutputPlan.nodeId : start.jdbcFileOutputPlan.nodeId;
-        String format = rejectPrimary != null ? rejectPrimary.outputFormat().name()
+        String format = dagSpec != null ? dagSpec.outputFormat().name()
+                : rejectPrimary != null ? rejectPrimary.outputFormat().name()
                 : start.fileOutputPlan != null ? start.fileOutputPlan.outputFormat.name() : start.jdbcFileOutputPlan.outputFormat.name();
-        long minimumBytes = rejectPrimary != null ? rejectPrimary.outputFormat().minimumBytes() : start.fileOutputPlan != null
+        long minimumBytes = dagSpec != null ? dagSpec.outputFormat().minimumBytes()
+                : rejectPrimary != null ? rejectPrimary.outputFormat().minimumBytes() : start.fileOutputPlan != null
                 ? start.fileOutputPlan.outputFormat.minimumBytes() : start.jdbcFileOutputPlan.outputFormat.minimumBytes();
-        long maxBytes = rejectPrimary != null ? rejectPrimary.maxBytes() : start.fileOutputPlan != null ? start.fileOutputPlan.maxBytes : start.jdbcFileOutputPlan.maxBytes;
-        long maxRows = rejectPrimary != null ? rejectPrimary.maxRows() : start.fileOutputPlan != null ? start.fileOutputPlan.maxRows : start.jdbcFileOutputPlan.maxRows;
+        long maxBytes = dagSpec != null ? dagSpec.maxBytes()
+                : rejectPrimary != null ? rejectPrimary.maxBytes() : start.fileOutputPlan != null ? start.fileOutputPlan.maxBytes : start.jdbcFileOutputPlan.maxBytes;
+        long maxRows = dagSpec != null ? dagSpec.maxRows()
+                : rejectPrimary != null ? rejectPrimary.maxRows() : start.fileOutputPlan != null ? start.fileOutputPlan.maxRows : start.jdbcFileOutputPlan.maxRows;
         if (!WorkerJson.same(WorkerJson.text(artifact, "artifactId", 64, false), artifactId)
                 || !WorkerJson.same(WorkerJson.text(artifact, "nodeId", 128, false), nodeId)
                 || !WorkerJson.same(WorkerJson.text(artifact, "format", 16, false), format)
@@ -298,7 +363,9 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
     }
 
     private boolean fileOutputEnabled() {
-        return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null || start.rejectExecutionPlan != null);
+        return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null
+                || start.rejectExecutionPlan != null
+                || (start.fileDagPlan != null && start.fileDagOutputs != null && !start.fileDagOutputs.isEmpty()));
     }
 
     private static void validateResult(ExecutionResult result) throws IOException {

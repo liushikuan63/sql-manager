@@ -49,6 +49,12 @@ public class EtlScheduleController {
         return Result.success(store.list(page, pageSize, query));
     }
 
+    @GetMapping("/topology")
+    public Result<?> topology() {
+        gate.assertReady();
+        return Result.success(store.topology());
+    }
+
     @GetMapping("/{id}")
     public Result<?> get(@PathVariable String id) {
         gate.assertReady();
@@ -121,8 +127,19 @@ public class EtlScheduleController {
         gate.assertReady();
         long actor = actor(request);
         ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
-        EtlGraphContract.fields(body, "from", "to");
-        return Result.success(schedules.backfill(actor, id, range(body, "from"), range(body, "to")));
+        EtlGraphContract.fields(body, "from", "to", "dryRun");
+        boolean dryRun = false;
+        if (body.has("dryRun")) {
+            if (!body.get("dryRun").isBoolean()) {
+                throw new EtlFlowException("ETL_SCHEDULE_BACKFILL_INVALID", 422);
+            }
+            dryRun = body.get("dryRun").booleanValue();
+        }
+        String from = range(body, "from");
+        String to = range(body, "to");
+        return Result.success(dryRun
+                ? schedules.backfill(actor, id, from, to, true)
+                : schedules.backfill(actor, id, from, to));
     }
 
     @ExceptionHandler(Exception.class)

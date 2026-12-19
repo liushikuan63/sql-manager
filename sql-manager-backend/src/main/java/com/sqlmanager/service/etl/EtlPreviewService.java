@@ -71,6 +71,7 @@ public class EtlPreviewService {
     private final DataSourcePasswordCipher cipher;
     private volatile com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
     private final RuntimeExecutionGate gate;
+    private volatile com.sqlmanager.common.driver.JdbcDriverStore driverStore;
     private final String javaExecutable;
     private final String workerJar;
     private final WorkerLauncher launcher;
@@ -127,6 +128,11 @@ public class EtlPreviewService {
     @Autowired(required = false)
     public void setCredentialResolver(com.sqlmanager.common.security.DataSourceCredentialResolver value) {
         this.credentialResolver = value;
+    }
+
+    @Autowired(required = false)
+    public void setDriverStore(com.sqlmanager.common.driver.JdbcDriverStore driverStore) {
+        this.driverStore = driverStore;
     }
 
     public ObjectNode createPreview(long actorId, String flowId, long expectedRevision, String nodeId,
@@ -368,7 +374,10 @@ public class EtlPreviewService {
                 throw new EtlFlowException("ETL_CONNECTION_CHANGED", 409);
             }
             String dialect = ds.getDbType() == null ? "" : ds.getDbType().toUpperCase(Locale.ROOT);
-            if (!"MYSQL".equals(dialect) && !"POSTGRESQL".equals(dialect)) {
+            boolean supportedDialect = "MYSQL".equals(dialect) || "POSTGRESQL".equals(dialect)
+                    || "ORACLE".equals(dialect) || "SQLSERVER".equals(dialect)
+                    || "CLICKHOUSE".equals(dialect) || "DAMENG".equals(dialect) || "KINGBASE".equals(dialect);
+            if (!supportedDialect) {
                 throw new EtlFlowException("ETL_CONNECTOR_UNAVAILABLE", 422);
             }
             try {
@@ -379,6 +388,21 @@ public class EtlPreviewService {
                         .put("url", JdbcUtil.buildJdbcUrl(dialect, ds.getHost(), ds.getPort(), ds.getDbName()))
                         .put("username", ds.getUsername() == null ? "" : ds.getUsername())
                         .put("password", password == null ? "" : password);
+                ObjectNode connNode = (ObjectNode) credentials.get(credentials.size() - 1);
+                if (driverStore != null) {
+                    com.sqlmanager.common.driver.ImportedJdbcDriver importedDriver = driverStore.find(ds.getDbType());
+                    if (importedDriver == null && !dialect.isEmpty()) {
+                        importedDriver = driverStore.find(dialect);
+                    }
+                    if (importedDriver != null && importedDriver.getJarPath() != null
+                            && !importedDriver.getJarPath().isEmpty()
+                            && importedDriver.getDriverClass() != null
+                            && importedDriver.getSha256() != null) {
+                        connNode.put("driverJarPath", importedDriver.getJarPath())
+                                .put("driverClass", importedDriver.getDriverClass())
+                                .put("driverSha256", importedDriver.getSha256());
+                    }
+                }
             } catch (RuntimeException unsafe) {
                 throw new EtlFlowException("ETL_CONNECTION_UNAVAILABLE", 503);
             }

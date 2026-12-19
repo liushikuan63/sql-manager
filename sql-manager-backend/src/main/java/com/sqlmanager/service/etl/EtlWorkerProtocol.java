@@ -31,7 +31,10 @@ import java.security.spec.MGF1ParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
 
 final class EtlWorkerProtocol {
@@ -44,7 +47,7 @@ final class EtlWorkerProtocol {
             .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION))
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
             .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
-    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "REJECT_PUBLISH", "REJECT_PUBLISHED", "RESULT", "PREVIEW_RESULT");
+    private static final Set<String> TYPES = set("MAY_WRITE", "BEFORE_COMMIT", "AFTER_COMMIT", "AFTER_ROLLBACK", "OUTCOME_UNKNOWN", "REJECT_PUBLISH", "REJECT_PUBLISHED", "LOG", "PROGRESS", "RESULT", "PREVIEW_RESULT");
     private static final Set<String> TRUNCATION_REASONS = set("NONE", "READ_ROW_LIMIT", "SAMPLE_ROW_LIMIT", "HTTP_PAGE_LIMIT");
     private static final Set<String> CODES = set("NONE", "INVALID_CONNECTION", "UNSUPPORTED_DATABASE", "UNSUPPORTED_COLUMN", "SCHEMA_DRIFT",
             "SOURCE_REQUIRES_PRIMARY_KEY", "SAME_PHYSICAL_TABLE", "NON_TRANSACTIONAL_TABLE", "UNSAFE_SQL_MODE", "TRANSACTION_SETUP_FAILED",
@@ -59,8 +62,10 @@ final class EtlWorkerProtocol {
     private final EtlArtifactFormat fileOutputFormat;
     /** Trusted-snapshot derived RESULT cardinality expectation: 0 legacy, 1 versioned expansion. */
     private final int cardinalityVersion;
-    /** EXP-11D: the frozen ascending sink node ids of a v6 run, otherwise null. */
+    /** EXP-11D: the frozen ascending sink node ids of a v6/v7 run, otherwise null. */
     private final java.util.List<String> sinkNodeIds;
+    /** R5-B6: per-sink FILE_SINK artifact formats in a file-dag-v7 run (empty when none). */
+    private final Map<String, EtlArtifactFormat> sinkFileFormats;
     /** EXP-13A: a watermark snapshot may carry one bounded cursor in RESULT. */
     private final boolean watermarkExpected;
     private int sinkIndex;
@@ -94,6 +99,13 @@ final class EtlWorkerProtocol {
     EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
                       EtlArtifactFormat fileOutputFormat, int cardinalityVersion, java.util.List<String> sinkNodeIds,
                       boolean watermarkExpected) {
+        this(runId, generation, snapshotHash, nonce, fileOutputFormat, cardinalityVersion, sinkNodeIds,
+                watermarkExpected, Collections.<String, EtlArtifactFormat>emptyMap());
+    }
+
+    EtlWorkerProtocol(String runId, long generation, String snapshotHash, String nonce,
+                      EtlArtifactFormat fileOutputFormat, int cardinalityVersion, java.util.List<String> sinkNodeIds,
+                      boolean watermarkExpected, Map<String, EtlArtifactFormat> sinkFileFormats) {
         this.runId = runId;
         this.generation = generation;
         this.snapshotHash = snapshotHash;
@@ -103,6 +115,9 @@ final class EtlWorkerProtocol {
         this.sinkNodeIds = sinkNodeIds == null ? null
                 : java.util.Collections.unmodifiableList(new java.util.ArrayList<>(sinkNodeIds));
         this.watermarkExpected = watermarkExpected;
+        this.sinkFileFormats = sinkFileFormats == null || sinkFileFormats.isEmpty()
+                ? Collections.<String, EtlArtifactFormat>emptyMap()
+                : Collections.unmodifiableMap(new java.util.LinkedHashMap<>(sinkFileFormats));
     }
 
     /** True only for a v6 run whose trusted snapshot froze two to four sink node ids. */
@@ -118,7 +133,8 @@ final class EtlWorkerProtocol {
         // EXP-11C: a v5 inline graph may contain JOIN, so it keeps the widened expectation.
         // EXP-11D: a v6 multi-sink plan keeps the same cardinality expectation.
         if (EtlDagPlanner.JOIN_CAPABILITY.equals(capability) || EtlDagPlanner.SUBFLOW_CAPABILITY.equals(capability)
-                || EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(capability)) return 2;
+                || EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(capability)
+                || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) return 2;
         return EtlJdbcCompiler.statefulChainCapability(capability) ? 1 : 0;
     }
 
@@ -252,6 +268,22 @@ final class EtlWorkerProtocol {
         try {
             ObjectNode payload = frame.objectNode();
             payload.set("connections", connections);
+            if (frame.has("secrets") && frame.get("secrets").isObject()) {
+                payload.set("secrets", frame.get("secrets"));
+            }
+            JsonNode queryParameters = frame.get("queryParameters");
+            JsonNode queryParametersHash = frame.get("queryParametersHash");
+            boolean queryCapability = EtlJdbcCompiler.queryChainCapability(
+                    frame.path("snapshot").path("capabilityVersion").asText());
+            if ((queryParameters == null) != (queryParametersHash == null)) throw invalid();
+            if (queryParameters != null) {
+                if (!queryCapability || !queryParameters.isObject() || !queryParametersHash.isTextual()
+                        || !EtlParameterContract.hash((ObjectNode) queryParameters).equals(queryParametersHash.textValue())) {
+                    throw invalid();
+                }
+                payload.set("queryParameters", queryParameters);
+                payload.set("queryParametersHash", queryParametersHash);
+            }
             clear = JSON.writeValueAsBytes(payload);
             if (clear.length > START_BYTES) throw invalid();
             random.nextBytes(contentKey);
@@ -271,6 +303,9 @@ final class EtlWorkerProtocol {
                     .put("ciphertext", Base64.getEncoder().encodeToString(encrypted));
             ObjectNode result = frame.deepCopy();
             result.remove("connections");
+            result.remove("secrets");
+            result.remove("queryParameters");
+            result.remove("queryParametersHash");
             result.set("sealedConnections", envelope);
             if (JSON.writeValueAsBytes(result).length > START_BYTES) throw invalid();
             return result;
@@ -300,6 +335,7 @@ final class EtlWorkerProtocol {
                         || number(frame, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION) throw invalid();
                 ObjectNode binding = frame.deepCopy();
                 binding.remove("connections");
+                binding.remove("secrets");
                 binding.remove("sealedConnections");
                 // The selected role binds every clear START field, including both destinations.
                 byte[] value = ("etl-reject-start-v1\0" + EtlGraphContract.canonical(binding).toString())
@@ -311,6 +347,7 @@ final class EtlWorkerProtocol {
                         || number(frame, "diagnosticsVersion", 1) != EtlNodeDiagnostics.VERSION) throw invalid();
                 ObjectNode binding = frame.deepCopy();
                 binding.remove("connections");
+                binding.remove("secrets");
                 binding.remove("sealedConnections");
                 byte[] value = ("etl-preview-start-v1\0" + EtlGraphContract.canonical(binding).toString())
                         .getBytes(StandardCharsets.UTF_8);
@@ -388,14 +425,34 @@ final class EtlWorkerProtocol {
                 if (multiSink() || diagnosticsSnapshot != null || rejectPlan != null) {
                     EtlResultFrameBudget.validate(raw, payloadExpectation());
                 }
+            } else if ("LOG".equals(type)) {
+                EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                        "level", "nodeId", "message");
+                EtlGraphContract.text(frame, "level", 16, false);
+                EtlGraphContract.text(frame, "nodeId", 128, true);
+                EtlGraphContract.text(frame, "message", 2048, true);
+            } else if ("PROGRESS".equals(type)) {
+                EtlGraphContract.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq",
+                        "nodeId", "rowsRead", "rowsWritten", "durationMs");
+                EtlGraphContract.text(frame, "nodeId", 128, false);
+                number(frame, "rowsRead", 0);
+                number(frame, "rowsWritten", 0);
+                number(frame, "durationMs", 0);
             } else if ("REJECT_PUBLISH".equals(type) || "REJECT_PUBLISHED".equals(type)) {
                 if (rejectPlan == null) throw invalid();
                 requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "artifact");
                 EtlRejectRoleFrameBudget.validate(raw);
                 frame.set("artifact", EtlRejectArtifactContract.descriptor(frame.get("artifact"), rejectPlan));
             } else if (multiSink() && ("BEFORE_COMMIT".equals(type) || "AFTER_COMMIT".equals(type))) {
-                // EXP-11D: one eight-field commit boundary per sink, in ascending sink order.
-                requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "sinkNodeId");
+                // EXP-11D / R5-B6: one commit boundary per sink in ascending sink order; v7 FILE_SINK AFTER_COMMIT also carries artifact descriptor.
+                String peekSink = frame.path("sinkNodeId").asText("");
+                EtlArtifactFormat dagFileFormat = "AFTER_COMMIT".equals(type) ? sinkFileFormats.get(peekSink) : null;
+                if (dagFileFormat != null) {
+                    requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "sinkNodeId", "artifact");
+                    frame.set("artifact", EtlFileOutputContract.descriptor(frame.get("artifact"), dagFileFormat));
+                } else {
+                    requiredFields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "seq", "sinkNodeId");
+                }
                 String sinkNodeId = EtlGraphContract.text(frame, "sinkNodeId", 128, false);
                 if (sinkIndex >= sinkNodeIds.size() || !sinkNodeIds.get(sinkIndex).equals(sinkNodeId)) throw invalid();
                 if ("AFTER_COMMIT".equals(type)) sinkIndex++;
@@ -488,7 +545,10 @@ final class EtlWorkerProtocol {
      */
     static void validateSinkSection(JsonNode frame, java.util.List<String> expectedSinkIds) throws IOException {
         JsonNode sinks = frame.get("sinks");
-        if (sinks == null || !sinks.isArray() || sinks.size() < 2 || sinks.size() > 4) throw invalid();
+        int minSinks = (expectedSinkIds != null && expectedSinkIds.size() == 1) ? 1 : 2;
+        int maxSinks = (expectedSinkIds != null && expectedSinkIds.size() > 4)
+                ? EtlRouteOutboundContract.MAX_V7_SINKS : 4;
+        if (sinks == null || !sinks.isArray() || sinks.size() < minSinks || sinks.size() > maxSinks) throw invalid();
         if (expectedSinkIds != null && sinks.size() != expectedSinkIds.size()) throw invalid();
         String previous = "";
         long readRows = 0;
@@ -496,6 +556,7 @@ final class EtlWorkerProtocol {
         long valueBytes = 0;
         int committed = 0;
         int uncommitted = 0;
+        int partial = 0;
         int unknown = 0;
         int index = 0;
         for (JsonNode sink : sinks) {
@@ -513,7 +574,7 @@ final class EtlWorkerProtocol {
             boolean valid = "SUCCEEDED".equals(status)
                     ? "COMMITTED".equals(target) && "NONE".equals(code)
                     : "FAILED".equals(status)
-                    ? set("NOT_STARTED", "ROLLED_BACK").contains(target) && !"NONE".equals(code)
+                    ? set("NOT_STARTED", "ROLLED_BACK", "PARTIALLY_COMMITTED").contains(target) && !"NONE".equals(code)
                     : "NOT_STARTED".equals(status)
                     ? "NOT_STARTED".equals(target) && "NONE".equals(code)
                     : "COMMIT_OUTCOME_UNKNOWN".equals(status) && "UNKNOWN".equals(target) && !"NONE".equals(code);
@@ -525,7 +586,10 @@ final class EtlWorkerProtocol {
             if ("NOT_STARTED".equals(status) && (sinkRead != 0 || sinkBatched != 0 || sinkBytes != 0)) throw invalid();
             if ("SUCCEEDED".equals(status)) committed++;
             else if ("COMMIT_OUTCOME_UNKNOWN".equals(status)) unknown++;
-            else uncommitted++;
+            else {
+                uncommitted++;
+                if ("PARTIALLY_COMMITTED".equals(target)) partial++;
+            }
             readRows += sinkRead;
             batchedRows += sinkBatched;
             valueBytes += sinkBytes;
@@ -536,7 +600,7 @@ final class EtlWorkerProtocol {
         String frameTarget = string(frame, "targetState");
         if ("COMMITTED".equals(frameTarget) && committed != sinks.size()) throw invalid();
         if ("PARTIALLY_COMMITTED".equals(frameTarget)
-                && (!"FAILED".equals(frameStatus) || committed < 1 || uncommitted < 1 || unknown != 0)) throw invalid();
+                && (!"FAILED".equals(frameStatus) || ((committed < 1 || uncommitted < 1) && partial < 1) || unknown != 0)) throw invalid();
         if ("UNKNOWN".equals(frameTarget) && unknown < 1) throw invalid();
         if ("PARTIALLY_COMMITTED".equals(frameTarget)) {
             String firstFailure = null;

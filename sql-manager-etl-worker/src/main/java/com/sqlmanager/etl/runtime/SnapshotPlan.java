@@ -113,56 +113,30 @@ final class SnapshotPlan {
                 allowed.add("watermarkMode");
             }
             if (node.has("deleteFlagColumn")) allowed.add("deleteFlagColumn");
+            if (node.has("kind") && "JDBC_SOURCE".equals(node.path("kind").asText())) allowed.add("kind");
             WorkerJson.fields(node, allowed.toArray(new String[0]));
         } else WorkerJson.fields(node, "nodeId", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table", "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns", "primaryKeys");
         String nodeId = nodeId(node, "nodeId");
         long connectionId = WorkerJson.integer(node, "connectionId", 1, Long.MAX_VALUE);
         String configHash = WorkerJson.hex(node, "configurationHash");
         String dialect = WorkerJson.text(node, "dialect", 16, false);
-        JdbcDialect jdbcDialect = switch (dialect) {
-            case "MYSQL" -> JdbcDialect.MYSQL8;
-            case "TIDB", "OCEANBASE", "GBASE8A" -> JdbcDialect.MYSQL8;
-            case "POSTGRESQL" -> JdbcDialect.POSTGRESQL16;
-            case "KINGBASE", "OPENGAUSS", "ANTDB", "POLARDB_PG" -> JdbcDialect.POSTGRESQL16;
-            default -> throw WorkerJson.invalid();
-        };
+        JdbcDialect jdbcDialect = JdbcDialect.fromProtocolName(dialect);
+        if (jdbcDialect == null) throw WorkerJson.invalid();
         int major = (int) WorkerJson.integer(node, "serverMajorVersion", 1, Integer.MAX_VALUE);
-        if (major != (jdbcDialect == JdbcDialect.MYSQL8 ? 8 : 16)) throw WorkerJson.invalid();
+        if (jdbcDialect == JdbcDialect.MYSQL8 && major != 8) throw WorkerJson.invalid();
+        if (jdbcDialect == JdbcDialect.POSTGRESQL16 && major != 16) throw WorkerJson.invalid();
         String catalog = WorkerJson.identifier(node, "catalog", false);
-        String schema = WorkerJson.identifier(node, "schema", jdbcDialect == JdbcDialect.MYSQL8);
+        String schema = WorkerJson.identifier(node, "schema", jdbcDialect.usesCatalogAsSchema());
         if (jdbcDialect == JdbcDialect.MYSQL8 && !schema.isEmpty()) throw WorkerJson.invalid();
         String name = WorkerJson.identifier(node, "table", false);
-        List<JdbcColumn> columns = new ArrayList<>();
         Map<String, JsonNode> metadata = new LinkedHashMap<>();
-        for (JsonNode column : WorkerJson.array(node, "columns", 1, 512)) {
-            WorkerJson.fields(column, "name", "sqlType", "typeName", "precision", "scale", "nullable", "autoIncrement", "generated", "defaultPresent", "unsigned", "type");
-            String columnName = WorkerJson.identifier(column, "name", false);
-            int sqlType = (int) WorkerJson.integer(column, "sqlType", Integer.MIN_VALUE, Integer.MAX_VALUE);
-            String typeName = WorkerJson.text(column, "typeName", 256, false);
-            int precision = (int) WorkerJson.integer(column, "precision", Integer.MIN_VALUE, Integer.MAX_VALUE);
-            int scale = (int) WorkerJson.integer(column, "scale", Integer.MIN_VALUE, Integer.MAX_VALUE);
-            boolean nullable = WorkerJson.bool(column, "nullable");
-            boolean autoIncrement = WorkerJson.bool(column, "autoIncrement");
-            WorkerJson.bool(column, "generated");
-            WorkerJson.bool(column, "defaultPresent");
-            boolean unsigned = WorkerJson.bool(column, "unsigned");
-            if (unsigned != typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED")) throw WorkerJson.invalid();
-            String type = WorkerJson.text(column, "type", 32, false);
-            FieldDefinition field = null;
-            if (!"UNSUPPORTED".equals(type)) {
-                ValueType valueType = ValueType.valueOf(type);
-                field = new FieldDefinition(columnName, valueType, nullable,
-                        valueType == ValueType.DECIMAL ? precision : null, valueType == ValueType.DECIMAL ? scale : null);
-            }
-            if (metadata.put(columnName, column) != null) throw WorkerJson.invalid();
-            columns.add(new JdbcColumn(columnName, nullable, field, sqlType, typeName, precision, scale, autoIncrement));
-        }
+        List<JdbcColumn> columns = columns(node, metadata);
         List<String> keys = new ArrayList<>();
         for (JsonNode key : WorkerJson.array(node, "primaryKeys", 1, 16)) {
             if (!key.isTextual() || !metadata.containsKey(key.textValue())) throw WorkerJson.invalid();
             keys.add(key.textValue());
         }
-        JdbcTable table = new JdbcTable(jdbcDialect, jdbcDialect == JdbcDialect.MYSQL8 ? catalog : schema, name, columns, keys);
+        JdbcTable table = new JdbcTable(jdbcDialect, jdbcDialect.usesCatalogAsSchema() ? catalog : schema, name, columns, keys);
         List<String> watermarkColumns = new ArrayList<>();
         String watermarkMode = null;
         if (source && node.has("watermarkMode")) {
@@ -189,6 +163,34 @@ final class SnapshotPlan {
                 WorkerJson.text(node, "driverName", 256, false), WorkerJson.text(node, "driverVersion", 256, false),
                 major, source ? WorkerJson.text(node, "whereCondition", 1024, true) : "", table, Map.copyOf(metadata),
                 watermarkColumns, watermarkMode, deleteFlagColumn);
+    }
+
+    static List<JdbcColumn> columns(JsonNode node, Map<String, JsonNode> metadata) throws IOException {
+        List<JdbcColumn> columns = new ArrayList<>();
+        for (JsonNode column : WorkerJson.array(node, "columns", 1, 512)) {
+            WorkerJson.fields(column, "name", "sqlType", "typeName", "precision", "scale", "nullable", "autoIncrement", "generated", "defaultPresent", "unsigned", "type");
+            String columnName = WorkerJson.identifier(column, "name", false);
+            int sqlType = (int) WorkerJson.integer(column, "sqlType", Integer.MIN_VALUE, Integer.MAX_VALUE);
+            String typeName = WorkerJson.text(column, "typeName", 256, false);
+            int precision = (int) WorkerJson.integer(column, "precision", Integer.MIN_VALUE, Integer.MAX_VALUE);
+            int scale = (int) WorkerJson.integer(column, "scale", Integer.MIN_VALUE, Integer.MAX_VALUE);
+            boolean nullable = WorkerJson.bool(column, "nullable");
+            boolean autoIncrement = WorkerJson.bool(column, "autoIncrement");
+            WorkerJson.bool(column, "generated");
+            WorkerJson.bool(column, "defaultPresent");
+            boolean unsigned = WorkerJson.bool(column, "unsigned");
+            if (unsigned != typeName.toUpperCase(Locale.ROOT).contains("UNSIGNED")) throw WorkerJson.invalid();
+            String type = WorkerJson.text(column, "type", 32, false);
+            FieldDefinition field = null;
+            if (!"UNSUPPORTED".equals(type)) {
+                ValueType valueType = ValueType.valueOf(type);
+                field = new FieldDefinition(columnName, valueType, nullable,
+                        valueType == ValueType.DECIMAL ? precision : null, valueType == ValueType.DECIMAL ? scale : null);
+            }
+            if (metadata.put(columnName, column) != null) throw WorkerJson.invalid();
+            columns.add(new JdbcColumn(columnName, nullable, field, sqlType, typeName, precision, scale, autoIncrement));
+        }
+        return columns;
     }
 
     private static List<JdbcBatchPlan.Mapping> mappings(FrozenTable source, FrozenTable sink, ArrayNode mappings) throws IOException {

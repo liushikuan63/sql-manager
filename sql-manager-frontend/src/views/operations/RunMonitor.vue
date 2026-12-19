@@ -21,6 +21,20 @@
     </form>
 
     <p v-if="error" class="monitor-error" role="alert">{{ error }}</p>
+    <div v-if="selectedRunIds.length > 0" class="batch-action-bar" data-testid="run-batch-bar">
+      <span>{{ t('batch.selectedCount', { count: selectedRunIds.length }) }}</span>
+      <el-button
+        v-if="userStore.canOperate"
+        size="small"
+        type="warning"
+        :loading="batchRunning"
+        data-testid="run-batch-cancel-btn"
+        @click="batchCancelSelectedRuns"
+      >
+        {{ t('batch.cancelActiveRuns') }}
+      </el-button>
+      <el-button size="small" text @click="selectedRunIds = []">{{ t('batch.clearSelection') }}</el-button>
+    </div>
     <div class="monitor-table-panel" :aria-busy="loading">
       <div class="monitor-table-scroll" role="region" :aria-label="t('operations.title')" tabindex="0">
         <table class="monitor-table">
@@ -38,6 +52,14 @@
           <tbody>
             <tr v-for="row in records" :key="row.id">
               <td class="monitor-job-cell">
+                <input
+                  v-if="userStore.canOperate"
+                  type="checkbox"
+                  class="monitor-row-check"
+                  :checked="selectedRunIds.includes(row.id)"
+                  :aria-label="t('batch.selectItem')"
+                  @change="toggleRunSelection(row.id, $event.target.checked)"
+                />
                 <router-link :to="runLocation(row)" :aria-label="t('operations.openRun', { name: row.flowName || row.flowId })" :title="row.flowName || row.flowId">{{ row.flowName || row.flowId }}</router-link>
                 <code class="monitor-run-id" :title="row.id">{{ shortId(row.id) }}</code>
               </td>
@@ -87,6 +109,40 @@ const status = ref('')
 const appliedQuery = ref('')
 const appliedStatus = ref('')
 const now = ref(Date.now())
+const selectedRunIds = ref([])
+const batchRunning = ref(false)
+function toggleRunSelection(id, checked) {
+  if (checked) {
+    if (!selectedRunIds.value.includes(id)) selectedRunIds.value.push(id)
+  } else {
+    selectedRunIds.value = selectedRunIds.value.filter(x => x !== id)
+  }
+}
+async function batchCancelSelectedRuns() {
+  if (selectedRunIds.value.length === 0 || batchRunning.value) return
+  const targets = records.value.filter(r => selectedRunIds.value.includes(r.id) && (activeStatuses.has(r.status) || r.status === 'QUEUED'))
+  if (targets.length === 0) {
+    selectedRunIds.value = []
+    return
+  }
+  batchRunning.value = true
+  try {
+    const etlApi = await import('@/api/etl')
+    if (typeof etlApi.cancelEtlRun === 'function') {
+      for (const row of targets) {
+        try {
+          await etlApi.cancelEtlRun(row.id)
+        } catch {
+          // continue cancelling remaining selected active runs
+        }
+      }
+    }
+    selectedRunIds.value = []
+    await loadRuns()
+  } finally {
+    batchRunning.value = false
+  }
+}
 const dateFormatter = computed(() => new Intl.DateTimeFormat(locale.value, {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
 }))

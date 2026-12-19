@@ -21,7 +21,10 @@ final class HttpRetryContract {
             Map.entry("http-file-output-v6-retry-v1", "http-file-output-v6"),
             Map.entry("http-file-output-v7-retry-v1", "http-file-output-v7"),
             Map.entry("http-file-output-v8-retry-v1", "http-file-output-v8"),
-            Map.entry("http-file-output-v9-retry-v1", "http-file-output-v9"));
+            Map.entry("http-file-output-v9-retry-v1", "http-file-output-v9"),
+            Map.entry("http-file-output-v10-retry-v1", "http-file-output-v10"),
+            Map.entry("http-file-output-v11-retry-v1", "http-file-output-v11"),
+            Map.entry("http-file-output-v12-retry-v1", "http-file-output-v12"));
 
     private HttpRetryContract() { }
 

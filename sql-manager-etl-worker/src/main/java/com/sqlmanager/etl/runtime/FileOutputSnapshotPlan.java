@@ -44,6 +44,7 @@ final class FileOutputSnapshotPlan {
                 || "file-output-v3".equals(capability) || "file-output-v4".equals(capability)
                 || "file-output-v5".equals(capability) || "file-output-v6".equals(capability)
                 || "file-output-v7".equals(capability) || "file-output-v8".equals(capability) || "file-output-v9".equals(capability)
+                || "file-output-v10".equals(capability) || "file-output-v11".equals(capability) || "file-output-v12".equals(capability)
                 || httpSource(capability);
     }
 
@@ -52,14 +53,16 @@ final class FileOutputSnapshotPlan {
         return "http-file-output-v1".equals(capability) || "http-file-output-v2".equals(capability)
                 || "http-file-output-v3".equals(capability) || "http-file-output-v4".equals(capability)
                 || "http-file-output-v5".equals(capability) || "http-file-output-v6".equals(capability)
-                || "http-file-output-v7".equals(capability) || "http-file-output-v8".equals(capability) || "http-file-output-v9".equals(capability);
+                || "http-file-output-v7".equals(capability) || "http-file-output-v8".equals(capability) || "http-file-output-v9".equals(capability)
+                || "http-file-output-v10".equals(capability) || "http-file-output-v11".equals(capability) || "http-file-output-v12".equals(capability);
     }
 
     static boolean valueTransforms(String capability) {
         capability = HttpRetryContract.baseCapability(capability);
         return "file-output-v3".equals(capability) || "file-output-v4".equals(capability)
                 || "http-file-output-v3".equals(capability) || "http-file-output-v4".equals(capability)
-                || "file-output-v8".equals(capability) || "http-file-output-v8".equals(capability);
+                || "file-output-v8".equals(capability) || "http-file-output-v8".equals(capability)
+                || "file-output-v11".equals(capability) || "http-file-output-v11".equals(capability);
     }
 
     static FileOutputFormat outputFormat(String capability, String format) throws IOException {
@@ -76,6 +79,10 @@ final class FileOutputSnapshotPlan {
                 || "file-output-v8".equals(capability) || "http-file-output-v8".equals(capability)
                 || "file-output-v9".equals(capability) || "http-file-output-v9".equals(capability))
                 && "NDJSON".equals(format)) return FileOutputFormat.NDJSON;
+        if (("file-output-v10".equals(capability) || "http-file-output-v10".equals(capability)
+                || "file-output-v11".equals(capability) || "http-file-output-v11".equals(capability)
+                || "file-output-v12".equals(capability) || "http-file-output-v12".equals(capability))
+                && "XLSX".equals(format)) return FileOutputFormat.XLSX;
         throw WorkerJson.invalid();
     }
 
@@ -205,11 +212,16 @@ final class FileOutputSnapshotPlan {
 
     RecordSource source(String root, HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, Metrics metrics,
                         NodeMetrics nodeMetrics) {
+        return source(root, policy, java.util.Map.of(), hooks, startedNanos, metrics, nodeMetrics);
+    }
+
+    RecordSource source(String root, HttpEndpointPolicy policy, java.util.Map<String, String> secrets,
+                        ExecutionHooks hooks, long startedNanos, Metrics metrics, NodeMetrics nodeMetrics) {
         if (isHttpSource() ? root != null || policy == null : root == null || policy != null) {
             throw new IllegalArgumentException("INVALID_SOURCE_BOOTSTRAP");
         }
         RecordSource checked = httpInput != null
-                ? httpInput.source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds)
+                ? httpInput.source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds, secrets)
                 : fileInput().open(root);
         checked = ObservedRecordSource.wrap(checked, nodeMetrics, sourceNodeId, isHttpSource() ? "HTTP_SOURCE" : "FILE_SOURCE");
         TransformChain.Execution execution = transform.execution(nodeMetrics);

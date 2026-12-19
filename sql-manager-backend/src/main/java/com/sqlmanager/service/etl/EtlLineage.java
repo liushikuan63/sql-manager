@@ -168,7 +168,7 @@ public final class EtlLineage {
         }
         if (sources.isEmpty()) { return null; }
         JsonNode manySinks = plan.get("sinks");
-        boolean multiSink = manySinks != null && manySinks.isArray() && manySinks.size() >= 2;
+        boolean multiSink = manySinks != null && manySinks.isArray() && manySinks.size() >= 1;
         JsonNode sink = null;
         String sinkNode = null;
         JsonNode mappings = null;
@@ -187,8 +187,24 @@ public final class EtlLineage {
         JsonNode steps = plan.get("steps");
         Set<Edge> edges = new LinkedHashSet<Edge>();
         if (steps == null || !steps.isArray() || steps.size() == 0) {
+            if (multiSink) {
+                for (JsonNode entry : manySinks) {
+                    String node = entry.path("nodeId").asText("");
+                    JsonNode entryMappings = entry.get("mappings");
+                    if (node.isEmpty() || entryMappings == null || !entryMappings.isArray() || entryMappings.size() < 1) {
+                        return null;
+                    }
+                    Map<String, String> ports = parents.get(node);
+                    String parent = ports == null ? null : ports.get("in");
+                    if (parent == null || !sources.containsKey(parent)) { return null; }
+                    List<Edge> stage = sinkEdges(parent, sources.get(parent), null, entry, node, entryMappings);
+                    if (stage == null) { return null; }
+                    edges.addAll(stage);
+                }
+                return new ArrayList<Edge>(edges);
+            }
             // Protocol 1 plans freeze one MAP between the source table and the sink table.
-            if (multiSink || sources.size() != 1) { return null; }
+            if (sources.size() != 1) { return null; }
             String sourceNode = sources.keySet().iterator().next();
             return sinkEdges(sourceNode, sources.get(sourceNode), null, sink, sinkNode, mappings);
         }
@@ -379,6 +395,100 @@ public final class EtlLineage {
                     edges.add(new Edge(parentSecondary, from, nodeId, to, DERIVED));
                     resolved.add(to);
                 }
+            }
+            return covers(output, resolved);
+        }
+        if ("ROUTE".equals(kind)) {
+            for (JsonNode field : output) {
+                String name = field.path("name").asText("");
+                if (name.isEmpty() || byName(input, name) == null) { return false; }
+                edges.add(new Edge(parentMain, name, nodeId, name, PASSTHROUGH));
+                resolved.add(name);
+            }
+            return covers(output, resolved);
+        }
+        if (EtlP5TransformContract.MASK.equals(kind)) {
+            Set<String> masked = new HashSet<String>();
+            JsonNode rules = config.get("rules");
+            if (rules != null && rules.isArray()) {
+                for (JsonNode rule : rules) {
+                    String f = rule.path("field").asText("");
+                    if (!f.isEmpty()) masked.add(f);
+                }
+            }
+            for (JsonNode field : output) {
+                String name = field.path("name").asText("");
+                if (name.isEmpty() || byName(input, name) == null) { return false; }
+                edges.add(new Edge(parentMain, name, nodeId, name, masked.contains(name) ? DERIVED : PASSTHROUGH));
+                resolved.add(name);
+            }
+            return covers(output, resolved);
+        }
+        if (EtlP5TransformContract.EXPRESSION.equals(kind)) {
+            Set<String> targets = new HashSet<String>();
+            JsonNode rules = config.get("rules");
+            if (rules != null && rules.isArray()) {
+                for (JsonNode rule : rules) {
+                    String t = rule.path("targetField").asText("");
+                    if (!t.isEmpty()) targets.add(t);
+                }
+            }
+            for (JsonNode field : output) {
+                String name = field.path("name").asText("");
+                if (name.isEmpty()) { return false; }
+                if (byName(input, name) != null && !targets.contains(name)) {
+                    edges.add(new Edge(parentMain, name, nodeId, name, PASSTHROUGH));
+                } else {
+                    String fallbackSrc = input.size() > 0 ? input.get(0).path("name").asText("") : "";
+                    if (fallbackSrc.isEmpty()) { return false; }
+                    edges.add(new Edge(parentMain, byName(input, name) != null ? name : fallbackSrc, nodeId, name, DERIVED));
+                }
+                resolved.add(name);
+            }
+            return covers(output, resolved);
+        }
+        if (EtlP5TransformContract.JSON_EXTRACT.equals(kind)) {
+            Map<String, String> extractedFrom = new LinkedHashMap<String, String>();
+            String defaultSrc = config.path("sourceField").asText("");
+            JsonNode exts = config.get("extractions");
+            if (exts != null && exts.isArray()) {
+                for (JsonNode ext : exts) {
+                    String src = ext.path("sourceField").asText(defaultSrc);
+                    String target = ext.path("targetField").asText("");
+                    if (!src.isEmpty() && !target.isEmpty()) extractedFrom.put(target, src);
+                }
+            }
+            for (JsonNode field : output) {
+                String name = field.path("name").asText("");
+                if (name.isEmpty()) { return false; }
+                String src = extractedFrom.get(name);
+                if (src != null && byName(input, src) != null) {
+                    edges.add(new Edge(parentMain, src, nodeId, name, DERIVED));
+                } else if (byName(input, name) != null) {
+                    edges.add(new Edge(parentMain, name, nodeId, name, PASSTHROUGH));
+                } else {
+                    return false;
+                }
+                resolved.add(name);
+            }
+            return covers(output, resolved);
+        }
+        if (EtlP5TransformContract.UNNEST.equals(kind)) {
+            String srcField = config.path("sourceField").asText("");
+            String targetField = config.path("targetField").asText("");
+            String indexField = config.path("indexField").asText("");
+            if (srcField.isEmpty() || byName(input, srcField) == null) { return false; }
+            for (JsonNode field : output) {
+                String name = field.path("name").asText("");
+                if (name.isEmpty()) { return false; }
+                if (name.equals(targetField) || (!indexField.isEmpty() && name.equals(indexField))) {
+                    edges.add(new Edge(parentMain, srcField, nodeId, name, DERIVED));
+                } else if (byName(input, name) != null) {
+                    edges.add(new Edge(parentMain, name, nodeId, name, PASSTHROUGH));
+                } else {
+                    return false;
+                }
+                resolved.add(name);
             }
             return covers(output, resolved);
         }

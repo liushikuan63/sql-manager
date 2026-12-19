@@ -8,16 +8,16 @@ import org.springframework.stereotype.Component;
 
 import javax.annotation.PostConstruct;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.HashMap;
-import java.util.Map;
-import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 /**
  * JWT 工具类
- * - 生成 Token（包含 userId、username、role）
+ * - 生成 Token（包含 userId、username、role、tokenVersion）
  * - 解析 Token
  * - 校验是否过期
  */
@@ -50,13 +50,21 @@ public class JwtUtil {
     }
 
     /**
-     * 生成 JWT Token
+     * 生成 JWT Token（兼容默认 tokenVersion = 0）
      */
     public String generateToken(Long userId, String username, String role) {
+        return generateToken(userId, username, role, 0);
+    }
+
+    /**
+     * 生成携带 tokenVersion 的 JWT Token
+     */
+    public String generateToken(Long userId, String username, String role, int tokenVersion) {
         Map<String, Object> claims = new HashMap<>();
         claims.put("userId", userId);
         claims.put("username", username);
         claims.put("role", role);
+        claims.put("tokenVersion", tokenVersion);
 
         return Jwts.builder()
                 .setClaims(claims)

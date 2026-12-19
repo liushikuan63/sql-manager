@@ -81,3 +81,13 @@ export function getValidationRepairs(reportId, { silent = false } = {}) {
 export function getValidationRepair(repairId, { silent = false } = {}) {
   return request({ url: `/validation/repairs/${repairId}`, method: 'get', silent })
 }
+
+/** R8-B12: Free dual-table validation decoupled from migration tasks. */
+export function runStandaloneValidation(data) {
+  return request({ url: '/validation/standalone', method: 'post', data })
+}
+
+/** R8-B12: Export read-only repair SQL artifact (never auto-applied). */
+export function getValidationRepairSql(jobId) {
+  return request({ url: `/validation/jobs/${encodeURIComponent(jobId)}/repair-sql`, method: 'get' })
+}

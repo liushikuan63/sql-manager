@@ -78,6 +78,21 @@ export function validateFlow(id, expectedRevision, environmentCode) {
     data: { expectedRevision, ...(environmentCode == null ? {} : { environmentCode }) }, silent: true })
 }
 
+/** B04: read-only unsaved draft contract check & preview preflight compilation. */
+export function validateDraftDefinition(definition) {
+  return request({ url: '/etl/drafts/validate', method: 'post', data: { definition }, silent: true })
+}
+
+export function compileDraftPreview(definition, nodeId, budgets) {
+  return request({ url: '/etl/drafts/preview-compile', method: 'post',
+    data: { definition, nodeId, ...(budgets ? { budgets } : {}) }, silent: true })
+}
+
+/** B08: read-only ETL engine runtime metrics (schema version, worker pool, notify channel). */
+export function getEtlRuntimeMetrics() {
+  return request({ url: '/etl/runtime/metrics', method: 'get', silent: true })
+}
+
 /** Deployment identity is read-only; an unresolved deployment never becomes a fabricated code. */
 export function getEtlEnvironment() {
   return request({ url: '/etl/environment', method: 'get', silent: true })
@@ -215,4 +230,20 @@ export function getFlowLineage(id, params = {}) {
 /** EXP-14B read-only field lineage bound to one run's frozen version identity. */
 export function getEtlRunLineage(runId, params = {}) {
   return request({ url: `/etl/runs/${segment(runId)}/lineage`, method: 'get', params, silent: true })
+}
+
+/** R5-B3: silent credential listing for DAG secretRef autocomplete. */
+export function listEtlSecrets(params = { scopeType: 'GLOBAL' }) {
+  const query = params && params.scopeType ? params : { scopeType: 'GLOBAL', ...(params || {}) }
+  return request({ url: '/secrets', method: 'get', params: query, silent: true })
+}
+
+/** R8-B12: Durable post-run reconciliation report bound to runId. */
+export function getEtlRunReconciliation(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${segment(runId)}/reconciliation`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+/** R8-B12: Trigger post-run reconciliation on demand for one run. */
+export function triggerEtlRunReconciliation(runId) {
+  return request({ url: `/etl/runs/${segment(runId)}/reconciliation`, method: 'post', data: {}, silent: true })
 }

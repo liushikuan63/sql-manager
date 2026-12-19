@@ -75,7 +75,21 @@ public final class HttpRecordSource implements RecordSource {
     public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
                             long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy,
                             ExecutionHooks hooks, long deadlineNanos) {
-        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, 0, () -> false);
+        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos, java.util.Map.of());
+    }
+
+    public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
+                            long maxBytes, int maxPages, int maxRetries, HttpEndpointPolicy policy,
+                            ExecutionHooks hooks, long deadlineNanos, java.util.Map<String, String> extraHeaders) {
+        this(url, schema, limits, format, maxBytes, maxPages, maxRetries, policy, hooks, deadlineNanos,
+                (target, timeout) -> {
+                    PinnedHttpTransport delegate = new PinnedHttpTransport(target, timeout, extraHeaders);
+                    return new Transport() {
+                        @Override public PinnedHttpTransport.Response execute() throws IOException { return delegate.execute(); }
+                        @Override public void cancel() { delegate.cancel(); }
+                        @Override public void close() throws IOException { delegate.close(); }
+                    };
+                }, 0, () -> false);
     }
 
     public HttpRecordSource(String url, RecordSchema schema, RecordFileLimits limits, FileRecordSource.Format format,
@@ -211,6 +225,7 @@ public final class HttpRecordSource implements RecordSource {
                 case CSV -> new CsvRecordCodec().read(input, schema, limits, checkedConsumer::accept);
                 case JSON_ARRAY -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.ARRAY, checkedConsumer::accept);
                 case NDJSON -> new JsonRecordCodec().read(input, schema, limits, JsonRecordCodec.InputFormat.NDJSON, checkedConsumer::accept);
+                case XLSX -> FileRecordSource.readXlsx(input, schema, limits, checkedConsumer::accept);
             }
         } catch (IOException failure) {
             if (counted.overLimit) throw io("HTTP_BODY_LIMIT");

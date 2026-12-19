@@ -28,6 +28,9 @@
       </el-descriptions>
     </el-card>
 
+    <!-- 项目成员与 ACL 管理 -->
+    <ProjectMembersPanel v-if="projectId" :project-id="projectId" :can-manage="canOperate" />
+
     <!-- 任务列表 -->
     <el-card shadow="never" class="task-card">
       <template #header>
@@ -294,6 +297,7 @@ import { useUserStore } from '@/stores/user'
 import { subscribeRealtime } from '@/utils/realtime'
 import { formatNumber, formatDuration } from '@/utils/format'
 import ProjectEditDialog from './ProjectEditDialog.vue'
+import ProjectMembersPanel from './ProjectMembersPanel.vue'
 
 const route = useRoute()
 const router = useRouter()

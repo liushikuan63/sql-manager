@@ -7,37 +7,50 @@
   <div class="type-mapping">
     <!-- 搜索栏 -->
     <el-card shadow="never" class="search-card">
-      <el-row :gutter="16" align="middle">
-        <el-col :span="5">
-          <el-select v-model="searchParams.srcDbType" :placeholder="t('typeMapping.sourceDatabase')" clearable @change="loadData">
+      <el-row :gutter="12" align="middle">
+        <el-col :xs="24" :sm="8" :md="5">
+          <el-select v-model="searchParams.srcDbType" :placeholder="t('typeMapping.sourceDatabase')" clearable style="width: 100%" @change="loadData">
             <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </el-col>
-        <el-col :span="5">
-          <el-select v-model="searchParams.destDbType" :placeholder="t('typeMapping.targetDatabase')" clearable @change="loadData">
+        <el-col :xs="24" :sm="8" :md="5">
+          <el-select v-model="searchParams.destDbType" :placeholder="t('typeMapping.targetDatabase')" clearable style="width: 100%" @change="loadData">
             <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
           </el-select>
         </el-col>
-        <el-col :span="4">
+        <el-col :xs="12" :sm="4" :md="4">
           <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
         </el-col>
-        <el-col :span="10" style="text-align: right">
+        <el-col :xs="12" :sm="4" :md="10" style="text-align: right">
           <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('typeMapping.add') }}</el-button>
         </el-col>
       </el-row>
     </el-card>
 
-    <!-- 方向覆盖快捷筛选：一眼看出可执行迁移方向与规则条数，点击即筛选 -->
+    <!-- 方向覆盖快捷筛选：默认仅聚合已配置方向，避免 306 格零值墙；可一键展开全量矩阵 -->
     <el-card shadow="never" class="direction-card">
       <div class="direction-header">
-        <span class="direction-title">{{ t('typeMapping.directionMatrix') }}</span>
-        <span class="direction-hint">{{ t('typeMapping.directionHint') }}</span>
+        <div class="direction-header-main">
+          <span class="direction-title">{{ t('typeMapping.directionMatrix') }}</span>
+          <el-tag size="small" type="info" effect="plain">
+            {{ t('typeMapping.configuredCount', { count: configuredDirectionTotal }) }}
+          </el-tag>
+          <span class="direction-hint">{{ t('typeMapping.directionHint') }}</span>
+        </div>
+        <div class="direction-header-actions">
+          <el-button v-if="searchParams.srcDbType || searchParams.destDbType" link size="small" @click="clearDirectionFilter">
+            {{ t('typeMapping.clearFilter') }}
+          </el-button>
+          <el-button link type="primary" size="small" data-testid="toggle-all-directions" @click="showAllDirections = !showAllDirections">
+            {{ showAllDirections ? t('typeMapping.onlyConfigured') : t('typeMapping.showAllMatrix') }}
+          </el-button>
+        </div>
       </div>
-      <div class="direction-grid">
-        <div v-for="src in dbTypeOptions" :key="src.value" class="direction-row">
-          <span class="direction-source">{{ src.label }}</span>
+      <div v-if="visibleDirectionRows.length" class="direction-grid">
+        <div v-for="row in visibleDirectionRows" :key="row.src.value" class="direction-row">
+          <span class="direction-source">{{ row.src.label }}</span>
           <el-tooltip
-            v-for="dest in destOptions(src.value)"
+            v-for="dest in row.dests"
             :key="dest.value"
             :content="t('typeMapping.directionTooltip', { count: dest.count })"
             placement="top"
@@ -45,8 +58,8 @@
             <button
               type="button"
               class="direction-cell"
-              :class="{ 'is-selected': isCurrentDirection(src.value, dest.value), 'is-empty': dest.count === 0 }"
-              @click="selectDirection(src.value, dest.value)"
+              :class="{ 'is-selected': isCurrentDirection(row.src.value, dest.value), 'is-empty': dest.count === 0 }"
+              @click="selectDirection(row.src.value, dest.value)"
             >
               <span class="direction-cell-label">{{ dest.label }}</span>
               <span class="direction-cell-count">{{ dest.count }}</span>
@@ -54,6 +67,7 @@
           </el-tooltip>
         </div>
       </div>
+      <p v-else class="direction-empty-hint">{{ t('typeMapping.noConfiguredDirections') }}</p>
     </el-card>
 
     <!-- 规则列表 -->
@@ -179,6 +193,7 @@ const formRef = ref(null)
 const DEFAULT_CUSTOM_PRIORITY = 400
 /** 方向规则条数：键为 `SRC->DEST`，数据来自运行时规则快照 */
 const directionCounts = ref({})
+const showAllDirections = ref(false)
 
 const searchParams = reactive({ srcDbType: '', destDbType: '', page: 1, size: 10 })
 const editForm = reactive({ srcDbType: 'MYSQL', destDbType: 'MYSQL', srcType: '', destType: '', priority: DEFAULT_CUSTOM_PRIORITY })
@@ -204,6 +219,27 @@ function destOptions(srcDbType) {
       label: opt.label,
       count: directionCounts.value[`${srcDbType}->${opt.value}`] || 0
     }))
+}
+
+const configuredDirectionTotal = computed(() =>
+  Object.values(directionCounts.value).filter(count => Number(count) > 0).length
+)
+
+const visibleDirectionRows = computed(() => {
+  const rows = []
+  for (const src of dbTypeOptions.value) {
+    const dests = destOptions(src.value)
+    const filtered = showAllDirections.value ? dests : dests.filter(item => item.count > 0 || isCurrentDirection(src.value, item.value))
+    if (filtered.length > 0) rows.push({ src, dests: filtered })
+  }
+  return rows
+})
+
+function clearDirectionFilter() {
+  searchParams.srcDbType = ''
+  searchParams.destDbType = ''
+  searchParams.page = 1
+  loadData()
 }
 
 function isCurrentDirection(srcDbType, destDbType) {
@@ -293,8 +329,7 @@ async function handleSubmit() {
       ElMessage.success(t('common.created'))
     }
     dialogVisible.value = false
-    loadDirections()
-    loadData()
+    await Promise.all([loadDirections(), loadData()])
   } catch (err) {
     // 错误提示已由 request.js 统一弹出，此处仅记录日志避免双重弹窗
     console.error('保存类型映射失败：', err)
@@ -314,8 +349,7 @@ async function handleDelete(row) {
   try {
     await deleteTypeMapping(row.id)
     ElMessage.success(t('common.deleted'))
-    loadDirections()
-    loadData()
+    await Promise.all([loadDirections(), loadData()])
   } catch (err) {
     console.error('删除类型映射失败：', err)
   }
@@ -329,12 +363,15 @@ onMounted(() => {
 
 <style scoped>
 .type-mapping { display: flex; flex-direction: column; gap: 16px; }
-.search-card :deep(.el-card__body) { padding-bottom: 0; }
+.search-card :deep(.el-card__body) { padding-bottom: 12px; }
 .priority-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.5; margin-top: 4px; }
 
-.direction-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 16px; }
+.direction-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 14px; }
+.direction-header-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+.direction-header-actions { display: flex; align-items: center; gap: 8px; }
 .direction-title { font-weight: 600; }
 .direction-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.direction-empty-hint { margin: 0; font-size: 13px; color: var(--el-text-color-secondary); }
 .direction-grid { display: flex; flex-direction: column; gap: 8px; }
 .direction-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .direction-source { width: 96px; font-size: 14px; color: var(--el-text-color-regular); flex: none; }

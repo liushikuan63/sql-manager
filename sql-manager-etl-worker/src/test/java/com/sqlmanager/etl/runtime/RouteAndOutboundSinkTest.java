@@ -1,0 +1,266 @@
+package com.sqlmanager.etl.runtime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.ExecutionResult;
+import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
+import com.sqlmanager.etl.connector.jdbc.RecordSource;
+import com.sqlmanager.etl.core.RecordSchema;
+import com.sqlmanager.etl.core.TypedRecord;
+import com.sun.net.httpserver.HttpServer;
+import org.junit.jupiter.api.Test;
+
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class RouteAndOutboundSinkTest {
+
+    private static final ExecutionHooks NOOP_HOOKS = new ExecutionHooks() {
+        @Override public void checkMayWrite() { }
+        @Override public CommitDecision beforeCommit() { return CommitDecision.ACKNOWLEDGED; }
+        @Override public void afterCommit() { }
+        @Override public void afterRollback() { }
+        @Override public void outcomeUnknown() { }
+    };
+
+    private static TypedRecord rec(RecordSchema schema, Object... values) {
+        return new TypedRecord(schema, List.of(values));
+    }
+
+    private static ArrayNode sampleFieldsJson() {
+        ArrayNode fields = WorkerJson.JSON.createArrayNode();
+        fields.addObject().put("name", "tier").put("type", "STRING").put("nullable", false).put("maxLength", 32);
+        fields.addObject().put("name", "amount").put("type", "INT64").put("nullable", false);
+        return fields;
+    }
+
+    private static ObjectNode routeConfig(String matchMode) {
+        ObjectNode cfg = WorkerJson.JSON.createObjectNode();
+        cfg.put("matchMode", matchMode);
+        cfg.put("defaultPort", "default");
+        ArrayNode cases = cfg.putArray("cases");
+        ObjectNode c0 = cases.addObject().put("port", "case_0").put("label", "VIP");
+        c0.putObject("predicate").put("op", "EQ").put("field", "tier").put("value", "VIP");
+        ObjectNode c1 = cases.addObject().put("port", "case_1").put("label", "HIGH");
+        c1.putObject("predicate").put("op", "GT").put("field", "amount").put("value", 100);
+        return cfg;
+    }
+
+    @Test
+    void routeOperatorFirstMatchAndAllMatch() throws Exception {
+        List<RecordSnapshotSupport.FieldSpec> specs = RecordSnapshotSupport.fields(sampleFieldsJson());
+        RecordSchema schema = RecordSnapshotSupport.schema(specs);
+
+        RouteOperator first = RouteOperator.compile(routeConfig("FIRST_MATCH"), specs, 65536);
+        RouteOperator all = RouteOperator.compile(routeConfig("ALL_MATCH"), specs, 65536);
+
+        TypedRecord vipHigh = rec(schema, "VIP", 500L);
+        TypedRecord normalHigh = rec(schema, "STD", 250L);
+        TypedRecord normalLow = rec(schema, "STD", 10L);
+
+        assertEquals(List.of("case_0"), first.evaluate(vipHigh));
+        assertEquals(List.of("case_1"), first.evaluate(normalHigh));
+        assertEquals(List.of("default"), first.evaluate(normalLow));
+
+        assertEquals(List.of("case_0", "case_1"), all.evaluate(vipHigh));
+        assertEquals(List.of("case_1"), all.evaluate(normalHigh));
+        assertEquals(List.of("default"), all.evaluate(normalLow));
+    }
+
+    @Test
+    void httpSinkDeliversBatchesWithHeadersAndRetry() throws Exception {
+        List<String> receivedBodies = new ArrayList<>();
+        List<String> receivedHeaders = new ArrayList<>();
+        AtomicInteger attempts = new AtomicInteger(0);
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/ingest", exchange -> {
+            int attempt = attempts.incrementAndGet();
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            receivedHeaders.add(exchange.getRequestHeaders().getFirst("X-Custom-Token"));
+            if (attempt == 1) {
+                exchange.sendResponseHeaders(500, -1);
+                exchange.close();
+                return;
+            }
+            receivedBodies.add(body);
+            byte[] ok = "{\"ok\":true}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, ok.length);
+            exchange.getResponseBody().write(ok);
+            exchange.close();
+        });
+        server.start();
+        try {
+            int port = server.getAddress().getPort();
+            List<RecordSnapshotSupport.FieldSpec> specs = RecordSnapshotSupport.fields(sampleFieldsJson());
+            RecordSchema schema = RecordSnapshotSupport.schema(specs);
+
+            ObjectNode cfg = WorkerJson.JSON.createObjectNode();
+            cfg.put("url", "http://127.0.0.1:" + port + "/ingest");
+            cfg.put("method", "POST");
+            cfg.put("batchSize", 2);
+            cfg.put("timeoutSeconds", 10);
+            cfg.put("retryCount", 2);
+            cfg.putObject("headers").put("X-Custom-Token", "demo-hdr");
+
+            RecordSource src = new RecordSource() {
+                @Override public void read(RowConsumer consumer) throws Exception {
+                    consumer.accept(rec(schema, "VIP", 200L));
+                    consumer.accept(rec(schema, "STD", 50L));
+                }
+                @Override public void close() { }
+            };
+
+            JdbcBudgets budgets = new JdbcBudgets(2, 1000L, 10, 65536, JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
+            ExecutionResult result = new OutboundSinkExecutor().execute(
+                    "sink_http", "HTTP_SINK", cfg, schema, src, budgets, NOOP_HOOKS, System.nanoTime(), null);
+
+            assertEquals(ExecutionResult.Status.SUCCEEDED, result.status());
+            assertEquals(2L, result.readRows());
+            assertEquals(2L, result.batchedRows());
+            assertEquals(2, attempts.get()); // 1st 500 + 2nd 200
+            assertEquals(1, receivedBodies.size());
+            assertEquals("demo-hdr", receivedHeaders.get(1));
+            JsonNode parsed = WorkerJson.JSON.readTree(receivedBodies.get(0));
+            assertTrue(parsed.isArray());
+            assertEquals(2, parsed.size());
+            assertEquals("VIP", parsed.get(0).get("tier").asText());
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void multiSinkRouteOutboundEndToEnd() throws Exception {
+        String assetId = "00000000-0000-8000-8000-000000000001";
+        String sha = "a".repeat(64);
+        String storageId = "b".repeat(64);
+        String k1 = "1".repeat(64);
+        String k2 = "2".repeat(64);
+        String k3 = "3".repeat(64);
+
+        ObjectNode snapshot = WorkerJson.JSON.createObjectNode();
+        snapshot.put("protocolVersion", 2);
+        snapshot.put("capabilityVersion", FileDagProgram.ROUTE_OUTBOUND_CAPABILITY);
+
+        ObjectNode def = snapshot.putObject("definition");
+        def.put("protocolVersion", 2);
+        ArrayNode nodes = def.putArray("nodes");
+        ObjectNode srcNode = nodes.addObject().put("id", "src").put("kind", "FILE_SOURCE");
+        ObjectNode srcCfg = srcNode.putObject("config");
+        srcCfg.put("assetId", assetId).put("format", "CSV").set("fields", sampleFieldsJson());
+
+        ObjectNode routeNode = nodes.addObject().put("id", "router").put("kind", "ROUTE");
+        routeNode.set("config", routeConfig("FIRST_MATCH"));
+
+        ObjectNode kafkaNode = nodes.addObject().put("id", "sink_kafka").put("kind", "KAFKA_SINK");
+        kafkaNode.putObject("config").put("bootstrapServers", "127.0.0.1:9092").put("topic", "vip")
+                .put("keyField", "tier").put("batchSize", 10).put("timeoutSeconds", 10);
+
+        ObjectNode rabbitNode = nodes.addObject().put("id", "sink_rabbit").put("kind", "RABBITMQ_SINK");
+        rabbitNode.putObject("config").put("host", "127.0.0.1").put("port", 5672)
+                .put("exchange", "ex").put("routingKey", "high").put("timeoutSeconds", 10);
+
+        ObjectNode rocketNode = nodes.addObject().put("id", "sink_rocket").put("kind", "ROCKETMQ_SINK");
+        rocketNode.putObject("config").put("namesrvAddr", "127.0.0.1:9876")
+                .put("producerGroup", "pg").put("topic", "default_topic").put("timeoutSeconds", 10);
+
+        ArrayNode edges = def.putArray("edges");
+        edges.addObject().put("id", "e0").put("source", "src").put("sourcePort", "out").put("target", "router").put("targetPort", "in");
+        edges.addObject().put("id", "e1").put("source", "router").put("sourcePort", "case_0").put("target", "sink_kafka").put("targetPort", "in");
+        edges.addObject().put("id", "e2").put("source", "router").put("sourcePort", "case_1").put("target", "sink_rabbit").put("targetPort", "in");
+        edges.addObject().put("id", "e3").put("source", "router").put("sourcePort", "default").put("target", "sink_rocket").put("targetPort", "in");
+
+        ObjectNode plan = snapshot.putObject("plan");
+        ArrayNode sources = plan.putArray("sources");
+        sources.addObject().put("nodeId", "src").put("assetId", assetId).put("sizeBytes", 128)
+                .put("sha256", sha).put("storageIdentity", storageId).put("format", "CSV")
+                .set("fields", sampleFieldsJson());
+
+        ArrayNode steps = plan.putArray("steps");
+        ObjectNode routeStep = steps.addObject().put("nodeId", "router").put("kind", "ROUTE");
+        routeStep.set("config", routeConfig("FIRST_MATCH"));
+        routeStep.set("inputFields", sampleFieldsJson());
+        routeStep.set("outputFields", sampleFieldsJson());
+
+        ArrayNode mappings = WorkerJson.JSON.createArrayNode();
+        mappings.addObject().put("source", "tier").put("target", "tier");
+        mappings.addObject().put("source", "amount").put("target", "amount");
+
+        ArrayNode sinks = plan.putArray("sinks");
+        ObjectNode s1 = sinks.addObject().put("nodeId", "sink_kafka").put("kind", "KAFKA_SINK").put("targetKey", k1);
+        s1.set("config", kafkaNode.get("config").deepCopy());
+        s1.set("outputFields", sampleFieldsJson());
+        s1.set("mappings", mappings.deepCopy());
+
+        ObjectNode s2 = sinks.addObject().put("nodeId", "sink_rabbit").put("kind", "RABBITMQ_SINK").put("targetKey", k2);
+        s2.set("config", rabbitNode.get("config").deepCopy());
+        s2.set("outputFields", sampleFieldsJson());
+        s2.set("mappings", mappings.deepCopy());
+
+        ObjectNode s3 = sinks.addObject().put("nodeId", "sink_rocket").put("kind", "ROCKETMQ_SINK").put("targetKey", k3);
+        s3.set("config", rocketNode.get("config").deepCopy());
+        s3.set("outputFields", sampleFieldsJson());
+        s3.set("mappings", mappings.deepCopy());
+
+        snapshot.putArray("connections");
+        snapshot.putArray("targetKeys").add(k1).add(k2).add(k3);
+
+        FileDagSnapshotPlan parsed = FileDagSnapshotPlan.parse(snapshot);
+        assertTrue(parsed.multiSink());
+        assertEquals(3, parsed.sinks.size());
+
+        List<RecordSnapshotSupport.FieldSpec> specs = RecordSnapshotSupport.fields(sampleFieldsJson());
+        RecordSchema schema = RecordSnapshotSupport.schema(specs);
+
+        Map<String, List<OutboundTransport.Message>> delivered = new ConcurrentHashMap<>();
+        OutboundTransport mockTransport = (sinkKind, cfg, batch) ->
+                delivered.computeIfAbsent(sinkKind, k -> new ArrayList<>()).addAll(batch);
+
+        MultiSinkExecutor executor = new MultiSinkExecutor(new OutboundSinkExecutor(mockTransport));
+        MultiSinkExecutor.Outcome outcome = executor.execute(
+                parsed,
+                sink -> new FileDagRecordSource(
+                        sink.program,
+                        Map.of("src", new RecordSource() {
+                            @Override public void read(RowConsumer consumer) throws Exception {
+                                consumer.accept(rec(schema, "VIP", 500L));
+                                consumer.accept(rec(schema, "STD", 250L));
+                                consumer.accept(rec(schema, "STD", 10L));
+                            }
+                            @Override public void close() { }
+                        }),
+                        sink.outboundBudgets,
+                        NOOP_HOOKS,
+                        System.nanoTime(),
+                        null),
+                cid -> { throw new AssertionError("No JDBC connection expected for pure outbound v7"); },
+                NOOP_HOOKS,
+                new MultiSinkExecutor.SinkSelection() {
+                    @Override public void selectSink(String sinkNodeId) { }
+                    @Override public void clearSink() { }
+                },
+                System.nanoTime(),
+                null);
+
+        assertEquals(ExecutionResult.Status.SUCCEEDED, outcome.primary.status());
+        assertEquals(3, outcome.sinks.size());
+        assertEquals(1, delivered.get("KAFKA_SINK").size());
+        assertEquals("VIP", delivered.get("KAFKA_SINK").get(0).key());
+        assertEquals(1, delivered.get("RABBITMQ_SINK").size());
+        assertTrue(delivered.get("RABBITMQ_SINK").get(0).payload().contains("250"));
+        assertEquals(1, delivered.get("ROCKETMQ_SINK").size());
+        assertTrue(delivered.get("ROCKETMQ_SINK").get(0).payload().contains("10"));
+    }
+}

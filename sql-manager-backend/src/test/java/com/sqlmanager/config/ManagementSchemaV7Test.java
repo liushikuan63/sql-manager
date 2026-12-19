@@ -31,6 +31,26 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ManagementSchemaV7Test {
 
     @Test
+    void freshDatabaseRunsEnabledAdditiveV8ToV13MigrationsAfterRecordingVersionSeven() throws Exception {
+        JdbcDataSource dataSource = database();
+        runInitializer(dataSource, true, true, true, true, true, true);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        assertEquals(13, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version WHERE scope='management'", Integer.class));
+        assertEquals(1, tableCount(jdbc, "T_ETL_RECONCILE_REPORT"));
+        assertEquals(1, tableCount(jdbc, "T_ETL_REPLAY_RECEIPT"));
+    }
+
+    @Test
+    void freshDatabaseWithAdditiveMigrationsDisabledRemainsAtVersionSeven() throws Exception {
+        JdbcDataSource dataSource = database();
+        runInitializer(dataSource, true, false, false, false, false, false);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        assertEquals(7, jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version WHERE scope='management'", Integer.class));
+        assertEquals(0, tableCount(jdbc, "T_ETL_RECONCILE_REPORT"));
+        assertEquals(0, tableCount(jdbc, "T_ETL_REPLAY_RECEIPT"));
+    }
+
+    @Test
     void freshDatabaseCreatesMemberTableAndRecordsVersionSeven() throws Exception {
         JdbcDataSource dataSource = database();
         runInitializer(dataSource, true);
@@ -242,10 +262,15 @@ class ManagementSchemaV7Test {
     // ---------------------------------------------------------------------------------------------- fixtures
 
     private static void runInitializer(JdbcDataSource dataSource, boolean migrationEnabled) throws Exception {
+        runInitializer(dataSource, migrationEnabled, false, false, false, false, false);
+    }
+
+    private static void runInitializer(JdbcDataSource dataSource, boolean migrationEnabled,
+                                      boolean v8, boolean v9, boolean v10, boolean v11, boolean v12And13) throws Exception {
         RuntimeExecutionGate gate = new RuntimeExecutionGate(60000);
         try (ManagementInstanceGuard guard = guardFor(dataSource, gate)) {
             SqlDataSourceScriptDatabaseInitializer initializer = initializer(dataSource, guard, gate,
-                    new ManagementSchemaManager(dataSource, gate, migrationEnabled));
+                    new ManagementSchemaManager(dataSource, gate, migrationEnabled), v8, v9, v10, v11, v12And13, v12And13);
             assertTrue(initializer.initializeDatabase());
         }
     }
@@ -258,11 +283,17 @@ class ManagementSchemaV7Test {
 
     private static SqlDataSourceScriptDatabaseInitializer initializer(JdbcDataSource dataSource,
             ManagementInstanceGuard guard, RuntimeExecutionGate gate, ManagementSchemaManager manager) {
+        return initializer(dataSource, guard, gate, manager, false, false, false, false, false, false);
+    }
+
+    private static SqlDataSourceScriptDatabaseInitializer initializer(JdbcDataSource dataSource,
+            ManagementInstanceGuard guard, RuntimeExecutionGate gate, ManagementSchemaManager manager,
+            boolean v8, boolean v9, boolean v10, boolean v11, boolean v12, boolean v13) {
         SqlInitializationProperties properties = new SqlInitializationProperties();
         properties.setMode(DatabaseInitializationMode.ALWAYS);
         SqlDataSourceScriptDatabaseInitializer initializer = new ManagementDatabaseConfiguration()
                 .managementDatabaseScriptInitializer(dataSource, properties, ManagementDatabasePlatform.H2,
-                        guard, manager, gate, "", "");
+                        guard, manager, gate, "", "", v8, v9, v10, v11, v12, v13);
         initializer.setResourceLoader(new DefaultResourceLoader());
         return initializer;
     }

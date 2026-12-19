@@ -8,8 +8,8 @@ function nextIdempotencyKey(prefix) {
 }
 
 export const secretApi = {
-  list(params) {
-    return request.get('/secrets', { params })
+  list(params, config = {}) {
+    return request.get('/secrets', { params, ...config })
   },
 
   detail(secretId) {

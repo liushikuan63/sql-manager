@@ -15,7 +15,7 @@ export default defineConfig(({ mode }) => {
   // loadEnv 使 Git 忽略的 .env.local 能在 Vite 配置阶段生效；
   // 直接读取 process.env 会遗漏 Vite 自己加载的本地环境文件。
   const env = loadEnv(mode, process.cwd(), '')
-  const apiProxyTarget = env.VITE_API_PROXY_TARGET || 'http://localhost:9080'
+  const apiProxyTarget = process.env.VITE_API_PROXY_TARGET || env.VITE_API_PROXY_TARGET || 'http://localhost:9080'
 
   return {
   base: '/sql-manager/',

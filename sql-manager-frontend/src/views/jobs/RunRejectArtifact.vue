@@ -14,20 +14,23 @@
         <p data-testid="reject-count">{{ t('jobs.rejectArtifact.size', { rows: observation.artifact.rowCount, size: observation.artifact.sizeBytes }) }}</p>
         <p v-if="observation.artifact.rowCount === 0" class="field-hint">{{ t('jobs.rejectArtifact.empty') }}</p>
         <el-button native-type="button" :disabled="!scopeKey || loading" :loading="downloading" data-testid="download-reject-artifact" @click="downloadArtifact">{{ t('jobs.rejectArtifact.download') }}</el-button>
+        <el-button native-type="button" type="primary" plain :disabled="!scopeKey" data-testid="open-reject-replay-drawer" @click="replayDrawerVisible = true">{{ t('ecosystem.replaySelected') }}</el-button>
       </template>
       <p v-else class="field-hint">{{ t(observation.status === 'UNKNOWN' ? 'jobs.rejectArtifact.unknownHint' : 'jobs.rejectArtifact.notPublishedHint') }}</p>
     </template>
     <p v-if="downloading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.downloading') }}</p>
     <p v-if="downloadError" role="alert" class="inline-error">{{ downloadError }}</p>
+      <RejectReplayDrawer v-if="replayDrawerVisible" v-model:visible="replayDrawerVisible" :run-id="props.run?.id || ''" @replayed="loadObservation" />
   </section>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { getEtlRunRejectArtifact, downloadEtlRejectArtifact } from '@/api/etl'
 import { readRejectObservation, rejectRunKey } from './runRejectArtifact'
+const RejectReplayDrawer = defineAsyncComponent(() => import('./RejectReplayDrawer.vue'))
 
 const props = defineProps({ run: { type: Object, required: true }, flowId: { type: String, required: true }, active: { type: Boolean, default: false } })
 const { t } = useI18n()
@@ -38,6 +41,7 @@ const loading = ref(false)
 const downloading = ref(false)
 const readError = ref('')
 const downloadError = ref('')
+const replayDrawerVisible = ref(false)
 const storageRevision = ref(0)
 let disposed = false
 let readSeq = 0

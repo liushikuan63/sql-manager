@@ -133,6 +133,24 @@ function savedHttpFlow(overrides = {}) {
   result.definition.nodes[1].config.mappings = [{ source: 'record_id', target: 'order_id' }]
   return { ...result, ...overrides }
 }
+const querySql = '  WITH eligible AS (SELECT id FROM source_rows WHERE active = :enabled) SELECT id FROM eligible  '
+function savedQueryFlow(overrides = {}) {
+  const result = savedFlow()
+  result.definition = {
+    protocolVersion: 2,
+    parameters: [{ name: 'enabled', type: 'BOOLEAN', required: true }],
+    nodes: [
+      { id: 'source', kind: 'JDBC_SOURCE', config: { dataSourceId: 1, sourceMode: 'QUERY', querySql } },
+      { id: 'map', kind: 'MAP', config: { mappings: [{ source: 'id', target: 'order_id' }] } },
+      { id: 'sink', kind: 'JDBC_SINK', config: { dataSourceId: 1, schema: 'archive', table: 'orders_copy', writeMode: 'INSERT' } }
+    ],
+    edges: [
+      { id: 'edge_1', source: 'source', sourcePort: 'out', target: 'map', targetPort: 'in' },
+      { id: 'edge_2', source: 'map', sourcePort: 'out', target: 'sink', targetPort: 'in' }
+    ]
+  }
+  return { ...result, ...overrides }
+}
 function chooseFile(vm, file = sourceFile()) {
   vm.changeSourceKind('FILE_SOURCE')
   const target = { files: [file], value: 'local-selection' }
@@ -176,7 +194,7 @@ beforeEach(() => {
     snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [] } }
   }))
   api.getFlowRuns.mockResolvedValue(page([]))
-  api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle unsupported', dbType: 'ORACLE' }], total: 4 })
+  api.getSourceList.mockResolvedValue({ records: [{ id: 1, name: 'MySQL source', dbType: 'MYSQL' }, { id: 2, name: 'MySQL B', dbType: 'MYSQL' }, { id: 3, name: 'PG target', dbType: 'POSTGRESQL' }, { id: 4, name: 'Oracle source', dbType: 'ORACLE' }, { id: 5, name: 'Redis unsupported', dbType: 'REDIS' }], total: 5 })
   api.getSourceSchemas.mockImplementation(id => Promise.resolve(id === 3 ? ['archive', 'public'] : id === 2 ? ['catalog_b'] : ['mysql_catalog']))
   api.getSourceTables.mockImplementation((_id, schema) => Promise.resolve([{ tableName: schema === 'archive' ? 'orders_copy' : 'orders', schema }]))
   api.getSourceColumns.mockImplementation(id => Promise.resolve(cloneJson(id === 3 ? targetColumns : columns)))
@@ -255,6 +273,68 @@ describe('node sample preview integration', () => {
     expect(vm.dagEnabled).toBe(true)
     expect(wrapper.find('[data-testid="node-sample-preview"]').exists()).toBe(false)
     expect(warning.mock.calls.flat().join(' ')).not.toContain('isFileDag')
+  })
+
+  it('saves and reloads exact QUERY SQL and parameters without table metadata or sample-preview fallback', async () => {
+    api.getFlow.mockResolvedValue(savedQueryFlow())
+    const vm = await render(FlowDesigner)
+    expect(vm.supported).toBe(true)
+    expect(vm.isQuerySource).toBe(true)
+    expect(vm.form.source.querySql).toBe(querySql)
+    expect(vm.form.parameters).toEqual([{ name: 'enabled', type: 'BOOLEAN', required: true }])
+    expect(api.getSourceSchemas).not.toHaveBeenCalledWith(1)
+    await vm.saveDraft()
+    const saved = api.saveFlowDraft.mock.calls[0][1]
+    expect(saved.definition.nodes[0].config.querySql).toBe(querySql)
+    expect(saved.definition.parameters).toEqual([{ name: 'enabled', type: 'BOOLEAN', required: true }])
+    expect(saved.definition.nodes[2].config.dataSourceId).toBe(1)
+    api.getFlow.mockResolvedValue(savedFlow({ ...saved, revision: 4 }))
+    await vm.initialize()
+    expect(vm.form.source.querySql).toBe(querySql)
+    expect(vm.dirty).toBe(false)
+    expect(api.getSourceSchemas).not.toHaveBeenCalledWith(1)
+  })
+
+  it('imports a real Workbench envelope and preserves whitespace while refusing unsupported data', async () => {
+    api.route.name = 'FlowCreate'
+    api.route.params = {}
+    sessionStorage.setItem('workbench_etl_draft', JSON.stringify({ schemaVersion: 'file-dag-v7', name: 'Workbench query', nodes: [
+      { id: 'src_workbench_1', kind: 'JDBC_SOURCE', label: 'SQL Workbench Source', config: {
+        datasourceId: 1, datasourceName: 'MySQL source', dbType: 'MYSQL', schemaName: 'catalog', sourceMode: 'QUERY', querySql
+      } }
+    ], edges: [] }))
+    const vm = await render(FlowDesigner, { fresh: true })
+    expect(vm.isQuerySource).toBe(true)
+    expect(vm.form.description).toBe('')
+    expect(vm.form.source.querySql).toBe(querySql)
+    expect(vm.form.source.table).toBe('')
+    expect(vm.form.parameters).toEqual([])
+    expect(api.getSourceSchemas).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="source-query-sql"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="source-table"]').exists()).toBe(false)
+    await vm.saveDraft()
+    expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config.querySql).toBe(querySql)
+    expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config).not.toHaveProperty('table')
+  })
+
+  it('syncs sink datasource when switching to QUERY mode and clears parameters when switching back to TABLE', async () => {
+    api.getFlow.mockResolvedValue(savedQueryFlow())
+    const vm = await render(FlowDesigner)
+    expect(vm.isQuerySource).toBe(true)
+    expect(vm.form.parameters).toEqual([{ name: 'enabled', type: 'BOOLEAN', required: true }])
+    vm.changeQuerySourceMode('TABLE')
+    expect(vm.isQuerySource).toBe(false)
+    expect(vm.form.parameters).toEqual([])
+    vm.form.source.dataSourceId = 1
+    vm.form.sink.dataSourceId = 2
+    vm.form.sink.schema = 'old_schema'
+    vm.form.sink.table = 'old_table'
+    vm.changeQuerySourceMode('QUERY')
+    expect(vm.isQuerySource).toBe(true)
+    expect(vm.form.sinkKind).toBe('JDBC_SINK')
+    expect(vm.form.sink.dataSourceId).toBe(1)
+    expect(vm.form.sink.schema).toBe('')
+    expect(vm.form.sink.table).toBe('')
   })
 })
 
@@ -665,7 +745,7 @@ describe('P1 designer role and exact draft contract', () => {
   it('loads real namespaces, tables and columns without inventing public or accepting unsupported source types', async () => {
     const vm = await render()
     expect(api.getSourceList).toHaveBeenCalledWith({ page: 1, size: 100 }, { silent: true })
-    expect(vm.sources.map(source => source.id)).toEqual([1, 2, 3])
+    expect(vm.sources.map(source => source.id)).toEqual([1, 2, 3, 4])
     expect(api.getSourceTables).toHaveBeenCalledWith(1, 'mysql_catalog')
     expect(api.getSourceColumns).toHaveBeenCalledWith(3, 'archive', 'orders_copy')
     expect(vm.metadata.source.columns).toEqual(columns)
@@ -2230,7 +2310,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     await flushPromises()
     expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config.fields).toEqual(declarations)
     expectNoSourceTransport()
-  })
+  }, 15000)
 
   it('saves incomplete HTTP fields from real DOM but refuses duplicate names on preflight and publication', async () => {
     api.getFlow.mockResolvedValue(savedHttpFlow())

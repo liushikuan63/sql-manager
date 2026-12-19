@@ -218,6 +218,13 @@ service.interceptors.response.use(
           const [first, last] = await Promise.all([blobText(res.slice(0, 1)), blobText(res.slice(-1))])
           if (first === '{' && last === '\n') return res
         }
+        if (!rejectRole
+          && /^application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet(?:\s*;|$)/i.test(res.type)
+          && res.size >= 64 && res.size <= 67108864) {
+          // OOXML .xlsx artifacts are ZIP containers whose first two bytes are 'PK' (0x50 0x4B).
+          const head = await blobText(res.slice(0, 2))
+          if (head === 'PK') return res
+        }
       }
       const payload = await jsonBlobPayload(res)
       if (payload) {
@@ -232,6 +239,30 @@ service.interceptors.response.use(
       const error = new Error('ETL_ARTIFACT_INVALID_RESPONSE')
       if (!response.config.silent) ElMessage.error(error.message)
       return Promise.reject(error)
+    }
+
+    // 原始文本响应（如 Prometheus 指标、Markdown 数据字典导出）直接透传；
+    // 若服务端返回 JSON 包装体（例如 401/业务错误），仍走下方 Result<T> 解析。
+    if (response.config?.responseType === 'text' && typeof res === 'string') {
+      const contentType = response.headers?.['content-type'] || ''
+      if (!/^(?:application|text)\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(contentType)) {
+        return res
+      }
+      try {
+        const parsed = JSON.parse(res)
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.code === 0) return parsed.data
+          const error = apiError(parsed)
+          if (parsed.code === 401 && response.config.url !== '/auth/login') {
+            handleUnauthorized(response.config)
+            return Promise.reject(error)
+          }
+          if (!response.config.silent) ElMessage.error(error.message)
+          return Promise.reject(error)
+        }
+      } catch {
+        return res
+      }
     }
 
     // 后端统一响应体格式：{ code: number, message: string, data: T }

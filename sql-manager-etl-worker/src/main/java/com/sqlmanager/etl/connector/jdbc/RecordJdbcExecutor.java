@@ -310,22 +310,8 @@ public final class RecordJdbcExecutor {
         String insert = "INSERT INTO " + plan.target().qualifiedName() + " (" + names(outputs, dialect) + ")"
                 + identity + " VALUES (" + String.join(",", java.util.Collections.nCopies(outputs.size(), "?")) + ")";
         if (plan.writeMode() != RecordJdbcPlan.WriteMode.UPSERT) return insert;
-        List<String> keys = plan.target().primaryKey();
-        List<JdbcColumn> updated = outputs.stream().filter(column -> !keys.contains(column.name())).toList();
-        if (dialect == JdbcDialect.POSTGRESQL16) {
-            String conflict = keys.stream().map(dialect::quoteIdentifier).collect(Collectors.joining(","));
-            if (updated.isEmpty()) return insert + " ON CONFLICT (" + conflict + ") DO NOTHING";
-            return insert + " ON CONFLICT (" + conflict + ") DO UPDATE SET " + updated.stream()
-                    .map(column -> dialect.quoteIdentifier(column.name()) + "=EXCLUDED." + dialect.quoteIdentifier(column.name()))
-                    .collect(Collectors.joining(","));
-        }
-        if (updated.isEmpty()) {
-            String key = dialect.quoteIdentifier(keys.get(0));
-            return insert + " ON DUPLICATE KEY UPDATE " + key + "=" + key;
-        }
-        return insert + " ON DUPLICATE KEY UPDATE " + updated.stream()
-                .map(column -> dialect.quoteIdentifier(column.name()) + "=VALUES(" + dialect.quoteIdentifier(column.name()) + ")")
-                .collect(Collectors.joining(","));
+        List<String> outputNames = outputs.stream().map(JdbcColumn::name).toList();
+        return dialect.upsertSql(plan.target().qualifiedName(), outputNames, plan.target().primaryKey(), identity);
     }
 
     static String deleteSql(RecordJdbcPlan plan) {

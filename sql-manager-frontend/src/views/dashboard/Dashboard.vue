@@ -42,7 +42,15 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.runningTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--primary"><el-icon :size="26"><VideoPlay /></el-icon></div>
             <div class="stat-meta">
@@ -56,7 +64,16 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card" :class="{ 'stat-card--alert': stats.failedCount > 0 }">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          :class="{ 'stat-card--alert': stats.failedCount > 0 }"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.failedTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--danger"><el-icon :size="26"><CircleCloseFilled /></el-icon></div>
             <div class="stat-meta">
@@ -67,7 +84,15 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.completedTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--success"><el-icon :size="26"><CircleCheckFilled /></el-icon></div>
             <div class="stat-meta">
@@ -78,6 +103,25 @@
         </el-card>
       </el-col>
     </el-row>
+
+    <!-- B08: ETL 引擎运行态健康栏 -->
+    <el-card v-if="runtimeMetrics" shadow="never" class="runtime-health-card" data-testid="etl-runtime-metrics">
+      <div class="runtime-health-bar">
+        <div class="runtime-health-title">
+          <span class="section-marker" aria-hidden="true"></span>
+          <strong>{{ t('jobs.runtime.title') }}</strong>
+          <el-tag :type="runtimeMetrics.runtimeReady ? 'success' : 'danger'" size="small" effect="light">
+            {{ runtimeMetrics.runtimeReady ? t('jobs.runtime.ready') : t('jobs.runtime.notReady') }}
+          </el-tag>
+        </div>
+        <div class="runtime-health-items">
+          <span>{{ t('jobs.runtime.schema') }}: <strong>v{{ runtimeMetrics.schemaVersion ?? '-' }}</strong></span>
+          <span>{{ t('jobs.runtime.workerPool') }}: <strong>{{ runtimeMetrics.worker?.workerActiveThreads ?? 0 }}/{{ runtimeMetrics.worker?.workerMaxConcurrency ?? '-' }} ({{ runtimeMetrics.worker?.workerQueuedTasks ?? 0 }}/{{ runtimeMetrics.worker?.workerQueueCapacity ?? '-' }})</strong></span>
+          <span>{{ t('jobs.runtime.workerHeap') }}: <strong>{{ runtimeMetrics.worker?.workerXms ?? '-' }} ~ {{ runtimeMetrics.worker?.workerXmx ?? '-' }}</strong></span>
+          <span>{{ t('jobs.runtime.notifyChannel') }}: <strong>{{ notifyChannelLabel(runtimeMetrics.notifyChannel) }}</strong></span>
+        </div>
+      </div>
+    </el-card>
 
     <div class="dashboard-main-grid">
       <el-card shadow="never" class="recent-card">
@@ -114,12 +158,21 @@
             <span v-else style="color: var(--el-text-color-secondary)">-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip />
+        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip>
+          <template #default="{ row }">{{ formatTime(row.createTime) }}</template>
+        </el-table-column>
         <el-table-column :label="t('common.operation')" width="90" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">{{ t('common.details') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty :description="t('dashboard.emptyProjects')" :image-size="64">
+            <el-button v-if="userStore.canOperate" type="primary" size="small" @click="router.push('/project/create')">
+              {{ t('dashboard.createProject') }}
+            </el-button>
+          </el-empty>
+        </template>
       </el-table>
       <div v-if="statsTruncated" class="truncated-hint">
         {{ t('dashboard.truncated', { limit: STAT_FETCH_SIZE }) }}
@@ -216,6 +269,7 @@ import { useRouter } from 'vue-router'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import { getProjectList } from '@/api/project'
 import { getSourceList } from '@/api/datasource'
+import { getEtlRuntimeMetrics } from '@/api/etl'
 import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, dbTypeLabel } from '@/constants'
 import { usePolling } from '@/composables/usePolling'
 import { useUserStore } from '@/stores/user'
@@ -232,6 +286,7 @@ const loading = ref(false)
 const projects = ref([])
 const projectTotal = ref(0)
 const sourceMap = ref({})
+const runtimeMetrics = ref(null)
 
 const stats = reactive({
   projectCount: 0,
@@ -271,6 +326,18 @@ function taskStatusLabel(status) {
   return getTaskStatusLabel(status, t)
 }
 
+function notifyChannelLabel(channel) {
+  const code = (channel || 'LOG').toUpperCase()
+  const key = `jobs.runtime.channels.${code}`
+  return t(key) === key ? code : t(key)
+}
+
+function formatTime(value) {
+  if (!value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+}
+
 function sourceName(sourceId) {
   const ds = sourceMap.value[sourceId]
   return ds ? `${ds.name} (${dbTypeLabel(ds.dbType, t)})` : t('dashboard.sourceFallback', { id: sourceId })
@@ -280,13 +347,15 @@ function sourceName(sourceId) {
 async function loadAll() {
   loading.value = true
   try {
-    const [projRes, srcRes] = await Promise.all([
+    const [projRes, srcRes, rtRes] = await Promise.all([
       getProjectList({ page: 1, size: STAT_FETCH_SIZE }),
-      loadSourcesSilently()
+      loadSourcesSilently(),
+      loadRuntimeMetricsSilently()
     ])
     projects.value = projRes.records || []
     projectTotal.value = projRes.total || 0
     if (srcRes) sourceMap.value = srcRes
+    if (rtRes) runtimeMetrics.value = rtRes
     aggregate()
   } catch (err) {
     console.error('加载工作台数据失败：', err)
@@ -306,6 +375,15 @@ async function loadSourcesSilently() {
     return map
   } catch (err) {
     console.error('加载数据源失败：', err)
+    return null
+  }
+}
+
+async function loadRuntimeMetricsSilently() {
+  try {
+    const res = await getEtlRuntimeMetrics()
+    return res?.data ?? res ?? null
+  } catch {
     return null
   }
 }
@@ -465,6 +543,11 @@ onMounted(loadAll)
 .attention-copy span { color: var(--el-color-danger); font-size: 11px; }
 .attention-action { flex: 0 0 auto; }
 .truncated-hint { margin-top: 12px; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); text-align: right; }
+.runtime-health-card { margin-bottom: 16px; border-radius: 12px; border: 1px solid var(--el-border-color-lighter); }
+.runtime-health-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 13px; }
+.runtime-health-title { display: flex; align-items: center; gap: 8px; }
+.runtime-health-items { display: flex; align-items: center; flex-wrap: wrap; gap: 18px; color: var(--el-text-color-regular); }
+.runtime-health-items strong { color: var(--el-text-color-primary); font-family: ui-monospace, monospace; }
 @keyframes dashboard-arrive {
   from { opacity: 0; transform: translateY(10px); }
   to { opacity: 1; transform: translateY(0); }

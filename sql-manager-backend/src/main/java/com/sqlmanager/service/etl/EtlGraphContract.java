@@ -95,6 +95,15 @@ public final class EtlGraphContract {
     public static ObjectNode validate(JsonNode definition) {
         fields(definition, EtlParameterContract.definitionFields());
         EtlParameterContract.validateSchema(definition);
+        // Query is a distinct source, never an optional predicate on a TABLE or a DAG node.
+        for (JsonNode node : definition.path("nodes")) {
+            JsonNode config = node.path("config");
+            if (!"JDBC_SOURCE".equals(node.path("kind").asText()) || !config.has("sourceMode")) continue;
+            if (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) != EtlChainContract.PROTOCOL_VERSION
+                    || EtlDagContract.applies(definition) || EtlRejectSnapshotContract.applies(definition)) {
+                throw invalid("ETL_QUERY_TOPOLOGY_UNSUPPORTED");
+            }
+        }
         if (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) == EtlChainContract.PROTOCOL_VERSION) {
             if (EtlRejectSnapshotContract.applies(definition)) return EtlRejectSnapshotContract.validateDefinition(definition);
             return EtlDagContract.applies(definition) ? EtlDagContract.validate(definition) : EtlChainContract.validate(definition);
@@ -248,8 +257,18 @@ public final class EtlGraphContract {
             return;
         }
         if ("JDBC_SOURCE".equals(kind)) {
+            String sourceMode = config.has("sourceMode") ? text(config, "sourceMode", 16, false) : "TABLE";
+            if (!"TABLE".equals(sourceMode) && !"QUERY".equals(sourceMode)) throw invalid("ETL_QUERY_SOURCE_MODE_INVALID");
+            if ("QUERY".equals(sourceMode)) {
+                fields(config, "dataSourceId", "dataSourceRef", "sourceMode", "querySql");
+                String querySql = text(config, "querySql", 16384, false);
+                if (querySql.trim().isEmpty()) throw invalid("ETL_QUERY_SQL_REQUIRED");
+                dataSource(config);
+                return;
+            }
+            if (config.has("querySql")) throw invalid("ETL_QUERY_SOURCE_MODE_INVALID");
             fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition",
-                    "watermarkColumns", "watermarkMode", "deleteFlagColumn");
+                    "watermarkColumns", "watermarkMode", "deleteFlagColumn", "sourceMode");
             if (config.has("deleteFlagColumn")) identifier(config, "deleteFlagColumn", false);
             if (config.has("whereCondition")) {
                 String predicate = text(config, "whereCondition", 1024, true).trim();

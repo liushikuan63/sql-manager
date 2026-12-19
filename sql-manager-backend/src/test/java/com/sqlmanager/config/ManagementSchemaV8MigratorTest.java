@@ -144,4 +144,39 @@ class ManagementSchemaV8MigratorTest {
         assertTrue(only.contains("SIGNAL SQLSTATE"), "body must keep its internal semicolons");
         assertTrue(!only.contains("DELIMITER"), "CLI directive must not reach the driver");
     }
+
+    @Test
+    void postgresV8ScriptPreservesDollarQuotedFunctionBody() throws Exception {
+        try (java.io.InputStream in = new org.springframework.core.io.ClassPathResource("sql/migration/v8-pg12.sql").getInputStream()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
+            String script = new String(out.toByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+            List<String> statements = ManagementSchemaV9Migrator.splitPostgresScript(script);
+            long fnCount = statements.stream().filter(s -> s.contains("CREATE OR REPLACE FUNCTION etl_append_only_guard")).count();
+            assertEquals(1L, fnCount, "dollar-quoted function must stay a single SQL statement");
+            String fn = statements.stream().filter(s -> s.contains("CREATE OR REPLACE FUNCTION etl_append_only_guard")).findFirst().get();
+            assertTrue(fn.contains("$$ LANGUAGE plpgsql"), "closing $$ delimiter must remain attached to function");
+        }
+    }
+
+    @Test
+    void postgresScriptSplitterHandlesQuotesCommentsAndTaggedDollarQuotes() {
+        String script = "-- leading comment;\n"
+                + "COMMENT ON TABLE t_a IS 'contains; semicolon and ''quoted;'' and $$literal$$'; -- inline ; comment\n"
+                + "/* outer /* nested ; comment */ still comment ; */\n"
+                + "CREATE FUNCTION f_test() RETURNS void AS $func$\n"
+                + "BEGIN\n"
+                + "    PERFORM 'a;b';\n"
+                + "END;\n"
+                + "$func$ LANGUAGE plpgsql;\n"
+                + "SELECT 1;\n";
+        List<String> statements = ManagementSchemaV9Migrator.splitPostgresScript(script);
+        assertEquals(3, statements.size());
+        assertTrue(statements.get(0).contains("contains; semicolon and ''quoted;'' and $$literal$$"));
+        assertTrue(statements.get(1).startsWith("CREATE FUNCTION f_test()"));
+        assertTrue(statements.get(1).contains("$func$ LANGUAGE plpgsql"));
+        assertEquals("SELECT 1", statements.get(2));
+    }
 }

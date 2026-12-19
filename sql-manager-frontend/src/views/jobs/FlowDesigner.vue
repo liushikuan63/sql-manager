@@ -37,7 +37,9 @@
           </template>
         </el-dropdown>
         <template v-if="userStore.canOperate && loaded && supported">
+          <el-button data-testid="open-asset-catalog-btn" @click="openAssetCatalog">{{ t('assets.importToFlow') }}</el-button>
           <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" :title="t('jobs.saveShortcutHint')" data-testid="save-flow" @click="saveDraft">{{ t(flow ? 'common.save' : 'jobs.create') }}</el-button>
+          <el-button :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'draftCheck'" data-testid="check-draft" @click="checkDraftContract">{{ t('jobs.draftDiagnostics.button') }}</el-button>
           <el-button :disabled="!canValidate" :loading="busy === 'validate'" data-testid="validate-flow" @click="preflight">{{ t('jobs.validate') }}</el-button>
           <el-button :disabled="!canPublish" :loading="busy === 'publish'" data-testid="publish-flow" @click="publish">{{ t('jobs.publish') }}</el-button>
         </template>
@@ -85,7 +87,7 @@
         </section>
         <section v-show="activeTab === 'design'" id="job-panel-design" role="tabpanel" aria-labelledby="job-tab-design" tabindex="0" class="design-panel">
         <template v-if="dagEnabled">
-          <FileDagEditor :key="dagEditorKey" :definition="form.dag.definition" :sources="sources" :sources-loading="sourcesLoading" :sources-error="sourcesError" :sources-total="sourcesTotal" :disabled="fileControlsLocked || !!selectedFile" @search-sources="loadSources" @update:definition="updateDagDefinition" @validity="dagInputValid = $event">
+          <FileDagEditor :key="dagEditorKey" :definition="form.dag.definition" :sources="sources" :sources-loading="sourcesLoading" :sources-error="sourcesError" :sources-total="sourcesTotal" :secrets="availableSecrets" :disabled="fileControlsLocked || !!selectedFile" @search-sources="loadSources" @update:definition="updateDagDefinition" @validity="dagInputValid = $event">
             <template #source-upload="{ nodeId }">
               <label class="dag-file-picker">{{ t('jobs.file.select') }} · {{ nodeId }}<input type="file" :disabled="fileControlsLocked || !!selectedFile" :data-testid="`dag-file-${nodeId}`" :aria-label="`${t('jobs.file.select')} ${nodeId}`" aria-describedby="dag-upload-error" @change="selectFile($event, nodeId)" /></label>
             </template>
@@ -112,6 +114,15 @@
         <div v-else class="pipeline-workspace">
           <section class="pipeline-canvas" :aria-label="t('jobs.pipeline')">
             <header class="canvas-toolbar"><h2>{{ t('jobs.pipeline') }}</h2><el-button v-if="chainEnabled && userStore.canOperate" size="small" :disabled="editorLocked || form.chain.steps.length >= 16" @click="addChainStep()">{{ t('jobs.chain.addStep') }}</el-button></header>
+            <VisualFlowCanvas
+              :nodes="pipelineCanvasNodes"
+              :edges="pipelineCanvasEdges"
+              :selected-id="selectedStage"
+              :interactive="false"
+              :readonly="true"
+              height="200px"
+              @select="selectedStage = $event"
+            />
             <ol class="pipeline-nodes">
               <li v-for="stage in visibleStages" :key="stage">
                 <button type="button" class="pipeline-node" :class="{ 'is-selected': selectedStage === stage }" :data-stage="stage" :aria-pressed="selectedStage === stage" :aria-controls="stagePanelId(stage)" @click="selectedStage = stage">
@@ -143,6 +154,7 @@
                 <el-switch id="chain-enabled" :model-value="form.chain.enabled" :disabled="editorLocked || !userStore.canOperate || form.sinkKind === 'FILE_SINK' || hasRestrictedTransform" :active-text="t('jobs.chain.enabled')" @update:model-value="toggleChain" />
                 <details class="node-help"><summary>{{ t('jobs.workspace.chainHelp') }}</summary><p class="field-hint">{{ t('jobs.chain.hint') }}</p></details>
                 <el-button v-if="!flow && isFileSource && !form.chain.enabled && !form.mappings.length" :disabled="fileControlsLocked || !!selectedFile" data-testid="create-file-dag" @click="createFileDag">{{ t('jobs.dag.create') }}</el-button>
+                <el-button v-if="userStore.canOperate && !dagEnabled" :disabled="editorLocked || !!fileBusy || !!pendingUpload || !!selectedFile" data-testid="convert-workflow-dag" @click="convertToWorkflowDag">{{ t('jobs.dag.convertToWorkflow') }}</el-button>
               </template>
               <template v-if="stage === 'source' && isExplicitSource">
                 <template v-if="isFileSource">
@@ -190,7 +202,7 @@
                   <div class="endpoint-grid">
                     <el-form-item :label="t('jobs.http.format')" for="http-format">
                       <el-select id="http-format" :model-value="form.httpSource.format" :disabled="editorLocked" :aria-label="t('jobs.http.format')" @update:model-value="updateHttpSource('format', $event)">
-                        <el-option v-for="format in fileFormats" :key="format" :label="format" :value="format" />
+                        <el-option v-for="format in httpFormats" :key="format" :label="format" :value="format" />
                       </el-select>
                     </el-form-item>
                     <el-form-item :label="t('jobs.http.maxBytes')" for="http-max-bytes">
@@ -254,7 +266,7 @@
                     <p class="field-hint">{{ t('jobs.chain.inputFields') }}: {{ chainInputFields(chainStepIndex(stage)).map(field => field.name).join(', ') || '—' }}</p>
                     <div v-for="(mapping, index) in chainStepForStage(stage).config.mappings" :key="index" class="mapping-row">
                       <el-form-item :label="t('jobs.chain.sourceField')" :for="`${stage}-source-${index}`">
-                        <el-select :id="`${stage}-source-${index}`" :model-value="mapping.source" :disabled="editorLocked" filterable @update:model-value="updateChainMapping(chainStepIndex(stage), index, 'source', $event)">
+                        <el-select :id="`${stage}-source-${index}`" :model-value="mapping.source" :disabled="editorLocked" filterable :allow-create="isQuerySource" :default-first-option="isQuerySource" @update:model-value="updateChainMapping(chainStepIndex(stage), index, 'source', $event)">
                           <el-option v-if="mapping.source && !chainInputFields(chainStepIndex(stage)).some(field => field.name === mapping.source)" :label="mapping.source" :value="mapping.source" />
                           <el-option v-for="field in chainInputFields(chainStepIndex(stage))" :key="field.name" :label="field.name" :value="field.name" />
                         </el-select>
@@ -565,6 +577,7 @@
                       <el-option label="CSV" value="CSV" />
                       <el-option label="JSON_ARRAY" value="JSON_ARRAY" />
                       <el-option label="NDJSON" value="NDJSON" />
+                      <el-option label="XLSX" value="XLSX" />
                     </el-select>
                   </el-form-item>
                 </div>
@@ -594,7 +607,26 @@
                 </div>
               </template>
               <template v-else-if="stage !== 'mapping'">
-                <el-form-item :label="t('jobs.binding.mode')" :for="`${stage}-binding-mode`" class="binding-mode-field">
+                <template v-if="stage === 'source' && form.sourceKind === 'JDBC_SOURCE'">
+                  <el-form-item :label="t('jobs.query.mode')" for="source-query-mode" class="query-mode-field">
+                    <el-select id="source-query-mode" :model-value="isQuerySource ? 'QUERY' : 'TABLE'" :disabled="editorLocked" data-testid="source-query-mode" :aria-label="t('jobs.query.mode')" @update:model-value="changeQuerySourceMode">
+                      <el-option :label="t('jobs.query.tableMode')" value="TABLE" />
+                      <el-option :label="t('jobs.query.queryMode')" value="QUERY" />
+                    </el-select>
+                  </el-form-item>
+                  <template v-if="isQuerySource">
+                    <el-form-item :label="t('jobs.query.sql')" for="source-query-sql">
+                      <el-input id="source-query-sql" :model-value="form.source.querySql || ''" type="textarea" :rows="8" maxlength="16384" :disabled="editorLocked" :aria-label="t('jobs.query.sql')" data-testid="source-query-sql" @update:model-value="updateQuerySql" />
+                      <p class="field-hint">{{ t('jobs.query.sqlHint') }}</p>
+                    </el-form-item>
+                    <el-form-item :label="t('jobs.query.parameters')" for="source-query-parameters">
+                      <el-input id="source-query-parameters" :model-value="queryParameterText" type="textarea" :rows="6" :disabled="editorLocked" :spellcheck="false" :aria-label="t('jobs.query.parameters')" data-testid="source-query-parameters" @update:model-value="updateQueryParameters" />
+                      <p :class="queryParameterError ? 'inline-error' : 'field-hint'" role="alert">{{ queryParameterError || t('jobs.query.parametersHint') }}</p>
+                    </el-form-item>
+                    <p v-if="queryDraftError" class="inline-error" role="alert" data-testid="query-draft-error">{{ queryDraftError }}</p>
+                  </template>
+                </template>
+                <el-form-item v-if="!isQuerySource || stage !== 'source'" :label="t('jobs.binding.mode')" :for="`${stage}-binding-mode`" class="binding-mode-field">
                   <el-select :id="`${stage}-binding-mode`" :model-value="form[stage].bindingMode" :disabled="editorLocked" :data-testid="`${stage}-binding-mode`" :aria-label="t('jobs.binding.modeFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeBindingMode(stage, $event)">
                     <el-option :label="t('jobs.binding.modeId')" value="ID" />
                     <el-option :label="t('jobs.binding.modeRef')" value="REF" />
@@ -629,19 +661,50 @@
                     </el-select>
                   </el-form-item>
                 </div>
-                <p class="field-hint">{{ t('jobs.namespaceHint') }}</p>
-                <template v-if="userStore.canOperate">
+                <p v-if="!isQuerySource || stage !== 'source'" class="field-hint">{{ t('jobs.namespaceHint') }}</p>
+                <template v-if="userStore.canOperate && (!isQuerySource || stage !== 'source')">
                   <p v-if="sourcesTotal > sources.length" class="field-hint">{{ t('jobs.sourceSearchHint') }}</p>
                   <p v-if="sourcesError" class="inline-error" role="alert">{{ sourcesError }}</p>
                   <p v-if="metadata[stage].error" class="inline-error" role="alert">{{ metadata[stage].error }}</p>
                   <el-button :disabled="editorLocked || !bindingConnectionId(stage)" :loading="metadata[stage].loading" @click="loadMetadata(stage)">{{ t('jobs.reloadMetadata') }}</el-button>
                 </template>
-                <el-form-item v-if="stage === 'source'" :label="t('jobs.where')" for="source-where" class="where-field">
-                  <el-input id="source-where" :model-value="form.source.whereCondition" type="textarea" :rows="2" maxlength="1024" :aria-label="t('jobs.where')" @update:model-value="setConfig('source', 'whereCondition', $event)" />
-                  <p class="field-hint">{{ t('jobs.whereHint') }}</p>
-                </el-form-item>
+                <template v-if="stage === 'source' && !isQuerySource">
+                  <el-form-item :label="t('jobs.where')" for="source-where" class="where-field">
+                    <el-input id="source-where" :model-value="form.source.whereCondition" type="textarea" :rows="2" maxlength="1024" :aria-label="t('jobs.where')" @update:model-value="setConfig('source', 'whereCondition', $event)" />
+                    <p class="field-hint">{{ t('jobs.whereHint') }}</p>
+                  </el-form-item>
+                  <details class="execution-limits incremental-config" :open="!!(form.source.watermarkMode || (form.source.watermarkColumns && form.source.watermarkColumns.length) || form.source.deleteFlagColumn || form.sink.writeMode === 'DELETE_MARKED')">
+                    <summary>{{ t('jobs.incremental.title') }}</summary>
+                    <div class="endpoint-grid">
+                      <el-form-item :label="t('jobs.incremental.watermarkMode')" for="source-watermark-mode">
+                        <el-select id="source-watermark-mode" :model-value="form.source.watermarkMode || ''" clearable :disabled="editorLocked" data-testid="source-watermark-mode" :aria-label="t('jobs.incremental.watermarkMode')" @update:model-value="setConfig('source', 'watermarkMode', $event || '')">
+                          <el-option :label="t('jobs.incremental.modeNone')" value="" />
+                          <el-option :label="t('jobs.incremental.modeAppendOnly')" value="APPEND_ONLY" />
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.incremental.watermarkColumns')" for="source-watermark-columns">
+                        <el-select id="source-watermark-columns" :model-value="form.source.watermarkColumns || []" multiple filterable allow-create default-first-option clearable :disabled="editorLocked || !form.source.watermarkMode" data-testid="source-watermark-columns" :aria-label="t('jobs.incremental.watermarkColumns')" @update:model-value="setConfig('source', 'watermarkColumns', Array.isArray($event) ? $event : [])">
+                          <el-option v-for="column in metadata.source.columns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" />
+                        </el-select>
+                      </el-form-item>
+                      <el-form-item :label="t('jobs.incremental.deleteFlagColumn')" for="source-delete-flag-column">
+                        <el-select id="source-delete-flag-column" :model-value="form.source.deleteFlagColumn || ''" filterable allow-create default-first-option clearable :disabled="editorLocked" data-testid="source-delete-flag-column" :aria-label="t('jobs.incremental.deleteFlagColumn')" @update:model-value="setConfig('source', 'deleteFlagColumn', $event || '')">
+                          <el-option v-for="column in metadata.source.columns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" />
+                        </el-select>
+                      </el-form-item>
+                    </div>
+                    <p class="field-hint">{{ t('jobs.incremental.hint') }}</p>
+                  </details>
+                </template>
                 <template v-else>
-                  <p class="write-mode">{{ t('jobs.writeMode') }}: INSERT</p>
+                  <el-form-item :label="t('jobs.writeMode')" for="sink-write-mode" class="write-mode-field">
+                    <el-select id="sink-write-mode" :model-value="form.sink.writeMode || 'INSERT'" :disabled="editorLocked" data-testid="sink-write-mode" :aria-label="t('jobs.writeMode')" @update:model-value="setConfig('sink', 'writeMode', $event || 'INSERT')">
+                      <el-option :label="t('jobs.writeModes.INSERT')" value="INSERT" />
+                      <el-option :label="t('jobs.writeModes.UPSERT')" value="UPSERT" />
+                      <el-option :label="t('jobs.writeModes.DELETE_MARKED')" value="DELETE_MARKED" />
+                    </el-select>
+                    <p class="field-hint">{{ t(`jobs.writeModes.hint_${form.sink.writeMode || 'INSERT'}`) }}</p>
+                  </el-form-item>
                   <details class="execution-limits"><summary>{{ t('jobs.workspace.limits') }}</summary><div class="budget-grid">
                     <el-form-item v-for="key in budgetKeys" :key="key" :label="t(`jobs.budget.${key}`)" :for="`sink-${key}`">
                       <el-input-number :id="`sink-${key}`" :model-value="form.sink[key]" :min="1" :precision="0" controls-position="right" :aria-label="t(`jobs.budget.${key}`)" @update:model-value="setConfig('sink', key, $event ?? null)" />
@@ -659,7 +722,7 @@
                 <p class="field-hint">{{ t('jobs.mappingHint') }}</p>
                 <div v-for="(mapping, index) in form.mappings" :key="index" class="mapping-row">
                   <el-form-item :label="t('jobs.sourceColumnNumber', { number: index + 1 })" :for="`mapping-source-${index}`">
-                    <el-select :id="`mapping-source-${index}`" :model-value="mapping.source" :disabled="mappingLocked" filterable :aria-label="t('jobs.sourceColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'source', $event)">
+                    <el-select :id="`mapping-source-${index}`" :model-value="mapping.source" :disabled="mappingLocked" filterable :allow-create="isQuerySource" :default-first-option="isQuerySource" :aria-label="t('jobs.sourceColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'source', $event)">
                       <el-option v-if="mapping.source && !sourceColumns.some(column => column.columnName === mapping.source)" :label="mapping.source" :value="mapping.source" />
                       <el-option v-for="column in sourceColumns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" :disabled="columnUsed(index, 'source', column.columnName)" />
                     </el-select>
@@ -676,7 +739,7 @@
                 <el-button v-if="userStore.canOperate" :disabled="mappingLocked" @click="addMapping">{{ t('jobs.addMapping') }}</el-button>
               </template>
               <NodeSamplePreview
-                v-if="userStore.canOperate && !dagEnabled && (stage === 'source' || stage === 'mapping' || stage.startsWith('chain:'))"
+                v-if="userStore.canOperate && !dagEnabled && !isQuerySource && (stage === 'source' || stage === 'mapping' || stage.startsWith('chain:'))"
                 :flow-id="flow?.id || ''"
                 :revision="flow?.revision ?? 0"
                 :dirty="dirty"
@@ -1024,6 +1087,24 @@
           :disabled="!runParameterValidation.ok" @click="submitRunParameters">{{ t('jobs.runParameters.submit') }}</el-button>
       </template>
     </el-dialog>
+
+    <el-drawer v-model="assetCatalogVisible" :title="t('assets.importToFlow')" size="520px">
+      <div data-testid="flow-asset-catalog-drawer">
+        <p class="field-hint">{{ t('assets.importHint') }}</p>
+        <el-table v-loading="assetCatalogLoading" :data="assetCatalogItems" size="small" stripe>
+          <el-table-column prop="name" :label="t('assets.name')" min-width="150" />
+          <el-table-column prop="kind" :label="t('assets.kind')" width="110" />
+          <el-table-column prop="currentVersionNo" :label="t('secrets.version')" width="75" />
+          <el-table-column :label="t('common.actions')" width="110">
+            <template #default="{ row }">
+              <el-button link type="primary" data-testid="bind-asset-btn" @click="applyAssetToFlow(row)">
+                {{ t('assets.applyToFlow') }}
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </el-drawer>
   </section>
 </template>
 
@@ -1033,9 +1114,11 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
 import { useUserStore } from '@/stores/user'
-import { getFlow, createFlow, saveFlowDraft, validateFlow, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource, diffFlowSchema } from '@/api/etl'
+import * as etlApi from '@/api/etl'
+import { getFlow, createFlow, saveFlowDraft, validateFlow, validateDraftDefinition, validateFlowVersion, publishFlow, createFlowRelease, getFlowReleases, rollbackFlowRelease, getFlowVersions, getFlowVersion, getFlowRuns, getEtlRun, getEtlRunArtifacts, downloadEtlArtifact, startFlowRun, cancelEtlRun, uploadEtlFile, getEtlFileUpload, getEtlFile, restoreFlowVersion, getEtlEnvironment, resolveEtlDataSource, diffFlowSchema } from '@/api/etl'
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
+import VisualFlowCanvas from './VisualFlowCanvas.vue'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import RunCheckpointPanel from './RunCheckpointPanel.vue'
 import RunEvidencePanel from './RunEvidencePanel.vue'
@@ -1046,7 +1129,7 @@ import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
 import { buildFlowTemplate, listFlowTemplates } from './flowTemplates'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, validDataSourceRefText } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, createWorkflowDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, importWorkbenchQuery, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, httpSourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, validDataSourceRefText } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -1063,6 +1146,60 @@ function routeTab(editable = true) {
 }
 const activeTab = ref(routeTab())
 const flowTemplates = computed(() => listFlowTemplates(t))
+const availableSecrets = ref([])
+const assetCatalogVisible = ref(false)
+const assetCatalogLoading = ref(false)
+const assetCatalogItems = ref([])
+const boundAssetIds = ref([])
+
+async function openAssetCatalog() {
+  assetCatalogVisible.value = true
+  assetCatalogLoading.value = true
+  try {
+    const { etlAssetApi } = await import('@/api/etlAsset')
+    const res = await etlAssetApi.catalog({ scopeType: 'GLOBAL' })
+    const raw = res?.data || res || {}
+    assetCatalogItems.value = Array.isArray(raw) ? raw : (Array.isArray(raw.items) ? raw.items : (Array.isArray(raw.records) ? raw.records : []))
+  } catch {
+    assetCatalogItems.value = []
+  } finally {
+    assetCatalogLoading.value = false
+  }
+}
+
+async function applyAssetToFlow(asset) {
+  if (!asset?.assetId) return
+  if (!boundAssetIds.value.includes(asset.assetId)) {
+    boundAssetIds.value.push(asset.assetId)
+  }
+  if (!form.description || !form.description.includes(asset.assetId)) {
+    const tag = `[asset:${asset.name}@v${asset.currentVersionNo || 1}]`
+    setField('description', form.description ? `${form.description} ${tag}` : tag)
+  }
+  if (flow.value?.id && flow.value?.latestVersionNo) {
+    try {
+      const { etlAssetApi } = await import('@/api/etlAsset')
+      await etlAssetApi.setFlowVersionRefs(flow.value.id, flow.value.latestVersionNo, boundAssetIds.value)
+    } catch {
+      // draft description already records the asset reference until published
+    }
+  }
+  notice.value = t('assets.appliedToFlow', { name: asset.name })
+  assetCatalogVisible.value = false
+}
+let secretsLoaded = false
+async function ensureDagSecretsLoaded() {
+  if (secretsLoaded || !userStore.isAdmin) return
+  try {
+    const loader = Object.prototype.hasOwnProperty.call(etlApi, 'listEtlSecrets') ? etlApi.listEtlSecrets : null
+    if (typeof loader !== 'function') return
+    const res = await loader({ scopeType: 'GLOBAL' })
+    availableSecrets.value = Array.isArray(res?.items) ? res.items : (Array.isArray(res?.records) ? res.records : (Array.isArray(res?.list) ? res.list : (Array.isArray(res) ? res : [])))
+    secretsLoaded = true
+  } catch {
+    availableSecrets.value = []
+  }
+}
 const tabList = ref(null)
 const selectedStage = ref('source')
 
@@ -1149,6 +1286,7 @@ const stageKinds = computed(() => {
   return result
 })
 const fileFormats = sourceFormats
+const httpFormats = httpSourceFormats
 const maxFileBytes = 64 * 1024 * 1024
 const minFileOutputBytes = 8 * 1024 * 1024
 const fileFieldTypes = fieldTypes
@@ -1274,6 +1412,7 @@ const schemaDiffIncompatible = computed(() => schemaDiffPanel.result?.verdict ==
 const editorLocked = computed(() => !userStore.canOperate || !loaded.value || !supported.value || loading.value || !!busy.value || !!pendingOperation.value || conflict.value || saveUnknown.value)
 const isFileSource = computed(() => form.sourceKind === 'FILE_SOURCE')
 const isHttpSource = computed(() => form.sourceKind === 'HTTP_SOURCE')
+const isQuerySource = computed(() => form.sourceKind === 'JDBC_SOURCE' && form.source?.sourceMode === 'QUERY')
 const httpRetryEnabled = computed(() => 'retry' in form.httpSource)
 const chainEnabled = computed(() => form.chain.enabled)
 const isFileSink = computed(() => chainEnabled.value && form.sinkKind === 'FILE_SINK')
@@ -1300,6 +1439,9 @@ const fileSinkError = computed(() => {
     ? t('jobs.fileOutput.invalid') : ''
 })
 const dagEnabled = computed(() => form.dag.enabled)
+watch(dagEnabled, enabled => {
+  if (enabled) void ensureDagSecretsLoaded()
+}, { immediate: true })
 const dagInputValid = ref(true)
 const dagEditorKey = ref(0)
 const visibleStages = computed(() => chainEnabled.value
@@ -1328,9 +1470,25 @@ const chainOutputFields = computed(() => {
   return fields
 })
 const isExplicitSource = computed(() => isFileSource.value || isHttpSource.value)
+const sourceSchemaObserved = computed(() => {
+  if (!isQuerySource.value) return false
+  const result = validation.value?.result
+  const columns = result?.plan?.source?.columns
+  return validation.value?.valid === true && Array.isArray(columns)
+    && columns.length > 0 && typeof result?.plan?.source?.outputSchemaHash === 'string'
+})
+const queryProjectionFields = computed(() => {
+  if (!sourceSchemaObserved.value) return []
+  return validation.value.result.plan.source.columns.map(column => ({
+    name: column.name, type: column.type, nullable: column.nullable,
+    ...(Number.isSafeInteger(column.precision) ? { precision: column.precision } : {}),
+    ...(Number.isSafeInteger(column.scale) ? { scale: column.scale } : {})
+  }))
+})
 const chainSourceFields = computed(() => isExplicitSource.value
   ? explicitSource.value.fields.filter(field => field.name?.trim() && fileFieldTypes.includes(field.type)).map(cloneJson)
-  : jdbcChainFields(metadata.source.columns, sources.value.find(source => source.id === bindingConnectionId('source'))?.dbType?.toUpperCase()))
+  : isQuerySource.value ? queryProjectionFields.value.map(cloneJson)
+    : jdbcChainFields(metadata.source.columns, sources.value.find(source => source.id === bindingConnectionId('source'))?.dbType?.toUpperCase()))
 
 const chainStringFields = stepIndex => {
   const fields = chainInputFields(stepIndex)
@@ -1429,7 +1587,7 @@ const chainQualityErrors = computed(() => form.chain.steps.map(step => {
 const chainDraftError = computed(() => chainStringErrors.value.find(Boolean) || chainNumberErrors.value.find(Boolean)
   || chainDateErrors.value.find(Boolean) || chainQualityErrors.value.find(Boolean)
   || chainStatefulErrors.value.find(Boolean)
-  || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || '')
+  || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || queryParameterError.value || '')
 // This Element Plus version forwards these ARIA attributes to its wrapper, not its combobox.
 function syncChainRuleAria(element, { value }) {
   const input = element.querySelector('input')
@@ -1539,10 +1697,11 @@ const httpPreflightError = computed(() => !isHttpSource.value ? '' : httpDraftEr
   || (!form.httpSource.url.trim() ? t('jobs.http.urlRequired') : '') || sourceSchemaError.value)
 const sourceColumns = computed(() => isExplicitSource.value
   ? explicitSource.value.fields.filter(field => field.name?.trim() && fileFieldTypes.includes(field.type)).map(field => ({ columnName: field.name, typeName: field.type, nullable: field.nullable }))
-  : metadata.source.columns)
+  : isQuerySource.value ? queryProjectionFields.value.map(field => ({ columnName: field.name, typeName: field.type, nullable: field.nullable }))
+    : metadata.source.columns)
 // Unknown upload results block every source kind until the original file/key is reconciled.
 const fileDraftBlocked = computed(() => !!fileBusy.value || !!pendingUpload.value || !!fileSinkError.value || (dagEnabled.value && (!dagInputValid.value || !!selectedFile.value)) || (isFileSource.value && (!!selectedFile.value || !!fileSchemaError.value)))
-const mappingLocked = computed(() => editorLocked.value || (isExplicitSource.value ? !!sourceSchemaError.value : metadata.source.loading) || metadata.sink.loading || !sourceColumns.value.length || !metadata.sink.columns.length)
+const mappingLocked = computed(() => editorLocked.value || (isQuerySource.value ? !sourceColumns.value.length : (isExplicitSource.value ? !!sourceSchemaError.value : metadata.source.loading) || metadata.sink.loading || !sourceColumns.value.length || !metadata.sink.columns.length))
 const canValidate = computed(() => !editorLocked.value && !fileDraftBlocked.value && !chainDraftError.value && !!draftBody.value && !!flow.value && !dirty.value)
 const canPublish = computed(() => canValidate.value && !httpPreflightError.value && validation.value?.valid === true
   && validation.value.draftRevision === flow.value.revision && validation.value.fingerprint === fingerprint.value
@@ -1712,6 +1871,22 @@ function applyFlow(result) {
   saveUnknown.value = false
   hydrating = false
 }
+function hydrateWorkbenchDraft() {
+  if (typeof sessionStorage === 'undefined') return
+  const raw = sessionStorage.getItem('workbench_etl_draft')
+  if (!raw) return
+  sessionStorage.removeItem('workbench_etl_draft')
+  try {
+    const imported = importWorkbenchQuery(JSON.parse(raw))
+    hydrating = true
+    Object.assign(form, imported)
+    activeTab.value = 'design'
+    selectedStage.value = 'source'
+    hydrating = false
+  } catch {
+    hydrating = false
+  }
+}
 async function initialize() {
   ++epoch
   activeTab.value = routeTab()
@@ -1773,14 +1948,16 @@ async function initialize() {
       assertFlow(result, route.params.id)
       applyFlow(result)
       activeTab.value = routeTab(supported.value)
+    } else {
+      hydrateWorkbenchDraft()
     }
     if (!current()) return
     loaded.value = true
     if (userStore.canOperate && supported.value) {
       if (form.sourceKind === 'JDBC_SOURCE' || !isFileSink.value) void loadSources()
       if (isFileSource.value && !dagEnabled.value) void loadFileAsset()
-      else if (!isHttpSource.value) void loadMetadata('source')
-      if (!isFileSink.value) void loadMetadata('sink')
+      else if (!isHttpSource.value && !isQuerySource.value) void loadMetadata('source')
+      if (!isFileSink.value && !isQuerySource.value) void loadMetadata('sink')
     }
     if (flow.value) {
       historyKinds.forEach(kind => { void loadHistory(kind) })
@@ -1803,7 +1980,12 @@ async function loadSources(query = '') {
     const result = await getSourceList({ page: 1, size: 100, ...(query ? { name: query } : {}) }, { silent: true })
     if (!current() || seq !== sourceRequest) return
     if (!Array.isArray(result?.records)) throw new Error(t('jobs.invalidResponse'))
-    sources.value = result.records.filter(source => ['MYSQL', 'POSTGRESQL'].includes(source.dbType?.toUpperCase()))
+    const supportedDialects = [
+      'MYSQL', 'TIDB', 'OCEANBASE', 'GBASE8A',
+      'POSTGRESQL', 'OPENGAUSS', 'GAUSSDB', 'ANTDB', 'POLARDB_PG', 'KINGBASE',
+      'ORACLE', 'SQLSERVER', 'MSSQL', 'CLICKHOUSE', 'DORIS', 'STARROCKS', 'DAMENG', 'DM'
+    ]
+    sources.value = result.records.filter(source => supportedDialects.includes(source.dbType?.toUpperCase()))
     sourcesTotal.value = result.total ?? result.records.length
   } catch (error) {
     if (current() && seq === sourceRequest) sourcesError.value = diagnosticText(error, t('common.loadingFailed'))
@@ -1833,7 +2015,7 @@ async function loadEnvironment(current) {
 }
 
 async function loadMetadata(side) {
-  if (!sessionReady() || !userStore.canOperate || !supported.value || (side === 'source' && isExplicitSource.value) || (side === 'sink' && isFileSink.value)) return
+  if (!sessionReady() || !userStore.canOperate || !supported.value || isQuerySource.value || (side === 'source' && isExplicitSource.value) || (side === 'sink' && isFileSink.value)) return
   const current = currentScope()
   const seq = ++metadataRequest[side]
   const connectionId = bindingConnectionId(side)
@@ -1867,6 +2049,62 @@ async function loadMetadata(side) {
 }
 function setField(key, value) { if (!editorLocked.value) form[key] = value }
 function setConfig(side, key, value) { if (!editorLocked.value && !(side === 'source' && isExplicitSource.value)) form[side][key] = value }
+const queryParameterText = computed(() => stringifyEtlJson(Array.isArray(form.parameters) ? form.parameters : [], undefined, 2))
+const queryParameterError = ref('')
+const queryDraftError = computed(() => isQuerySource.value && !draftBody.value ? t('jobs.query.sqlInvalid') : '')
+function changeQuerySourceMode(mode) {
+  if (editorLocked.value || form.sourceKind !== 'JDBC_SOURCE' || !['TABLE', 'QUERY'].includes(mode)) return
+  if (mode === 'QUERY') {
+    form.source.sourceMode = 'QUERY'
+    if (typeof form.source.querySql !== 'string') form.source.querySql = ''
+    form.source.schema = form.source.table = form.source.whereCondition = ''
+    form.source.watermarkMode = ''
+    form.source.watermarkColumns = []
+    form.source.deleteFlagColumn = ''
+    form.chain.enabled = true
+    if (!form.chain.steps.length) form.chain.steps = [emptyChainStep('MAP')]
+    if (!form.chain.steps.some(step => step.kind === 'MAP')) form.chain.steps.unshift(emptyChainStep('MAP'))
+    form.sinkKind = 'JDBC_SINK'
+    form.sink.writeMode = 'INSERT'
+    const sourceChangedSink = form.sink.bindingMode !== form.source.bindingMode
+      || form.sink.dataSourceId !== form.source.dataSourceId
+      || form.sink.dataSourceRef !== form.source.dataSourceRef
+    if (form.source.bindingMode) form.sink.bindingMode = form.source.bindingMode
+    if (form.source.dataSourceId != null) form.sink.dataSourceId = form.source.dataSourceId
+    if (form.source.dataSourceRef) form.sink.dataSourceRef = form.source.dataSourceRef
+    if (sourceChangedSink) {
+      form.sink.schema = ''
+      form.sink.table = ''
+    }
+  } else {
+    delete form.source.sourceMode
+    delete form.source.querySql
+    form.parameters = []
+    queryParameterError.value = ''
+  }
+  metadataRequest.source++
+  metadataRequest.sink++
+  Object.assign(metadata.source, newMetadata())
+  Object.assign(metadata.sink, newMetadata())
+  validation.value = null
+}
+function updateQuerySql(value) {
+  if (editorLocked.value || !isQuerySource.value || typeof value !== 'string') return
+  form.source.querySql = value
+  validation.value = null
+}
+function updateQueryParameters(value) {
+  if (editorLocked.value || !isQuerySource.value || typeof value !== 'string') return
+  try {
+    const parsed = parseEtlJson(value)
+    if (!Array.isArray(parsed)) throw new Error('array')
+    form.parameters = parsed
+    queryParameterError.value = ''
+    validation.value = null
+  } catch {
+    queryParameterError.value = t('jobs.query.parametersInvalid')
+  }
+}
 
 function invalidateFileWork(clear = false) {
   ++fileGeneration
@@ -1894,7 +2132,7 @@ function changeSourceKind(kind) {
   form.mappings = []
   if (kind === 'JDBC_SOURCE' && !sources.value.length) void loadSources()
   if (isFileSource.value) { if (!pendingUpload.value) void loadFileAsset() }
-  else if (!isHttpSource.value) void loadMetadata('source')
+  else if (!isHttpSource.value && !isQuerySource.value) void loadMetadata('source')
 }
 function changeSinkKind(kind) {
   if (editorLocked.value || !chainEnabled.value || !['JDBC_SINK', 'FILE_SINK'].includes(kind)
@@ -1903,7 +2141,7 @@ function changeSinkKind(kind) {
   validation.value = null
   metadataRequest.sink++
   Object.assign(metadata.sink, newMetadata())
-  if (kind === 'JDBC_SINK') void loadMetadata('sink')
+  if (kind === 'JDBC_SINK' && !isQuerySource.value) void loadMetadata('sink')
 }
 function createFileDag() {
   if (editorLocked.value || !sessionReady() || flow.value || !isFileSource.value || chainEnabled.value
@@ -1911,6 +2149,13 @@ function createFileDag() {
   form.dag = { enabled: true, definition: createFileDagDefinition(form.fileSource, form.sink) }
   dagInputValid.value = true
   dagEditorKey.value++
+}
+function convertToWorkflowDag() {
+  if (editorLocked.value || !sessionReady() || dagEnabled.value || fileBusy.value || pendingUpload.value || selectedFile.value) return
+  form.dag = { enabled: true, definition: createWorkflowDagDefinition(form) }
+  dagInputValid.value = true
+  dagEditorKey.value++
+  if (!sources.value.length && userStore.canOperate) void loadSources()
 }
 function updateDagDefinition(definition) {
   if (editorLocked.value || fileBusy.value || pendingUpload.value || selectedFile.value || !sessionReady() || !dagEnabled.value) return
@@ -1993,6 +2238,10 @@ function updateChainMapping(stepIndex, index, key, value) {
   if (!editableChainStep(stepIndex, 'MAP') || !Number.isInteger(index) || !mapping
     || !['source', 'target'].includes(key) || typeof value !== 'string') return
   if (key === 'target' && value && step.config.mappings.some((item, itemIndex) => itemIndex !== index && item.target === value)) return
+  if (isQuerySource.value && key === 'source' && typeof value === 'string' && value.trim()) {
+    mapping[key] = value
+    return
+  }
   mapping[key] = value
 }
 function addChainMapping(stepIndex) {
@@ -2701,6 +2950,10 @@ function removeMapping(index) { if (!editorLocked.value) form.mappings.splice(in
 function updateMapping(index, key, value) {
   if (mappingLocked.value || !form.mappings[index] || columnUsed(index, key, value)) return
   const candidates = key === 'source' ? sourceColumns.value : metadata.sink.columns
+  if (isQuerySource.value && key === 'source' && typeof value === 'string' && value.trim()) {
+    form.mappings[index][key] = value
+    return
+  }
   if (candidates.some(column => column.columnName === value)) form.mappings[index][key] = value
 }
 
@@ -3064,8 +3317,8 @@ async function submitPending() {
       noticeMessage.value = { key: 'jobs.lifecycle.restored' }
       if (supported.value && userStore.canOperate) {
         if (isFileSource.value && !dagEnabled.value) void loadFileAsset()
-        else if (!isHttpSource.value) void loadMetadata('source')
-        if (!isFileSink.value) void loadMetadata('sink')
+        else if (!isHttpSource.value && !isQuerySource.value) void loadMetadata('source')
+        if (!isFileSink.value && !isQuerySource.value) void loadMetadata('sink')
         if (!isFileSink.value || form.sourceKind === 'JDBC_SOURCE') void loadSources()
       }
     } else {
@@ -3342,6 +3595,44 @@ function applyFlowTemplate(templateId) {
   Object.assign(form, draft)
   activeTab.value = 'design'
   noticeMessage.value = { key: 'jobs.templates.applied', params: { name: draft.name } }
+}
+const pipelineCanvasNodes = computed(() => visibleStages.value.map(stage => ({
+  id: stage,
+  kind: stageKinds.value[stage] || stage.toUpperCase(),
+  label: stageLabel(stage),
+  summary: stageSummary(stage)
+})))
+const pipelineCanvasEdges = computed(() => visibleStages.value.slice(0, -1).map((stage, index) => ({
+  id: `pipe_${index}`,
+  source: stage,
+  target: visibleStages.value[index + 1]
+})))
+async function checkDraftContract() {
+  if (busy.value || editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
+  busy.value = 'draftCheck'
+  operationError.value = ''
+  try {
+    const payload = draftPayload(form)
+    const result = await validateDraftDefinition(payload.definition)
+    const data = result?.data ?? result
+    if (data?.valid) {
+      noticeMessage.value = {
+        key: 'jobs.draftDiagnostics.valid',
+        params: {
+          mode: data.mode || '-',
+          version: data.protocolVersion ?? '-',
+          nodes: data.nodeCount ?? 0,
+          edges: data.edgeCount ?? 0
+        }
+      }
+    } else {
+      operationError.value = t('jobs.draftDiagnostics.invalid', { code: data?.errorCode || 'UNKNOWN' })
+    }
+  } catch (err) {
+    operationError.value = diagnosticText(err, t('common.operationFailed'))
+  } finally {
+    busy.value = ''
+  }
 }
 watch(form, () => {
   if (hydrating) return

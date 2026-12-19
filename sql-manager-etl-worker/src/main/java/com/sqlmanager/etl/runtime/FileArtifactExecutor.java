@@ -56,11 +56,20 @@ final class FileArtifactExecutor {
     ExecutionResult execute(FileOutputSnapshotPlan plan, String inputRoot, HttpEndpointPolicy policy,
                             String outputRoot, String artifactId,
                             ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos, NodeMetrics nodes) {
+        return execute(plan, inputRoot, policy, java.util.Map.of(), outputRoot, artifactId, hooks, pipeHooks, startedNanos, nodes);
+    }
+
+    ExecutionResult execute(FileOutputSnapshotPlan plan, String inputRoot, HttpEndpointPolicy policy,
+                            java.util.Map<String, String> secrets, String outputRoot, String artifactId,
+                            ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos, NodeMetrics nodes) {
         if (plan == null || (plan.isHttpSource() ? inputRoot != null || policy == null : inputRoot == null || policy != null)
                 || outputRoot == null || artifactId == null || hooks == null || pipeHooks == null) {
             return failed(FailureCode.INVALID_CONNECTION, ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0, startedNanos);
         }
-        return execute(OutputSpec.from(plan), plan, null, new FileOutputSnapshotPlan.Metrics(nodes),
+        FileOutputSnapshotPlan.Metrics metrics = new FileOutputSnapshotPlan.Metrics(nodes);
+        RecordSource prepared = (secrets != null && !secrets.isEmpty())
+                ? plan.source(inputRoot, policy, secrets, hooks, startedNanos, metrics, nodes) : null;
+        return execute(OutputSpec.from(plan), prepared == null ? plan : null, prepared, metrics,
                 inputRoot, policy, outputRoot, artifactId,
                 hooks, pipeHooks, startedNanos);
     }
@@ -75,6 +84,29 @@ final class FileArtifactExecutor {
         }
         return execute(OutputSpec.from(plan), null, source, metrics, null, null, outputRoot, artifactId,
                 hooks, pipeHooks, startedNanos);
+    }
+
+    ExecutionResult execute(OutputSpec spec, RecordSource source, String outputRoot, String artifactId,
+                            ExecutionHooks hooks, PipeExecutionHooks pipeHooks, long startedNanos, NodeMetrics nodes) {
+        if (spec == null || source == null || outputRoot == null || artifactId == null || hooks == null || pipeHooks == null) {
+            closeSource(source);
+            return failed(FailureCode.INVALID_CONNECTION, ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0, startedNanos);
+        }
+        FileOutputSnapshotPlan.Metrics metrics = new FileOutputSnapshotPlan.Metrics(nodes);
+        RecordSource counted = new RecordSource() {
+            @Override public void read(RowConsumer consumer) throws Exception {
+                source.read(row -> {
+                    metrics.readRows = Math.addExact(metrics.readRows, 1);
+                    RecordSnapshotSupport.checkRow(spec.outputSchema, spec.outputFields, row, "FILE_FIELD_LIMIT");
+                    long bytes = TransformChain.check(spec.outputSchema, spec.outputFields, row, spec.maxValueBytes);
+                    metrics.valueBytes = Math.addExact(metrics.valueBytes, bytes);
+                    consumer.accept(row);
+                    metrics.outputRows = Math.addExact(metrics.outputRows, 1);
+                });
+            }
+            @Override public void close() throws Exception { source.close(); }
+        };
+        return execute(spec, null, counted, metrics, null, null, outputRoot, artifactId, hooks, pipeHooks, startedNanos);
     }
 
     private ExecutionResult execute(OutputSpec plan, FileOutputSnapshotPlan fileSourcePlan, RecordSource preparedSource,
@@ -248,6 +280,42 @@ final class FileArtifactExecutor {
                 yield new RowWriter() {
                     public void write(TypedRecord record) throws IOException { writer.write(record); }
                     public long finish() throws IOException { return writer.finish(); }
+                };
+            }
+            case XLSX -> {
+                java.util.List<String> headers = new java.util.ArrayList<>(plan.outputSchema.size());
+                for (int i = 0; i < plan.outputSchema.size(); i++) {
+                    headers.add(plan.outputSchema.field(i).name());
+                }
+                java.util.List<java.util.List<Object>> buffered = new java.util.ArrayList<>();
+                long[] rows = {0L};
+                yield new RowWriter() {
+                    public void write(TypedRecord record) throws IOException {
+                        if (++rows[0] > plan.maxRows) {
+                            throw new IOException("ROW_LIMIT_EXCEEDED");
+                        }
+                        java.util.List<Object> rowValues = new java.util.ArrayList<>(plan.outputSchema.size());
+                        for (int i = 0; i < plan.outputSchema.size(); i++) {
+                            Object val = record.get(i);
+                            if (val == null) {
+                                rowValues.add(null);
+                            } else if (val instanceof Number || val instanceof Boolean) {
+                                rowValues.add(val);
+                            } else {
+                                rowValues.add(com.sqlmanager.etl.connector.file.TextValueCodec.format(
+                                        plan.outputSchema.field(i), val));
+                            }
+                        }
+                        buffered.add(rowValues);
+                    }
+                    public long finish() throws IOException {
+                        java.io.OutputStream nonClosing = new java.io.FilterOutputStream(output) {
+                            @Override public void write(byte[] b, int off, int len) throws IOException { out.write(b, off, len); }
+                            @Override public void close() throws IOException { out.flush(); }
+                        };
+                        com.sqlmanager.etl.connector.file.ExcelXlsxCodec.writeRows(nonClosing, headers, buffered);
+                        return rows[0];
+                    }
                 };
             }
         };

@@ -142,6 +142,28 @@ class DataSourceCredentialReadServiceTest {
         assertEquals("still-readable", service.password(encrypted));
     }
 
+    @Test
+    void acceptsMigratedSchemaUpToMaxCompatibleVersionAndRejectsFutureVersion() {
+        JdbcDataSource dataSource = database();
+        installV8CompatTables(dataSource);
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        source(jdbc, 48L);
+        DataSourcePasswordCipher cipher = new DataSourcePasswordCipher(KEY);
+        DataSourceCredentialReadService service = new DataSourceCredentialReadService(jdbc, cipher);
+        DataSource ds = datasource(48L);
+        ds.setPassword(cipher.encrypt("v13-secret"));
+
+        jdbc.update("UPDATE t_management_schema_version SET schema_version=? WHERE scope='management'",
+                com.sqlmanager.config.ManagementSchemaManager.MAX_COMPATIBLE_SCHEMA_VERSION);
+        assertEquals(false, service.isVersioned(48L));
+        assertEquals("v13-secret", service.password(ds));
+
+        jdbc.update("UPDATE t_management_schema_version SET schema_version=? WHERE scope='management'",
+                com.sqlmanager.config.ManagementSchemaManager.MAX_COMPATIBLE_SCHEMA_VERSION + 1);
+        assertThrows(IllegalStateException.class, () -> service.isVersioned(48L));
+        assertThrows(IllegalStateException.class, () -> service.password(ds));
+    }
+
     private static DataSource datasource(long id) {
         DataSource source = new DataSource();
         source.setId(id);

@@ -98,6 +98,12 @@ const routes = [
     meta: { titleKey: 'routes.schedules', icon: 'Timer' }
   },
   {
+    path: '/validation',
+    name: 'ValidationStandalone',
+    component: () => import('@/views/validation/ValidationReport.vue'),
+    meta: { titleKey: 'routes.validation', icon: 'Checked' }
+  },
+  {
     path: '/validation/:taskId',
     name: 'ValidationReport',
     component: () => import('@/views/validation/ValidationReport.vue'),
@@ -110,6 +116,30 @@ const routes = [
     meta: { titleKey: 'routes.typeMapping', icon: 'Switch' }
   },
   {
+    path: '/workbench',
+    name: 'SqlWorkbench',
+    component: () => import('@/views/workbench/SqlWorkbench.vue'),
+    meta: { titleKey: 'routes.sqlWorkbench', icon: 'EditPen' }
+  },
+  {
+    path: '/schema-governance',
+    name: 'SchemaGovernance',
+    component: () => import('@/views/schema/SchemaGovernance.vue'),
+    meta: { titleKey: 'routes.schemaGovernance', icon: 'Connection' }
+  },
+  {
+    path: '/alerts',
+    name: 'AlertCenter',
+    component: () => import('@/views/alerts/AlertCenter.vue'),
+    meta: { titleKey: 'routes.alertCenter', icon: 'Bell' }
+  },
+  {
+    path: '/observability',
+    name: 'Observability',
+    component: () => import('@/views/observability/ScheduleDagView.vue'),
+    meta: { titleKey: 'routes.observability', icon: 'Monitor' }
+  },
+  {
     path: '/config/drivers',
     name: 'JdbcDriverManagement',
     component: () => import('@/views/config/DriverManagement.vue'),
@@ -120,6 +150,12 @@ const routes = [
     name: 'SystemConfig',
     component: () => import('@/views/config/SystemConfig.vue'),
     meta: { titleKey: 'routes.config', icon: 'Setting' }
+  },
+  {
+    path: '/config/users',
+    name: 'UserManagement',
+    component: () => import('@/views/config/UserManagement.vue'),
+    meta: { titleKey: 'routes.config', icon: 'User', roles: ['ADMIN'] }
   },
   {
     path: '/assets',

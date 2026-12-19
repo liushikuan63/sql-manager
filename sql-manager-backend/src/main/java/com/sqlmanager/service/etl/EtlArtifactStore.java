@@ -38,6 +38,8 @@ public class EtlArtifactStore {
 
     String storageIdentity() { return root().storageIdentity(); }
 
+    String rootPath() { return root().path().toString(); }
+
     void checkReady(JsonNode snapshot) {
         EtlFileOutputContract.validateSnapshot(snapshot);
         EtlFileRoot root = boundRoot(snapshot);
@@ -75,6 +77,43 @@ public class EtlArtifactStore {
     ObjectNode confirm(JsonNode snapshot, String runId, long generation, String hash, JsonNode descriptor) {
         ObjectNode expected = metadata(snapshot, runId, generation, hash, descriptor);
         return confirm(expected, boundRoot(snapshot));
+    }
+
+    /** Confirms a single FILE_SINK branch artifact inside a file-dag-v7 multi-sink snapshot. */
+    ObjectNode confirmDagFileSink(JsonNode snapshot, String runId, long generation, String hash,
+                                  String sinkNodeId, JsonNode descriptor) {
+        if (snapshot == null || !EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(snapshot.path("capabilityVersion").asText())
+                || sinkNodeId == null || sinkNodeId.isEmpty() || descriptor == null || !descriptor.isObject()
+                || descriptor.size() != 6 || generation < 1
+                || !hash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) {
+            throw unavailable();
+        }
+        JsonNode sink = null;
+        for (JsonNode entry : snapshot.path("plan").path("sinks")) {
+            if ("FILE_SINK".equals(entry.path("kind").asText()) && sinkNodeId.equals(entry.path("nodeId").asText())) {
+                sink = entry;
+                break;
+            }
+        }
+        if (sink == null) throw unavailable();
+        EtlArtifactFormat format = EtlArtifactFormat.fromName(sink.path("format").asText());
+        EtlFileOutputContract.descriptor(descriptor, format);
+        String artifactId = EtlFileOutputContract.artifactId(runId, generation, hash, sinkNodeId);
+        if (!artifactId.equals(descriptor.path("artifactId").asText())
+                || !sinkNodeId.equals(descriptor.path("nodeId").asText())
+                || !format.name().equals(descriptor.path("format").asText())) {
+            throw unavailable();
+        }
+        EtlFileOutputContract.lowerHash(descriptor, "sha256");
+        EtlGraphContract.integer(descriptor, "sizeBytes", format.minimumBytes(), sink.path("budgets").path("maxBytes").longValue());
+        EtlGraphContract.integer(descriptor, "rowCount", 0, sink.path("budgets").path("maxRows").longValue());
+        String storageIdentity = sink.path("storageIdentity").asText();
+        EtlFileRoot root = root();
+        if (!root.storageIdentity().equals(storageIdentity)) throw unavailable();
+        ObjectNode expected = project(descriptor);
+        expected.put("runId", runId).put("generation", generation).put("snapshotHash", hash)
+                .put("storageIdentity", storageIdentity);
+        return confirm(expected, root);
     }
 
     private ObjectNode confirm(ObjectNode expected, EtlFileRoot root) {

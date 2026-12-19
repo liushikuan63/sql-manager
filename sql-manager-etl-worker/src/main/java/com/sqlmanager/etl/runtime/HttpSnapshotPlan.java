@@ -104,8 +104,13 @@ final class HttpSnapshotPlan {
     }
 
     RecordSource source(HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
+        return source(policy, java.util.Map.of(), hooks, startedNanos, metrics);
+    }
+
+    RecordSource source(HttpEndpointPolicy policy, java.util.Map<String, String> secrets, ExecutionHooks hooks,
+                        long startedNanos, NodeMetrics metrics) {
         RecordSource source = input.source(policy, hooks, startedNanos, records.budgets().maxRows(),
-                records.budgets().maxValueBytes(), records.budgets().timeoutSeconds());
+                records.budgets().maxValueBytes(), records.budgets().timeoutSeconds(), secrets);
         source = ObservedRecordSource.wrap(source, metrics, input.nodeId, "HTTP_SOURCE");
         return transform == null ? source
                 : new ChainRecordSource(source, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
@@ -129,7 +134,7 @@ final class HttpSnapshotPlan {
             JsonNode config = WorkerJson.object(node, "config");
             switch (kind) {
                 case "HTTP_SOURCE" -> {
-                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
+                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry", "secretRef", "authType", "authHeader");
                     HttpRetryContract.maxRetries(config, capability);
                     HttpEndpointPolicy.canonicalUrl(WorkerJson.text(config, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false));
                     FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));

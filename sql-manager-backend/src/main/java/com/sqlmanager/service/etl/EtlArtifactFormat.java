@@ -7,7 +7,10 @@ public enum EtlArtifactFormat {
     JSON_ARRAY("file-output-v2", "http-file-output-v2", "jdbc-file-output-v2",
             "file-output-v4", "http-file-output-v4", "jdbc-file-output-v4", 6, ".json", "application/json;charset=UTF-8", 2),
     NDJSON("file-output-v7", "http-file-output-v7", "jdbc-file-output-v7",
-            "file-output-v8", "http-file-output-v8", "jdbc-file-output-v8", 9, ".ndjson", "application/x-ndjson;charset=UTF-8", 0);
+            "file-output-v8", "http-file-output-v8", "jdbc-file-output-v8", 9, ".ndjson", "application/x-ndjson;charset=UTF-8", 0),
+    XLSX("file-output-v10", "http-file-output-v10", "jdbc-file-output-v10",
+            "file-output-v11", "http-file-output-v11", "jdbc-file-output-v11", 12, ".xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", 64);
 
     private final String capability;
     private final String httpCapability;

@@ -48,11 +48,18 @@ public final class PublicEndpointPaths {
         if (request == null) {
             return false;
         }
+        return isPublicPath(lookupPath(request));
+    }
+
+    public static String lookupPath(HttpServletRequest request) {
+        if (request == null) {
+            return "";
+        }
         Object mappedPath = request.getAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE);
         String path = mappedPath instanceof String
                 ? (String) mappedPath
                 : PATH_HELPER.getLookupPathForRequest(request);
-        return isPublicPath(path);
+        return normalize(path);
     }
 
     public static String[] mvcExclusionPatterns() {

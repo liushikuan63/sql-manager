@@ -19,28 +19,44 @@
     </div>
     <p v-if="!topologyValid" class="dag-error" role="alert" data-testid="dag-topology-error">{{ t('jobs.dag.invalidTopology') }}</p>
     <div class="dag-workspace">
-    <div class="dag-canvas" tabindex="0" role="region" :aria-label="t('jobs.dag.diagram')">
-      <svg :width="layout.width" :height="layout.height" :viewBox="`0 0 ${layout.width} ${layout.height}`" :aria-label="t('jobs.dag.diagram')" role="group">
-        <defs><marker id="file-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" /></marker></defs>
-        <path v-for="edge in diagramEdges" :key="edge.id" :d="edge.path" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#file-dag-arrow)" class="dag-line" />
-        <g v-for="node in definition.nodes" :key="node.id" :transform="`translate(${layout.positions[node.id].x}, ${layout.positions[node.id].y})`" role="button" tabindex="0" :class="['dag-node-group', { 'is-source': node.kind === 'FILE_SOURCE', 'is-sink': node.kind === 'JDBC_SINK' }]" :aria-label="`${node.id}: ${node.kind}`" :aria-pressed="selectedId === node.id" @click="selectedId = node.id" @keydown.enter.prevent="selectedId = node.id" @keydown.space.prevent="selectedId = node.id">
-          <title>{{ node.id }} · {{ node.kind }}</title>
-          <rect width="190" height="66" rx="6" class="dag-node" :class="{ selected: selectedId === node.id }" />
-          <path d="M 1 10 V 56" class="dag-node-rail" />
-          <text x="14" y="26" class="dag-node-id">{{ node.id.length > 23 ? `${node.id.slice(0, 20)}…` : node.id }}</text>
-          <text x="14" y="48" class="dag-node-kind">{{ node.kind }}</text>
-        </g>
-      </svg>
+    <div class="dag-canvas-stack">
+      <VisualFlowCanvas
+        :nodes="canvasNodes"
+        :edges="definition.edges"
+        :selected-id="selectedId"
+        :interactive="true"
+        :readonly="disabled"
+        height="360px"
+        @select="selectedId = $event"
+        @connect="connectEdge"
+        @remove-edge="removeEdgeById"
+      />
+      <details class="dag-a11y-diagram">
+        <summary>{{ t('jobs.dag.diagram') }}</summary>
+        <div class="dag-canvas" tabindex="0" role="region" :aria-label="t('jobs.dag.diagram')">
+          <svg :width="layout.width" :height="layout.height" :viewBox="`0 0 ${layout.width} ${layout.height}`" :aria-label="t('jobs.dag.diagram')" role="group">
+            <defs><marker id="file-dag-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor" /></marker></defs>
+            <path v-for="edge in diagramEdges" :key="edge.id" :d="edge.path" fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#file-dag-arrow)" class="dag-line" />
+            <g v-for="node in definition.nodes" :key="node.id" :transform="`translate(${layout.positions[node.id].x}, ${layout.positions[node.id].y})`" role="button" tabindex="0" :class="['dag-node-group', { 'is-source': isAnyDagSource(node.kind), 'is-sink': isAnyDagSink(node.kind) }]" :aria-label="`${node.id}: ${node.kind}`" :aria-pressed="selectedId === node.id" @click="selectedId = node.id" @keydown.enter.prevent="selectedId = node.id" @keydown.space.prevent="selectedId = node.id">
+              <title>{{ node.id }} · {{ node.kind }}</title>
+              <rect width="190" height="66" rx="6" class="dag-node" :class="{ selected: selectedId === node.id }" />
+              <path d="M 1 10 V 56" class="dag-node-rail" />
+              <text x="14" y="26" class="dag-node-id">{{ node.id.length > 23 ? `${node.id.slice(0, 20)}…` : node.id }}</text>
+              <text x="14" y="48" class="dag-node-kind">{{ node.kind }}</text>
+            </g>
+          </svg>
+        </div>
+      </details>
     </div>
     <fieldset :disabled="disabled" class="dag-controls">
       <legend>{{ t('jobs.dag.nodes') }}</legend>
       <div class="dag-toolbar">
         <label>{{ t('jobs.dag.nodeKind') }}<select v-model="newKind" data-testid="dag-new-kind"><option v-for="kind in addKinds" :key="kind" :value="kind">{{ kind }}</option></select></label>
-        <el-button :disabled="disabled || definition.nodes.length >= 32 || (newKind === 'FILE_SOURCE' && sourceCount >= 8) || (newKind === 'JDBC_SINK' && sinkCount >= maxSinks)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
+        <el-button :disabled="disabled || definition.nodes.length >= 32 || (isAnyDagSource(newKind) && sourceCount >= 8) || (isAnyDagSink(newKind) && sinkCount >= maxSinks)" data-testid="dag-add-node" @click="addNode">{{ t('jobs.dag.addNode') }}</el-button>
         <label>{{ t('jobs.dag.selectedNode') }}<select v-model="selectedId" data-testid="dag-selected-node"><option v-for="node in definition.nodes" :key="node.id" :value="node.id">{{ node.id }} · {{ node.kind }}</option></select></label>
       </div>
       <section v-if="selectedNode" class="dag-node-panel" :aria-label="selectedNode.id">
-        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || (selectedNode.kind === 'JDBC_SINK' && sinkCount <= 1)" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
+        <div class="dag-toolbar"><h3><code>{{ selectedNode.id }}</code> · {{ selectedNode.kind }}</h3><el-button :disabled="disabled || (isAnyDagSink(selectedNode.kind) && sinkCount <= 1)" data-testid="dag-remove-node" @click="removeNode">{{ t('common.delete') }}</el-button></div>
         <template v-if="selectedNode.kind === 'FILE_SOURCE'">
           <div class="dag-input-grid">
             <label>{{ t('jobs.file.assetId') }}<input :value="selectedNode.config.assetId || ''" data-testid="dag-file-asset" autocomplete="off" @input="updateConfig('assetId', $event.target.value)"></label>
@@ -49,6 +65,19 @@
           <p class="dag-hint">{{ t('jobs.dag.assetsHint') }}</p>
           <slot name="source-upload" :node-id="selectedNode.id" />
           <label>{{ t('jobs.dag.fieldsJson') }}<textarea :value="jsonText(selectedNode, 'fields')" rows="9" spellcheck="false" data-testid="dag-fields-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:fields`]" :aria-describedby="parseErrors[`${selectedNode.id}:fields`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'fields', $event.target.value)" /></label>
+        </template>
+        <template v-else-if="selectedNode.kind === 'JDBC_SOURCE'">
+          <div class="dag-source-search" :aria-busy="sourcesLoading">
+            <label>{{ t('jobs.dag.searchSources') }}<input :value="sourceQuery" type="search" data-testid="dag-jdbc-source-search" autocomplete="off" :aria-describedby="sourcesError ? sourceErrorId : undefined" @input="searchSources($event.target.value)"></label>
+            <p v-if="sourcesLoading" class="dag-hint" role="status">{{ t('jobs.dag.sourcesLoading') }}</p>
+            <p v-if="sourcesError" :id="sourceErrorId" class="dag-error" role="alert">{{ sourcesError }}</p>
+          </div>
+          <div class="dag-input-grid">
+            <label>{{ t('jobs.dag.jdbcSourceConnection') }}<select :value="selectedNode.config.dataSourceId ?? ''" data-testid="dag-jdbc-source-id" @change="updateConfig('dataSourceId', $event.target.value === '' ? null : Number($event.target.value))"><option value="">—</option><option v-if="selectedNode.config.dataSourceId != null && !sources.some(source => source.id === selectedNode.config.dataSourceId)" :value="selectedNode.config.dataSourceId">{{ t('jobs.dag.currentSource', { id: selectedNode.config.dataSourceId }) }}</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }} · {{ source.dbType }}</option></select></label>
+            <label>{{ t('jobs.dag.schema') }}<input :value="selectedNode.config.schema || ''" data-testid="dag-jdbc-source-schema" @input="updateConfig('schema', $event.target.value)"></label>
+            <label>{{ t('jobs.dag.jdbcSourceTable') }}<input :value="selectedNode.config.table || ''" data-testid="dag-jdbc-source-table" @input="updateConfig('table', $event.target.value)"></label>
+            <label>{{ t('jobs.dag.whereCondition') }}<input :value="selectedNode.config.whereCondition || ''" data-testid="dag-jdbc-source-where" @input="updateConfig('whereCondition', $event.target.value)"></label>
+          </div>
         </template>
         <template v-else-if="selectedNode.kind === 'JDBC_SINK'">
           <div class="dag-source-search" :aria-busy="sourcesLoading">
@@ -61,11 +90,12 @@
             <label>{{ t('jobs.dag.connection') }}<select :value="selectedNode.config.dataSourceId ?? ''" data-testid="dag-sink-source" @change="updateConfig('dataSourceId', $event.target.value === '' ? null : Number($event.target.value))"><option value="">—</option><option v-if="selectedNode.config.dataSourceId != null && !sources.some(source => source.id === selectedNode.config.dataSourceId)" :value="selectedNode.config.dataSourceId">{{ t('jobs.dag.currentSource', { id: selectedNode.config.dataSourceId }) }}</option><option v-for="source in sources" :key="source.id" :value="source.id">{{ source.name }} · {{ source.dbType }}</option></select></label>
             <label>{{ t('jobs.dag.schema') }}<input :value="selectedNode.config.schema || ''" data-testid="dag-sink-schema" @input="updateConfig('schema', $event.target.value)"></label>
             <label>{{ t('jobs.dag.table') }}<input :value="selectedNode.config.table || ''" data-testid="dag-sink-table" @input="updateConfig('table', $event.target.value)"></label>
+            <label>{{ t('jobs.writeMode') }}<select :value="selectedNode.config.writeMode || 'INSERT'" data-testid="dag-sink-write-mode" @change="updateConfig('writeMode', $event.target.value)"><option value="INSERT">{{ t('jobs.writeModes.INSERT') }}</option></select></label>
           </div>
           <details class="dag-limits"><summary>{{ t('jobs.workspace.limits') }}</summary><div class="dag-input-grid">
             <label v-for="key in budgetKeys" :key="key">{{ t(`jobs.budget.${key}`) }}<input type="number" :value="selectedNode.config[key]" min="1" step="1" :data-testid="`dag-budget-${key}`" @input="updateConfig(key, Number($event.target.value))"></label>
           </div></details>
-          <p class="dag-hint">INSERT · {{ t('jobs.dag.preflightHint') }}</p>
+          <p class="dag-hint">{{ selectedNode.config.writeMode || 'INSERT' }} · {{ t('jobs.dag.preflightHint') }}</p>
         </template>
         <p v-else-if="selectedNode.kind === 'UNION_ALL'" class="dag-hint">{{ t('jobs.dag.unionHint') }}</p>
         <template v-else-if="rowEditors.length">
@@ -104,9 +134,19 @@
           </div>
         </template>
         <template v-else>
-          <label>{{ t('jobs.dag.configJson') }}<textarea :value="jsonText(selectedNode, 'config')" rows="10" spellcheck="false" data-testid="dag-config-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:config`]" :aria-describedby="parseErrors[`${selectedNode.id}:config`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'config', $event.target.value)" /></label>
-          <p class="dag-hint">{{ t('jobs.dag.configHint') }}</p>
-          <p v-if="selectedNode.kind === 'STRING'" class="dag-hint" data-testid="dag-string-hint">{{ t('jobs.dag.stringHint') }}</p>
+          <DagNodeConfigForm
+            :node="selectedNode"
+            :disabled="disabled"
+            :secrets="secrets"
+            :force-json="Boolean(parseErrors[`${selectedNode.id}:config`])"
+            @update:config="replaceSelectedConfig"
+          >
+            <template #json-fallback>
+              <label>{{ t('jobs.dag.configJson') }}<textarea :value="jsonText(selectedNode, 'config')" rows="10" spellcheck="false" data-testid="dag-config-json" :aria-invalid="!!parseErrors[`${selectedNode.id}:config`]" :aria-describedby="parseErrors[`${selectedNode.id}:config`] ? jsonErrorId : undefined" @input="updateJson(selectedNode, 'config', $event.target.value)" /></label>
+              <p class="dag-hint">{{ t('jobs.dag.configHint') }}</p>
+              <p v-if="selectedNode.kind === 'STRING'" class="dag-hint" data-testid="dag-string-hint">{{ t('jobs.dag.stringHint') }}</p>
+            </template>
+          </DagNodeConfigForm>
         </template>
         <p v-if="Object.keys(parseErrors).some(key => key.startsWith(`${selectedNode.id}:`))" :id="jsonErrorId" class="dag-error" role="alert">{{ t('jobs.dag.invalidJson') }}</p>
       </section>
@@ -119,8 +159,9 @@
       <ul class="dag-edges">
         <li v-for="(edge, index) in definition.edges" :key="edge.id" class="dag-edge" :data-edge-id="edge.id">
           <code>{{ edge.id }}</code>
-          <label>{{ t('jobs.dag.from') }}<select :value="edge.source" :aria-label="`${t('jobs.dag.from')} ${edge.id}`" @change="updateEdge(index, 'source', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => item.kind !== 'JDBC_SINK')" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
-          <label>{{ t('jobs.dag.to') }}<select :value="edge.target" :aria-label="`${t('jobs.dag.to')} ${edge.id}`" @change="updateEdge(index, 'target', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => item.kind !== 'FILE_SOURCE')" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
+          <label>{{ t('jobs.dag.from') }}<select :value="edge.source" :aria-label="`${t('jobs.dag.from')} ${edge.id}`" @change="updateEdge(index, 'source', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => !isAnyDagSink(item.kind))" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
+          <label v-if="sourcePorts(edge.source).length > 1">{{ t('jobs.route.branchPort') }}<select :value="edge.sourcePort || 'default'" :aria-label="`${t('jobs.route.branchPort')} ${edge.id}`" @change="updateEdge(index, 'sourcePort', $event.target.value)"><option v-for="port in sourcePorts(edge.source)" :key="port" :value="port">{{ port }}</option></select></label>
+          <label>{{ t('jobs.dag.to') }}<select :value="edge.target" :aria-label="`${t('jobs.dag.to')} ${edge.id}`" @change="updateEdge(index, 'target', $event.target.value)"><option value="">—</option><option v-for="node in definition.nodes.filter(item => !isAnyDagSource(item.kind))" :key="node.id" :value="node.id">{{ node.id }}</option></select></label>
           <label>{{ t('jobs.dag.port') }}<select :value="edge.targetPort" :aria-label="`${t('jobs.dag.port')} ${edge.id}`" @change="updateEdge(index, 'targetPort', $event.target.value)"><option v-for="port in ports(edge.target)" :key="port" :value="port">{{ port }}</option></select></label>
           <el-button :disabled="disabled" :aria-label="`${t('common.delete')} ${edge.id}`" @click="removeEdge(index)">{{ t('common.delete') }}</el-button>
         </li>
@@ -134,7 +175,9 @@
 <script setup>
 import { computed, getCurrentInstance, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import { cloneJson, emptyChainStep, emptyFileDagConfig, fileDagNodeKinds, fileDagOrder, isAnyDagSink, isAnyDagSource, isWorkflowV7Dag, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import VisualFlowCanvas from './VisualFlowCanvas.vue'
+import DagNodeConfigForm from './DagNodeConfigForm.vue'
 
 const props = defineProps({
   definition: { type: Object, required: true },
@@ -142,6 +185,7 @@ const props = defineProps({
   sourcesLoading: Boolean,
   sourcesError: { type: String, default: '' },
   sourcesTotal: { type: Number, default: undefined },
+  secrets: { type: Array, default: () => [] },
   disabled: Boolean
 })
 const emit = defineEmits(['update:definition', 'validity', 'search-sources'])
@@ -151,8 +195,8 @@ const jsonErrorId = `dag-json-error-${instanceId}`
 const sourceErrorId = `dag-source-error-${instanceId}`
 // EXP-11D: a second to fourth JDBC sink is addable; the DAG is created with the first one.
 const addKinds = fileDagNodeKinds
-const maxSinks = 4
-const sinkCount = computed(() => props.definition.nodes.filter(node => node.kind === 'JDBC_SINK').length)
+const maxSinks = 8
+const sinkCount = computed(() => props.definition.nodes.filter(node => isAnyDagSink(node.kind)).length)
 const budgetKeys = ['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
 const historyLimit = 50
 const undoStack = ref([])
@@ -195,7 +239,55 @@ const rowEditors = computed(() => {
   ]
   return []
 })
-const sourceCount = computed(() => props.definition.nodes.filter(node => node.kind === 'FILE_SOURCE').length)
+const sourceCount = computed(() => props.definition.nodes.filter(node => isAnyDagSource(node.kind)).length)
+const canvasNodes = computed(() => props.definition.nodes.map(node => ({
+  id: node.id,
+  kind: node.kind,
+  label: node.id,
+  config: node.config,
+  outputs: node.kind === 'ROUTE'
+    ? [...(node.config?.cases || []).map(c => c.port), node.config?.defaultPort || 'default']
+    : undefined,
+  summary: node.kind === 'JDBC_SOURCE'
+    ? [node.config?.schema, node.config?.table].filter(Boolean).join('.') || 'JDBC'
+    : node.kind === 'HTTP_SOURCE'
+      ? (node.config?.url || node.config?.format || 'HTTP')
+      : node.kind === 'JDBC_SINK'
+        ? [node.config?.schema, node.config?.table].filter(Boolean).join('.') || node.config?.writeMode || 'INSERT'
+        : node.kind === 'FILE_SINK'
+          ? (node.config?.format || 'CSV')
+          : node.kind === 'FILE_SOURCE'
+            ? (node.config?.format || 'CSV')
+            : node.kind === 'ROUTE'
+              ? `${node.config?.matchMode || 'FIRST_MATCH'} · ${(node.config?.cases || []).length} branches`
+              : node.kind === 'KAFKA_SINK'
+                ? (node.config?.topic || 'Kafka')
+                : node.kind === 'RABBITMQ_SINK'
+                  ? (node.config?.exchange || 'RabbitMQ')
+                  : node.kind === 'ROCKETMQ_SINK'
+                    ? (node.config?.topic || 'RocketMQ')
+                    : node.kind === 'HTTP_SINK'
+                      ? (node.config?.url || 'HTTP')
+                      : node.kind === 'ELASTICSEARCH_SINK'
+                        ? (node.config?.indexName || 'Elasticsearch')
+                        : node.kind === 'REDIS_SINK'
+                          ? (node.config?.host ? `${node.config.host}:${node.config?.port ?? 6379}` : 'Redis')
+                          : node.kind === 'OBJECT_STORAGE_SINK'
+                            ? (node.config?.uri || 'ObjectStorage')
+                            : ''
+})))
+
+function sourcePorts(nodeId) {
+  const node = props.definition.nodes.find(item => item.id === nodeId)
+  if (node?.kind === 'ROUTE') {
+    const portsList = (node.config?.cases || []).map(c => c.port).filter(Boolean)
+    if (typeof node.config?.defaultPort === 'string' && node.config.defaultPort.length) {
+      portsList.push(node.config.defaultPort)
+    }
+    return portsList.length ? portsList : ['default']
+  }
+  return ['out']
+}
 const topologyValid = computed(() => fileDagOrder(props.definition) !== null)
 const editorValid = computed(() => topologyValid.value && Object.keys(parseErrors).length === 0)
 const layout = computed(() => {
@@ -301,7 +393,8 @@ function updateJson(node, part, text) {
   try {
     const parsed = parseFileDagJson(text)
     const config = part === 'fields' ? { ...cloneJson(node.config), fields: parsed } : parsed
-    if (!validFileDagConfig(node.kind, config)) throw new TypeError('INVALID_DAG_CONFIG')
+    const allowExtended = isWorkflowV7Dag(props.definition)
+    if (!validFileDagConfig(node.kind, config, allowExtended)) throw new TypeError('INVALID_DAG_CONFIG')
     delete parseErrors[key]
     change(definition => { definition.nodes.find(item => item.id === node.id).config = config })
   } catch { parseErrors[key] = true }
@@ -330,8 +423,8 @@ function newNode(id) {
   return config ? { id, kind: newKind.value, config } : { ...emptyChainStep(newKind.value), id }
 }
 function addNode() {
-  if (props.disabled || props.definition.nodes.length >= 32 || (newKind.value === 'FILE_SOURCE' && sourceCount.value >= 8)
-    || (newKind.value === 'JDBC_SINK' && sinkCount.value >= maxSinks)) return
+  if (props.disabled || props.definition.nodes.length >= 32 || (isAnyDagSource(newKind.value) && sourceCount.value >= 8)
+    || (isAnyDagSink(newKind.value) && sinkCount.value >= maxSinks)) return
   const id = nextId(newKind.value.toLowerCase(), props.definition.nodes)
   change(definition => { definition.nodes.push(newNode(id)) })
   selectedId.value = id
@@ -377,7 +470,7 @@ function removeRow(key, index, minimum) {
 }
 function removeNode() {
   if (props.disabled || !selectedNode.value
-    || (selectedNode.value.kind === 'JDBC_SINK' && sinkCount.value <= 1)) return
+    || (isAnyDagSink(selectedNode.value.kind) && sinkCount.value <= 1)) return
   const id = selectedId.value
   change(definition => {
     definition.nodes = definition.nodes.filter(node => node.id !== id)
@@ -402,10 +495,42 @@ function addEdge() {
 function updateEdge(index, key, value) {
   change(definition => {
     definition.edges[index][key] = value
+    if (key === 'source') {
+      const validSrcPorts = sourcePorts(value)
+      definition.edges[index].sourcePort = validSrcPorts[0] || 'out'
+    }
     if (key === 'target') definition.edges[index].targetPort = ports(value)[0]
   })
 }
 function removeEdge(index) { change(definition => { definition.edges.splice(index, 1) }) }
+function removeEdgeById(edgeId) {
+  const index = props.definition.edges.findIndex(edge => edge.id === edgeId)
+  if (index >= 0) removeEdge(index)
+}
+function connectEdge({ source, target, sourcePort, targetPort }) {
+  if (props.disabled || props.definition.edges.length >= 64) return
+  if (props.definition.edges.some(edge => edge.source === source && edge.target === target && edge.targetPort === targetPort)) return
+  const validSrcPorts = sourcePorts(source)
+  const resolvedSourcePort = validSrcPorts.includes(sourcePort) ? sourcePort : (validSrcPorts[0] || 'out')
+  const validPorts = ports(target)
+  const resolvedPort = validPorts.includes(targetPort) ? targetPort : validPorts[0]
+  change(definition => {
+    definition.edges.push({
+      id: nextId('edge', definition.edges),
+      source,
+      sourcePort: resolvedSourcePort,
+      target,
+      targetPort: resolvedPort
+    })
+  })
+}
+function replaceSelectedConfig(config) {
+  if (!selectedNode.value) return
+  change(definition => {
+    const target = definition.nodes.find(node => node.id === selectedId.value)
+    if (target) target.config = cloneJson(config)
+  })
+}
 </script>
 
 <style scoped>

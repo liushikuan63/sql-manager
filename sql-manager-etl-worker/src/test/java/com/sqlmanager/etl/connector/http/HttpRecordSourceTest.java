@@ -84,14 +84,27 @@ class HttpRecordSourceTest {
                 + "\"day\":\"2024-02-29\",\"clock\":\"23:59:59.123456789\","
                 + "\"local\":\"2026-11-29T10:20:30.987654321\","
                 + "\"instant\":\"2026-11-29T10:20:30.123456789Z\",\"optional\":null}";
-        byte[] data = bytes("\ufeff" + switch (format) {
-            case CSV -> "id,decimal,flag,text,binary,day,clock,local,instant,optional\r\n"
-                    + "-9223372036854775808,999999999999999999999999999999.1200,true,"
-                    + "\"汉字,\n\"\"quoted\"\"\",AP8Kfw==,2024-02-29,23:59:59.123456789,"
-                    + "2026-11-29T10:20:30.987654321,2026-11-29T10:20:30.123456789Z,\\N\r\n";
-            case JSON_ARRAY -> "[" + json + "]";
-            case NDJSON -> json + "\n";
-        });
+        byte[] data;
+        if (format == FileRecordSource.Format.XLSX) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+            com.sqlmanager.etl.connector.file.ExcelXlsxCodec.writeRows(out,
+                    List.of("id", "decimal", "flag", "text", "binary", "day", "clock", "local", "instant", "optional"),
+                    List.of(Arrays.asList(
+                            "-9223372036854775808", "999999999999999999999999999999.1200", "true",
+                            "汉字,\n\"quoted\"", "AP8Kfw==", "2024-02-29", "23:59:59.123456789",
+                            "2026-11-29T10:20:30.987654321", "2026-11-29T10:20:30.123456789Z", null)));
+            data = out.toByteArray();
+        } else {
+            data = bytes("\ufeff" + switch (format) {
+                case CSV -> "id,decimal,flag,text,binary,day,clock,local,instant,optional\r\n"
+                        + "-9223372036854775808,999999999999999999999999999999.1200,true,"
+                        + "\"汉字,\n\"\"quoted\"\"\",AP8Kfw==,2024-02-29,23:59:59.123456789,"
+                        + "2026-11-29T10:20:30.987654321,2026-11-29T10:20:30.123456789Z,\\N\r\n";
+                case JSON_ARRAY -> "[" + json + "]";
+                case NDJSON -> json + "\n";
+                case XLSX -> throw new AssertionError();
+            });
+        }
         FakeTransport transport = fake(data, Map.of("Content-Length", List.of(Integer.toString(data.length))));
         HttpRecordSource source = source(transport, format, schema, data.length);
         List<TypedRecord> rows = readAndClose(source);
@@ -507,12 +520,13 @@ class HttpRecordSourceTest {
     }
 
     @ParameterizedTest
-    @EnumSource(FileRecordSource.Format.class)
+    @EnumSource(value = FileRecordSource.Format.class, names = {"CSV", "JSON_ARRAY", "NDJSON"})
     void malformedTailFailsAfterEarlierRowAndCannotBeReplayed(FileRecordSource.Format format) throws Exception {
         byte[] data = bytes(switch (format) {
             case CSV -> "id\n1\n\"" + PRIVATE_MARKER;
             case JSON_ARRAY -> "[{\"id\":1}] " + PRIVATE_MARKER;
             case NDJSON -> "{\"id\":1}\n{\"id\":";
+            case XLSX -> throw new AssertionError();
         });
         FakeTransport transport = fake(data);
         List<TypedRecord> rows = new ArrayList<>();
@@ -524,7 +538,7 @@ class HttpRecordSourceTest {
     }
 
     @ParameterizedTest
-    @EnumSource(FileRecordSource.Format.class)
+    @EnumSource(value = FileRecordSource.Format.class, names = {"CSV", "JSON_ARRAY", "NDJSON"})
     void malformedUtf8NeverBecomesReplacementCharacters(FileRecordSource.Format format) throws Exception {
         RecordSchema schema = new RecordSchema(List.of(new FieldDefinition("text", ValueType.STRING, false)));
         byte[] invalid = {(byte) 0xc3, 0x28};
@@ -532,6 +546,7 @@ class HttpRecordSourceTest {
             case CSV -> concat(bytes("text\n"), invalid, bytes("\n"));
             case JSON_ARRAY -> concat(bytes("[{\"text\":\""), invalid, bytes("\"}]"));
             case NDJSON -> concat(bytes("{\"text\":\""), invalid, bytes("\"}\n"));
+            case XLSX -> throw new AssertionError();
         };
         FakeTransport transport = fake(data);
         AtomicInteger rows = new AtomicInteger();
@@ -546,12 +561,13 @@ class HttpRecordSourceTest {
     }
 
     @ParameterizedTest
-    @EnumSource(FileRecordSource.Format.class)
+    @EnumSource(value = FileRecordSource.Format.class, names = {"CSV", "JSON_ARRAY", "NDJSON"})
     void rowLimitStopsBeforeDeliveringSecondRow(FileRecordSource.Format format) throws Exception {
         byte[] data = bytes(switch (format) {
             case CSV -> "id\n1\n2\n";
             case JSON_ARRAY -> "[{\"id\":1},{\"id\":2}]";
             case NDJSON -> "{\"id\":1}\n{\"id\":2}\n";
+            case XLSX -> throw new AssertionError();
         });
         FakeTransport transport = fake(data);
         List<TypedRecord> rows = new ArrayList<>();
@@ -931,10 +947,20 @@ class HttpRecordSourceTest {
     }
 
     private static byte[] idPage(FileRecordSource.Format format, long id) {
+        if (format == FileRecordSource.Format.XLSX) {
+            try {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                com.sqlmanager.etl.connector.file.ExcelXlsxCodec.writeRows(out, List.of("id"), List.of(List.of(id)));
+                return out.toByteArray();
+            } catch (IOException ex) {
+                throw new RuntimeException(ex);
+            }
+        }
         return bytes(switch (format) {
             case CSV -> "id\n" + id + "\n";
             case JSON_ARRAY -> "[{\"id\":" + id + "}]";
             case NDJSON -> "{\"id\":" + id + "}\n";
+            case XLSX -> throw new AssertionError();
         });
     }
 
@@ -1064,11 +1090,7 @@ class HttpRecordSourceTest {
     }
 
     private static byte[] oneId(FileRecordSource.Format format) {
-        return bytes(switch (format) {
-            case CSV -> "id\n1\n";
-            case JSON_ARRAY -> "[{\"id\":1}]";
-            case NDJSON -> "{\"id\":1}\n";
-        });
+        return idPage(format, 1L);
     }
 
     private static byte[] bytes(String value) {

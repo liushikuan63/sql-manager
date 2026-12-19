@@ -2,6 +2,7 @@ package com.sqlmanager.service;
 
 import com.sqlmanager.common.security.DataSourcePasswordCipher;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.config.ManagementSchemaManager;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.DataSourceCredentialVersion;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -30,7 +31,7 @@ public class DataSourceCredentialReadService {
         Integer schemaVersion = jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version"
                 + " WHERE scope='management'", Integer.class);
         if (schemaVersion == null || schemaVersion < 8) return false;
-        if (schemaVersion > 8) throw new IllegalStateException("unsupported credential schema version");
+        if (schemaVersion > ManagementSchemaManager.MAX_COMPATIBLE_SCHEMA_VERSION) throw new IllegalStateException("unsupported credential schema version");
         List<Long> pointers = jdbc.queryForList("SELECT current_credential_version_no FROM t_data_source"
                 + " WHERE id=? AND deleted=0", Long.class, datasourceId);
         if (pointers.isEmpty()) throw new IllegalStateException("datasource is unavailable");
@@ -42,7 +43,7 @@ public class DataSourceCredentialReadService {
         Integer schemaVersion = jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version"
                 + " WHERE scope='management'", Integer.class);
         if (schemaVersion == null || schemaVersion < 8) return;
-        if (schemaVersion > 8) throw new IllegalStateException("unsupported credential schema version");
+        if (schemaVersion > ManagementSchemaManager.MAX_COMPATIBLE_SCHEMA_VERSION) throw new IllegalStateException("unsupported credential schema version");
         List<Long> pointers = jdbc.queryForList("SELECT current_credential_version_no FROM t_data_source"
                 + " WHERE id=? AND deleted=0", Long.class, source.getId());
         if (pointers.isEmpty()) throw new IllegalStateException("datasource is unavailable");
@@ -64,7 +65,7 @@ public class DataSourceCredentialReadService {
         Integer schemaVersion = jdbc.queryForObject("SELECT schema_version FROM t_management_schema_version"
                 + " WHERE scope='management'", Integer.class);
         if (schemaVersion == null || schemaVersion < 8) throw new IllegalStateException("versioned credential pointer is unavailable");
-        if (schemaVersion > 8) throw new IllegalStateException("unsupported credential schema version");
+        if (schemaVersion > ManagementSchemaManager.MAX_COMPATIBLE_SCHEMA_VERSION) throw new IllegalStateException("unsupported credential schema version");
         List<Long> pointers = jdbc.queryForList("SELECT current_credential_version_no FROM t_data_source"
                 + " WHERE id=? AND deleted=0", Long.class, source.getId());
         if (pointers.isEmpty()) throw new IllegalStateException("datasource is unavailable");

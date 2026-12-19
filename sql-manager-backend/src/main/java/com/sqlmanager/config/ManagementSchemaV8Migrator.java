@@ -145,14 +145,24 @@ public class ManagementSchemaV8Migrator {
     // ------------------------------------------------------------------
 
     void applyDdl(Connection connection) throws SQLException {
-        Resource ddl = new ClassPathResource(MIGRATION_DIR + "v8-" + suffix() + ".sql");
+        String resourceName = "v8-" + suffix() + ".sql";
+        Resource ddl = new ClassPathResource(MIGRATION_DIR + resourceName);
         if (!ddl.exists()) {
             throw new SQLException("missing v8 DDL resource for platform " + platform + ": " + ddl.getDescription());
         }
-        ResourceDatabasePopulator populator = new ResourceDatabasePopulator(ddl);
-        populator.setContinueOnError(false);
-        populator.setSeparator(";");
-        DatabasePopulatorUtils.execute(populator, dataSource);
+        if (platform == ManagementDatabasePlatform.POSTGRESQL) {
+            String script = read(resourceName);
+            for (String statement : ManagementSchemaV9Migrator.splitPostgresScript(script)) {
+                try (Statement st = connection.createStatement()) {
+                    st.execute(statement);
+                }
+            }
+        } else {
+            ResourceDatabasePopulator populator = new ResourceDatabasePopulator(ddl);
+            populator.setContinueOnError(false);
+            populator.setSeparator(";");
+            DatabasePopulatorUtils.execute(populator, dataSource);
+        }
         log.info("schema v8 additive DDL applied for {}", platform);
         if (platform == ManagementDatabasePlatform.MYSQL) {
             applyMysqlTriggers(connection);

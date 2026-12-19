@@ -47,6 +47,11 @@ public final class PinnedHttpTransport implements AutoCloseable {
     private final AtomicReference<CloseableHttpResponse> activeResponse = new AtomicReference<>();
 
     public PinnedHttpTransport(HttpEndpointPolicy.ValidatedTarget target, int timeoutMillis) {
+        this(target, timeoutMillis, java.util.Map.of());
+    }
+
+    public PinnedHttpTransport(HttpEndpointPolicy.ValidatedTarget target, int timeoutMillis,
+                               java.util.Map<String, String> extraHeaders) {
         if (target == null || timeoutMillis <= 0 || timeoutMillis > 10_000) {
             throw new IllegalArgumentException("HTTP_TRANSPORT_ARGUMENT");
         }
@@ -67,6 +72,18 @@ public final class PinnedHttpTransport implements AutoCloseable {
             get = new HttpGet(target.uri());
             get.setConfig(requestConfig);
             get.setHeader(HttpHeaders.ACCEPT_ENCODING, "identity");
+            if (extraHeaders != null) {
+                for (java.util.Map.Entry<String, String> entry : extraHeaders.entrySet()) {
+                    String name = entry.getKey();
+                    String value = entry.getValue();
+                    if (name == null || value == null || name.isBlank()
+                            || name.indexOf('\r') >= 0 || name.indexOf('\n') >= 0
+                            || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0) {
+                        throw new IllegalArgumentException("HTTP_TRANSPORT_ARGUMENT");
+                    }
+                    get.setHeader(name, value);
+                }
+            }
             manager = PoolingHttpClientConnectionManagerBuilder.create()
                     .setDnsResolver(pinnedResolver(target))
                     .setTlsSocketStrategy(ClientTlsStrategyBuilder.create()

@@ -12,6 +12,7 @@ import com.sqlmanager.etl.connector.jdbc.RecordSource;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * EXP-11D: serial multi-sink execution. Each sink tour owns its subgraph read, its own connection,
@@ -19,6 +20,15 @@ import java.util.List;
  * AFTER_COMMIT was acknowledged. There is no compensation, retry, XA or parallel commit.
  */
 final class MultiSinkExecutor {
+    private final OutboundSinkExecutor outboundExecutor;
+
+    MultiSinkExecutor() {
+        this(new OutboundSinkExecutor());
+    }
+
+    MultiSinkExecutor(OutboundSinkExecutor outboundExecutor) {
+        this.outboundExecutor = outboundExecutor == null ? new OutboundSinkExecutor() : outboundExecutor;
+    }
     /** Opens one frozen target connection by its trusted connection id. */
     interface Connections { Connection open(long connectionId) throws Exception; }
 
@@ -77,6 +87,13 @@ final class MultiSinkExecutor {
 
     Outcome execute(FileDagSnapshotPlan plan, Sources sources, Connections connections, ExecutionHooks hooks,
                     SinkSelection selection, long started, NodeMetrics metrics) {
+        return execute(plan, sources, connections, hooks, selection, started, metrics, Map.of(), null, Map.of());
+    }
+
+    Outcome execute(FileDagSnapshotPlan plan, Sources sources, Connections connections, ExecutionHooks hooks,
+                    SinkSelection selection, long started, NodeMetrics metrics,
+                    Map<String, FileDagSnapshotPlan.OutputTarget> fileOutputs,
+                    PipeExecutionHooks pipeHooks, Map<String, String> secrets) {
         List<String> nodeIds = new ArrayList<>(plan.sinks.keySet());
         ArrayNode observations = WorkerJson.JSON.createArrayNode();
         long readRows = 0L;
@@ -94,6 +111,37 @@ final class MultiSinkExecutor {
             if (abort) {
                 // Nothing after the first failure starts: no connection, no write, zero counters.
                 observed = Observed.notStarted();
+            } else if (sink.isFileSink()) {
+                ExecutionResult executed;
+                try {
+                    FileDagSnapshotPlan.OutputTarget outTarget = fileOutputs == null ? null : fileOutputs.get(nodeId);
+                    if (outTarget == null || pipeHooks == null) {
+                        throw new IllegalArgumentException("DAG_FILE_SINK_OUTPUT_MISSING");
+                    }
+                    selection.selectSink(nodeId);
+                    RecordSource records = sources.open(sink);
+                    executed = new FileArtifactExecutor().execute(sink.fileOutputSpec, records,
+                            outTarget.root(), outTarget.artifactId(), hooks, pipeHooks, started, metrics);
+                } catch (Exception failure) {
+                    executed = notStarted(failure, started);
+                } finally {
+                    selection.clearSink();
+                }
+                observed = Observed.of(executed);
+            } else if (sink.isOutbound()) {
+                ExecutionResult executed;
+                try {
+                    selection.selectSink(nodeId);
+                    RecordSource records = sources.open(sink);
+                    executed = outboundExecutor.execute(nodeId, sink.kind, sink.outboundConfig,
+                            sink.outboundSchema, records, sink.outboundBudgets, hooks, started, metrics,
+                            secrets == null ? Map.of() : secrets);
+                } catch (Exception failure) {
+                    executed = notStarted(failure, started);
+                } finally {
+                    selection.clearSink();
+                }
+                observed = Observed.of(executed);
             } else {
                 Connection target = null;
                 ExecutionResult executed;

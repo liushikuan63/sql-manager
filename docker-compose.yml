@@ -1,0 +1,67 @@
+services:
+  mysql:
+    image: ${MYSQL_IMAGE:-mysql:8.0}
+    environment:
+      MYSQL_DATABASE: sql_manager
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BACKEND_BUILD_IMAGE: ${BACKEND_BUILD_IMAGE:-maven:3.9-eclipse-temurin-8}
+        WORKER_BUILD_IMAGE: ${WORKER_BUILD_IMAGE:-maven:3.9-eclipse-temurin-21}
+        JRE21_IMAGE: ${JRE21_IMAGE:-eclipse-temurin:21-jre}
+        JRE8_IMAGE: ${JRE8_IMAGE:-eclipse-temurin:8-jre}
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      APP_MANAGEMENT_DATABASE_PLATFORM: MYSQL
+      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true
+      APP_DB_USERNAME: root
+      APP_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 bytes)}
+      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:?Set Base64 32-byte AES key}
+      APP_ALLOWED_ORIGINS: ${APP_ALLOWED_ORIGINS:-http://localhost:3010}
+      SQL_INIT_MODE: always
+      APP_SCHEMA_MIGRATION_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V12_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V13_ENABLED: "true"
+      APP_BOOTSTRAP_ENABLED: "${APP_BOOTSTRAP_ENABLED:-true}"
+      INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:-admin}"
+      INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD}"
+      APP_ETL_JAVA_EXECUTABLE: /opt/java21/bin/java
+      APP_ETL_WORKER_JAR: /app/worker/sql-manager-etl-worker.jar
+      SQL_MANAGER_ETL_FILES_ROOT: /app/data/etl-files
+      SQL_MANAGER_ETL_ARTIFACTS_ROOT: /app/data/etl-artifacts
+    volumes:
+      - etl_data:/app/data
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-9080}:9080"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: sql-manager-frontend/Dockerfile
+      args:
+        NODE_BUILD_IMAGE: ${NODE_BUILD_IMAGE:-node:20-alpine}
+        NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27-alpine}
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-3010}:80"
+
+volumes:
+  mysql_data:
+  etl_data:
