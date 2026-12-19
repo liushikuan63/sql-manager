@@ -20,7 +20,8 @@ export default {
     sidebarExpand: 'Expand sidebar',
     sidebarCollapse: 'Collapse sidebar',
     realtimeTaskFailed: 'Migration task failed',
-    realtimeTaskFailedMessage: 'Migration of table {table} failed: {reason}'
+    realtimeTaskFailedMessage: 'Migration of table {table} failed: {reason}',
+    roles: { ADMIN: 'Administrator', DBA: 'DBA', OPERATOR: 'Operator', VIEWER: 'Viewer' }
   },
   language: {
     zhCN: 'Simplified Chinese',
@@ -128,7 +129,10 @@ export default {
     restoreSuccess: 'Secret restored',
     deleteConfirm: 'Delete secret "{name}"? References will no longer resolve.',
     scopes: { GLOBAL: 'Global', PROJECT: 'Project' },
-    statuses: { ACTIVE: 'Active', DISABLED: 'Disabled', DELETED: 'Deleted' }
+    statuses: { ACTIVE: 'Active', DISABLED: 'Disabled', DELETED: 'Deleted' },
+    reference: 'Secret Reference',
+    copyRef: 'Copy Ref',
+    copyRefSuccess: 'Secret reference copied'
   },
   assets: {
     title: 'ETL Assets',
@@ -150,7 +154,25 @@ export default {
     createSuccess: 'Asset created',
     publishSuccess: 'Asset published',
     archiveSuccess: 'Asset archived',
-    unarchiveSuccess: 'Asset unarchived to draft'
+    unarchiveSuccess: 'Asset unarchived to draft',
+    editDraft: 'Edit Draft',
+    editDraftTitle: 'Edit Asset Draft Definition',
+    draftSaved: 'Asset draft saved',
+    sharesAndConsumers: 'Shares & Consumers',
+    projectShares: 'Cross-Project Shares',
+    grantShare: 'Grant Share',
+    revokeShare: 'Revoke',
+    shareGranted: 'Share granted to target project',
+    shareRevoked: 'Project share revoked',
+    noShares: 'No cross-project shares yet',
+    consumersTitle: 'Referencing Flow Versions',
+    noConsumers: 'No flow versions reference this asset yet',
+    importToFlow: 'Import Asset',
+    importHint: 'Select a published asset to bind into the current flow draft and record version references.',
+    applyToFlow: 'Bind Asset',
+    appliedToFlow: 'Bound asset: {name}',
+    kinds: { SCHEMA: 'Schema', MAPPING: 'Field Mapping', TEMPLATE: 'Template' },
+    statuses: { DRAFT: 'Draft', PUBLISHED: 'Published', ARCHIVED: 'Archived' }
   },
   notFound: {
     title: '404 · Page Not Found',
@@ -225,6 +247,7 @@ export default {
     empty: 'No schedules',
     total: '{total} schedules',
     policies: { SKIP: 'Skip (SKIP)', RUN_ONCE: 'Run once (RUN_ONCE)', CATCH_UP: 'Catch up (CATCH_UP)', ALLOW: 'Allow (ALLOW)' },
+    backoff: { EXPONENTIAL: 'Exponential (EXPONENTIAL)', LINEAR: 'Linear (LINEAR)', FIXED: 'Fixed (FIXED)' },
     form: {
       name: 'Schedule name', flowId: 'Job ID', versionId: 'Version ID', cronExpr: 'Cron expression', timezone: 'Timezone (IANA)',
       misfirePolicy: 'Misfire policy', maxCatchupSlots: 'Maximum catch-up slots', misfireGraceSeconds: 'Misfire grace (seconds)',
@@ -234,6 +257,26 @@ export default {
       retryInitialDelayMs: 'Initial Backoff (ms)',
       retryMaxDelayMs: 'Max Backoff (ms)',
       parameters: 'Run parameters (JSON, optional)', parametersPlaceholder: "{'{'}\"window\":\"2026-12-01\"{'}'}"
+    },
+    dependencies: {
+      action: 'Dependencies',
+      title: 'Configure Upstream Dependencies',
+      upstreamLabel: 'Upstream schedules (must all succeed before downstream triggers)',
+      placeholder: 'Select upstream schedules',
+      saveFailed: 'Failed to save schedule dependencies (check for cycles)'
+    },
+    backfill: {
+      action: 'Backfill',
+      title: 'Historical Window Backfill',
+      from: 'From (ISO-8601 with offset or Z)',
+      to: 'To (ISO-8601 with offset or Z)',
+      dryRun: 'Dry-Run Preview',
+      execute: 'Enqueue Backfill',
+      plannedAt: 'Planned At (UTC)',
+      localPlannedAt: 'Local Planned At',
+      previewSummary: 'Dry-run complete: {considered} slots matched, {wouldCreate} would be created ({skippedGap} DST gaps skipped), nothing written.',
+      executedSummary: 'Backfill enqueued: {created} created, {existing} existing ({skippedGap} DST gaps skipped).',
+      failed: 'Backfill failed'
     }
   },
   jobs: {
@@ -442,7 +485,13 @@ export default {
       fileDagJoinDesc: 'Two CSV file sources -> JOIN -> Target sink on the visual free canvas',
       routeOutboundTitle: 'Conditional Route & Multi-Channel Outbound',
       routeOutboundName: 'Order Dispatch (Kafka / RabbitMQ / HTTP)',
-      routeOutboundDesc: 'FILE_SOURCE -> ROUTE conditional branching -> outbound delivery to Kafka, RabbitMQ and HTTP Webhook'
+      routeOutboundDesc: 'FILE_SOURCE -> ROUTE conditional branching -> outbound delivery to Kafka, RabbitMQ and HTTP Webhook',
+      jdbcRouteMultiSinkTitle: 'JDBC Conditional Route & Multi-Sink',
+      jdbcRouteMultiSinkName: 'Orders Branch Dispatch (Kafka + DW Table)',
+      jdbcRouteMultiSinkDesc: 'JDBC_SOURCE -> ROUTE amount branching -> VIP to Kafka, default to target JDBC table',
+      httpRouteFileDbTitle: 'HTTP Conditional Route (XLSX + DB)',
+      httpRouteFileDbName: 'API Branch Dispatch (XLSX Export + DB)',
+      httpRouteFileDbDesc: 'HTTP_SOURCE -> ROUTE conditional branching -> high-value XLSX export, default to target JDBC table'
     },
     route: {
       matchMode: 'Match Mode',
@@ -504,8 +553,14 @@ export default {
     pipeline: 'Batch pipeline',
     stage: { source: '1. Configure source', mapping: '2. Select and map columns', sink: '3. Write existing target table', fileSink: '3. Configure file artifact' },
     dag: {
-      title: 'File DAG topology editor',
+      title: 'Multi-branch workflow DAG editor',
       create: 'Create multi-file DAG',
+      convertToWorkflow: 'Convert to multi-branch workflow',
+      jdbcSourceConnection: 'Source data source',
+      jdbcSourceTable: 'Source table',
+      whereCondition: 'Filter condition (WHERE)',
+      authType: 'Auth type',
+      authHeader: 'Custom auth header',
       history: 'Graph edit history',
       undo: 'Undo',
       redo: 'Redo',
@@ -717,6 +772,7 @@ export default {
     jdbcSink: 'Existing JDBC table',
     fileSink: 'File artifact (CSV / JSON_ARRAY / NDJSON)',
     httpSource: 'HTTP read',
+    query: { mode: 'Read mode', tableMode: 'Table', queryMode: 'QUERY (read-only SQL)', sql: 'Read-only SQL (exact text)', sqlHint: 'Only the server-declared single read-only SELECT/WITH is supported. SQL text is not trimmed or rewritten in the browser. QUERY does not read table metadata.', parameters: 'Parameter declarations (JSON array)', parametersHint: 'Declare the name, type, required flag and default explicitly; parameter types are never guessed from SQL.', parametersInvalid: 'Parameter declarations must be a valid parameter schema.', sqlInvalid: 'QUERY SQL must be nonempty read-only SQL of 1–16384 characters.', topologyInvalid: 'QUERY only supports JDBC_SOURCE → transforms → a JDBC INSERT sink on the same data source.', sameDatasource: 'The QUERY source and JDBC target must use the same data source.', inheritedDatasource: 'Inherited QUERY data source', importInvalid: 'The Workbench query draft format is unsupported and was rejected.', mappingHint: 'Query output columns are determined by the query projection. Enter source and target names manually; exact names and types are validated during live server preflight, and publication is not assured until preflight passes.' },
     checkpoint: {
       title: 'Run checkpoint',
       hint: "Read-only view of the committed incremental cursor; an uncommitted run never borrows another run's checkpoint.",
@@ -753,7 +809,15 @@ export default {
       digest: 'PK digest',
       sampledAt: 'Sampled at',
       phases: { BASELINE: 'Before start', RECHECK: 'Recheck' },
-      verdicts: { OBSERVED: 'Observed', INSUFFICIENT: 'Out of bounds', UNAVAILABLE: 'Unavailable' }
+      verdicts: { OBSERVED: 'Observed', INSUFFICIENT: 'Out of bounds', UNAVAILABLE: 'Unavailable' },
+      reconciliationTitle: 'Post-run reconciliation report',
+      reconcileNow: 'Reconcile now',
+      reconciliationEmpty: 'No durable reconciliation report recorded yet.',
+      sourceRows: 'Source rows',
+      targetRows: 'Target rows',
+      rejectRows: 'Rejected rows',
+      diffRows: 'Diff rows',
+      coverageMode: 'Coverage mode'
     },
     rejectArtifact: {
       "title": "Rejected rows file",
@@ -981,8 +1045,11 @@ export default {
     canvas: {
       source: 'Source',
       transform: 'Transform',
+      route: 'Route',
       merge: 'Join / Merge',
+      subflow: 'Subflow',
       sink: 'Sink',
+      defaultBranch: 'Default',
       autoLayout: 'Auto layout',
       fitView: 'Fit view'
     },
@@ -998,7 +1065,8 @@ export default {
       schema: 'Schema Version',
       workerPool: 'Worker Concurrency / Queue',
       workerHeap: 'Worker Heap',
-      notifyChannel: 'Notify Channel'
+      notifyChannel: 'Notify Channel',
+      channels: { LOG: 'Log', WEBHOOK: 'Webhook', EMAIL: 'Email', DINGTALK: 'DingTalk', FEISHU: 'Feishu', WECOM: 'WeCom' }
     }
   },
   auth: {
@@ -1167,9 +1235,23 @@ export default {
     failedCount: '{count} failed',
     completedCount: '{completed}/{total} completed',
     sourceFallback: 'Data source #{id}',
-    truncated: 'There are more than {limit} projects. These statistics use only the first {limit} projects.'
+    truncated: 'There are more than {limit} projects. These statistics use only the first {limit} projects.',
+    emptyProjects: 'No migration projects yet. Create one to get started.'
   },
   project: {
+    members: {
+      title: 'Project Members & ACL',
+      add: 'Add Member',
+      userId: 'User ID',
+      username: 'Username',
+      role: 'Project Role',
+      revision: 'Rev',
+      userIdRequired: 'Please enter a valid user ID',
+      added: 'Project member added',
+      updated: 'Member role updated',
+      removed: 'Project member removed',
+      removeConfirm: 'Remove this member from the project?'
+    },
     task: {
       filterInvalid: 'The filter must be a string of at most 1024 characters.',
       filterUnsupported: 'Reliable scoped migration is unavailable for this source or filter. Simplify the filter or use a supported source.'
@@ -1548,6 +1630,11 @@ export default {
     directionMatrix: 'Direction coverage',
     directionHint: 'Counts come from the runtime catalog. Click a cell to filter; click it again to clear.',
     directionTooltip: '{count} rule(s) for this direction',
+    configuredCount: '{count} configured direction(s)',
+    showAllMatrix: 'Show full matrix',
+    onlyConfigured: 'Configured only',
+    clearFilter: 'Clear filter',
+    noConfiguredDirections: 'No configured directions yet. Click "Show full matrix" to browse all database pairs.',
     priorityHint: 'Higher values match first. The default 400 overrides built-in rules; lower it to keep built-ins first.'
   },
   config: {
@@ -1602,9 +1689,27 @@ export default {
     ip: 'IP',
     time: 'Action time',
     empty: 'No audit logs',
-    loadFailed: 'Failed to load audit logs'
+    loadFailed: 'Failed to load audit logs',
+    tabs: {
+      operations: 'Operation Logs',
+      events: 'Immutable Security Event Chain'
+    },
+    verifyChain: 'Verify Hash Chain',
+    chainValid: 'Hash chain verified intact ({count} events checked)',
+    chainBroken: 'Warning: Audit hash chain tampering or break detected!'
   },
   validation: {
+    standalone: {
+      title: 'Standalone dual-table validation',
+      readOnlyHint: 'Compare any two tables without a migration task. Exported repair SQL is a read-only artifact requiring human approval before execution.',
+      sourceDs: 'Source DataSource ID',
+      sourceTable: 'Source table',
+      targetDs: 'Target DataSource ID',
+      targetTable: 'Target table',
+      primaryKey: 'Primary key column',
+      run: 'Run comparison',
+      exportSql: 'Export read-only repair SQL'
+    },
     primaryKeySet: "Primary key set",
     leadingPkSample: "Leading primary-key sample",
     sampleSize: "Sample row limit",
@@ -1710,6 +1815,7 @@ export default {
     sourceCount: 'Source rows',
     targetCount: 'Target rows',
     diffCount: 'Differing rows',
+    coverageMode: 'Coverage mode',
     duration: 'Duration',
     time: 'Validation time',
     diffDetails: 'Difference details',
@@ -1739,6 +1845,8 @@ export default {
     schemaPlaceholder: 'Schema (optional)',
     allowWrite: 'Allow write',
     snippets: 'Snippets',
+    schemaTree: 'Schema Tree',
+    emptySchemaTree: 'No tables found for this datasource',
     history: 'History',
     emptySnippets: 'No saved snippets',
     emptyHistory: 'No execution history',
@@ -1751,13 +1859,18 @@ export default {
     sqlPlaceholder: 'Enter a single SQL statement (read-only by default; DROP/TRUNCATE and no-WHERE DML are blocked)',
     statementType: 'Statement',
     rows: 'Rows',
+    coverageMode: 'Coverage mode',
     duration: 'Duration',
     truncated: 'Truncated',
     snippetTitle: 'Snippet title',
     snippetDescription: 'Description',
     snippetSaved: 'Snippet saved',
     exportSuccess: 'Exported',
-    draftReady: 'ETL draft generated'
+    draftReady: 'ETL draft generated',
+    queryTab: 'Query {index}',
+    defaultSnippetTitle: 'SQL Snippet',
+    execFailed: 'SQL execution failed',
+    exportFailed: 'Export failed'
   },
   schemaGov: {
     title: 'Schema Governance & Data Dictionary',
@@ -1778,7 +1891,24 @@ export default {
     generateDict: 'Generate dictionary',
     downloadMd: 'Download Markdown',
     loadEr: 'Load ER graph',
-    selectBoth: 'Select both source and target datasources'
+    selectBoth: 'Select both source and target datasources',
+    emptyDiff: 'Select source and target datasources, then click "Run diff"',
+    emptyDict: 'Select a datasource and click "Generate dictionary" to preview Markdown',
+    emptyEr: 'Select a datasource and click "Load ER graph" to inspect table relations',
+    moreColumns: '+{count} more column(s)',
+    dryRunDdl: 'Dry-Run DDL',
+    applyDdl: 'Apply DDL to Target',
+    destructiveWarning: 'Destructive DDL (DROP / TRUNCATE) detected; explicit confirmation is required',
+    safeDdlNotice: 'Dry-run passed with no destructive DDL; a pre-execution schema baseline will be archived',
+    confirmDestructiveLabel: 'I understand the blast radius and confirm executing destructive DDL',
+    ddlDryRunFailed: 'DDL dry-run failed',
+    ddlApplySuccess: 'DDL applied to target datasource and baseline archived',
+    ddlApplyFailed: 'DDL apply failed',
+    baselinesTab: 'Baselines',
+    loadBaselines: 'Refresh Baselines',
+    baselineId: 'Baseline ID',
+    ddlExecuted: 'Executed DDL',
+    createdAt: 'Created At'
   },
   alerts: {
     title: 'Alert Center',
@@ -1792,6 +1922,16 @@ export default {
     channelName: 'Channel name',
     channelType: 'Type',
     endpoint: 'Webhook URL / Email',
+    endpointPlaceholder: 'e.g. https://... or ops@example.com',
+    secretRef: 'Secret Ref',
+    secretRefPlaceholder: 'Optional, e.g. secret://<secretId>@1',
+    recipientEmail: 'Recipient Email',
+    recipientPlaceholder: 'ops@example.com',
+    smtpHost: 'SMTP Host',
+    smtpPort: 'SMTP Port',
+    smtpFrom: 'From Email',
+    smtpUser: 'SMTP Username',
+    smtpSecurity: 'Transport Security',
     status: 'Status',
     enabled: 'Enabled',
     disabled: 'Disabled',
@@ -1800,14 +1940,25 @@ export default {
     delete: 'Delete',
     ruleName: 'Rule name',
     scope: 'Scope',
+    scopeId: 'Target ID',
+    scopeIdPlaceholder: 'Enter Flow ID or Schedule ID',
     eventType: 'Event type',
     cooldown: 'Cooldown (s)',
-    channelId: 'Channel ID',
+    channelId: 'Channel',
+    httpStatus: 'HTTP Status',
     detail: 'Detail',
     time: 'Time',
     cancel: 'Cancel',
     save: 'Save',
-    saved: 'Saved'
+    saved: 'Saved',
+    loadFailed: 'Failed to load alert center',
+    emptyChannels: 'No alert channels yet. Click "Add channel" above.',
+    emptyRules: 'No alert rules configured',
+    emptyDeliveries: 'No alert delivery logs yet',
+    scopes: { GLOBAL: 'Global', FLOW: 'Flow', SCHEDULE: 'Schedule' },
+    channelTypes: { DINGTALK: 'DingTalk', WECOM: 'WeCom', FEISHU: 'Feishu', EMAIL: 'Email', WEBHOOK: 'Webhook' },
+    events: { RUN_FAILED: 'Run Failed', RUN_TIMEOUT: 'Run Timeout', REJECT_THRESHOLD: 'Reject Threshold', WORKER_OFFLINE: 'Worker Offline', SLA_BREACH: 'SLA Breach' },
+    deliveryStatuses: { SENT: 'Sent', FAILED: 'Failed', SUPPRESSED_COOLDOWN: 'Suppressed (Cooldown)' }
   },
   observability: {
     title: 'Observability & Orchestration',
@@ -1830,24 +1981,75 @@ export default {
     capRejectReplay: 'Reject Replay',
     capUnavailable: 'Ecosystem capabilities unavailable',
     emptyDag: 'No schedule dependency DAG configured yet',
+    edgeUpstream: 'Select upstream schedule',
+    edgeDownstream: 'Select downstream schedule',
+    addEdge: 'Add Edge',
+    removeEdge: 'Remove Edge',
+    selectEdgeSchedules: 'Please select both upstream and downstream schedules',
+    edgeUpdated: 'Schedule dependency topology updated',
+    edgeCycleError: 'Failed to update edge: self-loop or cyclic dependency rejected',
     sseConnected: 'Live log stream connected',
     sseDisconnected: 'Log stream disconnected',
+    timeseriesTab: 'Timeseries & Slow Nodes',
+    succeededLegend: 'Succeeded',
+    failedLegend: 'Failed',
+    emptyTrends: 'No timeseries trend data yet',
+    slowNodesTitle: 'Top 10 Slow Nodes',
+    colRunId: 'Run ID',
+    colNodeId: 'Node ID',
+    colDurationMs: 'Duration (ms)',
+    colRowsRead: 'Rows Read',
+    colRowsWritten: 'Rows Written',
     enterRunId: 'Please enter a run ID first',
     runIdPlaceholder: 'Enter Run ID to stream logs',
     connectStream: 'Connect',
     disconnectStream: 'Disconnect',
-    noLogs: 'No log events yet'
+    noLogs: 'No log events yet',
+    copyMetrics: 'Copy metrics',
+    copyMetricsSuccess: 'Prometheus metrics copied',
+    emptyMetrics: 'No Prometheus metrics available'
   },
   ecosystem: {
     rejectDrawerTitle: 'Reject Inspection & One-Click Replay · Run {runId}',
     overrideField: 'Override field (optional)',
     overrideValue: 'Override value',
     replaySelected: 'Replay Now',
-    replaySummary: 'Created replay run {replayRunId}: {replayed} replayed, {failed} failed',
-    replaySuccess: 'Reject replay submitted',
+    replayConfirm: 'This writes {count} selected rejected rows directly to the target database and does not create a new ETL run. The write cannot be automatically undone. Confirm the corrections before proceeding.',
+    replaySummary: 'Replay receipt {replayReceiptId}: status {status}, selected {replayed} rows, wrote {writtenToTarget} rows, failed {failed}',
+    replaySuccess: 'Reject replay completed',
+    replayUnknown: 'Replay outcome is unknown. Verify the target table before any further write; do not change the request or retry.',
+    replayFailedKnown: 'Replay did not write to the target. Review the error before deciding whether to submit again.',
+    resolveMarkFailed: 'Verified Not Written · Unlock',
+    resolveMarkSucceeded: 'Verified Written · Mark Succeeded',
+    resolveReasonPrompt: 'Enter an audit note after verifying the target table (persisted on the receipt):',
+    resolveReasonPlaceholder: 'e.g. Verified target table has no matching row',
+    resolveReasonRequired: 'Audit reason is required',
+    resolveSuccess: 'Replay receipt resolved and lock cleared',
+    patchRequired: 'Enter a field and value to correct before replaying.',
     lineNo: 'Line',
     reason: 'Reason',
     payload: 'Raw Payload',
     loadFailed: 'Load failed'
+  },
+  commandPalette: {
+    title: 'Command Palette',
+    triggerLabel: 'Jump',
+    shortcutHint: 'Quick jump & actions (Ctrl+K / Cmd+K)',
+    placeholder: 'Search pages, modules, or actions…',
+    groupNav: 'Navigation',
+    groupActions: 'Quick Actions',
+    actionNewFlow: 'New ETL Job',
+    actionToggleTheme: 'Toggle Light / Dark Theme',
+    actionToggleLocale: 'Switch Language (zh-CN / en-US)',
+    empty: 'No matching page or command'
+  },
+  batch: {
+    selectedCount: '{count} selected',
+    selectItem: 'Select row',
+    exportFlows: 'Batch Export JSON',
+    cancelActiveRuns: 'Batch Cancel Active Runs',
+    enableSelected: 'Batch Enable',
+    disableSelected: 'Batch Disable',
+    clearSelection: 'Clear'
   }
 }

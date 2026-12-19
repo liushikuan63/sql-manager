@@ -58,6 +58,38 @@ export function convertWorkbenchSqlToEtlDraft(data) {
   })
 }
 
+export function explainWorkbenchSql(data) {
+  return request({
+    url: '/workbench/explain',
+    method: 'post',
+    data
+  })
+}
+
+export function dryRunSchemaDdl(data) {
+  return request({
+    url: '/schema/ddl/dry-run',
+    method: 'post',
+    data
+  })
+}
+
+export function applySchemaDdl(data) {
+  return request({
+    url: '/schema/ddl/apply',
+    method: 'post',
+    data
+  })
+}
+
+export function listSchemaBaselines(params) {
+  return request({
+    url: '/schema/baselines',
+    method: 'get',
+    params
+  })
+}
+
 export function runSchemaDiff(data) {
   return request({
     url: '/schema/diff',

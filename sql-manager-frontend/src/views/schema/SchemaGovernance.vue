@@ -25,10 +25,51 @@
             <el-tag type="success">+{{ diffResult.addedTableCount }} {{ t('schemaGov.added') }}</el-tag>
             <el-tag type="warning">~{{ diffResult.modifiedTableCount }} {{ t('schemaGov.modified') }}</el-tag>
             <el-tag type="danger">-{{ diffResult.droppedTableCount }} {{ t('schemaGov.dropped') }}</el-tag>
+            <el-button
+              v-if="diffResult.ddlStatements && diffResult.ddlStatements.length > 0"
+              size="small"
+              type="warning"
+              plain
+              data-testid="schema-ddl-dryrun-btn"
+              :loading="ddlBusy"
+              @click="runDdlDryRun"
+            >
+              {{ t('schemaGov.dryRunDdl') }}
+            </el-button>
+            <el-button
+              v-if="ddlInspection"
+              size="small"
+              type="danger"
+              data-testid="schema-ddl-apply-btn"
+              :loading="ddlBusy"
+              @click="executeDdlApply"
+            >
+              {{ t('schemaGov.applyDdl') }}
+            </el-button>
+          </div>
+          <div v-if="ddlInspection" class="ddl-inspection-box" data-testid="schema-ddl-inspection">
+            <el-alert
+              :type="ddlInspection.destructive ? 'warning' : 'info'"
+              :title="ddlInspection.destructive ? t('schemaGov.destructiveWarning') : t('schemaGov.safeDdlNotice')"
+              show-icon
+              :closable="false"
+            />
+            <el-checkbox
+              v-if="ddlInspection.destructive"
+              v-model="confirmDestructive"
+              data-testid="schema-ddl-confirm-checkbox"
+              style="margin-top: 8px"
+            >
+              {{ t('schemaGov.confirmDestructiveLabel') }}
+            </el-checkbox>
           </div>
           <el-table :data="diffResult.tables || []" border size="small" style="margin-top: 10px">
             <el-table-column prop="tableName" :label="t('schemaGov.tableName')" width="220" />
-            <el-table-column prop="changeType" :label="t('schemaGov.changeType')" width="120" />
+            <el-table-column prop="changeType" :label="t('schemaGov.changeType')" width="120">
+              <template #default="{ row }">
+                <el-tag :type="changeTagType(row.changeType)" size="small">{{ changeTypeLabel(row.changeType) }}</el-tag>
+              </template>
+            </el-table-column>
             <el-table-column :label="t('schemaGov.ddlPreview')">
               <template #default="{ row }">
                 <pre class="ddl-pre">{{ (row.ddl || []).join('\n') }}</pre>
@@ -36,6 +77,7 @@
             </el-table-column>
           </el-table>
         </div>
+        <el-empty v-else :description="t('schemaGov.emptyDiff')" :image-size="64" />
       </el-tab-pane>
 
       <el-tab-pane :label="t('schemaGov.dictionaryTab')" name="dictionary">
@@ -52,6 +94,7 @@
           </el-button>
         </div>
         <pre v-if="dictMarkdown" class="markdown-preview">{{ dictMarkdown }}</pre>
+        <el-empty v-else :description="t('schemaGov.emptyDict')" :image-size="64" />
       </el-tab-pane>
 
       <el-tab-pane :label="t('schemaGov.erTab')" name="er">
@@ -73,10 +116,32 @@
                   <span>{{ col.primaryKey ? '🔑 ' : '' }}{{ col.name }}</span>
                   <span class="er-col-type">{{ col.type }}</span>
                 </div>
+                <div v-if="(data.columns || []).length > 10" class="er-node-more">
+                  {{ t('schemaGov.moreColumns', { count: data.columns.length - 10 }) }}
+                </div>
               </div>
             </template>
           </VueFlow>
         </div>
+        <el-empty v-else :description="t('schemaGov.emptyEr')" :image-size="64" />
+      </el-tab-pane>
+
+      <el-tab-pane :label="t('schemaGov.baselinesTab')" name="baselines">
+        <div class="gov-toolbar">
+          <el-select v-model="baselineDatasourceId" :placeholder="t('schemaGov.targetDatasource')" clearable style="width: 220px">
+            <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
+          </el-select>
+          <el-button type="primary" :loading="loading" data-testid="schema-baselines-refresh-btn" @click="loadBaselines">
+            {{ t('schemaGov.loadBaselines') }}
+          </el-button>
+        </div>
+        <el-table :data="baselines" border size="small" data-testid="schema-baselines-table">
+          <el-table-column prop="id" :label="t('schemaGov.baselineId')" width="220" show-overflow-tooltip />
+          <el-table-column prop="datasourceId" :label="t('schemaGov.targetDatasource')" width="120" />
+          <el-table-column prop="schemaName" :label="t('schemaGov.targetSchema')" width="140" />
+          <el-table-column prop="ddlExecuted" :label="t('schemaGov.ddlExecuted')" min-width="240" show-overflow-tooltip />
+          <el-table-column prop="createdAt" :label="t('schemaGov.createdAt')" width="180" />
+        </el-table>
       </el-tab-pane>
     </el-tabs>
   </div>
@@ -88,7 +153,14 @@ import { VueFlow } from '@vue-flow/core'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { getSourceList } from '@/api/datasource'
-import { getSchemaDictionary, getSchemaErGraph, runSchemaDiff } from '@/api/workbench'
+import {
+  applySchemaDdl,
+  dryRunSchemaDdl,
+  getSchemaDictionary,
+  getSchemaErGraph,
+  listSchemaBaselines,
+  runSchemaDiff
+} from '@/api/workbench'
 
 const { t } = useI18n()
 
@@ -101,6 +173,11 @@ const srcSchema = ref('')
 const dstDatasourceId = ref(null)
 const dstSchema = ref('')
 const diffResult = ref(null)
+const ddlInspection = ref(null)
+const confirmDestructive = ref(false)
+const ddlBusy = ref(false)
+const baselineDatasourceId = ref(null)
+const baselines = ref([])
 
 const dictDatasourceId = ref(null)
 const dictSchema = ref('')
@@ -112,6 +189,19 @@ const erGraph = ref(null)
 
 function unwrap(res) {
   return res && typeof res === 'object' && 'code' in res && 'data' in res ? res.data : res
+}
+
+function changeTagType(type) {
+  if (type === 'ADDED') return 'success'
+  if (type === 'DROPPED') return 'danger'
+  return 'warning'
+}
+
+function changeTypeLabel(type) {
+  if (type === 'ADDED') return t('schemaGov.added')
+  if (type === 'MODIFIED') return t('schemaGov.modified')
+  if (type === 'DROPPED') return t('schemaGov.dropped')
+  return type || '-'
 }
 
 async function loadDatasources() {
@@ -139,6 +229,63 @@ async function executeDiff() {
       targetSchema: dstSchema.value
     })
     diffResult.value = unwrap(res) || null
+    ddlInspection.value = null
+    confirmDestructive.value = false
+  } finally {
+    loading.value = false
+  }
+}
+
+async function runDdlDryRun() {
+  if (!dstDatasourceId.value || !diffResult.value?.ddlStatements?.length) return
+  ddlBusy.value = true
+  try {
+    const res = await dryRunSchemaDdl({
+      datasourceId: dstDatasourceId.value,
+      schemaName: dstSchema.value,
+      statements: diffResult.value.ddlStatements
+    })
+    ddlInspection.value = unwrap(res) || null
+    confirmDestructive.value = false
+  } catch (err) {
+    ElMessage.error(err?.message || t('schemaGov.ddlDryRunFailed'))
+  } finally {
+    ddlBusy.value = false
+  }
+}
+
+async function executeDdlApply() {
+  if (!dstDatasourceId.value || !ddlInspection.value) return
+  ddlBusy.value = true
+  try {
+    await applySchemaDdl({
+      datasourceId: dstDatasourceId.value,
+      schemaName: dstSchema.value,
+      statements: ddlInspection.value.statements || diffResult.value?.ddlStatements || [],
+      confirmDestructive: confirmDestructive.value,
+      confirmToken: ddlInspection.value.confirmToken
+    })
+    ElMessage.success(t('schemaGov.ddlApplySuccess'))
+    ddlInspection.value = null
+    confirmDestructive.value = false
+    await loadBaselines()
+  } catch (err) {
+    ElMessage.error(err?.message || t('schemaGov.ddlApplyFailed'))
+  } finally {
+    ddlBusy.value = false
+  }
+}
+
+async function loadBaselines() {
+  loading.value = true
+  try {
+    const res = await listSchemaBaselines({
+      datasourceId: baselineDatasourceId.value || undefined
+    })
+    const payload = unwrap(res)
+    baselines.value = Array.isArray(payload) ? payload : []
+  } catch {
+    baselines.value = []
   } finally {
     loading.value = false
   }
@@ -184,7 +331,10 @@ async function loadErGraph() {
   }
 }
 
-onMounted(loadDatasources)
+onMounted(async () => {
+  await loadDatasources()
+  await loadBaselines()
+})
 </script>
 
 <style scoped>
@@ -238,5 +388,11 @@ onMounted(loadDatasources)
 }
 .er-col-type {
   color: var(--el-text-color-secondary);
+}
+.er-node-more {
+  padding: 4px 10px 6px;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  border-top: 1px dashed var(--el-border-color-lighter);
 }
 </style>

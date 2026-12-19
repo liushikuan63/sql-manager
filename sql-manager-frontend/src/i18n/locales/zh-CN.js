@@ -20,7 +20,8 @@ export default {
     sidebarExpand: '展开侧边栏',
     sidebarCollapse: '折叠侧边栏',
     realtimeTaskFailed: '迁移任务失败',
-    realtimeTaskFailedMessage: '表 {table} 迁移失败：{reason}'
+    realtimeTaskFailedMessage: '表 {table} 迁移失败：{reason}',
+    roles: { ADMIN: '系统管理员', DBA: '数据库管理员', OPERATOR: '运维操作员', VIEWER: '只读观察者' }
   },
   language: {
     zhCN: '简体中文',
@@ -128,7 +129,10 @@ export default {
     restoreSuccess: '密钥已恢复启用',
     deleteConfirm: '确定要删除密钥「{name}」吗？删除后将无法恢复引用。',
     scopes: { GLOBAL: '全局', PROJECT: '项目级' },
-    statuses: { ACTIVE: '启用', DISABLED: '已停用', DELETED: '已删除' }
+    statuses: { ACTIVE: '启用', DISABLED: '已停用', DELETED: '已删除' },
+    reference: '密钥引用',
+    copyRef: '复制引用',
+    copyRefSuccess: '已复制密钥引用'
   },
   assets: {
     title: 'ETL 资产库',
@@ -150,7 +154,25 @@ export default {
     createSuccess: '资产创建成功',
     publishSuccess: '资产已发布',
     archiveSuccess: '资产已归档',
-    unarchiveSuccess: '资产已取消归档并回到草稿态'
+    unarchiveSuccess: '资产已取消归档并回到草稿态',
+    editDraft: '编辑草稿',
+    editDraftTitle: '编辑资产草稿定义',
+    draftSaved: '资产草稿已保存',
+    sharesAndConsumers: '共享与引用',
+    projectShares: '跨项目共享授权',
+    grantShare: '授予共享',
+    revokeShare: '撤销',
+    shareGranted: '已授予目标项目只读共享',
+    shareRevoked: '已撤销项目共享',
+    noShares: '暂无跨项目共享记录',
+    consumersTitle: '引用该资产的作业版本',
+    noConsumers: '暂无作业版本引用此资产',
+    importToFlow: '从资产库导入',
+    importHint: '选择一个已发布的共享资产绑定到当前作业，并在版本发布时持久化引用关系。',
+    applyToFlow: '导入绑定',
+    appliedToFlow: '已绑定资产：{name}',
+    kinds: { SCHEMA: '数据结构（Schema）', MAPPING: '字段映射', TEMPLATE: '作业模板' },
+    statuses: { DRAFT: '草稿', PUBLISHED: '已发布', ARCHIVED: '已归档' }
   },
   notFound: {
     title: '404 · 页面不存在',
@@ -225,6 +247,7 @@ export default {
     empty: '暂无调度',
     total: '共 {total} 个调度',
     policies: { SKIP: '跳过（SKIP）', RUN_ONCE: '补跑一次（RUN_ONCE）', CATCH_UP: '全部补算（CATCH_UP）', ALLOW: '允许（ALLOW）' },
+    backoff: { EXPONENTIAL: '指数退避（EXPONENTIAL）', LINEAR: '线性退避（LINEAR）', FIXED: '固定间隔（FIXED）' },
     form: {
       name: '调度名称', flowId: '作业 ID', versionId: '版本 ID', cronExpr: 'Cron 表达式', timezone: '时区（IANA）',
       misfirePolicy: '补算策略', maxCatchupSlots: '最大补算槽位数', misfireGraceSeconds: '错过宽限（秒）',
@@ -234,6 +257,26 @@ export default {
       retryInitialDelayMs: '初始退避毫秒',
       retryMaxDelayMs: '最大退避毫秒',
       parameters: '运行参数（JSON，可选）', parametersPlaceholder: "{'{'}\"window\":\"2026-12-01\"{'}'}"
+    },
+    dependencies: {
+      action: '依赖',
+      title: '配置上下游调度依赖',
+      upstreamLabel: '上游前置调度（全部成功后触发当前调度）',
+      placeholder: '选择上游调度（可多选）',
+      saveFailed: '保存调度依赖失败（请检查是否形成循环依赖）'
+    },
+    backfill: {
+      action: '回填',
+      title: '历史时间窗回填',
+      from: '起始时间（ISO-8601，含时区或 Z）',
+      to: '结束时间（ISO-8601，含时区或 Z）',
+      dryRun: '预演（Dry-Run）',
+      execute: '确认入队',
+      plannedAt: '计划触发时间（UTC）',
+      localPlannedAt: '本地时间',
+      previewSummary: '预演完成：共匹配 {considered} 个槽位，预计创建 {wouldCreate} 个（跳过 DST 空洞 {skippedGap} 个），未写入数据库。',
+      executedSummary: '回填已入队：新建 {created} 个槽位，已存在 {existing} 个（跳过 DST 空洞 {skippedGap} 个）。',
+      failed: '历史回填失败'
     }
   },
   jobs: {
@@ -442,7 +485,13 @@ export default {
       fileDagJoinDesc: '双 CSV 文件源 → JOIN 关联 → 目标表，直接进入可视化自由画布',
       routeOutboundTitle: '条件分流与多通道外发',
       routeOutboundName: '订单分流推送（Kafka / RabbitMQ / HTTP）',
-      routeOutboundDesc: 'FILE_SOURCE → ROUTE 条件分流 → 按分支外发至 Kafka、RabbitMQ 与 HTTP Webhook'
+      routeOutboundDesc: 'FILE_SOURCE → ROUTE 条件分流 → 按分支外发至 Kafka、RabbitMQ 与 HTTP Webhook',
+      jdbcRouteMultiSinkTitle: '数据库条件分流与多汇点写入',
+      jdbcRouteMultiSinkName: '订单表条件分流（Kafka + 数仓表）',
+      jdbcRouteMultiSinkDesc: 'JDBC_SOURCE → ROUTE 金额条件分流 → VIP 推送 Kafka、其余写入目标数据库表',
+      httpRouteFileDbTitle: 'HTTP 采集条件分流（Excel + 入库）',
+      httpRouteFileDbName: 'API 采集分流（XLSX 导出 + 入库）',
+      httpRouteFileDbDesc: 'HTTP_SOURCE → ROUTE 条件分流 → 大额导出 XLSX 文件产物，其余写入目标数据库表'
     },
     route: {
       matchMode: '匹配模式',
@@ -504,8 +553,14 @@ export default {
     pipeline: '批处理流水线',
     stage: { source: '1. 配置读取源', mapping: '2. 选择与映射列', sink: '3. 写入已有目标表', fileSink: '3. 配置文件产物' },
     dag: {
-      title: '文件 DAG 拓扑编辑器',
+      title: '多分支工作流 DAG 编辑器',
       create: '创建多文件 DAG',
+      convertToWorkflow: '转为多分支工作流画布',
+      jdbcSourceConnection: '来源数据源',
+      jdbcSourceTable: '来源表名',
+      whereCondition: '过滤条件 (WHERE)',
+      authType: '鉴权方式',
+      authHeader: '自定义鉴权头',
       history: '图编辑历史',
       undo: '撤销',
       redo: '重做',
@@ -717,6 +772,7 @@ export default {
     jdbcSink: '已有 JDBC 表',
     fileSink: '文件产物（CSV / JSON_ARRAY / NDJSON）',
     httpSource: 'HTTP 读取',
+    query: { mode: '读取模式', tableMode: '数据表', queryMode: 'QUERY（只读 SQL）', sql: '只读 SQL（原文）', sqlHint: '仅支持服务端声明的单条只读 SELECT/WITH；SQL 原文不会被前端 trim 或改写。QUERY 不读取表元数据。', parameters: '参数声明（JSON 数组）', parametersHint: '请声明参数名、类型、是否必填和默认值；不会根据 SQL 猜测参数类型。', parametersInvalid: '参数声明必须是有效的参数 schema。', sqlInvalid: 'QUERY SQL 必须为 1–16384 字符的非空只读 SQL。', topologyInvalid: 'QUERY 仅支持 JDBC_SOURCE → 转换链 → 同一数据源的 JDBC INSERT sink。', sameDatasource: 'QUERY 源和 JDBC 目标必须绑定同一数据源。', inheritedDatasource: '继承 QUERY 源数据源', importInvalid: 'Workbench 查询草稿格式不受支持，已拒绝导入。', mappingHint: '查询列名由查询投影决定。可手动填写源列与目标列；准确名称和类型将在服务端实时预检中验证，预检前不保证可发布。' },
     checkpoint: {
       title: '运行检查点',
       hint: '只读展示已提交的增量游标；未提交的运行不会借用其他运行的检查点。',
@@ -753,7 +809,15 @@ export default {
       digest: '主键摘要',
       sampledAt: '采样时间',
       phases: { BASELINE: '启动前', RECHECK: '复测' },
-      verdicts: { OBSERVED: '已观测', INSUFFICIENT: '超出边界', UNAVAILABLE: '不可用' }
+      verdicts: { OBSERVED: '已观测', INSUFFICIENT: '超出边界', UNAVAILABLE: '不可用' },
+      reconciliationTitle: '运行后自动对账报告',
+      reconcileNow: '立即对账',
+      reconciliationEmpty: '暂无持久化对账记录。',
+      sourceRows: '源表行数',
+      targetRows: '目标行数',
+      rejectRows: '脏数据行',
+      diffRows: '差异行数',
+      coverageMode: '覆盖模式'
     },
     rejectArtifact: {
       "title": "拒绝行文件",
@@ -981,8 +1045,11 @@ export default {
     canvas: {
       source: '数据源',
       transform: '清洗/转换',
+      route: '条件路由',
       merge: '关联/合并',
+      subflow: '子流程',
       sink: '目标输出',
+      defaultBranch: '默认分支',
       autoLayout: '自动布局',
       fitView: '适配视图'
     },
@@ -998,7 +1065,8 @@ export default {
       schema: '管理库 Schema',
       workerPool: 'Worker 并发 / 队列',
       workerHeap: 'Worker 堆内存',
-      notifyChannel: '通知通道'
+      notifyChannel: '通知通道',
+      channels: { LOG: '系统日志', WEBHOOK: 'Webhook', EMAIL: '邮件', DINGTALK: '钉钉', FEISHU: '飞书', WECOM: '企业微信' }
     }
   },
   auth: {
@@ -1167,9 +1235,23 @@ export default {
     failedCount: '失败 {count}',
     completedCount: '完成 {completed}/{total}',
     sourceFallback: '数据源#{id}',
-    truncated: '项目总数超过 {limit}，以上统计仅基于前 {limit} 个项目'
+    truncated: '项目总数超过 {limit}，以上统计仅基于前 {limit} 个项目',
+    emptyProjects: '暂无迁移项目，可立即创建首个项目'
   },
   project: {
+    members: {
+      title: '项目成员与权限',
+      add: '添加成员',
+      userId: '用户 ID',
+      username: '用户名',
+      role: '项目角色',
+      revision: '版本',
+      userIdRequired: '请输入有效的用户 ID',
+      added: '项目成员已添加',
+      updated: '成员角色已更新',
+      removed: '项目成员已移除',
+      removeConfirm: '确定移除该成员的项目访问权限？'
+    },
     task: {
       filterInvalid: '过滤条件必须是最长1024字符的字符串',
       filterUnsupported: '当前源库或过滤表达式不支持可靠的范围迁移，请简化过滤或改用受支持源库'
@@ -1548,6 +1630,11 @@ export default {
     directionMatrix: '方向覆盖',
     directionHint: '条数来自运行时目录，点击格子筛选该方向，再次点击取消筛选。',
     directionTooltip: '该方向共 {count} 条规则',
+    configuredCount: '已配置 {count} 个方向',
+    showAllMatrix: '展开全部矩阵',
+    onlyConfigured: '仅看有效方向',
+    clearFilter: '清除筛选',
+    noConfiguredDirections: '当前尚无已配置规则的方向，点击“展开全部矩阵”可查看全部数据库组合。',
     priorityHint: '数值越大越先匹配。默认 400 可覆盖内置规则；需要保留内置规则优先时请调低。'
   },
   config: {
@@ -1602,9 +1689,27 @@ export default {
     ip: 'IP',
     time: '操作时间',
     empty: '暂无审计日志',
-    loadFailed: '审计日志加载失败'
+    loadFailed: '审计日志加载失败',
+    tabs: {
+      operations: '操作日志',
+      events: '不可变安全事件链'
+    },
+    verifyChain: '校验哈希链完整性',
+    chainValid: '哈希链完整无篡改（已验签 {count} 条事件）',
+    chainBroken: '警告：检测到审计哈希链篡改或断裂！'
   },
   validation: {
+    standalone: {
+      title: '自由双表独立校验',
+      readOnlyHint: '无需绑定迁移任务即可直接比对任意两张表；导出的修复 SQL 为只读产物，须经人工审批后方可手动执行。',
+      sourceDs: '源数据源 ID',
+      sourceTable: '源表名',
+      targetDs: '目标数据源 ID',
+      targetTable: '目标表名',
+      primaryKey: '主键列名',
+      run: '执行双表比对',
+      exportSql: '导出只读修复 SQL'
+    },
     primaryKeySet: "主键集合比对",
     leadingPkSample: "按主键前 N 行抽样",
     sampleSize: "最大抽样行数",
@@ -1710,6 +1815,7 @@ export default {
     sourceCount: '源端记录数',
     targetCount: '目标端记录数',
     diffCount: '差异行数',
+    coverageMode: '覆盖模式',
     duration: '校验耗时',
     time: '校验时间',
     diffDetails: '差异明细',
@@ -1739,6 +1845,8 @@ export default {
     schemaPlaceholder: 'Schema（可选）',
     allowWrite: '允许写',
     snippets: 'SQL 片段',
+    schemaTree: '库表结构',
+    emptySchemaTree: '当前数据源暂无表结构',
     history: '执行历史',
     emptySnippets: '暂无已保存片段',
     emptyHistory: '暂无执行记录',
@@ -1751,13 +1859,18 @@ export default {
     sqlPlaceholder: '输入单条 SQL 语句（默认只读，无 WHERE 的 UPDATE/DELETE 与 DROP/TRUNCATE 会被拦截）',
     statementType: '语句类型',
     rows: '行数',
+    coverageMode: '覆盖模式',
     duration: '耗时',
     truncated: '结果已截断',
     snippetTitle: '片段名称',
     snippetDescription: '描述',
     snippetSaved: '片段已保存',
     exportSuccess: '导出成功',
-    draftReady: '已生成 ETL 作业草稿'
+    draftReady: '已生成 ETL 作业草稿',
+    queryTab: '查询 {index}',
+    defaultSnippetTitle: 'SQL 片段',
+    execFailed: 'SQL 执行失败',
+    exportFailed: '导出结果失败'
   },
   schemaGov: {
     title: 'Schema 治理与数据字典',
@@ -1778,7 +1891,24 @@ export default {
     generateDict: '生成数据字典',
     downloadMd: '下载 Markdown',
     loadEr: '加载 ER 图',
-    selectBoth: '请选择源数据源和目标数据源'
+    selectBoth: '请选择源数据源和目标数据源',
+    emptyDiff: '请选择源与目标数据源后点击“开始比对”查看差异',
+    emptyDict: '请选择数据源并点击“生成数据字典”查看 Markdown 文档',
+    emptyEr: '请选择数据源并点击“加载 ER 图”查看表间关联',
+    moreColumns: '另有 {count} 个字段已折叠',
+    dryRunDdl: 'DDL 预检',
+    applyDdl: '应用 DDL 到目标库',
+    destructiveWarning: '检测到高危破坏性 DDL（DROP / TRUNCATE），需勾选二次确认方可执行',
+    safeDdlNotice: '预检通过，未检测到破坏性 DDL；执行前将自动保存 Schema 基线快照',
+    confirmDestructiveLabel: '我已核对影响面并确认执行高危破坏性 DDL',
+    ddlDryRunFailed: 'DDL 预检失败',
+    ddlApplySuccess: 'DDL 已应用到目标库并留存变更基线',
+    ddlApplyFailed: 'DDL 应用失败',
+    baselinesTab: '变更基线历史',
+    loadBaselines: '刷新基线',
+    baselineId: '基线 ID',
+    ddlExecuted: '已执行 DDL',
+    createdAt: '创建时间'
   },
   alerts: {
     title: '告警中心',
@@ -1792,6 +1922,16 @@ export default {
     channelName: '通道名称',
     channelType: '通道类型',
     endpoint: '目标地址 / 邮箱',
+    endpointPlaceholder: '例如 https://... 或 ops@example.com',
+    secretRef: '密钥引用',
+    secretRefPlaceholder: '可选，例如 secret://<id>@1',
+    recipientEmail: '收件人邮箱',
+    recipientPlaceholder: 'ops@example.com',
+    smtpHost: 'SMTP 主机',
+    smtpPort: 'SMTP 端口',
+    smtpFrom: '发件人邮箱',
+    smtpUser: 'SMTP 用户名',
+    smtpSecurity: '传输安全',
     status: '状态',
     enabled: '启用',
     disabled: '停用',
@@ -1800,14 +1940,25 @@ export default {
     delete: '删除',
     ruleName: '规则名称',
     scope: '作用域',
+    scopeId: '目标对象 ID',
+    scopeIdPlaceholder: '填写作业 ID 或调度 ID',
     eventType: '事件类型',
     cooldown: '冷却(秒)',
-    channelId: '通道 ID',
+    channelId: '通道',
+    httpStatus: 'HTTP 状态码',
     detail: '详情',
     time: '时间',
     cancel: '取消',
     save: '保存',
-    saved: '已保存'
+    saved: '已保存',
+    loadFailed: '加载告警中心数据失败',
+    emptyChannels: '暂无告警通道，点击上方“新增通道”开始配置',
+    emptyRules: '暂无告警规则',
+    emptyDeliveries: '暂无告警送达记录',
+    scopes: { GLOBAL: '全局', FLOW: '指定作业', SCHEDULE: '指定调度' },
+    channelTypes: { DINGTALK: '钉钉', WECOM: '企业微信', FEISHU: '飞书', EMAIL: '邮件', WEBHOOK: 'Webhook' },
+    events: { RUN_FAILED: '运行失败', RUN_TIMEOUT: '运行超时', REJECT_THRESHOLD: '脏数据超阈', WORKER_OFFLINE: 'Worker 离线', SLA_BREACH: 'SLA 违约' },
+    deliveryStatuses: { SENT: '已送达', FAILED: '发送失败', SUPPRESSED_COOLDOWN: '冷却抑制' }
   },
   observability: {
     title: '可观测与跨作业编排',
@@ -1830,24 +1981,75 @@ export default {
     capRejectReplay: '脏数据重放',
     capUnavailable: '暂无法获取生态能力信息',
     emptyDag: '暂无已配置的调度依赖图',
+    edgeUpstream: '选择上游调度',
+    edgeDownstream: '选择下游调度',
+    addEdge: '添加依赖边',
+    removeEdge: '移除依赖边',
+    selectEdgeSchedules: '请先选择上游和下游调度',
+    edgeUpdated: '调度依赖拓扑已更新',
+    edgeCycleError: '依赖边更新失败：禁止自环或循环依赖',
     sseConnected: '已连接实时日志流',
     sseDisconnected: '日志流已断开',
+    timeseriesTab: '时序趋势与慢节点',
+    succeededLegend: '成功',
+    failedLegend: '失败',
+    emptyTrends: '暂无时序趋势数据',
+    slowNodesTitle: '慢节点耗时 Top 10',
+    colRunId: '运行 ID',
+    colNodeId: '节点 ID',
+    colDurationMs: '耗时 (ms)',
+    colRowsRead: '读取行数',
+    colRowsWritten: '写入行数',
     enterRunId: '请先输入运行 ID',
     runIdPlaceholder: '输入 Run ID 订阅实时日志',
     connectStream: '连接流',
     disconnectStream: '断开',
-    noLogs: '暂无日志事件'
+    noLogs: '暂无日志事件',
+    copyMetrics: '复制指标文本',
+    copyMetricsSuccess: '已复制 Prometheus 指标',
+    emptyMetrics: '暂无 Prometheus 指标数据'
   },
   ecosystem: {
     rejectDrawerTitle: '脏数据（Reject）查看与一键重放 · Run {runId}',
     overrideField: '修正字段名（可选）',
     overrideValue: '覆盖值',
     replaySelected: '一键重放',
-    replaySummary: '已创建重放任务 {replayRunId}：成功 {replayed} 行，失败 {failed} 行',
-    replaySuccess: '脏数据重放任务已提交',
+    replayConfirm: '即将把所选拒绝行直接写入目标数据库，且不会创建新的 ETL 运行。此操作不可自动撤销；请确认字段修正正确。',
+    replaySummary: '重放回执 {replayReceiptId}：状态 {status}，选中 {replayed} 行，写入 {writtenToTarget} 行，失败 {failed} 行',
+    replaySuccess: '拒绝行重放已完成',
+    replayUnknown: '重放结果未知，请先核对目标表；不要更换请求或再次写入。',
+    replayFailedKnown: '重放未写入目标，请核对错误后再决定是否重新提交',
+    resolveMarkFailed: '核对无写入 · 解除锁定',
+    resolveMarkSucceeded: '核对已写入 · 标为成功',
+    resolveReasonPrompt: '请输入核对目标表后的审计说明（将写入回执记录）：',
+    resolveReasonPlaceholder: '例如：已核对目标表无对应主键行，确认未写入',
+    resolveReasonRequired: '请输入核对审计说明',
+    resolveSuccess: '回执状态已人工裁定并解除锁定',
+    patchRequired: '请先填写需要修正的字段和值。',
     lineNo: '行号',
     reason: '拒绝原因',
     payload: '原始数据载荷',
     loadFailed: '加载失败'
+  },
+  commandPalette: {
+    title: '全局命令面板',
+    triggerLabel: '快捷跳转',
+    shortcutHint: '全局搜索与快捷跳转（Ctrl+K / Cmd+K）',
+    placeholder: '搜索页面、功能或快捷动作…',
+    groupNav: '页面导航',
+    groupActions: '快捷动作',
+    actionNewFlow: '新建 ETL 作业',
+    actionToggleTheme: '切换明暗主题',
+    actionToggleLocale: '切换中 / 英文界面',
+    empty: '未找到匹配的页面或命令'
+  },
+  batch: {
+    selectedCount: '已选中 {count} 项',
+    selectItem: '选择该行',
+    exportFlows: '批量导出 JSON',
+    cancelActiveRuns: '批量取消活跃运行',
+    enableSelected: '批量启用',
+    disableSelected: '批量停用',
+    clearSelection: '清空选择'
   }
 }

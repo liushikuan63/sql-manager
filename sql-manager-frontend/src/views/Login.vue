@@ -81,7 +81,7 @@
               </div>
               <div class="pipeline-node">
                 <el-icon aria-hidden="true"><Document /></el-icon>
-                <div><strong>{{ t('auth.landing.files') }}</strong><span>CSV / JSON</span></div>
+                <div><strong>{{ t('auth.landing.files') }}</strong><span>CSV / JSON / XLSX</span></div>
               </div>
               <div class="pipeline-node">
                 <el-icon aria-hidden="true"><Connection /></el-icon>
@@ -104,7 +104,7 @@
               </div>
               <div class="pipeline-node">
                 <el-icon aria-hidden="true"><FolderOpened /></el-icon>
-                <div><strong>{{ t('auth.landing.targetFiles') }}</strong><span>CSV / JSON</span></div>
+                <div><strong>{{ t('auth.landing.targetFiles') }}</strong><span>CSV / JSON / XLSX</span></div>
               </div>
             </div>
           </div>

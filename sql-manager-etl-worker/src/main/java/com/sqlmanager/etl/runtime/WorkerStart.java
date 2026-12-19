@@ -41,6 +41,9 @@ final class WorkerStart {
     final JdbcChainSnapshotPlan jdbcChainPlan;
     final FileDagSnapshotPlan fileDagPlan;
     final Map<String, String> fileDagRoots;
+    final Map<String, HttpEndpointPolicy> fileDagHttpPolicies;
+    final Map<String, FileDagSnapshotPlan.OutputTarget> fileDagOutputs;
+    final Map<String, String> secrets;
     final FileOutputSnapshotPlan fileOutputPlan;
     final String fileOutputRoot;
     final String fileOutputArtifactId;
@@ -62,6 +65,8 @@ final class WorkerStart {
      * (never caller-asserted). 0 means the optional field must be absent.
      */
     final int cardinalityVersion;
+    final ObjectNode queryParameters;
+    final String queryParametersHash;
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
                         SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
@@ -74,10 +79,11 @@ final class WorkerStart {
                         RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
                         String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion) {
         this(runId, generation, snapshotHash, nonce, plan, filePlan, fileRoot, httpPlan, httpPolicy,
-                jdbcChainPlan, fileDagPlan, fileDagRoots, fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
+                jdbcChainPlan, fileDagPlan, fileDagRoots, Map.of(), Map.of(), Map.of(),
+                fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
                 jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
                 metrics, rejectExecutionPlan, rejectArtifactPlan, rejectFileRoot, rejectOutputRoot,
-                rejectArtifactVersion, null, 0, 0);
+                rejectArtifactVersion, null, 0, 0, null, null);
     }
 
     private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
@@ -91,10 +97,36 @@ final class WorkerStart {
                         RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
                         String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion,
                         PreviewSnapshotPlan previewPlan, int previewVersion, int cardinalityVersion) {
+        this(runId, generation, snapshotHash, nonce, plan, filePlan, fileRoot, httpPlan, httpPolicy,
+                jdbcChainPlan, fileDagPlan, fileDagRoots, Map.of(), Map.of(), Map.of(),
+                fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
+                jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
+                metrics, rejectExecutionPlan, rejectArtifactPlan, rejectFileRoot, rejectOutputRoot,
+                rejectArtifactVersion, previewPlan, previewVersion, cardinalityVersion, null, null);
+    }
+
+    private WorkerStart(String runId, long generation, String snapshotHash, String nonce,
+                        SnapshotPlan plan, FileSnapshotPlan filePlan, String fileRoot,
+                        HttpSnapshotPlan httpPlan, HttpEndpointPolicy httpPolicy, JdbcChainSnapshotPlan jdbcChainPlan,
+                        FileDagSnapshotPlan fileDagPlan, Map<String, String> fileDagRoots,
+                        Map<String, HttpEndpointPolicy> fileDagHttpPolicies,
+                        Map<String, FileDagSnapshotPlan.OutputTarget> fileDagOutputs,
+                        Map<String, String> secrets,
+                        FileOutputSnapshotPlan fileOutputPlan, String fileOutputRoot, String fileOutputArtifactId,
+                        JdbcFileOutputSnapshotPlan jdbcFileOutputPlan, String jdbcFileOutputRoot,
+                        String jdbcFileOutputArtifactId,
+                        Map<Long, Credentials> connections, int diagnosticsVersion, NodeMetrics metrics,
+                        RejectFileOutputSnapshotPlan rejectExecutionPlan, RejectArtifactPlan rejectArtifactPlan,
+                        String rejectFileRoot, String rejectOutputRoot, int rejectArtifactVersion,
+                        PreviewSnapshotPlan previewPlan, int previewVersion, int cardinalityVersion,
+                        ObjectNode queryParameters, String queryParametersHash) {
         this.runId = runId; this.generation = generation; this.snapshotHash = snapshotHash;
         this.nonce = nonce; this.plan = plan; this.filePlan = filePlan; this.fileRoot = fileRoot;
         this.httpPlan = httpPlan; this.httpPolicy = httpPolicy; this.jdbcChainPlan = jdbcChainPlan;
         this.fileDagPlan = fileDagPlan; this.fileDagRoots = fileDagRoots;
+        this.fileDagHttpPolicies = fileDagHttpPolicies == null ? Map.of() : Map.copyOf(fileDagHttpPolicies);
+        this.fileDagOutputs = fileDagOutputs == null ? Map.of() : Map.copyOf(fileDagOutputs);
+        this.secrets = secrets == null ? Map.of() : Map.copyOf(secrets);
         this.fileOutputPlan = fileOutputPlan; this.fileOutputRoot = fileOutputRoot; this.fileOutputArtifactId = fileOutputArtifactId;
         this.jdbcFileOutputPlan = jdbcFileOutputPlan; this.jdbcFileOutputRoot = jdbcFileOutputRoot;
         this.jdbcFileOutputArtifactId = jdbcFileOutputArtifactId;
@@ -109,6 +141,8 @@ final class WorkerStart {
         this.previewPlan = previewPlan;
         this.previewVersion = previewVersion;
         this.cardinalityVersion = cardinalityVersion;
+        this.queryParameters = queryParameters == null ? null : queryParameters.deepCopy();
+        this.queryParametersHash = queryParametersHash;
     }
 
     static KeyPair newHandshakeKeyPair() throws GeneralSecurityException {
@@ -188,6 +222,13 @@ final class WorkerStart {
         boolean http = !previewSelected && (HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability));
         if (selected != null) { /* parseReject validated the complete selected shape before decrypt. */ }
         else if (previewSelected) validatePreviewStartShape(frame, capability, true);
+        else if (fileDag && FileDagProgram.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) {
+            WorkerJson.allowed(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash",
+                    "nonce", "snapshot", "sealedConnections", "files", "httpSources", "outputs");
+            if (!frame.has("protocolVersion") || !frame.has("type") || !frame.has("runId")
+                    || !frame.has("generation") || !frame.has("snapshotHash") || !frame.has("nonce")
+                    || !frame.has("snapshot") || !frame.has("sealedConnections")) throw WorkerJson.invalid();
+        }
         else if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "sealedConnections", "http", "output");
@@ -227,8 +268,23 @@ final class WorkerStart {
             clear = content.doFinal(encrypted);
             if (clear.length > WorkerJson.START_BYTES) throw WorkerJson.invalid();
             ObjectNode payload = WorkerJson.parse(clear);
-            WorkerJson.fields(payload, "connections");
-            if (!payload.path("connections").isArray()) throw WorkerJson.invalid();
+            boolean queryChain = ChainSnapshotSupport.queryChain(capability);
+            if (queryChain) {
+                WorkerJson.allowed(payload, "connections", "secrets", "queryParameters", "queryParametersHash");
+            } else {
+                WorkerJson.allowed(payload, "connections", "secrets");
+            }
+            if (!payload.path("connections").isArray()
+                    || payload.has("queryParameters") != payload.has("queryParametersHash")) throw WorkerJson.invalid();
+            if (payload.has("queryParameters")) {
+                JsonNode parameters = payload.get("queryParameters");
+                String parameterHash = WorkerJson.text(payload, "queryParametersHash", 64, false);
+                if (!queryChain || !parameters.isObject() || !parameterHash.matches("[0-9a-f]{64}")
+                        || !WorkerJson.sameHash(parameterHash, queryParametersHash((ObjectNode) parameters))) {
+                    throw WorkerJson.invalid();
+                }
+            }
+            Map<String, String> decryptedSecrets = parseSecrets(payload.get("secrets"));
             if (selected != null) {
                 WorkerJson.array(payload, "connections", 0, 0);
                 return selected;
@@ -236,10 +292,14 @@ final class WorkerStart {
             ObjectNode internal = frame.deepCopy();
             internal.remove("sealedConnections");
             internal.set("connections", payload.get("connections").deepCopy());
+            if (payload.has("queryParameters")) {
+                internal.set("queryParameters", payload.get("queryParameters").deepCopy());
+                internal.set("queryParametersHash", payload.get("queryParametersHash").deepCopy());
+            }
             if (previewSelected) {
                 return parsePreview(internal, runId, generation, hash, nonce);
             }
-            return parseLegacy(internal, diagnosticsVersion);
+            return parseLegacy(internal, diagnosticsVersion, decryptedSecrets);
         } catch (GeneralSecurityException | RuntimeException unsafe) {
             throw WorkerJson.invalid();
         } finally {
@@ -333,6 +393,9 @@ final class WorkerStart {
         if (diagnosticsVersion != 0) {
             frame = frame.deepCopy(); frame.remove("diagnosticsVersion");
         }
+        if (ChainSnapshotSupport.queryChain(frame.path("snapshot").path("capabilityVersion").asText())) {
+            throw WorkerJson.invalid(); // Runtime values must have been authenticated by parseSealed.
+        }
         return parseLegacy(frame, diagnosticsVersion);
     }
 
@@ -372,17 +435,28 @@ final class WorkerStart {
         Map<Long, Credentials> connections = new HashMap<>();
         int expectedConnections = preview.jdbcSource != null ? 1 : 0;
         for (JsonNode connection : WorkerJson.array(frame, "connections", expectedConnections, expectedConnections)) {
-            WorkerJson.fields(connection, "id", "url", "username", "password");
+            boolean hasDriver = connection.has("driverJarPath") || connection.has("driverClass") || connection.has("driverSha256");
+            if (hasDriver) {
+                WorkerJson.fields(connection, "id", "url", "username", "password", "driverJarPath", "driverClass", "driverSha256");
+            } else {
+                WorkerJson.fields(connection, "id", "url", "username", "password");
+            }
             long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
             if (preview.jdbcSource == null || id != preview.jdbcSource.connectionId) throw WorkerJson.invalid();
             JdbcDialect dialect = preview.jdbcSource.jdbc.dialect();
             String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
-            String prefix = dialect == JdbcDialect.MYSQL8 ? "jdbc:mysql:" : "jdbc:postgresql:";
-            if (!url.startsWith(prefix) || url.length() == prefix.length()) throw WorkerJson.invalid();
+            if (!matchesDialectPrefix(dialect, url)) throw WorkerJson.invalid();
             for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
+            String driverJarPath = hasDriver ? WorkerJson.text(connection, "driverJarPath", 4096, false) : null;
+            String driverClass = hasDriver ? WorkerJson.text(connection, "driverClass", 256, false) : null;
+            String driverSha256 = hasDriver ? WorkerJson.text(connection, "driverSha256", 64, false) : null;
+            if (hasDriver && (driverSha256.length() != 64 || !driverSha256.matches("[0-9a-fA-F]{64}"))) {
+                throw WorkerJson.invalid();
+            }
             Credentials credentials = new Credentials(id, url,
                     WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
-                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true), dialect);
+                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true),
+                    dialect, driverJarPath, driverClass, driverSha256);
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(preview.connectionHashes.keySet())) throw WorkerJson.invalid();
@@ -462,6 +536,11 @@ final class WorkerStart {
     }
 
     private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion) throws IOException {
+        return parseLegacy(frame, diagnosticsVersion, Map.of());
+    }
+
+    private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion,
+                                           Map<String, String> decryptedSecrets) throws IOException {
         JsonNode snapshot = WorkerJson.object(frame, "snapshot");
         String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
         RejectFileOutputSnapshotPlan.refuseStart(frame);
@@ -471,13 +550,31 @@ final class WorkerStart {
         boolean httpOutput = FileOutputSnapshotPlan.httpSource(capability);
         boolean fileDag = FileDagProgram.supports(capability);
         boolean http = HttpRetryContract.jdbc(capability) || ChainSnapshotSupport.httpChain(capability);
-        if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "files");
+        boolean queryChain = ChainSnapshotSupport.queryChain(capability);
+        if (queryChain && frame.has("watermark")) throw WorkerJson.invalid();
+        if (fileDag && FileDagProgram.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) {
+            WorkerJson.allowed(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash",
+                    "nonce", "snapshot", "connections", "files", "httpSources", "outputs");
+            if (!frame.has("protocolVersion") || !frame.has("type") || !frame.has("runId")
+                    || !frame.has("generation") || !frame.has("snapshotHash") || !frame.has("nonce")
+                    || !frame.has("snapshot") || !frame.has("connections")) throw WorkerJson.invalid();
+        }
+        else if (fileDag) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "files");
         else if (jdbcFileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "output");
         else if (httpOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http", "output");
         else if (fileOutput) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file", "output");
         else if (file) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "file");
         else if (http) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "http");
         else if (ChainSnapshotSupport.jdbcChain(capability) && frame.has("watermark")) WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections", "watermark");
+        else if (queryChain) {
+            WorkerJson.allowed(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce",
+                    "snapshot", "connections", "queryParameters", "queryParametersHash");
+            for (String required : new String[]{"protocolVersion", "type", "runId", "generation", "snapshotHash",
+                    "nonce", "snapshot", "connections"}) {
+                if (!frame.has(required)) throw WorkerJson.invalid();
+            }
+            if (frame.has("queryParameters") != frame.has("queryParametersHash")) throw WorkerJson.invalid();
+        }
         else WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot", "connections");
         if (WorkerJson.integer(frame, "protocolVersion", 1, Long.MAX_VALUE) != 1
                 || !"START".equals(WorkerJson.text(frame, "type", 32, false))) throw WorkerJson.invalid();
@@ -502,6 +599,10 @@ final class WorkerStart {
         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan = jdbcFileOutput ? JdbcFileOutputSnapshotPlan.parse(snapshot) : null;
         String fileRoot = file ? filePlan.fileRoot(WorkerJson.object(frame, "file")) : null;
         Map<String, String> fileDagRoots = fileDag ? fileDagPlan.roots(frame.get("files")) : null;
+        Map<String, HttpEndpointPolicy> fileDagHttpPolicies = fileDag
+                ? fileDagPlan.httpPolicies(frame.get("httpSources")) : Map.of();
+        Map<String, FileDagSnapshotPlan.OutputTarget> fileDagOutputs = fileDag
+                ? fileDagPlan.outputTargets(frame.get("outputs"), runId, generation, hash) : Map.of();
         String fileOutputRoot = fileOutput ? fileOutputPlan.outputRoot(
                 WorkerJson.object(frame, "output"), runId, generation, hash) : null;
         String fileOutputArtifactId = fileOutput ? WorkerJson.text(
@@ -521,7 +622,12 @@ final class WorkerStart {
         int maximumConnections = fileOutput ? 0 : file || http || jdbcFileOutput ? 1
                 : fileDag ? Math.max(1, fileDagPlan.connectionHashes.size()) : 2;
         for (JsonNode connection : WorkerJson.array(frame, "connections", minimumConnections, maximumConnections)) {
-            WorkerJson.fields(connection, "id", "url", "username", "password");
+            boolean hasDriver = connection.has("driverJarPath") || connection.has("driverClass") || connection.has("driverSha256");
+            if (hasDriver) {
+                WorkerJson.fields(connection, "id", "url", "username", "password", "driverJarPath", "driverClass", "driverSha256");
+            } else {
+                WorkerJson.fields(connection, "id", "url", "username", "password");
+            }
             long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
             JdbcDialect dialect;
             if (http) {
@@ -534,30 +640,28 @@ final class WorkerStart {
                 if (id != filePlan.sink.connectionId) throw WorkerJson.invalid();
                 dialect = filePlan.sink.jdbc.dialect();
             } else if (fileDag) {
-                SnapshotPlan.FrozenTable frozenSink = null;
-                if (fileDagPlan.multiSink()) {
-                    for (FileDagSnapshotPlan.Sink s : fileDagPlan.sinks.values()) {
-                        if (s.table != null && s.table.connectionId == id) { frozenSink = s.table; break; }
-                    }
-                } else {
-                    frozenSink = fileDagPlan.sink;
-                }
-                if (frozenSink == null || id != frozenSink.connectionId) throw WorkerJson.invalid();
-                dialect = frozenSink.jdbc.dialect();
+                dialect = fileDagPlan.connectionDialects.get(id);
+                if (dialect == null) throw WorkerJson.invalid();
             } else if (jdbcChain) {
-                if (id == jdbcChainPlan.source.connectionId) dialect = jdbcChainPlan.source.jdbc.dialect();
+                if (id == jdbcChainPlan.sourceId()) dialect = jdbcChainPlan.sourceDialect();
                 else if (id == jdbcChainPlan.sink.connectionId) dialect = jdbcChainPlan.sink.jdbc.dialect();
                 else throw WorkerJson.invalid();
             } else if (id == plan.source.connectionId) dialect = plan.source.jdbc.dialect();
             else if (id == plan.sink.connectionId) dialect = plan.sink.jdbc.dialect();
             else throw WorkerJson.invalid();
             String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
-            String prefix = dialect == JdbcDialect.MYSQL8 ? "jdbc:mysql:" : "jdbc:postgresql:";
-            if (!url.startsWith(prefix) || url.length() == prefix.length()) throw WorkerJson.invalid();
+            if (!matchesDialectPrefix(dialect, url)) throw WorkerJson.invalid();
             for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
+            String driverJarPath = hasDriver ? WorkerJson.text(connection, "driverJarPath", 4096, false) : null;
+            String driverClass = hasDriver ? WorkerJson.text(connection, "driverClass", 256, false) : null;
+            String driverSha256 = hasDriver ? WorkerJson.text(connection, "driverSha256", 64, false) : null;
+            if (hasDriver && (driverSha256.length() != 64 || !driverSha256.matches("[0-9a-fA-F]{64}"))) {
+                throw WorkerJson.invalid();
+            }
             Credentials credentials = new Credentials(id, url,
                     WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
-                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true), dialect);
+                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true),
+                    dialect, driverJarPath, driverClass, driverSha256);
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();
@@ -567,12 +671,110 @@ final class WorkerStart {
                 || FileDagProgram.MULTI_SINK_CAPABILITY.equals(capability)
                 || FileDagProgram.ROUTE_OUTBOUND_CAPABILITY.equals(capability)
                 ? 2 : ChainSnapshotSupport.stateful(capability) ? 1 : 0;
+        ObjectNode queryParameters = queryChain ? parseQueryParameters(snapshot, frame) : null;
+        String queryParametersHash = queryChain && frame.has("queryParametersHash")
+                ? WorkerJson.hex(frame, "queryParametersHash") : null;
         return new WorkerStart(runId, generation, hash, nonce, plan, filePlan, fileRoot,
                 httpPlan, httpPolicy, jdbcChainPlan, fileDagPlan, fileDagRoots,
+                fileDagHttpPolicies, fileDagOutputs, decryptedSecrets,
                 fileOutputPlan, fileOutputRoot, fileOutputArtifactId,
                 jdbcFileOutputPlan, jdbcFileOutputRoot, jdbcFileOutputArtifactId, connections, diagnosticsVersion,
                 diagnosticsVersion == 0 ? null : NodeMetrics.fromSnapshot(snapshot), null, null, null, null, 0,
-                null, 0, cardinalityVersion);
+                null, 0, cardinalityVersion, queryParameters, queryParametersHash);
+    }
+
+    private static ObjectNode parseQueryParameters(JsonNode snapshot, ObjectNode frame) throws IOException {
+        JsonNode declared = WorkerJson.object(snapshot, "definition").get("parameters");
+        boolean hasValues = frame.has("queryParameters");
+        boolean hasHash = frame.has("queryParametersHash");
+        if (declared == null) {
+            if (hasValues || hasHash) throw WorkerJson.invalid();
+            return null;
+        }
+        if (!declared.isArray() || declared.size() > 64 || !hasValues || !hasHash) throw WorkerJson.invalid();
+        ObjectNode values = (ObjectNode) WorkerJson.object(frame, "queryParameters");
+        WorkerJson.hex(frame, "queryParametersHash");
+        java.util.Map<String, JsonNode> schema = new java.util.LinkedHashMap<>();
+        for (JsonNode parameter : declared) {
+            if (parameter == null || !parameter.isObject()) throw WorkerJson.invalid();
+            String name = WorkerJson.text(parameter, "name", 64, false);
+            String type = WorkerJson.text(parameter, "type", 16, false);
+            if (!name.matches("[A-Za-z_][A-Za-z0-9_]{0,63}")
+                    || !java.util.Set.of("STRING", "INT64", "DECIMAL", "BOOLEAN").contains(type)
+                    || schema.put(name, parameter) != null) throw WorkerJson.invalid();
+        }
+        java.util.Iterator<String> supplied = values.fieldNames();
+        while (supplied.hasNext()) if (!schema.containsKey(supplied.next())) throw WorkerJson.invalid();
+        for (java.util.Map.Entry<String, JsonNode> entry : schema.entrySet()) {
+            JsonNode declaration = entry.getValue();
+            JsonNode value = values.get(entry.getKey());
+            if (value == null) throw WorkerJson.invalid();
+            boolean nullable = declaration.path("nullable").asBoolean(false);
+            if (value.isNull()) {
+                if (!nullable) throw WorkerJson.invalid();
+                continue;
+            }
+            String type = declaration.path("type").asText();
+            FrozenQuery.validateValue(declaration, value);
+            if (("BOOLEAN".equals(type) && !value.isBoolean())
+                    || (!"BOOLEAN".equals(type) && !value.isTextual())
+                    || ("STRING".equals(type) && value.textValue().length() > 4096)
+                    || (("INT64".equals(type) || "DECIMAL".equals(type)) && value.textValue().length() > 64)) {
+                throw WorkerJson.invalid();
+            }
+        }
+        String expectedHash = queryParametersHash(values);
+        if (!WorkerJson.sameHash(expectedHash, WorkerJson.hex(frame, "queryParametersHash"))) throw WorkerJson.invalid();
+        return values.deepCopy();
+    }
+
+    private static String queryParametersHash(ObjectNode values) throws IOException {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        values.fieldNames().forEachRemaining(names::add);
+        names.sort(String::compareTo);
+        com.fasterxml.jackson.databind.node.ArrayNode canonical = WorkerJson.JSON.createArrayNode();
+        for (String name : names) {
+            JsonNode value = values.get(name);
+            ObjectNode tagged = WorkerJson.JSON.createObjectNode();
+            if (value == null || value.isNull()) tagged.put("t", "NULL");
+            else if (value.isBoolean()) tagged.put("t", "BOOLEAN").put("v", value.booleanValue());
+            else if (value.isTextual()) tagged.put("t", "TEXT").put("v", value.textValue());
+            else throw WorkerJson.invalid();
+            canonical.add(WorkerJson.JSON.createArrayNode().add(name).add(tagged));
+        }
+        return WorkerJson.hash(canonical.toString());
+    }
+
+    private static Map<String, String> parseSecrets(JsonNode node) throws IOException {
+        if (node == null || node.isNull()) return Map.of();
+        if (!node.isObject() || node.size() > 64) throw WorkerJson.invalid();
+        Map<String, String> result = new HashMap<>();
+        java.util.Iterator<Map.Entry<String, JsonNode>> fields = node.fields();
+        while (fields.hasNext()) {
+            Map.Entry<String, JsonNode> entry = fields.next();
+            String key = entry.getKey();
+            JsonNode value = entry.getValue();
+            if (key == null || key.isEmpty() || key.length() > 256
+                    || value == null || !value.isTextual() || value.textValue().length() > 8192) {
+                throw WorkerJson.invalid();
+            }
+            result.put(key, value.textValue());
+        }
+        return Map.copyOf(result);
+    }
+
+    private static boolean matchesDialectPrefix(JdbcDialect dialect, String url) {
+        return switch (dialect) {
+            case MYSQL8, DORIS, STARROCKS -> url.startsWith("jdbc:mysql:") && url.length() > "jdbc:mysql:".length();
+            case POSTGRESQL16 -> url.startsWith("jdbc:postgresql:") && url.length() > "jdbc:postgresql:".length();
+            case KINGBASE -> (url.startsWith("jdbc:kingbase8:") && url.length() > "jdbc:kingbase8:".length())
+                    || (url.startsWith("jdbc:postgresql:") && url.length() > "jdbc:postgresql:".length());
+            case ORACLE -> url.startsWith("jdbc:oracle:") && url.length() > "jdbc:oracle:".length();
+            case SQLSERVER -> url.startsWith("jdbc:sqlserver:") && url.length() > "jdbc:sqlserver:".length();
+            case CLICKHOUSE -> (url.startsWith("jdbc:clickhouse:") && url.length() > "jdbc:clickhouse:".length())
+                    || (url.startsWith("jdbc:ch:") && url.length() > "jdbc:ch:".length());
+            case DAMENG -> url.startsWith("jdbc:dm:") && url.length() > "jdbc:dm:".length();
+        };
     }
 
     static final class Credentials {
@@ -581,8 +783,16 @@ final class WorkerStart {
         final String username;
         final String password;
         final JdbcDialect dialect;
+        final String driverJarPath;
+        final String driverClass;
+        final String driverSha256;
         private Credentials(long id, String url, String username, String password, JdbcDialect dialect) {
+            this(id, url, username, password, dialect, null, null, null);
+        }
+        private Credentials(long id, String url, String username, String password, JdbcDialect dialect,
+                            String driverJarPath, String driverClass, String driverSha256) {
             this.id = id; this.url = url; this.username = username; this.password = password; this.dialect = dialect;
+            this.driverJarPath = driverJarPath; this.driverClass = driverClass; this.driverSha256 = driverSha256;
         }
     }
 }

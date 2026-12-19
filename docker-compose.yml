@@ -1,0 +1,53 @@
+version: "3.9"
+
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_DATABASE: sql_manager
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      APP_MANAGEMENT_DATABASE_PLATFORM: MYSQL
+      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true
+      APP_DB_USERNAME: root
+      APP_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 bytes)}
+      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:?Set Base64 32-byte AES key}
+      APP_ALLOWED_ORIGINS: http://localhost:3010
+      SQL_INIT_MODE: always
+      APP_SCHEMA_MIGRATION_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V12_ENABLED: "true"
+      APP_BOOTSTRAP_ENABLED: "true"
+      APP_ETL_JAVA_EXECUTABLE: /opt/java21/bin/java
+      APP_ETL_WORKER_JAR: /app/worker/sql-manager-etl-worker.jar
+    ports:
+      - "127.0.0.1:9080:9080"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: sql-manager-frontend/Dockerfile
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:3010:80"
+
+volumes:
+  mysql_data:

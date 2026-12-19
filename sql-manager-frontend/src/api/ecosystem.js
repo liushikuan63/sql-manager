@@ -10,7 +10,14 @@ export const ecosystemApi = {
   listRejects(runId, params = {}) {
     return request.get(`/ecosystem/runs/${runId}/rejects`, { params })
   },
-  replayRejects(runId, payload = {}) {
-    return request.post(`/ecosystem/runs/${runId}/rejects/replay`, payload)
+  replayRejects(runId, payload = {}, idempotencyKey) {
+    return request.post(`/ecosystem/runs/${runId}/rejects/replay`, payload,
+      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {})
+  },
+  listReplayReceipts(runId) {
+    return request.get(`/ecosystem/runs/${runId}/rejects/receipts`)
+  },
+  resolveReplayReceipt(runId, replayId, payload = {}) {
+    return request.post(`/ecosystem/runs/${runId}/rejects/receipts/${replayId}/resolve`, payload)
   }
 }

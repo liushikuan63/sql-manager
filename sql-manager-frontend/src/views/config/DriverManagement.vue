@@ -44,7 +44,7 @@
           <template #default="{ row }">{{ row.jarFileName || '-' }}</template>
         </el-table-column>
         <el-table-column prop="uploadedAt" :label="t('config.driverUploadedAt')" width="190">
-          <template #default="{ row }">{{ row.uploadedAt || '-' }}</template>
+          <template #default="{ row }">{{ formatTime(row.uploadedAt) }}</template>
         </el-table-column>
         <el-table-column v-if="isAdmin" :label="t('common.operation')" width="200" fixed="right">
           <template #default="{ row }">
@@ -58,8 +58,10 @@
             >{{ t('config.driverRemove') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty v-if="!loadError" :description="t('common.noData')" :image-size="64" />
+        </template>
       </el-table>
-      <el-empty v-if="!loading && products.length === 0" :description="t('common.noData')" />
     </el-card>
 
     <el-dialog v-if="isAdmin" v-model="dialogVisible" :title="t('config.driverImportTitle')" width="560px" destroy-on-close>
@@ -121,6 +123,12 @@ function statusLabel(status) {
   if (status === 'BUNDLED') return t('config.driverStatusBundled')
   if (status === 'IMPORTED') return t('config.driverStatusImported')
   return t('config.driverStatusMissing')
+}
+
+function formatTime(value) {
+  if (!value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
 }
 
 function statusTagType(status) {

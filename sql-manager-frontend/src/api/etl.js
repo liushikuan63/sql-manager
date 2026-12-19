@@ -231,3 +231,19 @@ export function getFlowLineage(id, params = {}) {
 export function getEtlRunLineage(runId, params = {}) {
   return request({ url: `/etl/runs/${segment(runId)}/lineage`, method: 'get', params, silent: true })
 }
+
+/** R5-B3: silent credential listing for DAG secretRef autocomplete. */
+export function listEtlSecrets(params = { scopeType: 'GLOBAL' }) {
+  const query = params && params.scopeType ? params : { scopeType: 'GLOBAL', ...(params || {}) }
+  return request({ url: '/secrets', method: 'get', params: query, silent: true })
+}
+
+/** R8-B12: Durable post-run reconciliation report bound to runId. */
+export function getEtlRunReconciliation(runId, { signal } = {}) {
+  return request({ url: `/etl/runs/${segment(runId)}/reconciliation`, method: 'get', ...(signal ? { signal } : {}), silent: true })
+}
+
+/** R8-B12: Trigger post-run reconciliation on demand for one run. */
+export function triggerEtlRunReconciliation(runId) {
+  return request({ url: `/etl/runs/${segment(runId)}/reconciliation`, method: 'post', data: {}, silent: true })
+}

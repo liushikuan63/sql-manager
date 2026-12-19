@@ -33,6 +33,12 @@ public class JwtInterceptor implements HandlerInterceptor {
     @Autowired(required = false)
     private WebSocketTicketService webSocketTicketService;
 
+    @Autowired(required = false)
+    private com.sqlmanager.mapper.SysUserMapper userMapper;
+
+    @Autowired(required = false)
+    private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Override
@@ -65,9 +71,14 @@ public class JwtInterceptor implements HandlerInterceptor {
             if (!(rawUserId instanceof Number) || claims.getExpiration() == null) {
                 return reject(response, "auth.token.invalid", "Token 无效或已过期");
             }
-            request.setAttribute("userId", ((Number) rawUserId).longValue());
+            long userId = ((Number) rawUserId).longValue();
+            String tokenRole = claims.get("role", String.class);
+            if (!verifyActiveIdentity(userId, tokenRole, claims.get("tokenVersion"))) {
+                return reject(response, "auth.token.revoked", "账号已禁用或凭证已失效，请重新登录");
+            }
+            request.setAttribute("userId", userId);
             request.setAttribute("username", claims.getSubject());
-            request.setAttribute("role", claims.get("role", String.class));
+            request.setAttribute("role", tokenRole);
             request.setAttribute("tokenExpiresAt", claims.getExpiration().getTime());
             return true;
         } catch (Exception e) {
@@ -91,10 +102,52 @@ public class JwtInterceptor implements HandlerInterceptor {
         if (ticket == null) {
             return false;
         }
+        if (!verifyActiveUserStatusAndRole(ticket.getUserId(), ticket.getRole())) {
+            return false;
+        }
         request.setAttribute("userId", ticket.getUserId());
         request.setAttribute("username", ticket.getUsername());
         request.setAttribute("role", ticket.getRole());
         request.setAttribute("tokenExpiresAt", ticket.getSessionExpiresAtMillis());
+        return true;
+    }
+
+    private boolean verifyActiveUserStatusAndRole(long userId, String tokenRole) {
+        if (userMapper != null) {
+            com.sqlmanager.entity.SysUser user = userMapper.selectById(userId);
+            if (user == null || !Integer.valueOf(1).equals(user.getStatus())) {
+                return false;
+            }
+            if (tokenRole != null && user.getRole() != null && !tokenRole.equals(user.getRole())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean verifyActiveIdentity(long userId, String tokenRole, Object rawTokenVersion) {
+        if (!verifyActiveUserStatusAndRole(userId, tokenRole)) {
+            return false;
+        }
+        if (jdbcTemplate != null) {
+            try {
+                Integer dbVersion = jdbcTemplate.queryForObject(
+                        "SELECT token_version FROM t_sys_user WHERE id = ?", Integer.class, userId);
+                if (dbVersion != null) {
+                    int claimVersion = rawTokenVersion instanceof Number ? ((Number) rawTokenVersion).intValue() : 0;
+                    if (dbVersion.intValue() != claimVersion) {
+                        return false;
+                    }
+                }
+            } catch (org.springframework.dao.EmptyResultDataAccessException missing) {
+                return false;
+            } catch (org.springframework.jdbc.BadSqlGrammarException missingColumnInPreV12) {
+                // Pre-v12 schemas may not have token_version yet; status/role check above still applies.
+            } catch (Exception dbUnavailable) {
+                // Fail-closed on unexpected DB errors rather than permitting potentially revoked tokens.
+                return false;
+            }
+        }
         return true;
     }
 

@@ -48,5 +48,34 @@ export const etlAssetApi = {
     return request.post(`/etl/assets/${encodeURIComponent(assetId)}/unarchive`, { expectedRevision }, {
       headers: { 'Idempotency-Key': nextIdempotencyKey('asset-unarchive') }
     })
+  },
+
+  catalog(params) {
+    return request.get('/etl/assets/catalog', { params })
+  },
+
+  listShares(assetId) {
+    return request.get(`/etl/assets/${encodeURIComponent(assetId)}/shares`)
+  },
+
+  grantShare(assetId, data) {
+    return request.post(`/etl/assets/${encodeURIComponent(assetId)}/shares`, data, {
+      headers: { 'Idempotency-Key': nextIdempotencyKey('asset-share-grant') }
+    })
+  },
+
+  revokeShare(assetId, targetProjectId) {
+    return request.delete(`/etl/assets/${encodeURIComponent(assetId)}/shares/${encodeURIComponent(targetProjectId)}`)
+  },
+
+  listConsumers(assetId) {
+    return request.get(`/etl/assets/${encodeURIComponent(assetId)}/consumers`)
+  },
+
+  setFlowVersionRefs(flowId, flowVersionNo, assetIds) {
+    return request.put(
+      `/etl/assets/flows/${encodeURIComponent(flowId)}/versions/${encodeURIComponent(flowVersionNo)}/refs`,
+      { assetIds }
+    )
   }
 }

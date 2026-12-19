@@ -57,6 +57,9 @@ public class AuthController {
     @Autowired(required = false)
     private I18nMessageService messages;
 
+    @Autowired(required = false)
+    private org.springframework.jdbc.core.JdbcTemplate jdbcTemplate;
+
     @ApiOperation("用户登录")
     @PostMapping("/login")
     public Result<Map<String, Object>> login(@Valid @RequestBody LoginRequest loginReq,
@@ -78,7 +81,8 @@ public class AuthController {
             return loginFailed();
         }
 
-        String token = jwtUtil.generateToken(user.getId(), user.getUsername(), user.getRole());
+        int tokenVersion = readTokenVersion(user.getId());
+        String token = jwtUtil.generateToken(user.getId(), user.getUsername(), user.getRole(), tokenVersion);
         Map<String, Object> data = new HashMap<>();
         data.put("token", token);
         data.put("userId", user.getId());
@@ -99,6 +103,19 @@ public class AuthController {
             // Preserve the expensive BCrypt path even if an existing row is malformed.
             BCrypt.checkpw(password, DUMMY_PASSWORD_HASH);
             return false;
+        }
+    }
+
+    private int readTokenVersion(Long userId) {
+        if (jdbcTemplate == null || userId == null) {
+            return 0;
+        }
+        try {
+            Integer v = jdbcTemplate.queryForObject(
+                    "SELECT token_version FROM t_sys_user WHERE id = ?", Integer.class, userId);
+            return v == null ? 0 : v.intValue();
+        } catch (Exception ignored) {
+            return 0;
         }
     }
 

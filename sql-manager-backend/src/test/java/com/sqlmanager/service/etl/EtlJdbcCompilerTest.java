@@ -76,6 +76,90 @@ class EtlJdbcCompilerTest {
     }
 
     @Test
+    void queryFreezesActualProjectionAndRejectsTamperedSemantics() throws Exception {
+        ObjectNode definition = graph().put("protocolVersion", 2);
+        ((ObjectNode) definition.at("/nodes/2/config")).put("dataSourceId", 1);
+        when(factory.getConnection(sourceDataSource)).thenReturn(source, target);
+        ObjectNode config = (ObjectNode) definition.at("/nodes/0/config");
+        config.removeAll().put("dataSourceId", 1).put("sourceMode", "QUERY").put("querySql",
+                "WITH selected AS (SELECT id, amount FROM orders WHERE id > :low) "
+                        + "SELECT s.id, s.amount FROM selected s JOIN lookup l ON l.id=s.id AND l.id > :low");
+        definition.putArray("parameters").addObject().put("name", "low").put("type", "INT64").put("required", true);
+        when(source.getAutoCommit()).thenReturn(true);
+        when(source.isReadOnly()).thenReturn(true);
+        PreparedStatement ps = mock(PreparedStatement.class);
+        when(source.prepareStatement(anyString())).thenReturn(ps);
+        java.sql.ResultSetMetaData meta = mock(java.sql.ResultSetMetaData.class);
+        when(ps.getMetaData()).thenReturn(meta);
+        when(meta.getColumnCount()).thenReturn(2);
+        when(meta.getColumnLabel(1)).thenReturn("id");
+        when(meta.getColumnType(1)).thenReturn(Types.BIGINT);
+        when(meta.getColumnTypeName(1)).thenReturn("int8");
+        when(meta.getPrecision(1)).thenReturn(19);
+        when(meta.getColumnLabel(2)).thenReturn("amount");
+        when(meta.getColumnType(2)).thenReturn(Types.NUMERIC);
+        when(meta.getColumnTypeName(2)).thenReturn("numeric");
+        when(meta.getPrecision(2)).thenReturn(18);
+        when(meta.getScale(2)).thenReturn(4);
+        when(meta.isNullable(2)).thenReturn(java.sql.ResultSetMetaData.columnNullable);
+        when(meta.isSigned(anyInt())).thenReturn(true);
+        ObjectNode result = compiler.compile(definition);
+        verify(source).prepareStatement(config.path("querySql").asText().replace(":low", "?"));
+        verify(ps, never()).executeQuery();
+        verify(source.getMetaData(), never()).getPrimaryKeys(any(), any(), any());
+        assertEquals("jdbc-query-chain-v1", result.path("capabilityVersion").asText());
+        assertEquals("[\"low\",\"low\"]", result.at("/plan/source/parameterOrder").toString());
+        assertEquals("DECIMAL", result.at("/plan/source/columns/1/type").asText());
+        assertFalse(result.at("/plan/source").has("table"));
+        for (String key : new String[]{"querySql", "parameterSchemaHash", "outputSchemaHash", "queryHash", "driverName"}) {
+            ObjectNode altered = result.deepCopy();
+            ((ObjectNode) altered.at("/plan/source")).put(key, "");
+            assertThrows(EtlGraphContract.ContractException.class, () -> EtlChainPlanner.validateSnapshot(altered), key);
+        }
+        ObjectNode altered = result.deepCopy().put("capabilityVersion", "jdbc-chain-v1");
+        assertThrows(EtlGraphContract.ContractException.class, () -> EtlChainPlanner.validateSnapshot(altered));
+        when(meta.getColumnLabel(2)).thenReturn("ID");
+        assertThrows(EtlJdbcCompiler.CompilationException.class, () -> compiler.compile(definition));
+    }
+
+    @Test
+    void queryGuardDoesNotDegradeToTableOrAcceptUnsupportedSyntax() throws Exception {
+        ObjectNode definition = graph().put("protocolVersion", 2);
+        ((ObjectNode) definition.at("/nodes/2/config")).put("dataSourceId", 1);
+        when(factory.getConnection(sourceDataSource)).thenReturn(source, target);
+        ObjectNode config = (ObjectNode) definition.at("/nodes/0/config");
+        config.removeAll().put("dataSourceId", 1).put("sourceMode", "QUERY");
+        for (String sql : new String[]{"", "UPDATE orders SET amount=0", "SELECT * FROM orders; SELECT * FROM orders",
+                "WITH p AS (UPDATE orders SET amount=0 RETURNING id) SELECT * FROM p", "SELECT * FROM orders FOR UPDATE",
+                "SELECT id INTO archive FROM orders", "SELECT unknown_func(id) FROM orders", "SELECT * FROM orders WHERE id = ?",
+                "SELECT * FROM orders WHERE id = :missing", "SELECT * FROM orders /* wrong mode */",
+                "SELECT usename FROM pg_catalog.pg_shadow", "SELECT table_name FROM information_schema.tables",
+                "SELECT user FROM mysql.user", "SELECT * FROM performance_schema.events_statements_current",
+                "SELECT * FROM sys.schema_auto_increment_columns", "SELECT usename FROM pg_shadow",
+                "SELECT * FROM pg_class", "SELECT * FROM pg_user_mappings", "SELECT * FROM \"pg_proc\"",
+                "SELECT id FROM other_db.public.orders"}) {
+            config.put("querySql", sql);
+            assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compile(definition), sql);
+        }
+        // CTE named pg_* is allowed when sourced from a normal user table
+        assertEquals("WITH pg_summary AS (SELECT id FROM orders) SELECT id FROM pg_summary",
+                QuerySqlContract.validate("WITH pg_summary AS (SELECT id FROM orders) SELECT id FROM pg_summary").normalizedSql);
+        config.put("querySql", "SELECT id, amount FROM orders");
+        EtlGraphContract.validate(definition);
+        for (String key : new String[]{"table", "whereCondition", "watermarkColumns", "deleteFlagColumn"}) {
+            config.put(key, "id");
+            assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compile(definition), key);
+            config.remove(key);
+        }
+        config.remove("sourceMode");
+        assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compile(definition));
+        config.put("sourceMode", "QUERY");
+        ((ObjectNode) definition.at("/nodes/2/config")).put("writeMode", "UPSERT");
+        assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compile(definition));
+        verifyNoInteractions(factory);
+    }
+
+    @Test
     void configurationHashRemainsStableForThePreS1SnapshotIdentity() {
         DataSource source = dataSource(1L);
         assertEquals("204027557e0bceb1a63925f4b286bbcd46e99255722f2e85abf282c3056c98d5", EtlJdbcCompiler.configurationHash(source));

@@ -276,12 +276,23 @@ class HttpRecordSourceRetryTest {
     }
 
     private static Response page(FileRecordSource.Format format, int id, String link) {
+        Map<String, List<String>> hdrs = link.isEmpty() ? Map.of() : Map.of("link", List.of(link));
+        if (format == FileRecordSource.Format.XLSX) {
+            try {
+                java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+                com.sqlmanager.etl.connector.file.ExcelXlsxCodec.writeRows(out, List.of("id"), List.of(List.of(id)));
+                return new Response(200, hdrs, out.toByteArray());
+            } catch (IOException ex) {
+                throw new RuntimeException(ex);
+            }
+        }
         String data = switch (format) {
             case CSV -> "id\n" + id + "\n";
             case JSON_ARRAY -> "[{\"id\":" + id + "}]";
             case NDJSON -> "{\"id\":" + id + "}\n";
+            case XLSX -> throw new AssertionError();
         };
-        return new Response(200, link.isEmpty() ? Map.of() : Map.of("link", List.of(link)), data);
+        return new Response(200, hdrs, data);
     }
 
     private static Response status(int status) { return new Response(status, Map.of(), "PRIVATE".repeat(1000)); }
@@ -333,9 +344,12 @@ class HttpRecordSourceRetryTest {
         boolean failAfterBytes;
         CheckedAction onClose = () -> { };
         Response(int status, Map<String, List<String>> headers, String data) {
+            this(status, headers, data.getBytes(StandardCharsets.UTF_8));
+        }
+        Response(int status, Map<String, List<String>> headers, byte[] data) {
             this.status = status;
             this.headers = headers;
-            this.bytes = data.getBytes(StandardCharsets.UTF_8);
+            this.bytes = data;
         }
         public int statusCode() { return status; }
         public List<String> headerValues(String name) {

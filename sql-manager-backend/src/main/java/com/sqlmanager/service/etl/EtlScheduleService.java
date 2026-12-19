@@ -305,6 +305,13 @@ public class EtlScheduleService {
      * nothing, and no t_etl_request row is written (it could collide with CREATE_RUN:&lt;flow&gt;).
      */
     public Map<String, Object> backfill(long actorId, String scheduleId, String from, String to) {
+        return backfill(actorId, scheduleId, from, to, false);
+    }
+
+    /**
+     * R8-B13 (REQ-R8-19): Supports dryRun=true preview without inserting any slots into DB.
+     */
+    public Map<String, Object> backfill(long actorId, String scheduleId, String from, String to, boolean dryRun) {
         if (actorId < 1L) { throw error("ETL_AUTH_REQUIRED", 401); }
         final Instant start = explicitInstant(from);
         final Instant end = explicitInstant(to);
@@ -327,6 +334,38 @@ public class EtlScheduleService {
         if (!schedule.enabled) { throw error("ETL_SCHEDULE_DISABLED", 409); }
 
         final boolean dependent = !store.upstreamDependencies(schedule.id).isEmpty();
+        if (dryRun) {
+            Set<String> existingKeys = store.existingSlotKeys(schedule.id, start, end);
+            int skippedGap = 0;
+            int existingCount = 0;
+            int wouldCreate = 0;
+            List<Map<String, Object>> previewSlots = new ArrayList<>();
+            for (Occurrence occurrence : occurrences) {
+                String slotKey = schedule.id + (occurrence.gap ? ":LOCAL:" : ":") + (occurrence.gap
+                        ? occurrence.local.format(LOCAL) : occurrence.plannedAt.toString());
+                boolean alreadyExists = existingKeys != null && existingKeys.contains(slotKey);
+                if (occurrence.gap) {
+                    skippedGap++;
+                } else if (alreadyExists) {
+                    existingCount++;
+                } else {
+                    wouldCreate++;
+                }
+                if (previewSlots.size() < MAX_REPORTED_SLOTS) {
+                    String status = alreadyExists ? "EXISTING"
+                            : (occurrence.gap ? "SKIPPED_DST_GAP" : (dependent ? WAITING : PENDING));
+                    previewSlots.add(map("slotKey", slotKey,
+                            "plannedAt", occurrence.plannedAt.toString(),
+                            "localPlannedAt", occurrence.local.format(LOCAL),
+                            "status", status));
+                }
+            }
+            return map("scheduleId", schedule.id, "from", start.toString(), "to", end.toString(),
+                    "dryRun", true, "considered", occurrences.size(), "created", 0,
+                    "wouldCreate", wouldCreate, "existing", existingCount,
+                    "skippedGap", skippedGap, "slots", previewSlots);
+        }
+
         int created = 0;
         int existing = 0;
         int skippedGap = 0;
@@ -344,7 +383,7 @@ public class EtlScheduleService {
             }
         }
         return map("scheduleId", schedule.id, "from", start.toString(), "to", end.toString(),
-                "considered", occurrences.size(), "created", created, "existing", existing,
+                "dryRun", false, "considered", occurrences.size(), "created", created, "existing", existing,
                 "skippedGap", skippedGap, "slots", slots);
     }
 

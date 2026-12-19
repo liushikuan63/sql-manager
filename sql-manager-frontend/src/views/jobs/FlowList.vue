@@ -17,14 +17,24 @@
       <el-input v-model="query" maxlength="120" clearable :aria-label="t('jobs.lifecycle.search')" :placeholder="t('jobs.lifecycle.search')" />
       <el-button native-type="submit" :loading="loading">{{ t('common.search') }}</el-button>
     </form>
+    <div v-if="selectedFlows.length > 0" class="batch-action-bar" data-testid="flow-batch-bar">
+      <span>{{ t('batch.selectedCount', { count: selectedFlows.length }) }}</span>
+      <el-button size="small" :loading="batchRunning" data-testid="flow-batch-export-btn" @click="batchExportFlows">
+        {{ t('batch.exportFlows') }}
+      </el-button>
+      <el-button size="small" text @click="clearFlowSelection">{{ t('batch.clearSelection') }}</el-button>
+    </div>
     <el-card shadow="never" v-loading="loading" :aria-busy="loading">
       <div class="jobs-table-scroll" role="region" :aria-label="t('jobs.title')" tabindex="0">
-        <el-table :data="records" row-key="id" :empty-text="error ? t('common.loadingFailed') : t('jobs.noFlows')">
+        <el-table ref="flowTableRef" :data="records" row-key="id" :empty-text="error ? t('common.loadingFailed') : t('jobs.noFlows')" @selection-change="onFlowSelectionChange">
+          <el-table-column type="selection" width="44" />
           <el-table-column :label="t('common.name')" min-width="210">
             <template #default="{ row }"><div class="job-object"><router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ row.name }}</router-link><span v-if="row.description" :title="row.description">{{ row.description }}</span></div></template>
           </el-table-column>
           <el-table-column prop="revision" :label="t('jobs.revision')" width="100" />
-          <el-table-column prop="updateTime" :label="t('jobs.updateTime')" min-width="180" />
+          <el-table-column prop="updateTime" :label="t('jobs.updateTime')" min-width="180">
+            <template #default="{ row }">{{ formatTime(row.updateTime) }}</template>
+          </el-table-column>
           <el-table-column :label="t('common.operation')" min-width="250">
             <template #default="{ row }">
               <router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ t('jobs.workspace.open') }}</router-link>
@@ -90,10 +100,37 @@ const pending = shallowRef(null)
 const submitting = ref(false)
 const mutationError = ref('')
 const exporting = ref('')
+const flowTableRef = ref(null)
+const selectedFlows = ref([])
+const batchRunning = ref(false)
+function onFlowSelectionChange(rows) {
+  selectedFlows.value = Array.isArray(rows) ? rows : []
+}
+function clearFlowSelection() {
+  selectedFlows.value = []
+  flowTableRef.value?.clearSelection?.()
+}
+async function batchExportFlows() {
+  if (selectedFlows.value.length === 0 || batchRunning.value) return
+  batchRunning.value = true
+  try {
+    for (const row of selectedFlows.value) {
+      await download(row)
+    }
+  } finally {
+    batchRunning.value = false
+  }
+}
 let mutationEpoch = 0
 let importRequest = 0
 let request = 0
 let disposed = false
+
+function formatTime(value) {
+  if (!value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+}
 
 function currentMutation() {
   const epoch = mutationEpoch

@@ -54,7 +54,14 @@ public final class EtlSchemaDiff {
     private static final Set<String> SOURCE_KINDS = Collections.unmodifiableSet(
             new HashSet<String>(Arrays.asList("JDBC_SOURCE", "FILE_SOURCE", "HTTP_SOURCE")));
     private static final Set<String> SINK_KINDS = Collections.unmodifiableSet(
-            new HashSet<String>(Arrays.asList("JDBC_SINK", "FILE_SINK")));
+            new HashSet<String>(Arrays.asList("JDBC_SINK", "FILE_SINK",
+                    EtlRouteOutboundContract.KAFKA_SINK,
+                    EtlRouteOutboundContract.RABBITMQ_SINK,
+                    EtlRouteOutboundContract.ROCKETMQ_SINK,
+                    EtlRouteOutboundContract.HTTP_SINK,
+                    EtlRouteOutboundContract.ELASTICSEARCH_SINK,
+                    EtlRouteOutboundContract.REDIS_SINK,
+                    EtlRouteOutboundContract.OBJECT_STORAGE_SINK)));
 
     private EtlSchemaDiff() { }
 

@@ -23,10 +23,17 @@ public final class ImportedJdbcDriver {
     private final String urlTemplate;
     private final Driver driver;
     private final ClassLoader classLoader;
+    private final String jarPath;
 
     public ImportedJdbcDriver(String dbType, String driverClass, String jarFileName, String sha256,
                               long sizeBytes, String uploadedAt, String urlTemplate,
                               Driver driver, ClassLoader classLoader) {
+        this(dbType, driverClass, jarFileName, sha256, sizeBytes, uploadedAt, urlTemplate, driver, classLoader, null);
+    }
+
+    public ImportedJdbcDriver(String dbType, String driverClass, String jarFileName, String sha256,
+                              long sizeBytes, String uploadedAt, String urlTemplate,
+                              Driver driver, ClassLoader classLoader, String jarPath) {
         this.dbType = dbType;
         this.driverClass = driverClass;
         this.jarFileName = jarFileName;
@@ -36,6 +43,7 @@ public final class ImportedJdbcDriver {
         this.urlTemplate = urlTemplate;
         this.driver = driver;
         this.classLoader = classLoader;
+        this.jarPath = jarPath;
     }
 
     public String getDbType() {
@@ -68,6 +76,10 @@ public final class ImportedJdbcDriver {
 
     public ClassLoader getClassLoader() {
         return classLoader;
+    }
+
+    public String getJarPath() {
+        return jarPath;
     }
 
     /**

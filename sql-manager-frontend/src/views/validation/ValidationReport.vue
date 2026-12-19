@@ -9,6 +9,7 @@
         <div class="card-header">
           <span>{{ t('validation.title') }}</span>
           <div>
+            <el-button data-testid="open-standalone-validation" @click="standaloneDialog = true">{{ t('validation.standalone.title') }}</el-button>
             <el-button :loading="loading || historyLoading" @click="refreshReport">{{ t('common.refresh') }}</el-button>
             <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
           </div>
@@ -153,6 +154,44 @@
           :disabled="!repairConfirmed || !canOperate || repairLoading || repairLoadFailed" @click="applyRepair">{{ t('validation.repairFlow.apply') }}</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog v-model="standaloneDialog" :title="t('validation.standalone.title')" width="min(880px, 95vw)" data-testid="standalone-validation-panel">
+      <el-alert :title="t('validation.standalone.readOnlyHint')" type="info" show-icon :closable="false" style="margin-bottom: 12px" />
+      <el-form label-width="130px" size="small">
+        <el-form-item :label="t('validation.standalone.sourceDs')">
+          <el-input-number v-model="standaloneForm.sourceDataSourceId" :min="1" />
+        </el-form-item>
+        <el-form-item :label="t('validation.standalone.sourceTable')">
+          <el-input v-model="standaloneForm.sourceTable" placeholder="schema.table or table" />
+        </el-form-item>
+        <el-form-item :label="t('validation.standalone.targetDs')">
+          <el-input-number v-model="standaloneForm.targetDataSourceId" :min="1" />
+        </el-form-item>
+        <el-form-item :label="t('validation.standalone.targetTable')">
+          <el-input v-model="standaloneForm.targetTable" placeholder="schema.table or table" />
+        </el-form-item>
+        <el-form-item :label="t('validation.standalone.primaryKey')">
+          <el-input v-model="standaloneForm.primaryKey" placeholder="id (optional)" />
+        </el-form-item>
+        <el-form-item>
+          <el-button type="primary" :loading="standaloneBusy" data-testid="run-standalone-btn" @click="executeStandalone">{{ t('validation.standalone.run') }}</el-button>
+          <el-button v-if="standaloneResult?.jobId" :loading="sqlExportBusy" data-testid="export-repair-sql-btn" @click="exportStandaloneSql">{{ t('validation.standalone.exportSql') }}</el-button>
+        </el-form-item>
+      </el-form>
+      <div v-if="standaloneResult" class="standalone-result" data-testid="standalone-result">
+        <el-descriptions :column="4" border size="small">
+          <el-descriptions-item :label="t('common.status')">{{ standaloneResult.status }}</el-descriptions-item>
+      <el-descriptions-item :label="t('validation.coverageMode')">{{ standaloneResult.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.sourceCount')">{{ standaloneResult.sourceCount }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.targetCount')">{{ standaloneResult.targetCount }}</el-descriptions-item>
+          <el-descriptions-item :label="t('validation.diffCount')">{{ standaloneResult.diffCount }}</el-descriptions-item>
+        </el-descriptions>
+        <pre v-if="standaloneRepairSql" class="standalone-sql-box" data-testid="standalone-repair-sql">{{ standaloneRepairSql }}</pre>
+      </div>
+      <template #footer>
+        <el-button @click="standaloneDialog = false">{{ t('common.close') }}</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -167,7 +206,8 @@ import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { getValidationReports, getValidationReportById, startValidation, cancelValidationReport,
-  previewValidationRepair, applyValidationRepair, getValidationRepairs, getValidationRepair } from '@/api/validation'
+  previewValidationRepair, applyValidationRepair, getValidationRepairs, getValidationRepair,
+  runStandaloneValidation, getValidationRepairSql } from '@/api/validation'
 import { useUserStore } from '@/stores/user'
 import { usePolling } from '@/composables/usePolling'
 
@@ -203,6 +243,63 @@ const repairConfirmed = ref(false)
 const repairBusy = ref(false)
 const repairLoading = ref(false)
 const repairLoadFailed = ref(false)
+const standaloneDialog = ref(false)
+const standaloneBusy = ref(false)
+const sqlExportBusy = ref(false)
+const standaloneResult = ref(null)
+const standaloneRepairSql = ref('')
+const standaloneForm = ref({
+  sourceDataSourceId: 1,
+  sourceTable: '',
+  targetDataSourceId: 1,
+  targetTable: '',
+  primaryKey: ''
+})
+
+function splitTableInput(raw) {
+  const value = String(raw || '').trim()
+  const dot = value.indexOf('.')
+  if (dot > 0 && dot < value.length - 1) {
+    return { schema: value.slice(0, dot), table: value.slice(dot + 1) }
+  }
+  return { schema: '', table: value }
+}
+
+async function executeStandalone() {
+  if (standaloneBusy.value) return
+  standaloneBusy.value = true
+  standaloneRepairSql.value = ''
+  try {
+    const src = splitTableInput(standaloneForm.value.sourceTable)
+    const dst = splitTableInput(standaloneForm.value.targetTable)
+    standaloneResult.value = await runStandaloneValidation({
+      sourceDataSourceId: standaloneForm.value.sourceDataSourceId,
+      sourceSchema: src.schema || undefined,
+      sourceTable: src.table,
+      targetDataSourceId: standaloneForm.value.targetDataSourceId,
+      targetSchema: dst.schema || undefined,
+      targetTable: dst.table,
+      primaryKey: standaloneForm.value.primaryKey.trim() || undefined
+    })
+  } catch {
+    // Error handled by request interceptor
+  } finally {
+    standaloneBusy.value = false
+  }
+}
+
+async function exportStandaloneSql() {
+  if (!standaloneResult.value?.jobId || sqlExportBusy.value) return
+  sqlExportBusy.value = true
+  try {
+    const artifact = await getValidationRepairSql(standaloneResult.value.jobId)
+    standaloneRepairSql.value = artifact?.sql || ''
+  } catch {
+    // Error handled by request interceptor
+  } finally {
+    sqlExportBusy.value = false
+  }
+}
 let repairGeneration = 0
 const unprotectedRepairStates = new Set(['PREVIEWED', 'SUCCEEDED', 'FAILED', 'INVALIDATED'])
 const repairProtected = computed(() => repair.value != null && !unprotectedRepairStates.has(repair.value.status))
@@ -429,6 +526,13 @@ const checkTypeLabel = computed(() => {
 async function loadHistory() {
   const request = ++historyGeneration
   const requestedTask = taskId.value
+  if (!requestedTask) {
+    history.value = []
+    historyTotal.value = 0
+    historyFailed.value = false
+    historyLoading.value = false
+    return
+  }
   const page = historyPage.value
   const isCurrent = () => !disposed && request === historyGeneration
     && requestedTask === taskId.value && page === historyPage.value
@@ -588,4 +692,6 @@ onBeforeUnmount(() => {
 .repair-evidence p { overflow-wrap: anywhere; }
 .repair-table { margin: 16px 0; }
 .repair-table pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.standalone-result { margin-top: 16px; }
+.standalone-sql-box { margin-top: 12px; padding: 12px; background: var(--el-fill-color-light); border: 1px solid var(--el-border-color); border-radius: 4px; font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 260px; overflow: auto; }
 </style>

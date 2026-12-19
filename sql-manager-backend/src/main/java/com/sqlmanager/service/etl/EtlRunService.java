@@ -103,9 +103,21 @@ public class EtlRunService {
     private EtlWatermarkStore watermarks;
     /** EXP-16A: optional read-only target evidence; a failure never blocks a run. */
     private EtlRunEvidenceService evidence;
+    /** R6-B1 (REQ-03): optional external JDBC driver store for sealing trusted JAR paths to worker. */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.sqlmanager.common.driver.JdbcDriverStore driverStore;
+
+    public void setDriverStore(com.sqlmanager.common.driver.JdbcDriverStore driverStore) {
+        this.driverStore = driverStore;
+    }
     /** P6: optional alert center & observability hooks; failures never block run teardown. */
     private com.sqlmanager.service.alert.AlertCenterService alertCenterService;
     private com.sqlmanager.service.observability.ObservabilityService observabilityService;
+    /** R8-B12: optional post-run automatic reconciliation persisted in t_etl_reconcile_report. */
+    private EtlReconcileService reconcileService;
+    private volatile boolean autoReconcileEnabled = true;
+    /** R5-B2: optional secret vault service for runtime-only sealed secretRef delivery. */
+    private com.sqlmanager.service.SecretService secretService;
     /** EXP-13A: the cursor each run loaded at START, used as the advance CAS expectation. */
     private final java.util.Map<String, java.util.Map<String, Object>> expectedWatermarks = new java.util.concurrent.ConcurrentHashMap<>();
     /** EXP-13C: bounded read-only memory of the cursor each run loaded at START, kept for audit. */
@@ -153,6 +165,11 @@ public class EtlRunService {
         this.json = json;
         this.javaExecutable = javaExecutable;
         this.workerJar = workerJar;
+    }
+
+    @Autowired(required = false)
+    public void setSecretService(com.sqlmanager.service.SecretService secretService) {
+        this.secretService = secretService;
     }
 
     @Autowired(required = false)
@@ -205,6 +222,11 @@ public class EtlRunService {
 
     @Autowired(required = false)
     public void setObservabilityService(com.sqlmanager.service.observability.ObservabilityService value) { this.observabilityService = value; }
+
+    @Autowired(required = false)
+    public void setReconcileService(EtlReconcileService value) { this.reconcileService = value; }
+
+    public void setAutoReconcileEnabled(boolean enabled) { this.autoReconcileEnabled = enabled; }
 
     /** EXP-15B: binds exact secret versions inside the same run-creation transaction. */
     @Autowired(required = false)
@@ -262,6 +284,10 @@ public class EtlRunService {
         JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
         if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         ObjectNode resolved = EtlParameterContract.resolve(snapshot.get("definition"), overrides);
+        if (EtlJdbcCompiler.queryChainCapability(snapshot.path("capabilityVersion").asText())
+                && snapshot.at("/plan/source/parameterSchema").size() != (resolved == null ? 0 : resolved.size())) {
+            throw failure("ETL_PARAMETER_REQUIRED", 422);
+        }
         EtlFlowStore.ResolvedParameters parameters = resolved == null ? null
                 : new EtlFlowStore.ResolvedParameters(resolved, EtlParameterContract.hash(resolved));
         return admission.admitRun(() -> {
@@ -448,10 +474,27 @@ public class EtlRunService {
                 session.bindProcess(process);
                 if (closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
             }
-            stderr = daemonThreads("etl-stderr-").newThread(() -> discard(process.getErrorStream()));
+            final String targetRunId = execution.runId;
+            if (observabilityService != null) {
+                session.bindTelemetry(new EtlRunSession.TelemetrySink() {
+                    @Override
+                    public void onLog(String rId, String level, String nodeId, String message) {
+                        observabilityService.publishRunLog(rId, level, nodeId, message);
+                    }
+
+                    @Override
+                    public void onProgress(String rId, String nodeId, long rowsRead, long rowsWritten, long durationMs) {
+                        observabilityService.recordNodeMetric(rId, nodeId, rowsRead, rowsWritten, durationMs);
+                    }
+                });
+            }
+            stderr = daemonThreads("etl-stderr-").newThread(() -> captureStderr(targetRunId, process.getErrorStream()));
             stderr.start();
             long timeout = budgetTimeout(snapshot);
-            if (timeout < 1 || timeout > 600) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            boolean multiSinkRun = EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(snapshot.path("capabilityVersion").asText())
+                    || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(snapshot.path("capabilityVersion").asText());
+            long maxTimeout = multiSinkRun ? 4830L : 600L;
+            if (timeout < 1 || timeout > maxTimeout) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             deadline = deadlines.schedule(process::destroyForcibly, timeout + 30L, TimeUnit.SECONDS);
             BufferedInputStream workerInput = new BufferedInputStream(process.getInputStream());
             ObjectNode protectedStart = null;
@@ -469,9 +512,14 @@ public class EtlRunService {
                 EtlWorkerProtocol.write(protectedStart, EtlWorkerProtocol.START_BYTES, process.getOutputStream());
             } finally {
                 start.remove("connections");
+                start.remove("queryParameters");
+                start.remove("queryParametersHash");
+                start.remove("secrets");
                 start.remove("file");
                 start.remove("files");
+                start.remove("httpSources");
                 start.remove("output");
+                start.remove("outputs");
                 start.remove("rejectOutput");
                 start.remove("http");
                 if (protectedStart != null) {
@@ -537,7 +585,7 @@ public class EtlRunService {
     }
 
     private void schedulePostRunNotify(String runId) {
-        if (alertCenterService == null && observabilityService == null) {
+        if (alertCenterService == null && observabilityService == null && reconcileService == null) {
             return;
         }
         try {
@@ -548,7 +596,7 @@ public class EtlRunService {
     }
 
     private void notifyRunFinished(String runId) {
-        if (alertCenterService == null && observabilityService == null) {
+        if (alertCenterService == null && observabilityService == null && reconcileService == null) {
             return;
         }
         try {
@@ -562,16 +610,75 @@ public class EtlRunService {
                 String level = "SUCCEEDED".equals(status) ? "INFO" : "ERROR";
                 observabilityService.publishRunLog(runId, level, "supervisor", "Run finished with status=" + status);
             }
-            if (alertCenterService != null && ("FAILED".equals(status)
-                    || "COMMIT_OUTCOME_UNKNOWN".equals(status)
-                    || "PARTIALLY_COMMITTED".equals(status))) {
-                alertCenterService.evaluateAndDispatch(
-                        "RUN_FAILED",
-                        "FLOW",
-                        flowId,
-                        runId,
-                        "ETL run " + runId + " (flow=" + flowId + ") finished with status " + status
-                );
+            if (reconcileService != null && autoReconcileEnabled && "SUCCEEDED".equals(status)) {
+                try {
+                    Map<String, Object> recon = reconcileService.reconcileRun(runId);
+                    if (observabilityService != null && recon != null) {
+                        observabilityService.publishRunLog(runId, "INFO", "reconciler",
+                                "Post-run reconciliation status=" + recon.get("status")
+                                        + ", source=" + recon.get("sourceCount")
+                                        + ", target=" + recon.get("targetCount")
+                                        + ", diff=" + recon.get("diffCount"));
+                    }
+                } catch (RuntimeException reconEx) {
+                    LOG.warn("R8-B12 post-run reconciliation failed for runId={}: {}", runId, reconEx.getMessage());
+                }
+            }
+            if (alertCenterService != null) {
+                String errorCode = finalRun.get("errorCode") == null ? "" : String.valueOf(finalRun.get("errorCode"));
+                if ("TIMEOUT".equalsIgnoreCase(errorCode)) {
+                    alertCenterService.evaluateAndDispatch(
+                            "RUN_TIMEOUT",
+                            "FLOW",
+                            flowId,
+                            runId,
+                            "ETL run " + runId + " (flow=" + flowId + ") timed out"
+                    );
+                }
+                if ("WORKER_EXITED".equalsIgnoreCase(errorCode)
+                        || "LEASE_LOST".equalsIgnoreCase(errorCode)
+                        || "ADMISSION_DENIED".equalsIgnoreCase(errorCode)
+                        || "ETL_WORKER_NOT_CONFIGURED".equalsIgnoreCase(errorCode)) {
+                    alertCenterService.evaluateAndDispatch(
+                            "WORKER_OFFLINE",
+                            "FLOW",
+                            flowId,
+                            runId,
+                            "ETL worker unavailable for run " + runId + " (errorCode=" + errorCode + ")"
+                    );
+                }
+                if ("FAILED".equals(status)
+                        || "COMMIT_OUTCOME_UNKNOWN".equals(status)
+                        || "PARTIALLY_COMMITTED".equals(status)) {
+                    alertCenterService.evaluateAndDispatch(
+                            "RUN_FAILED",
+                            "FLOW",
+                            flowId,
+                            runId,
+                            "ETL run " + runId + " (flow=" + flowId + ") finished with status " + status
+                    );
+                }
+                long rejectedRows = extractLongMetric(finalRun, "rejectedRows", "rejectCount");
+                if (rejectedRows > 0L) {
+                    alertCenterService.evaluateAndDispatch(
+                            "REJECT_THRESHOLD",
+                            "FLOW",
+                            flowId,
+                            runId,
+                            "ETL run " + runId + " (flow=" + flowId + ") recorded " + rejectedRows + " rejected rows"
+                    );
+                }
+                long durationMs = extractLongMetric(finalRun, "durationMs", "elapsedMs");
+                long slaThresholdMs = extractLongMetric(finalRun, "slaThresholdMs", "timeoutMs");
+                if (durationMs > 0L && slaThresholdMs > 0L && durationMs > slaThresholdMs) {
+                    alertCenterService.evaluateAndDispatch(
+                            "SLA_BREACH",
+                            "FLOW",
+                            flowId,
+                            runId,
+                            "ETL run " + runId + " (flow=" + flowId + ") breached SLA (" + durationMs + "ms > " + slaThresholdMs + "ms)"
+                    );
+                }
             }
         } catch (RuntimeException ex) {
             LOG.warn("P6 post-run observability/alert hook failed for runId={}: {}", runId, ex.getMessage());
@@ -582,16 +689,39 @@ public class EtlRunService {
      * EXP-11D: a v6 run commits its sinks serially, so the supervisor deadline must cover the sum
      * of the frozen per-sink budgets instead of the only legacy single-sink budget.
      */
+    private static long extractLongMetric(Map<String, Object> run, String primaryKey, String secondaryKey) {
+        if (run == null) {
+            return 0L;
+        }
+        Object direct = run.containsKey(primaryKey) ? run.get(primaryKey) : run.get(secondaryKey);
+        if (direct instanceof Number) {
+            return ((Number) direct).longValue();
+        }
+        Object summaryObj = run.get("summary");
+        if (summaryObj instanceof Map) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> summary = (Map<String, Object>) summaryObj;
+            Object nested = summary.containsKey(primaryKey) ? summary.get(primaryKey) : summary.get(secondaryKey);
+            if (nested instanceof Number) {
+                return ((Number) nested).longValue();
+            }
+        }
+        return 0L;
+    }
+
     private static long budgetTimeout(JsonNode snapshot) {
         JsonNode sinks = snapshot.path("plan").path("sinks");
-        if (sinks.isArray() && sinks.size() >= 2) {
+        if (sinks.isArray() && sinks.size() >= 1) {
             long total = 0L;
             for (JsonNode sink : sinks) {
-                long budget = sink.path("budgets").path("timeoutSeconds").asLong(300L);
+                JsonNode budgets = sink.path("budgets");
+                long budget = budgets.isObject() && budgets.has("timeoutSeconds")
+                        ? budgets.path("timeoutSeconds").asLong(300L)
+                        : sink.path("config").path("timeoutSeconds").asLong(300L);
                 if (budget < 1L || budget > 600L) return 330L;
                 total += budget;
             }
-            return total < 1L || total > 2400L ? 2430L : total + 30L;
+            return total < 1L || total > 4800L ? 4830L : total + 30L;
         }
         return snapshot.path("plan").path("budgets").path("timeoutSeconds").asLong(300L);
     }
@@ -650,6 +780,7 @@ public class EtlRunService {
         ProcessBuilder process = new ProcessBuilder(command[0], "-Xms" + workerXms, "-Xmx" + workerXmx, "-Dfile.encoding=UTF-8", "-jar", command[1]);
         // Child-only request: an old worker ignores it and retains the exact legacy HELLO/RESULT.
         process.environment().put("SQL_MANAGER_ETL_NODE_DIAGNOSTICS", "1");
+        process.environment().put("SQL_MANAGER_ETL_TELEMETRY", "1");
         return process.start();
     }
 
@@ -658,6 +789,7 @@ public class EtlRunService {
         ProcessBuilder process = new ProcessBuilder(command[0], "-Xms" + workerXms, "-Xmx" + workerXmx, "-Dfile.encoding=UTF-8", "-jar", command[1]);
         process.environment().put("SQL_MANAGER_ETL_NODE_DIAGNOSTICS", "1");
         process.environment().put("SQL_MANAGER_ETL_REJECT_ARTIFACT", "1");
+        process.environment().put("SQL_MANAGER_ETL_TELEMETRY", "1");
         return process.start();
     }
 
@@ -696,8 +828,10 @@ public class EtlRunService {
         if (!fileOutput && !fileSource && !fileDag && !httpSource && !jdbcChain && !"jdbc-batch-v1".equals(capability.textValue())) {
             throw failure("ETL_CONNECTOR_UNAVAILABLE", 422);
         }
+        boolean fileDagV7 = EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability.textValue());
         JsonNode references = snapshot.path("connections");
         if (!references.isArray() || (fileOutput ? references.size() != (jdbcFileOutput ? 1 : 0)
+                : fileDagV7 ? references.size() > 16
                 : references.size() < 1 || references.size() > (fileSource || fileDag || httpSource ? 1 : 2))) {
             throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         }
@@ -730,10 +864,36 @@ public class EtlRunService {
         start.set("snapshot", snapshot.deepCopy());
         if (fileDag) {
             ArrayNode bootstrap = start.putArray("files");
+            ArrayNode httpBootstrapList = null;
             for (JsonNode source : snapshot.get("plan").get("sources")) {
-                bootstrap.addObject().put("nodeId", source.get("nodeId").textValue()).set("file", fileBootstrap(source));
+                String sKind = source.path("kind").asText("FILE_SOURCE");
+                if ("FILE_SOURCE".equals(sKind)) {
+                    bootstrap.addObject().put("nodeId", source.get("nodeId").textValue()).set("file", fileBootstrap(source));
+                } else if ("HTTP_SOURCE".equals(sKind)) {
+                    if (httpBootstrapList == null) httpBootstrapList = start.putArray("httpSources");
+                    ObjectNode hb = httpBootstrapForSource(source);
+                    httpBootstrapList.addObject().put("nodeId", source.get("nodeId").textValue()).set("http", hb);
+                }
+            }
+            if (fileDagV7 && snapshot.path("plan").path("sinks").isArray()) {
+                ArrayNode dagOutputs = null;
+                for (JsonNode sink : snapshot.path("plan").path("sinks")) {
+                    if ("FILE_SINK".equals(sink.path("kind").asText())) {
+                        if (dagOutputs == null) dagOutputs = start.putArray("outputs");
+                        String sinkNodeId = sink.get("nodeId").textValue();
+                        String artifactId = EtlFileOutputContract.artifactId(
+                                (String) run.get("id"), generation(run), (String) run.get("snapshotHash"), sinkNodeId);
+                        ObjectNode entry = dagOutputs.addObject();
+                        entry.put("nodeId", sinkNodeId);
+                        entry.putObject("output")
+                                .put("root", artifacts.rootPath())
+                                .put("storageIdentity", sink.get("storageIdentity").textValue())
+                                .put("artifactId", artifactId);
+                    }
+                }
             }
         }
+        resolveAndAttachSecrets(snapshot, (String) run.get("flowId"), start);
         if (file != null) start.set("file", file);
         if (output != null) start.set("output", output);
         if (reject) {
@@ -760,14 +920,31 @@ public class EtlRunService {
                 throw failure("ETL_CONNECTION_CHANGED", 409);
             }
             String dialect = source.getDbType() == null ? "" : source.getDbType().toUpperCase(Locale.ROOT);
-            if (!"MYSQL".equals(dialect) && !"POSTGRESQL".equals(dialect)) throw failure("ETL_CONNECTOR_UNAVAILABLE", 422);
+            if (!(fileDagV7 ? EtlP5TransformContract.isSupportedJdbcDialect(dialect)
+                    : ("MYSQL".equals(dialect) || "POSTGRESQL".equals(dialect)))) {
+                throw failure("ETL_CONNECTOR_UNAVAILABLE", 422);
+            }
             try {
                 String password = credentialResolver == null
                         ? cipher.decrypt(source.getPassword()) : credentialResolver.password(source);
-                connections.addObject().put("id", id.longValue())
+                ObjectNode connNode = connections.addObject().put("id", id.longValue())
                         .put("url", JdbcUtil.buildJdbcUrl(dialect, source.getHost(), source.getPort(), source.getDbName()))
                         .put("username", source.getUsername() == null ? "" : source.getUsername())
                         .put("password", password == null ? "" : password);
+                if (driverStore != null) {
+                    com.sqlmanager.common.driver.ImportedJdbcDriver importedDriver = driverStore.find(source.getDbType());
+                    if (importedDriver == null && dialect != null) {
+                        importedDriver = driverStore.find(dialect);
+                    }
+                    if (importedDriver != null && importedDriver.getJarPath() != null
+                            && !importedDriver.getJarPath().isEmpty()
+                            && importedDriver.getDriverClass() != null
+                            && importedDriver.getSha256() != null) {
+                        connNode.put("driverJarPath", importedDriver.getJarPath())
+                                .put("driverClass", importedDriver.getDriverClass())
+                                .put("driverSha256", importedDriver.getSha256());
+                    }
+                }
             } catch (RuntimeException unsafe) {
                 throw failure("ETL_CONNECTION_UNAVAILABLE", 503);
             }
@@ -781,7 +958,64 @@ public class EtlRunService {
                 loadedWatermarks.put((String) run.get("id"), cursor);
             }
         }
+        if (EtlJdbcCompiler.queryChainCapability(capability.textValue())) {
+            Map<String, Object> identity = store.runParameters((String) run.get("id"));
+            JsonNode storedValues = (JsonNode) identity.get("parameters");
+            String storedHash = (String) identity.get("parametersHash");
+            ObjectNode resolved;
+            try {
+                resolved = EtlParameterContract.resolve(snapshot.path("definition"),
+                        storedValues == null || storedValues.isNull() ? null : storedValues);
+                if (!java.util.Objects.equals(EtlParameterContract.hash(resolved), storedHash)) {
+                    throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+                }
+            } catch (EtlGraphContract.ContractException corrupt) {
+                throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            if (resolved != null) start.set("queryParameters", resolved);
+            if (storedHash != null) start.put("queryParametersHash", storedHash);
+        }
         return start;
+    }
+
+    private ObjectNode httpBootstrapForSource(JsonNode source) {
+        try {
+            String url = EtlGraphContract.text(source, "url", 4096, false);
+            String origin = EtlGraphContract.text(source, "origin", 4096, false);
+            String policyId = EtlGraphContract.text(source, "policyId", 64, false);
+            String policyHash = EtlGraphContract.text(source, "policyHash", 64, false);
+            Map<String, Object> bootstrap = httpPolicy.bootstrap(url, origin, policyId, policyHash);
+            return json.valueToTree(bootstrap);
+        } catch (EtlGraphContract.ContractException corrupt) {
+            throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+        }
+    }
+
+    private void resolveAndAttachSecrets(JsonNode snapshot, String flowId, ObjectNode start) {
+        JsonNode nodes = snapshot.path("definition").path("nodes");
+        if (!nodes.isArray()) return;
+        Set<String> refs = new java.util.LinkedHashSet<String>();
+        for (JsonNode node : nodes) {
+            JsonNode refNode = node.path("config").path("secretRef");
+            if (refNode.isTextual()) {
+                String ref = refNode.textValue().trim();
+                if (!ref.isEmpty()) refs.add(ref);
+            }
+        }
+        if (refs.isEmpty()) return;
+        if (secretService == null) {
+            throw failure("ETL_SECRET_UNAVAILABLE", 422);
+        }
+        Long flowProjectId = flowId == null ? null : store.flowProjectId(flowId);
+        ObjectNode secrets = start.putObject("secrets");
+        for (String ref : refs) {
+            try {
+                com.sqlmanager.service.SecretService.ResolvedSecret resolved = secretService.resolveReference(ref, flowProjectId);
+                secrets.put(ref, resolved.plaintext == null ? "" : resolved.plaintext);
+            } catch (RuntimeException unavailable) {
+                throw failure("ETL_SECRET_UNAVAILABLE", 422);
+            }
+        }
     }
 
     private ObjectNode httpBootstrap(JsonNode snapshot) {
@@ -793,8 +1027,16 @@ public class EtlRunService {
         String policyHash;
         try {
             String capability = EtlGraphContract.text(snapshot, "capabilityVersion", 64, false);
-            EtlGraphContract.fields(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields", "retry");
-            int expectedSize = 8 + (source.has("maxPages") ? 1 : 0) + (EtlHttpRetryContract.requiresRetry(capability) ? 1 : 0);
+            EtlGraphContract.fields(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields", "retry", "secretRef", "authType", "authHeader",
+                    "method", "requestBody", "paginationMode", "pageParam", "sizeParam", "startPage", "pageSize", "cursorParam", "nextCursorPath", "recordsPath", "oauthTokenUrl");
+            int expectedSize = 8 + (source.has("maxPages") ? 1 : 0)
+                    + (EtlHttpRetryContract.requiresRetry(capability) ? 1 : 0)
+                    + (source.has("secretRef") ? 1 : 0)
+                    + (source.has("authType") ? 1 : 0)
+                    + (source.has("authHeader") ? 1 : 0);
+            for (String v2Key : EtlFileSchema.HTTP_V2_OPTIONAL_FIELDS) {
+                if (source.has(v2Key)) expectedSize++;
+            }
             if (source.size() != expectedSize) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             String nodeId = EtlGraphContract.text(source, "nodeId", 128, false);
             url = EtlGraphContract.text(source, "url", 4096, false);
@@ -805,6 +1047,12 @@ public class EtlRunService {
             for (String field : Arrays.asList("url", "format", "maxBytes", "fields")) projected.set(field, source.get(field));
             if (source.has("maxPages")) projected.set("maxPages", source.get("maxPages"));
             if (source.has("retry")) projected.set("retry", source.get("retry"));
+            if (source.has("secretRef")) projected.set("secretRef", source.get("secretRef"));
+            if (source.has("authType")) projected.set("authType", source.get("authType"));
+            if (source.has("authHeader")) projected.set("authHeader", source.get("authHeader"));
+            for (String v2Key : EtlFileSchema.HTTP_V2_OPTIONAL_FIELDS) {
+                if (source.has(v2Key)) projected.set(v2Key, source.get(v2Key));
+            }
             EtlFileSchema.validateHttpConfig(projected);
             ObjectNode definition = EtlGraphContract.validate(snapshot.get("definition"));
             int protocol = EtlJdbcCompiler.httpChainCapability(snapshot.path("capabilityVersion").asText())
@@ -843,8 +1091,12 @@ public class EtlRunService {
         String sha256;
         String storageIdentity;
         try {
-            EtlGraphContract.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
-            if (source.size() != 7) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            EtlGraphContract.fields(source, "kind", "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+            if (source.has("kind") && !"FILE_SOURCE".equals(source.path("kind").asText())) {
+                throw failure("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+            int expected = source.has("kind") ? 8 : 7;
+            if (source.size() != expected) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             assetId = EtlGraphContract.text(source, "assetId", 36, false);
             sizeBytes = EtlGraphContract.integer(source, "sizeBytes", 1, EtlFileStore.MAX_FILE_BYTES);
             sha256 = EtlGraphContract.text(source, "sha256", 64, false);
@@ -932,6 +1184,23 @@ public class EtlRunService {
     private static long generation(Map<String, Object> run) { return ((Number) run.get("executionGeneration")).longValue(); }
     private static EtlFlowException failure(String code, int status) { return new EtlFlowException(code, status); }
     private static void close(java.io.Closeable stream) { try { stream.close(); } catch (IOException ignored) { } }
+    private void captureStderr(String runId, InputStream input) {
+        if (input == null) return;
+        try (java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(input, java.nio.charset.StandardCharsets.UTF_8))) {
+            String line;
+            int count = 0;
+            while ((line = reader.readLine()) != null) {
+                if (observabilityService != null && count < 64 && !line.trim().isEmpty()) {
+                    String clipped = line.length() > 512 ? line.substring(0, 512) : line;
+                    observabilityService.publishRunLog(runId, "WARN", "worker-stderr", clipped);
+                    count++;
+                }
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
     private static void discard(InputStream input) {
         try { byte[] buffer = new byte[1024]; while (input.read(buffer) >= 0) { } }
         catch (IOException ignored) { }

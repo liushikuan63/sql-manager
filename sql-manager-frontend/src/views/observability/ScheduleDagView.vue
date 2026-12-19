@@ -15,7 +15,7 @@
       </el-card>
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.successRate') }}</div>
-        <div class="kpi-val">{{ trends.successRate }}%</div>
+        <div class="kpi-val">{{ trends.totalRuns > 0 ? `${trends.successRate}%` : '—' }}</div>
       </el-card>
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.failedRuns') }}</div>
@@ -28,7 +28,78 @@
     </div>
 
     <el-tabs v-model="activeTab" type="border-card">
+      <el-tab-pane :label="t('observability.timeseriesTab')" name="trends">
+        <div class="trend-toolbar">
+          <el-radio-group v-model="trendRange" size="small" @change="loadTimeseries">
+            <el-radio-button value="24h">24h</el-radio-button>
+            <el-radio-button value="7d">7d</el-radio-button>
+          </el-radio-group>
+          <span class="trend-legend">
+            <span class="legend-dot legend-ok" /> {{ t('observability.succeededLegend') }}
+            <span class="legend-dot legend-fail" /> {{ t('observability.failedLegend') }}
+          </span>
+        </div>
+        <div class="svg-chart-wrap">
+          <svg
+            v-if="timeseriesBuckets.length"
+            data-testid="obs-timeseries-svg"
+            viewBox="0 0 720 180"
+            class="timeseries-svg"
+            role="img"
+            :aria-label="t('observability.timeseriesTab')"
+          >
+            <line x1="36" y1="150" x2="704" y2="150" stroke="#d1d5db" stroke-width="1" />
+            <g v-for="(bar, idx) in svgBars" :key="idx">
+              <rect
+                :x="bar.x"
+                :y="bar.okY"
+                :width="bar.w"
+                :height="bar.okH"
+                fill="#10b981"
+                rx="2"
+              >
+                <title>{{ bar.label }}: OK {{ bar.succeeded }} / FAIL {{ bar.failed }}</title>
+              </rect>
+              <rect
+                v-if="bar.failH > 0"
+                :x="bar.x"
+                :y="bar.failY"
+                :width="bar.w"
+                :height="bar.failH"
+                fill="#ef4444"
+                rx="2"
+              />
+            </g>
+          </svg>
+          <el-empty v-else :description="t('observability.emptyTrends')" :image-size="48" />
+        </div>
+        <h4 class="slow-nodes-heading">{{ t('observability.slowNodesTitle') }}</h4>
+        <el-table
+          :data="slowNodes"
+          size="small"
+          stripe
+          data-testid="obs-slow-nodes-table"
+        >
+          <el-table-column prop="runId" :label="t('observability.colRunId')" min-width="150" />
+          <el-table-column prop="nodeId" :label="t('observability.colNodeId')" min-width="130" />
+          <el-table-column prop="durationMs" :label="t('observability.colDurationMs')" width="130" />
+          <el-table-column prop="rowsRead" :label="t('observability.colRowsRead')" width="120" />
+          <el-table-column prop="rowsWritten" :label="t('observability.colRowsWritten')" width="120" />
+        </el-table>
+      </el-tab-pane>
+
       <el-tab-pane :label="t('observability.dagTab')" name="dag">
+        <div class="dag-edge-toolbar" data-testid="dag-edge-toolbar">
+          <el-select v-model="edgeUpstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeUpstream')">
+            <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
+          </el-select>
+          <span class="edge-arrow">→</span>
+          <el-select v-model="edgeDownstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeDownstream')">
+            <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
+          </el-select>
+          <el-button size="small" type="primary" :loading="edgeSaving" data-testid="dag-add-edge-btn" @click="mutateDagEdge(true)">{{ t('observability.addEdge') }}</el-button>
+          <el-button size="small" type="danger" plain :loading="edgeSaving" data-testid="dag-remove-edge-btn" @click="mutateDagEdge(false)">{{ t('observability.removeEdge') }}</el-button>
+        </div>
         <div v-if="dagNodes.length" class="dag-container">
           <VueFlow :nodes="dagNodes" :edges="dagEdges" fit-view-on-init />
         </div>
@@ -47,7 +118,13 @@
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.prometheusTab')" name="prometheus">
-        <pre class="prom-box">{{ prometheusText }}</pre>
+        <div class="prom-toolbar">
+          <el-button size="small" :disabled="!prometheusText" @click="copyPrometheus">
+            {{ t('observability.copyMetrics') }}
+          </el-button>
+        </div>
+        <pre v-if="prometheusText" class="prom-box">{{ prometheusText }}</pre>
+        <el-empty v-else :description="t('observability.emptyMetrics')" :image-size="64" />
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.capabilitiesTab')" name="capabilities">
@@ -92,18 +169,58 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { VueFlow } from '@vue-flow/core'
 import { observabilityApi } from '@/api/observability'
 import { ecosystemApi } from '@/api/ecosystem'
 
+async function getScheduleApi() {
+  return import('@/api/schedule')
+}
+
 const { t } = useI18n()
-const activeTab = ref('dag')
-const trends = reactive({ totalRuns: 0, succeededRuns: 0, failedRuns: 0, successRate: 100, alertDeliveries: 0 })
+const route = useRoute()
+const activeTab = ref('trends')
+const trends = reactive({ totalRuns: 0, succeededRuns: 0, failedRuns: 0, successRate: 0, alertDeliveries: 0 })
+const trendRange = ref('24h')
+const timeseriesBuckets = ref([])
+const slowNodes = ref([])
+const svgBars = computed(() => {
+  const list = timeseriesBuckets.value || []
+  if (!list.length) return []
+  const maxTotal = Math.max(1, ...list.map((b) => Number(b.succeeded || 0) + Number(b.failed || 0)))
+  const chartW = 660
+  const chartH = 128
+  const step = chartW / list.length
+  const barW = Math.max(4, Math.min(22, step - 4))
+  return list.map((b, i) => {
+    const ok = Number(b.succeeded || 0)
+    const fail = Number(b.failed || 0)
+    const okH = Math.round((ok / maxTotal) * chartH)
+    const failH = Math.round((fail / maxTotal) * chartH)
+    const x = Math.round(40 + i * step + (step - barW) / 2)
+    return {
+      x,
+      w: barW,
+      okH,
+      okY: 150 - okH,
+      failH,
+      failY: 150 - okH - failH,
+      succeeded: ok,
+      failed: fail,
+      label: String(b.ts || '')
+    }
+  })
+})
 const dagNodes = ref([])
 const dagEdges = ref([])
+const scheduleOptions = ref([])
+const edgeUpstreamId = ref('')
+const edgeDownstreamId = ref('')
+const edgeSaving = ref(false)
 const prometheusText = ref('')
 const capabilities = ref(null)
 const runIdInput = ref('')
@@ -111,20 +228,39 @@ const logLines = ref([])
 const sseStatus = ref('idle')
 let eventSource = null
 
+async function loadTimeseries() {
+  const bucket = trendRange.value === '7d' ? '1d' : '1h'
+  try {
+    const res = await observabilityApi.getTimeseriesTrends(trendRange.value, bucket)
+    const data = res?.data || res || {}
+    timeseriesBuckets.value = Array.isArray(data.buckets) ? data.buckets : []
+    slowNodes.value = Array.isArray(data.slowNodes) ? data.slowNodes : []
+  } catch {
+    timeseriesBuckets.value = []
+    slowNodes.value = []
+  }
+}
+
 async function loadAll() {
-  const [trResult, dagResult, promResult, capResult] = await Promise.allSettled([
+  const [trResult, dagResult, promResult, capResult, schedResult] = await Promise.allSettled([
     observabilityApi.getDashboardTrends(),
     observabilityApi.getScheduleDag(),
     observabilityApi.getPrometheusMetrics(),
-    ecosystemApi.getCapabilities()
+    ecosystemApi.getCapabilities(),
+    getScheduleApi().then((m) => m.getSchedules({ page: 1, pageSize: 100 })),
+    loadTimeseries()
   ])
+  if (schedResult.status === 'fulfilled') {
+    const sRes = schedResult.value
+    scheduleOptions.value = Array.isArray(sRes?.records) ? sRes.records : (Array.isArray(sRes?.data?.records) ? sRes.data.records : [])
+  }
   if (trResult.status === 'fulfilled') {
     const trRes = trResult.value
     const tr = trRes?.data || trRes || {}
     trends.totalRuns = tr.totalRuns || 0
     trends.succeededRuns = tr.succeededRuns || 0
     trends.failedRuns = tr.failedRuns || 0
-    trends.successRate = tr.successRate ?? 100
+    trends.successRate = tr.totalRuns > 0 ? (tr.successRate ?? 0) : 0
     trends.alertDeliveries = tr.alertDeliveries || 0
   }
   if (dagResult.status === 'fulfilled') {
@@ -140,6 +276,34 @@ async function loadAll() {
   if (capResult.status === 'fulfilled') {
     const capRes = capResult.value
     capabilities.value = capRes?.data || capRes || null
+  }
+}
+
+async function mutateDagEdge(addEdge) {
+  if (!edgeUpstreamId.value || !edgeDownstreamId.value) {
+    ElMessage.warning(t('observability.selectEdgeSchedules'))
+    return
+  }
+  if (edgeUpstreamId.value === edgeDownstreamId.value) {
+    ElMessage.warning(t('observability.edgeCycleError'))
+    return
+  }
+  edgeSaving.value = true
+  try {
+    const schedApi = await getScheduleApi()
+    const depRes = await schedApi.getScheduleDependencies(edgeDownstreamId.value)
+    const depData = depRes?.data || depRes || {}
+    const current = Array.isArray(depData.upstream) ? depData.upstream : (Array.isArray(depData.upstreamScheduleIds) ? depData.upstreamScheduleIds : [])
+    const ids = new Set(current.map((item) => (typeof item === 'string' ? item : item.id)).filter(Boolean))
+    if (addEdge) ids.add(edgeUpstreamId.value)
+    else ids.delete(edgeUpstreamId.value)
+    await schedApi.replaceScheduleDependencies(edgeDownstreamId.value, Array.from(ids))
+    ElMessage.success(t('observability.edgeUpdated'))
+    await loadAll()
+  } catch (err) {
+    ElMessage.error(err?.response?.data?.message || err?.message || t('observability.edgeCycleError'))
+  } finally {
+    edgeSaving.value = false
   }
 }
 
@@ -185,7 +349,28 @@ async function connectSse() {
   }
 }
 
-onMounted(loadAll)
+async function copyPrometheus() {
+  if (!prometheusText.value) return
+  if (typeof navigator === 'undefined' || typeof navigator.clipboard?.writeText !== 'function') {
+    ElMessage.info(t('common.operationFailed'))
+    return
+  }
+  try {
+    await navigator.clipboard.writeText(prometheusText.value)
+    ElMessage.success(t('observability.copyMetricsSuccess'))
+  } catch {
+    ElMessage.info(t('common.operationFailed'))
+  }
+}
+
+onMounted(() => {
+  const initialRunId = typeof route.query?.runId === 'string' ? route.query.runId.trim() : ''
+  if (initialRunId) {
+    runIdInput.value = initialRunId
+    activeTab.value = 'logs'
+  }
+  loadAll()
+})
 onBeforeUnmount(disconnectSse)
 </script>
 
@@ -206,7 +391,7 @@ onBeforeUnmount(disconnectSse)
 }
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
   gap: 12px;
   margin-bottom: 16px;
 }
@@ -219,6 +404,17 @@ onBeforeUnmount(disconnectSse)
   font-weight: 600;
   margin-top: 4px;
 }
+.dag-edge-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.edge-arrow {
+  font-weight: 600;
+  color: var(--el-text-color-secondary);
+}
 .dag-container {
   height: 420px;
   border: 1px solid var(--el-border-color);
@@ -226,8 +422,15 @@ onBeforeUnmount(disconnectSse)
 }
 .log-controls {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
   margin-bottom: 10px;
+}
+.prom-toolbar {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: 8px;
 }
 .log-console,
 .prom-box {
@@ -257,5 +460,42 @@ onBeforeUnmount(disconnectSse)
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.trend-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.trend-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.legend-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+.legend-ok { background: #10b981; }
+.legend-fail { background: #ef4444; }
+.svg-chart-wrap {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 16px;
+}
+.timeseries-svg {
+  width: 100%;
+  height: 180px;
+  display: block;
+}
+.slow-nodes-heading {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
 }
 </style>

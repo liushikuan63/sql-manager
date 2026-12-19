@@ -4,7 +4,8 @@ package com.sqlmanager.etl.connector.file;
 public enum FileOutputFormat {
     CSV(".csv", 1),
     JSON_ARRAY(".json", 2),
-    NDJSON(".ndjson", 0);
+    NDJSON(".ndjson", 0),
+    XLSX(".xlsx", 64);
 
     private final String extension;
     private final int minimumBytes;

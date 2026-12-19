@@ -218,6 +218,13 @@ service.interceptors.response.use(
           const [first, last] = await Promise.all([blobText(res.slice(0, 1)), blobText(res.slice(-1))])
           if (first === '{' && last === '\n') return res
         }
+        if (!rejectRole
+          && /^application\/vnd\.openxmlformats-officedocument\.spreadsheetml\.sheet(?:\s*;|$)/i.test(res.type)
+          && res.size >= 64 && res.size <= 67108864) {
+          // OOXML .xlsx artifacts are ZIP containers whose first two bytes are 'PK' (0x50 0x4B).
+          const head = await blobText(res.slice(0, 2))
+          if (head === 'PK') return res
+        }
       }
       const payload = await jsonBlobPayload(res)
       if (payload) {

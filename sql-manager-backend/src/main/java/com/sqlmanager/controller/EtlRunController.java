@@ -44,6 +44,7 @@ public class EtlRunController {
     private EtlCheckpointService checkpoints;
     private EtlRunEvidenceService evidence;
     private EtlFlowStore store;
+    private com.sqlmanager.service.etl.EtlReconcileService reconcileService;
 
     public EtlRunController(EtlRunService runs, EtlArtifactAccessService artifacts, RuntimeExecutionGate gate,
                             EtlRejectArtifactAccessService rejectArtifacts) {
@@ -167,6 +168,27 @@ public class EtlRunController {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     public void setFlowStore(EtlFlowStore value) { this.store = value; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setReconcileService(com.sqlmanager.service.etl.EtlReconcileService value) { this.reconcileService = value; }
+
+    /** R8-B12: Durable post-run reconciliation report bound to runId. */
+    @GetMapping("/runs/{runId}/reconciliation")
+    public Result<?> getReconciliation(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        if (reconcileService == null) throw new EtlFlowException("ETL_RECONCILE_UNAVAILABLE", 503);
+        return new ExplicitDataResult<>(reconcileService.getReport(runId));
+    }
+
+    /** R8-B12: Trigger post-run reconciliation on demand for a run. */
+    @PostMapping("/runs/{runId}/reconciliation")
+    public Result<?> triggerReconciliation(@PathVariable String runId, HttpServletRequest request) {
+        gate.assertReady();
+        actor(request);
+        if (reconcileService == null) throw new EtlFlowException("ETL_RECONCILE_UNAVAILABLE", 503);
+        return Result.success(reconcileService.reconcileRun(runId));
+    }
 
     @PostMapping(value = "/runs/{runId}/reconcile", consumes = "application/json")
     public Result<?> reconcile(@PathVariable String runId, HttpServletRequest request) throws IOException {

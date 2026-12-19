@@ -234,6 +234,74 @@ public class SecretService {
                 (String) row[2], (String) row[3]);
     }
 
+    /**
+     * Resolves a runtime {@code secretRef} string used by ETL HTTP sources and outbound sinks.
+     * Accepted formats:
+     * <ul>
+     *   <li>{@code secret:<uuid>@<version>} or {@code <uuid>@<version>}</li>
+     *   <li>{@code secret:<uuid>} or {@code <uuid>} (active version)</li>
+     *   <li>{@code secret://<name>} or {@code secret:<name>} (active version by exact name)</li>
+     * </ul>
+     */
+    public ResolvedSecret resolveReference(String reference) {
+        return resolveReference(reference, null);
+    }
+
+    /**
+     * Resolves a runtime {@code secretRef} enforcing flow-to-secret scope isolation:
+     * a GLOBAL flow ({@code flowProjectId == null}) may only access GLOBAL secrets;
+     * a project-scoped flow may only access secrets belonging to the exact same project.
+     */
+    public ResolvedSecret resolveReference(String reference, Long flowProjectId) {
+        if (reference == null) throw SecretException.notFound();
+        String trimmed = reference.trim();
+        if (trimmed.isEmpty()) throw SecretException.notFound();
+        if (trimmed.startsWith("secret://")) {
+            trimmed = trimmed.substring("secret://".length());
+        } else if (trimmed.startsWith("secret:")) {
+            trimmed = trimmed.substring("secret:".length());
+        }
+        Long explicitVersion = null;
+        int at = trimmed.lastIndexOf('@');
+        if (at > 0 && at < trimmed.length() - 1) {
+            String verText = trimmed.substring(at + 1);
+            if (verText.matches("[0-9]{1,9}")) {
+                explicitVersion = Long.parseLong(verText);
+                trimmed = trimmed.substring(0, at);
+            }
+        }
+        if (SECRET_ID.matcher(trimmed).matches()) {
+            SecretRow secret = requireSecret(trimmed);
+            assertFlowScope(secret, flowProjectId);
+            if (explicitVersion != null) return resolveVersion(trimmed, explicitVersion);
+            if (!ACTIVE.equals(secret.lifecycleState) || secret.activeVersionNo == null) {
+                throw SecretException.conflict("secret.notActive", "密钥已停用或删除，不能用于运行");
+            }
+            return resolveVersion(secret.id, secret.activeVersionNo);
+        }
+        String normalized = normalizeName(trimmed);
+        String expectedScope = flowProjectId == null ? GLOBAL : PROJECT;
+        long expectedScopeId = flowProjectId == null ? 0L : flowProjectId.longValue();
+        List<SecretRow> rows = jdbc.query(
+                "SELECT id,scope_type,scope_id,name,lifecycle_state,active_version_no,revision,created_at,updated_at"
+                        + " FROM t_secret WHERE name=? AND scope_type=? AND scope_id=? AND deleted=0 AND lifecycle_state=?"
+                        + " ORDER BY updated_at DESC",
+                (rs, index) -> mapRow(rs), normalized, expectedScope, expectedScopeId, ACTIVE);
+        if (rows.isEmpty()) throw SecretException.notFound();
+        SecretRow match = rows.get(0);
+        long versionNo = explicitVersion != null ? explicitVersion
+                : (match.activeVersionNo == null ? 1L : match.activeVersionNo);
+        return resolveVersion(match.id, versionNo);
+    }
+
+    private static void assertFlowScope(SecretRow secret, Long flowProjectId) {
+        if (GLOBAL.equals(secret.scopeType)) {
+            if (flowProjectId != null) throw SecretException.forbidden();
+        } else if (flowProjectId == null || flowProjectId.longValue() != secret.scopeId) {
+            throw SecretException.forbidden();
+        }
+    }
+
     public static final class ResolvedSecret {
         public final String secretId;
         public final long versionNo;

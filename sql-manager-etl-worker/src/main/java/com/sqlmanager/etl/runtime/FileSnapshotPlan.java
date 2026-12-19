@@ -31,6 +31,7 @@ final class FileSnapshotPlan {
     final SnapshotPlan.FrozenTable sink;
     final RecordJdbcPlan records;
     final Map<Long, String> connectionHashes;
+    private final JdbcBudgets budgets;
     private final List<FieldSpec> sourceFields;
     private final TransformChain transform;
 
@@ -46,6 +47,7 @@ final class FileSnapshotPlan {
         this.sourceFields = List.copyOf(sourceFields);
         this.schema = RecordSnapshotSupport.schema(sourceFields);
         this.sink = sink;
+        this.budgets = budgets;
         this.records = sink == null ? null : new RecordJdbcPlan(RecordSnapshotSupport.schema(outputFields), sink.jdbc, mappings, budgets);
         this.connectionHashes = sink == null ? Map.of() : Map.of(sink.connectionId, sink.configurationHash);
         this.transform = transform;
@@ -129,7 +131,12 @@ final class FileSnapshotPlan {
     static FileSnapshotPlan input(JsonNode source, JsonNode node, List<FieldSpec> outputFields,
                                   SnapshotPlan.FrozenTable sink, List<JdbcBatchPlan.Mapping> mappings,
                                   JdbcBudgets budgets) throws IOException {
-        WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        if (source.has("kind")) {
+            if (!"FILE_SOURCE".equals(WorkerJson.text(source, "kind", 32, false))) throw WorkerJson.invalid();
+            WorkerJson.fields(source, "kind", "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        } else {
+            WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        }
         JsonNode config = WorkerJson.object(node, "config");
         if (!SnapshotPlan.nodeId(source, "nodeId").equals(SnapshotPlan.nodeId(node, "id"))
                 || !assetId(source).equals(assetId(config))
@@ -142,7 +149,12 @@ final class FileSnapshotPlan {
     /** P3: file input bound to an outbound sink (no JDBC FrozenTable). */
     static FileSnapshotPlan outboundInput(JsonNode source, JsonNode node, List<FieldSpec> outputFields,
                                           JdbcBudgets budgets) throws IOException {
-        WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        if (source.has("kind")) {
+            if (!"FILE_SOURCE".equals(WorkerJson.text(source, "kind", 32, false))) throw WorkerJson.invalid();
+            WorkerJson.fields(source, "kind", "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        } else {
+            WorkerJson.fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+        }
         JsonNode config = WorkerJson.object(node, "config");
         if (!SnapshotPlan.nodeId(source, "nodeId").equals(SnapshotPlan.nodeId(node, "id"))
                 || !assetId(source).equals(assetId(config))
@@ -197,8 +209,14 @@ final class FileSnapshotPlan {
     }
 
     RecordSource source(String root, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
-        RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, records.budgets().maxRows(),
-                records.budgets().maxValueBytes(), RecordFileLimits.MAX_RECORD_BYTES);
+        return source(root, null, hooks, startedNanos, metrics);
+    }
+
+    RecordSource source(String root, JdbcBudgets overrideBudgets, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
+        JdbcBudgets effective = overrideBudgets != null ? overrideBudgets
+                : (this.budgets != null ? this.budgets : records.budgets());
+        RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, effective.maxRows(),
+                effective.maxValueBytes(), RecordFileLimits.MAX_RECORD_BYTES);
         FileRecordSource delegate = new FileRecordSource(root, assetId, sizeBytes, sha256, storageIdentity, schema, limits, format);
         RecordSource checkedSource = new RecordSource() {
             @Override public void read(RowConsumer consumer) throws Exception {
@@ -211,7 +229,7 @@ final class FileSnapshotPlan {
         };
         RecordSource observed = ObservedRecordSource.wrap(checkedSource, metrics, nodeId, "FILE_SOURCE");
         if (transform == null) return observed;
-        return new ChainRecordSource(observed, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
+        return new ChainRecordSource(observed, transform, hooks, startedNanos, effective.timeoutSeconds(), metrics);
     }
 
     private static Map<String, JsonNode> definition(JsonNode definition) throws IOException {

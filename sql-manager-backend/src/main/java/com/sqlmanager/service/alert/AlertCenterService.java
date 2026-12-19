@@ -2,6 +2,7 @@ package com.sqlmanager.service.alert;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.service.ProjectAccessService;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -46,10 +47,20 @@ public class AlertCenterService {
     private final JdbcTemplate jdbcTemplate;
     private final ObjectMapper objectMapper;
     private volatile boolean allowPrivateWebhooks;
+    private com.sqlmanager.service.SecretService secretService;
+    private ProjectAccessService projectAccessService;
 
     public AlertCenterService(JdbcTemplate jdbcTemplate, ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.objectMapper = objectMapper;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setProjectAccessService(ProjectAccessService access) { this.projectAccessService = access; }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setSecretService(com.sqlmanager.service.SecretService secretService) {
+        this.secretService = secretService;
     }
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -59,13 +70,17 @@ public class AlertCenterService {
     }
 
     public List<Map<String, Object>> listChannels() {
+        return listChannelsInternal(true);
+    }
+
+    private List<Map<String, Object>> listChannelsInternal(boolean redact) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT id, name, channel_type, config_json, secret_ref, enabled, created_by, created_at, updated_at "
                         + "FROM etl_alert_channel ORDER BY created_at DESC"
         );
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> row : rows) {
-            result.add(toChannelView(row));
+            result.add(toChannelView(row, redact));
         }
         return result;
     }
@@ -138,10 +153,41 @@ public class AlertCenterService {
     public List<Map<String, Object>> listRules() {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT id, name, scope_type, scope_id, event_type, channel_ids_json, cooldown_seconds, threshold_json, enabled, created_at, updated_at "
+                        + "FROM etl_alert_rule ORDER BY created_at DESC");
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (Map<String, Object> row : rows) result.add(toRuleView(row));
+        return result;
+    }
+
+    public List<Map<String, Object>> listRules(long actorId, String role, ProjectAccessService access) {
+        if (access == null) throw new com.sqlmanager.common.security.ProjectAccessException(503,"acl.unavailable","Project ACL service unavailable");
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+                "SELECT id, name, scope_type, scope_id, event_type, channel_ids_json, cooldown_seconds, threshold_json, enabled, created_at, updated_at "
                         + "FROM etl_alert_rule ORDER BY created_at DESC"
         );
         List<Map<String, Object>> result = new ArrayList<>();
         for (Map<String, Object> row : rows) {
+            String scopeType = String.valueOf(row.get("scope_type") != null ? row.get("scope_type") : row.get("SCOPE_TYPE"));
+            Object rawScopeId = row.get("scope_id") != null ? row.get("scope_id") : row.get("SCOPE_ID");
+            if (actorId > 0) {
+                if ("GLOBAL".equalsIgnoreCase(scopeType)) {
+                    access.requireAdmin(role);
+                } else {
+                    String raw = rawScopeId == null ? null : String.valueOf(rawScopeId);
+                    List<Long> projects = "FLOW".equalsIgnoreCase(scopeType)
+                            ? jdbcTemplate.queryForList("SELECT project_id FROM t_etl_flow_project WHERE flow_id=?", Long.class, raw)
+                            : "SCHEDULE".equalsIgnoreCase(scopeType)
+                            ? jdbcTemplate.queryForList("SELECT fp.project_id FROM t_etl_schedule s JOIN t_etl_flow_project fp ON fp.flow_id=s.flow_id WHERE s.id=?", Long.class, raw)
+                            : Collections.emptyList();
+                    if (projects.isEmpty()) throw com.sqlmanager.common.security.ProjectAccessException.notFound();
+                    boolean readable = false;
+                    for (Long project : projects) {
+                        try { access.requireRead(project, actorId, role); readable = true; break; }
+                        catch (com.sqlmanager.common.security.ProjectAccessException denied) { /* try next referenced project */ }
+                    }
+                    if (!readable) throw com.sqlmanager.common.security.ProjectAccessException.notFound();
+                }
+            }
             result.add(toRuleView(row));
         }
         return result;
@@ -247,7 +293,7 @@ public class AlertCenterService {
         String normalizedScope = str(scopeType).toUpperCase(Locale.ROOT);
         List<Map<String, Object>> rules = listRules();
         Map<String, Map<String, Object>> channelMap = new LinkedHashMap<>();
-        for (Map<String, Object> ch : listChannels()) {
+        for (Map<String, Object> ch : listChannelsInternal(false)) {
             channelMap.put(String.valueOf(ch.get("id")), ch);
         }
 
@@ -323,7 +369,45 @@ public class AlertCenterService {
             if (to.isEmpty()) {
                 return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, "Missing recipient email 'to'");
             }
-            return recordDelivery(ruleId, channelId, runId, eventType, "SENT", 250, "Queued email to " + to);
+            String smtpHost = str(cfg.get("smtpHost"));
+            if (smtpHost.isEmpty()) {
+                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, "Missing smtpHost in EMAIL channel config");
+            }
+            int smtpPort = 587;
+            if (cfg.get("smtpPort") instanceof Number) {
+                smtpPort = ((Number) cfg.get("smtpPort")).intValue();
+            } else if (cfg.get("smtpPort") != null && !str(cfg.get("smtpPort")).isEmpty()) {
+                try {
+                    smtpPort = Integer.parseInt(String.valueOf(cfg.get("smtpPort")).trim());
+                } catch (NumberFormatException ignored) {
+                    smtpPort = 587;
+                }
+            }
+            String from = str(cfg.get("from"));
+            if (from.isEmpty()) {
+                from = "noreply@dataforge.local";
+            }
+            boolean useSsl = smtpPort == 465 || Boolean.TRUE.equals(cfg.get("ssl")) || "true".equalsIgnoreCase(str(cfg.get("ssl")));
+            boolean useStartTls = !useSsl && (Boolean.TRUE.equals(cfg.get("starttls")) || "true".equalsIgnoreCase(str(cfg.get("starttls"))));
+            String smtpUser = str(cfg.get("smtpUser"));
+            if (smtpUser.isEmpty()) {
+                smtpUser = str(cfg.get("username"));
+            }
+            try {
+                validateSmtpHost(smtpHost);
+                String smtpPassword = resolveChannelSecret(channel, cfg);
+                if (smtpUser.isEmpty() && !smtpPassword.isEmpty()) {
+                    smtpUser = from;
+                }
+                int smtpCode = sendSmtpEmail(smtpHost, smtpPort, from, to, "[DataForge] " + eventType, message,
+                        smtpUser, smtpPassword, useSsl, useStartTls);
+                if (smtpCode >= 200 && smtpCode < 300) {
+                    return recordDelivery(ruleId, channelId, runId, eventType, "SENT", smtpCode, "Delivered to " + to);
+                }
+                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", smtpCode, "SMTP status " + smtpCode);
+            } catch (Exception ex) {
+                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
+            }
         }
 
         String webhookUrl = str(cfg.get("webhookUrl"));
@@ -336,8 +420,26 @@ public class AlertCenterService {
 
         try {
             validateWebhookTarget(webhookUrl);
+            String secret = resolveChannelSecret(channel, cfg);
+            long timestampMs = System.currentTimeMillis();
+            String effectiveUrl = webhookUrl;
             String payload = buildChannelPayload(channelType, eventType, message);
-            URL url = new URL(webhookUrl);
+            String signatureHeader = null;
+            if (!secret.isEmpty()) {
+                if ("DINGTALK".equals(channelType)) {
+                    String sign = computeDingTalkSign(timestampMs, secret);
+                    String sep = effectiveUrl.contains("?") ? "&" : "?";
+                    effectiveUrl = effectiveUrl + sep + "timestamp=" + timestampMs
+                            + "&sign=" + java.net.URLEncoder.encode(sign, "UTF-8");
+                } else if ("FEISHU".equals(channelType)) {
+                    long tsSec = timestampMs / 1000L;
+                    String sign = computeFeishuSign(tsSec, secret);
+                    payload = injectFeishuSignature(payload, tsSec, sign);
+                } else {
+                    signatureHeader = "sha256=" + computeWebhookHmacHex(timestampMs, payload, secret);
+                }
+            }
+            URL url = new URL(effectiveUrl);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setRequestMethod("POST");
@@ -345,6 +447,10 @@ public class AlertCenterService {
             conn.setReadTimeout(8000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            if (signatureHeader != null) {
+                conn.setRequestProperty("X-DataForge-Timestamp", String.valueOf(timestampMs));
+                conn.setRequestProperty("X-DataForge-Signature-256", signatureHeader);
+            }
             byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(bytes);
@@ -356,8 +462,139 @@ public class AlertCenterService {
             }
             return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", code, "HTTP status " + code);
         } catch (Exception ex) {
-            return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, ex.getMessage());
+            return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
         }
+    }
+
+    public static String computeDingTalkSign(long timestampMs, String secret) throws Exception {
+        String stringToSign = timestampMs + "\n" + secret;
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] signData = mac.doFinal(stringToSign.getBytes(StandardCharsets.UTF_8));
+        return java.util.Base64.getEncoder().encodeToString(signData);
+    }
+
+    public static String computeFeishuSign(long timestampSec, String secret) throws Exception {
+        String stringToSign = timestampSec + "\n" + secret;
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(stringToSign.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] signData = mac.doFinal(new byte[0]);
+        return java.util.Base64.getEncoder().encodeToString(signData);
+    }
+
+    public static String computeWebhookHmacHex(long timestampMs, String payload, String secret) throws Exception {
+        String stringToSign = timestampMs + "." + (payload == null ? "" : payload);
+        javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal(stringToSign.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    private static String injectFeishuSignature(String payload, long tsSec, String sign) {
+        if (payload != null && payload.startsWith("{")) {
+            return "{\"timestamp\":\"" + tsSec + "\",\"sign\":\"" + sign + "\"," + payload.substring(1);
+        }
+        return payload;
+    }
+
+    private int sendSmtpEmail(String host, int port, String from, String to, String subject, String body) throws Exception {
+        return sendSmtpEmail(host, port, from, to, subject, body, null, null, port == 465, port == 587);
+    }
+
+    int sendSmtpEmail(String host, int port, String from, String to, String subject, String body,
+                      String username, String credential, boolean useSsl, boolean useStartTls) throws Exception {
+        java.net.Socket rawSocket = new java.net.Socket();
+        rawSocket.connect(new java.net.InetSocketAddress(host, port), 5000);
+        rawSocket.setSoTimeout(8000);
+        java.net.Socket activeSocket = rawSocket;
+        if (useSsl) {
+            javax.net.ssl.SSLSocketFactory sslFactory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+            javax.net.ssl.SSLSocket sslSocket = (javax.net.ssl.SSLSocket) sslFactory.createSocket(rawSocket, host, port, true);
+            sslSocket.startHandshake();
+            activeSocket = sslSocket;
+        }
+        try (java.net.Socket socket = activeSocket) {
+            java.io.BufferedReader reader = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            java.io.BufferedWriter writer = new java.io.BufferedWriter(
+                    new java.io.OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8));
+            assertSmtpCode(readSmtpCode(reader), 200, 299, "GREETING");
+            assertSmtpCode(smtpCommand(writer, reader, "EHLO dataforge.local"), 200, 299, "EHLO");
+            if (!useSsl && useStartTls) {
+                assertSmtpCode(smtpCommand(writer, reader, "STARTTLS"), 200, 299, "STARTTLS");
+                javax.net.ssl.SSLSocketFactory sslFactory = (javax.net.ssl.SSLSocketFactory) javax.net.ssl.SSLSocketFactory.getDefault();
+                javax.net.ssl.SSLSocket tlsSocket = (javax.net.ssl.SSLSocket) sslFactory.createSocket(socket, host, port, true);
+                tlsSocket.startHandshake();
+                reader = new java.io.BufferedReader(new java.io.InputStreamReader(tlsSocket.getInputStream(), StandardCharsets.UTF_8));
+                writer = new java.io.BufferedWriter(new java.io.OutputStreamWriter(tlsSocket.getOutputStream(), StandardCharsets.UTF_8));
+                assertSmtpCode(smtpCommand(writer, reader, "EHLO dataforge.local"), 200, 299, "EHLO(TLS)");
+            }
+            if (username != null && !username.isEmpty() && credential != null && !credential.isEmpty()) {
+                String plainToken = java.util.Base64.getEncoder().encodeToString(
+                        ("\0" + username + "\0" + credential).getBytes(StandardCharsets.UTF_8));
+                assertSmtpCode(smtpCommand(writer, reader, "AUTH PLAIN " + plainToken), 200, 299, "AUTH PLAIN");
+            }
+            assertSmtpCode(smtpCommand(writer, reader, "MAIL FROM:<" + sanitizeSmtpAddr(from) + ">"), 200, 299, "MAIL FROM");
+            assertSmtpCode(smtpCommand(writer, reader, "RCPT TO:<" + sanitizeSmtpAddr(to) + ">"), 200, 299, "RCPT TO");
+            assertSmtpCode(smtpCommand(writer, reader, "DATA"), 300, 399, "DATA");
+            writer.write("From: <" + sanitizeSmtpAddr(from) + ">\r\n");
+            writer.write("To: <" + sanitizeSmtpAddr(to) + ">\r\n");
+            writer.write("Subject: " + subject.replace("\r", " ").replace("\n", " ") + "\r\n");
+            writer.write("Content-Type: text/plain; charset=UTF-8\r\n\r\n");
+            writer.write((body == null ? "" : body).replace("\r\n.", "\r\n..") + "\r\n.\r\n");
+            writer.flush();
+            int dataCode = readSmtpCode(reader);
+            assertSmtpCode(dataCode, 200, 299, "DATA_END");
+            try {
+                smtpCommand(writer, reader, "QUIT");
+            } catch (Exception ignored) {
+                // ignore QUIT close
+            }
+            return dataCode;
+        }
+    }
+
+    private static void assertSmtpCode(int code, int minOk, int maxOk, String stage) throws java.io.IOException {
+        if (code < minOk || code > maxOk) {
+            throw new java.io.IOException("SMTP " + stage + " rejected with code " + code);
+        }
+    }
+
+    private static String redactError(String msg) {
+        if (msg == null) {
+            return null;
+        }
+        return msg.replaceAll("(?i)(auth\\s+plain\\s+)\\S+", "$1***")
+                .replaceAll("(?i)(authorization[:=]\\s*|bearer\\s+|sign=)[^\\s,&]+", "$1***");
+    }
+
+    private static String sanitizeSmtpAddr(String addr) {
+        return addr.replace("\r", "").replace("\n", "").replace("<", "").replace(">", "").trim();
+    }
+
+    private static int smtpCommand(java.io.BufferedWriter writer, java.io.BufferedReader reader, String cmd) throws Exception {
+        writer.write(cmd + "\r\n");
+        writer.flush();
+        return readSmtpCode(reader);
+    }
+
+    private static int readSmtpCode(java.io.BufferedReader reader) throws Exception {
+        String line;
+        int code = 500;
+        while ((line = reader.readLine()) != null) {
+            if (line.length() >= 3) {
+                code = Integer.parseInt(line.substring(0, 3));
+            }
+            if (line.length() < 4 || line.charAt(3) != '-') {
+                break;
+            }
+        }
+        return code;
     }
 
     private void validateWebhookTarget(String rawUrl) {
@@ -465,11 +702,29 @@ public class AlertCenterService {
     }
 
     private Map<String, Object> toChannelView(Map<String, Object> row) {
+        return toChannelView(row, false);
+    }
+
+    private Map<String, Object> toChannelView(Map<String, Object> row, boolean redact) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", val(row, "id"));
         m.put("name", val(row, "name"));
         m.put("channelType", val(row, "channel_type"));
-        m.put("config", readMap(String.valueOf(val(row, "config_json"))));
+        Map<String, Object> rawCfg = readMap(String.valueOf(val(row, "config_json")));
+        if (redact) {
+            Map<String, Object> safeCfg = new LinkedHashMap<String, Object>();
+            for (Map.Entry<String, Object> entry : rawCfg.entrySet()) {
+                String k = entry.getKey() == null ? "" : entry.getKey().toLowerCase(Locale.ROOT);
+                if (k.contains("secret") || k.contains("pass") || k.contains("token") || k.contains("credential")) {
+                    safeCfg.put(entry.getKey(), "******");
+                } else {
+                    safeCfg.put(entry.getKey(), entry.getValue());
+                }
+            }
+            m.put("config", safeCfg);
+        } else {
+            m.put("config", rawCfg);
+        }
         m.put("secretRef", val(row, "secret_ref"));
         m.put("enabled", toBool(val(row, "enabled")));
         m.put("createdBy", val(row, "created_by"));
@@ -505,6 +760,46 @@ public class AlertCenterService {
         if (v instanceof Boolean) return (Boolean) v;
         if (v instanceof Number) return ((Number) v).intValue() != 0;
         return "true".equalsIgnoreCase(String.valueOf(v)) || "1".equals(String.valueOf(v));
+    }
+
+    private String resolveChannelSecret(Map<String, Object> channel, Map<String, Object> cfg) {
+        String secretRef = str(channel.get("secretRef"));
+        if (!secretRef.isEmpty()) {
+            if (secretService == null) {
+                throw new IllegalStateException("SecretService unavailable for alert channel secretRef");
+            }
+            com.sqlmanager.service.SecretService.ResolvedSecret resolved = secretService.resolveReference(secretRef);
+            return resolved == null || resolved.plaintext == null ? "" : resolved.plaintext;
+        }
+        String secret = str(cfg.get("signingSecret"));
+        if (secret.isEmpty()) {
+            secret = str(cfg.get("secret"));
+        }
+        return secret;
+    }
+
+    private void validateSmtpHost(String smtpHost) throws Exception {
+        String host = smtpHost == null ? "" : smtpHost.trim().toLowerCase(Locale.ROOT);
+        if (host.isEmpty()) {
+            throw new IllegalArgumentException("SMTP host is required");
+        }
+        for (java.net.InetAddress addr : java.net.InetAddress.getAllByName(host)) {
+            byte[] raw = addr.getAddress();
+            boolean isMetadataOrLinkLocal = addr.isLinkLocalAddress()
+                    || (raw.length == 4 && (raw[0] & 0xFF) == 169 && (raw[1] & 0xFF) == 254)
+                    || (raw.length == 4 && (raw[0] & 0xFF) == 100 && (raw[1] & 0xFF) >= 64 && (raw[1] & 0xFF) <= 127)
+                    || (raw.length == 16 && (raw[0] & 0xFE) == 0xFC);
+            if (isMetadataOrLinkLocal) {
+                throw new IllegalArgumentException("SMTP host resolves to blocked metadata/link-local address: " + smtpHost);
+            }
+            if (!allowPrivateWebhooks && (addr.isAnyLocalAddress() || addr.isLoopbackAddress()
+                    || addr.isSiteLocalAddress() || addr.isMulticastAddress())) {
+                throw new IllegalArgumentException("SMTP host resolves to private address: " + smtpHost);
+            }
+        }
+        if (!allowPrivateWebhooks && ("localhost".equals(host) || host.endsWith(".local") || host.endsWith(".internal"))) {
+            throw new IllegalArgumentException("SMTP host blocked by SSRF policy: " + smtpHost);
+        }
     }
 
     private static String str(Object v) {

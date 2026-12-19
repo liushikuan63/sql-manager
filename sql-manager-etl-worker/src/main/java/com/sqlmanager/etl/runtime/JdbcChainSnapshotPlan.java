@@ -22,6 +22,7 @@ import java.util.Map;
 
 final class JdbcChainSnapshotPlan {
     final SnapshotPlan.FrozenTable source;
+    final FrozenQuery query;
     final SnapshotPlan.FrozenTable sink;
     final RecordJdbcPlan records;
     final Map<Long, String> connectionHashes;
@@ -32,7 +33,8 @@ final class JdbcChainSnapshotPlan {
 
     private JdbcChainSnapshotPlan(SnapshotPlan.FrozenTable source, SnapshotPlan.FrozenTable sink,
                                   RecordJdbcPlan records, Map<Long, String> connectionHashes,
-                                  JdbcPredicate predicate, TransformChain transform) {
+                                  JdbcPredicate predicate, TransformChain transform, FrozenQuery query) {
+        this.query = query;
         this.source = source;
         this.sink = sink;
         this.records = records;
@@ -45,17 +47,20 @@ final class JdbcChainSnapshotPlan {
         try {
             ChainSnapshotSupport.Graph graph = ChainSnapshotSupport.graph(snapshot, "JDBC_SOURCE");
             JsonNode plan = WorkerJson.object(snapshot, "plan");
-            SnapshotPlan.FrozenTable source = SnapshotPlan.table(WorkerJson.object(plan, "source"), true);
+            boolean isQuery = ChainSnapshotSupport.queryChain(snapshot.path("capabilityVersion").asText());
+            FrozenQuery query = isQuery ? FrozenQuery.parse(snapshot, graph.source()) : null;
+            SnapshotPlan.FrozenTable source = isQuery ? null : SnapshotPlan.table(WorkerJson.object(plan, "source"), true);
             SnapshotPlan.FrozenTable sink = SnapshotPlan.table(WorkerJson.object(plan, "sink"), false);
-            SnapshotPlan.checkNode(source, graph.source(), true);
+            if (!isQuery) SnapshotPlan.checkNode(source, graph.source(), true);
             SnapshotPlan.checkNode(sink, graph.sink(), false);
-            if (WorkerJson.sameHash(source.tableIdentity, sink.tableIdentity)
+            if (isQuery) query.checkSink(sink);
+            else if (WorkerJson.sameHash(source.tableIdentity, sink.tableIdentity)
                     || source.connectionId == sink.connectionId && (source.jdbc.dialect() != sink.jdbc.dialect()
                     || !source.configurationHash.equals(sink.configurationHash)
                     || !source.serverIdentity.equals(sink.serverIdentity)
                     || !source.driverName.equals(sink.driverName) || !source.driverVersion.equals(sink.driverVersion)
                     || source.jdbc.dialect() == JdbcDialect.POSTGRESQL16 && !source.catalog.equals(sink.catalog))) throw WorkerJson.invalid();
-            ArrayNode sourceFields = fields(source);
+            ArrayNode sourceFields = isQuery ? fields(query.columns, query.metadata, query.dialect) : fields(source);
             TransformChain transform = ChainSnapshotSupport.transform(graph, plan, sourceFields);
             List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(transform.outputSpecs(), sink,
                     WorkerJson.array(plan, "mappings", 1, 256));
@@ -66,13 +71,17 @@ final class JdbcChainSnapshotPlan {
             boolean upsertCapability = "jdbc-chain-v6-upsert-v1".equals(
                     QualityCapability.baseCapability(WorkerJson.text(snapshot, "capabilityVersion", 64, false)));
             if (writeMode != RecordJdbcPlan.WriteMode.INSERT && !upsertCapability) throw WorkerJson.invalid();
-            if (writeMode == RecordJdbcPlan.WriteMode.DELETE_MARKED) {
+            if (isQuery) {
+                if (writeMode != RecordJdbcPlan.WriteMode.INSERT) throw WorkerJson.invalid();
+                query.checkBudget(budgets);
+            } else if (writeMode == RecordJdbcPlan.WriteMode.DELETE_MARKED) {
                 if (source.deleteFlagColumn == null) throw WorkerJson.invalid();
             } else if (source.deleteFlagColumn != null) {
                 throw WorkerJson.invalid();
             }
             Map<Long, String> expected = new HashMap<>();
-            expected.put(source.connectionId, source.configurationHash);
+            if (isQuery) expected.put(query.connectionId, query.configurationHash);
+            else expected.put(source.connectionId, source.configurationHash);
             expected.put(sink.connectionId, sink.configurationHash);
             Map<Long, String> actual = new HashMap<>();
             for (JsonNode ref : WorkerJson.array(snapshot, "connections", 1, 2)) {
@@ -84,12 +93,27 @@ final class JdbcChainSnapshotPlan {
             if (!expected.equals(actual)) throw WorkerJson.invalid();
             JsonNode target = WorkerJson.array(snapshot, "targetKeys", 1, 1).get(0);
             if (!target.isTextual() || !sink.tableIdentity.equals(target.textValue())) throw WorkerJson.invalid();
-            JdbcPredicate predicate = JdbcPredicate.parse(source.whereCondition, source.jdbc.recordSchema());
+            JdbcPredicate predicate = isQuery ? null : JdbcPredicate.parse(source.whereCondition, source.jdbc.recordSchema());
             return new JdbcChainSnapshotPlan(source, sink, new RecordJdbcPlan(RecordSnapshotSupport.schema(transform.outputSpecs()),
-                    sink.jdbc, mappings, budgets, writeMode), actual, predicate, transform);
+                    sink.jdbc, mappings, budgets, writeMode), actual, predicate, transform, query);
         } catch (IOException | RuntimeException failure) {
             throw WorkerJson.invalid();
         }
+    }
+
+    long sourceId() { return query == null ? source.connectionId : query.connectionId; }
+    JdbcDialect sourceDialect() { return query == null ? source.jdbc.dialect() : query.dialect; }
+    void verifySource(Connection connection) throws Exception {
+        if (query == null) PhysicalConnectionVerifier.verify(connection, source);
+        else PhysicalConnectionVerifier.verifyQuery(connection, query);
+    }
+
+    RecordSource executeSource(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics,
+                               ObjectNode values) throws IOException {
+        if (query == null) return source(connection, hooks, startedNanos, metrics);
+        RecordSource raw = query.open(connection, records.budgets(), hooks, values);
+        RecordSource observed = ObservedRecordSource.wrap(raw, metrics, query.nodeId, "JDBC_SOURCE");
+        return new ChainRecordSource(observed, transform, hooks, startedNanos, records.budgets().timeoutSeconds(), metrics);
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos) {
@@ -162,18 +186,23 @@ final class JdbcChainSnapshotPlan {
     JdbcWatermark resultWatermark() { return lastSource == null ? null : lastSource.resultWatermark(); }
 
     static ArrayNode fields(SnapshotPlan.FrozenTable table) throws IOException {
-        if (table.columns.size() > 256) throw WorkerJson.invalid();
+        return fields(table.jdbc.columns(), table.columns, table.jdbc.dialect());
+    }
+
+    private static ArrayNode fields(List<com.sqlmanager.etl.connector.jdbc.JdbcColumn> columns,
+                                    Map<String, JsonNode> byName, JdbcDialect dialect) throws IOException {
+        if (byName.size() > 256) throw WorkerJson.invalid();
         ArrayNode result = WorkerJson.JSON.createArrayNode();
-        for (com.sqlmanager.etl.connector.jdbc.JdbcColumn column : table.jdbc.columns()) {
-            JsonNode metadata = table.columns.get(column.name());
-            if (column.field() == null || !SnapshotPlan.supported(metadata, table.jdbc.dialect())
+        for (com.sqlmanager.etl.connector.jdbc.JdbcColumn column : columns) {
+            JsonNode metadata = byName.get(column.name());
+            if (column.field() == null || !SnapshotPlan.supported(metadata, dialect)
                     || WorkerJson.bool(metadata, "unsigned")) throw WorkerJson.invalid();
             ObjectNode field = result.addObject().put("name", column.name()).put("type", column.field().type().name())
                     .put("nullable", column.nullable());
             switch (column.field().type()) {
                 case DECIMAL -> field.put("precision", column.precision()).put("scale", column.scale());
                 case STRING, BINARY -> field.put("maxLength", Math.min(1_048_576, (int) WorkerJson.integer(metadata, "precision", 1, Integer.MAX_VALUE)));
-                case TIME, LOCAL_DATETIME, INSTANT -> field.put("fractionalSecondPrecision", SnapshotPlan.fractionalSecondPrecision(metadata, table.jdbc.dialect()));
+                case TIME, LOCAL_DATETIME, INSTANT -> field.put("fractionalSecondPrecision", SnapshotPlan.fractionalSecondPrecision(metadata, dialect));
                 default -> { }
             }
         }

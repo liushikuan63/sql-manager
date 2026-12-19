@@ -17,6 +17,38 @@ final class PhysicalConnectionVerifier {
     private PhysicalConnectionVerifier() { }
 
     static void verify(Connection connection, SnapshotPlan.FrozenTable frozen) throws Exception {
+        boolean mysql = frozen.jdbc.dialect() == JdbcDialect.MYSQL8;
+        Server physical = verifyServer(connection, mysql, frozen.serverMajorVersion, frozen.driverName, frozen.driverVersion);
+        String server = physical.identity();
+        String namespace = frozen.catalog;
+        String table = frozen.jdbc.table();
+        if (physical.foldCase()) {
+            namespace = namespace.toLowerCase(Locale.ROOT);
+            table = table.toLowerCase(Locale.ROOT);
+        }
+        if (!mysql) {
+            if (!frozen.catalog.equals(connection.getCatalog())) throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
+            namespace = frozen.catalog + "\u0000" + frozen.schema;
+        }
+        String identity = WorkerJson.hash("jdbc-target-v1\u0000" + server + "\u0000" + namespace + "\u0000" + table);
+        if (!WorkerJson.sameHash(server, frozen.serverIdentity) || !WorkerJson.sameHash(identity, frozen.tableIdentity)) {
+            throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
+        }
+        if (connection.getWarnings() != null) throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
+    }
+
+    static void verifyQuery(Connection connection, FrozenQuery frozen) throws Exception {
+        boolean mysql = frozen.dialect == JdbcDialect.MYSQL8;
+        Server physical = verifyServer(connection, mysql, mysql ? 8 : 16, frozen.driverName, frozen.driverVersion);
+        if (!WorkerJson.sameHash(physical.identity(), frozen.serverIdentity) || !frozen.catalog.equals(connection.getCatalog())
+                || !mysql && !frozen.schema.equals(connection.getSchema()) || connection.getWarnings() != null) {
+            throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
+        }
+    }
+
+    private record Server(String identity, boolean foldCase) { }
+
+    private static Server verifyServer(Connection connection, boolean mysql, int major, String name, String version) throws Exception {
         if (connection == null || connection.isClosed() || !connection.getAutoCommit()) {
             throw new PreflightFailure(FailureCode.INVALID_CONNECTION);
         }
@@ -24,17 +56,15 @@ final class PhysicalConnectionVerifier {
         int timeout = connection.getNetworkTimeout();
         if (timeout <= 0 || timeout > NETWORK_TIMEOUT_MILLIS) throw new PreflightFailure(FailureCode.INVALID_CONNECTION);
         DatabaseMetaData metadata = connection.getMetaData();
-        boolean mysql = frozen.jdbc.dialect() == JdbcDialect.MYSQL8;
         if (metadata == null || !(mysql ? "MySQL" : "PostgreSQL").equalsIgnoreCase(metadata.getDatabaseProductName())
-                || metadata.getDatabaseMajorVersion() != frozen.serverMajorVersion || !metadata.supportsTransactions()) {
+                || metadata.getDatabaseMajorVersion() != major || !metadata.supportsTransactions()) {
             throw new PreflightFailure(FailureCode.UNSUPPORTED_DATABASE);
         }
-        if (!frozen.driverName.equals(metadata.getDriverName()) || !frozen.driverVersion.equals(metadata.getDriverVersion())) {
+        if (!name.equals(metadata.getDriverName()) || !version.equals(metadata.getDriverVersion())) {
             throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
         }
         String identifier;
-        String namespace = frozen.catalog;
-        String table = frozen.jdbc.table();
+        boolean foldCase = false;
         try (Statement query = connection.createStatement()) {
             query.setQueryTimeout(QUERY_TIMEOUT_SECONDS);
             try (ResultSet rows = query.executeQuery(mysql
@@ -47,10 +77,7 @@ final class PhysicalConnectionVerifier {
                 if (mysql) {
                     int casing = rows.getInt(2);
                     if (rows.wasNull() || casing < 0 || casing > 2) throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
-                    if (casing != 0) {
-                        namespace = namespace.toLowerCase(Locale.ROOT);
-                        table = table.toLowerCase(Locale.ROOT);
-                    }
+                    foldCase = casing != 0;
                 }
                 if (rows.next() || rows.getWarnings() != null || query.getWarnings() != null) {
                     throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
@@ -58,15 +85,7 @@ final class PhysicalConnectionVerifier {
             }
         }
         String server = WorkerJson.hash((mysql ? "MYSQL" : "POSTGRESQL") + "\u0000" + identifier);
-        if (!mysql) {
-            if (!frozen.catalog.equals(connection.getCatalog())) throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
-            namespace = frozen.catalog + "\u0000" + frozen.schema;
-        }
-        String identity = WorkerJson.hash("jdbc-target-v1\u0000" + server + "\u0000" + namespace + "\u0000" + table);
-        if (!WorkerJson.sameHash(server, frozen.serverIdentity) || !WorkerJson.sameHash(identity, frozen.tableIdentity)) {
-            throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
-        }
-        if (connection.getWarnings() != null) throw new PreflightFailure(FailureCode.SCHEMA_DRIFT);
+        return new Server(server, foldCase);
     }
 
     static final class PreflightFailure extends Exception {

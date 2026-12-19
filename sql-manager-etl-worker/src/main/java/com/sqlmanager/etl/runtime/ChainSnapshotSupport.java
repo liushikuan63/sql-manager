@@ -38,7 +38,14 @@ final class ChainSnapshotSupport {
         return "jdbc-chain-v1".equals(capability) || "jdbc-chain-v2".equals(capability)
                 || "jdbc-chain-v3".equals(capability) || "jdbc-chain-v4".equals(capability)
                 || "jdbc-chain-v5-watermark-v1".equals(capability)
-                || "jdbc-chain-v6-upsert-v1".equals(capability);
+                || "jdbc-chain-v6-upsert-v1".equals(capability)
+                || queryChain(capability);
+    }
+
+    static boolean queryChain(String capability) {
+        capability = QualityCapability.baseCapability(capability);
+        return "jdbc-query-chain-v1".equals(capability) || "jdbc-query-chain-v2".equals(capability)
+                || "jdbc-query-chain-v3".equals(capability) || "jdbc-query-chain-v4".equals(capability);
     }
 
     /**
@@ -47,14 +54,17 @@ final class ChainSnapshotSupport {
      */
     static boolean stateful(String capability) {
         String base = HttpRetryContract.baseCapability(capability);
-        return "file-chain-v5".equals(base) || "http-chain-v4".equals(base) || "jdbc-chain-v4".equals(base);
+        return "file-chain-v5".equals(base) || "http-chain-v4".equals(base) || "jdbc-chain-v4".equals(base)
+                || "jdbc-query-chain-v4".equals(base);
     }
 
     static boolean advanced(String capability) {
         return Set.of("file-chain-v4", "file-chain-v5", "http-chain-v3", "http-chain-v4",
-                "jdbc-chain-v3", "jdbc-chain-v4", "file-output-v5", "file-output-v6",
+                "jdbc-chain-v3", "jdbc-chain-v4", "jdbc-query-chain-v3", "jdbc-query-chain-v4",
+                "file-output-v5", "file-output-v6",
                 "http-file-output-v5", "http-file-output-v6", "jdbc-file-output-v5", "jdbc-file-output-v6",
-                "file-output-v9", "http-file-output-v9", "jdbc-file-output-v9").contains(HttpRetryContract.baseCapability(capability));
+                "file-output-v9", "http-file-output-v9", "jdbc-file-output-v9",
+                "file-output-v12", "http-file-output-v12", "jdbc-file-output-v12").contains(HttpRetryContract.baseCapability(capability));
     }
 
     static Graph graph(JsonNode snapshot, String sourceKind) throws IOException {
@@ -97,7 +107,8 @@ final class ChainSnapshotSupport {
         boolean advanced = advanced(capability);
         boolean requiresAdvanced = advanced && !stateful(capability);
         boolean extended = "JDBC_SINK".equals(sinkKind) && ("HTTP_SOURCE".equals(sourceKind) && "http-chain-v2".equals(HttpRetryContract.baseCapability(capability))
-                || "JDBC_SOURCE".equals(sourceKind) && "jdbc-chain-v2".equals(capability))
+                || "JDBC_SOURCE".equals(sourceKind) && ("jdbc-chain-v2".equals(capability)
+                        || "jdbc-query-chain-v2".equals(capability)))
                 || "FILE_SINK".equals(sinkKind) && ("JDBC_SOURCE".equals(sourceKind) && JdbcFileOutputSnapshotPlan.valueTransforms(capability)
                 || ("FILE_SOURCE".equals(sourceKind) || "HTTP_SOURCE".equals(sourceKind)) && FileOutputSnapshotPlan.valueTransforms(capability));
         boolean stringEnabled = ("file-chain-v2".equals(capability) || "file-chain-v3".equals(capability))
@@ -127,7 +138,7 @@ final class ChainSnapshotSupport {
                         RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     }
                     case "HTTP_SOURCE" -> {
-                        WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry");
+                        WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry", "secretRef", "authType", "authHeader");
                         HttpRetryContract.maxRetries(config, capability);
                         HttpEndpointPolicy.canonicalUrl(WorkerJson.text(config, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false));
                         FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));
@@ -136,14 +147,21 @@ final class ChainSnapshotSupport {
                         RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     }
                     case "JDBC_SOURCE" -> {
-                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition", "deleteFlagColumn");
-                        WorkerJson.bindingId(config);
-                        WorkerJson.identifier(config, "schema", true);
-                        WorkerJson.identifier(config, "table", false);
-                        if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
-                        if (config.has("deleteFlagColumn")) {
-                            WorkerJson.identifier(config, "deleteFlagColumn", false);
-                            deleteFlag = true;
+                        if (queryChain(capability)) {
+                            WorkerJson.fieldsWithBinding(config, "sourceMode", "querySql");
+                            if (!"QUERY".equals(WorkerJson.text(config, "sourceMode", 16, false))) throw WorkerJson.invalid();
+                            WorkerJson.text(config, "querySql", 16384, false);
+                        } else {
+                            WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition", "deleteFlagColumn", "sourceMode");
+                            if (config.has("sourceMode") && !"TABLE".equals(WorkerJson.text(config, "sourceMode", 16, false))) throw WorkerJson.invalid();
+                            WorkerJson.bindingId(config);
+                            WorkerJson.identifier(config, "schema", true);
+                            WorkerJson.identifier(config, "table", false);
+                            if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
+                            if (config.has("deleteFlagColumn")) {
+                                WorkerJson.identifier(config, "deleteFlagColumn", false);
+                                deleteFlag = true;
+                            }
                         }
                     }
                     default -> throw WorkerJson.invalid();

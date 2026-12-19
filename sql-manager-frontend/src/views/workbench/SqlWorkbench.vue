@@ -37,6 +37,7 @@
           style="width: 115px"
         />
         <el-switch
+          v-if="userStore.canOperate"
           v-model="allowWrite"
           :active-text="t('workbench.allowWrite')"
           inline-prompt
@@ -47,6 +48,22 @@
     <div class="workbench-body">
       <aside class="workbench-sidebar">
         <el-tabs v-model="sideTab" stretch>
+          <el-tab-pane :label="t('workbench.schemaTree')" name="schema">
+            <div class="side-list" data-testid="workbench-schema-tree">
+              <div
+                v-for="tbl in schemaTables"
+                :key="tbl.tableName"
+                class="side-item"
+                @click="insertTableQuery(tbl.tableName)"
+              >
+                <div class="side-item-title">{{ tbl.tableName }}</div>
+                <div class="side-item-sub">
+                  {{ (tbl.columns || []).slice(0, 4).map(c => c.columnName || c.name).join(', ') }}
+                </div>
+              </div>
+              <el-empty v-if="schemaTables.length === 0" :image-size="48" :description="t('workbench.emptySchemaTree')" />
+            </div>
+          </el-tab-pane>
           <el-tab-pane :label="t('workbench.snippets')" name="snippets">
             <div class="side-list">
               <div
@@ -94,7 +111,7 @@
           <el-button @click="exportResult('CSV')">{{ t('workbench.exportCsv') }}</el-button>
           <el-button @click="exportResult('JSON')">{{ t('workbench.exportJson') }}</el-button>
           <el-button @click="openSaveSnippet">{{ t('workbench.saveSnippet') }}</el-button>
-          <el-button type="success" plain @click="convertToEtl">
+          <el-button v-if="userStore.canOperate" type="success" plain @click="convertToEtl">
             {{ t('workbench.toEtlDraft') }}
           </el-button>
         </div>
@@ -113,6 +130,13 @@
               class="sql-textarea"
               :placeholder="t('workbench.sqlPlaceholder')"
             />
+            <div v-if="tab.sql && tab.sql.trim()" class="sql-highlight-preview" data-testid="workbench-sql-highlight">
+              <span
+                v-for="(tok, idx) in tokenizeSql(tab.sql)"
+                :key="idx"
+                :class="`sql-tok-${tok.type}`"
+              >{{ tok.text }}</span>
+            </div>
           </el-tab-pane>
         </el-tabs>
 
@@ -172,11 +196,14 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
+import { useUserStore } from '@/stores/user'
 import { getSourceList } from '@/api/datasource'
 import {
   convertWorkbenchSqlToEtlDraft,
   executeWorkbenchSql,
+  explainWorkbenchSql,
   exportWorkbenchSql,
+  getSchemaDictionary,
   listWorkbenchHistory,
   listWorkbenchSnippets,
   saveWorkbenchSnippet
@@ -184,13 +211,15 @@ import {
 
 const { t } = useI18n()
 const router = useRouter()
+const userStore = useUserStore()
 
 const datasources = ref([])
 const selectedDatasourceId = ref(null)
 const schemaName = ref('')
 const maxRows = ref(500)
 const allowWrite = ref(false)
-const sideTab = ref('snippets')
+const sideTab = ref('schema')
+const schemaTables = ref([])
 const snippets = ref([])
 const history = ref([])
 const running = ref(false)
@@ -198,7 +227,7 @@ const errorMessage = ref('')
 const result = ref(null)
 
 const tabs = ref([
-  { name: 'tab-1', title: 'Query 1', sql: 'SELECT 1 AS ok;' }
+  { name: 'tab-1', title: t('workbench.queryTab', { index: 1 }), sql: 'SELECT 1 AS ok;' }
 ])
 const activeTabName = ref('tab-1')
 let tabCounter = 1
@@ -213,7 +242,7 @@ function handleTabsEdit(targetName, action) {
   if (action === 'add') {
     tabCounter += 1
     const name = `tab-${tabCounter}`
-    tabs.value.push({ name, title: `Query ${tabCounter}`, sql: '' })
+    tabs.value.push({ name, title: t('workbench.queryTab', { index: tabCounter }), sql: '' })
     activeTabName.value = name
   } else if (action === 'remove' && tabs.value.length > 1) {
     tabs.value = tabs.value.filter(item => item.name !== targetName)
@@ -227,6 +256,35 @@ function applySql(sql) {
   if (activeTab.value && sql) {
     activeTab.value.sql = sql
   }
+}
+
+function insertTableQuery(tableName) {
+  if (!tableName) return
+  const prefix = schemaName.value ? `${schemaName.value}.` : ''
+  applySql(`SELECT * FROM ${prefix}${tableName} LIMIT 50;`)
+}
+
+const SQL_KEYWORDS = new Set([
+  'SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT', 'RIGHT', 'INNER', 'OUTER', 'ON', 'AS',
+  'AND', 'OR', 'NOT', 'IN', 'IS', 'NULL', 'ORDER', 'BY', 'GROUP', 'HAVING', 'LIMIT',
+  'OFFSET', 'WITH', 'UNION', 'ALL', 'DISTINCT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END',
+  'EXPLAIN', 'INSERT', 'INTO', 'VALUES', 'UPDATE', 'SET', 'DELETE', 'CREATE', 'ALTER', 'TABLE'
+])
+
+function tokenizeSql(sql) {
+  const out = []
+  const re = /('(?:''|[^'])*'|--[^\n]*|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b|[^A-Za-z0-9_'-]+|.)/g
+  let m
+  while ((m = re.exec(sql)) !== null) {
+    const text = m[0]
+    let type = 'plain'
+    if (text.startsWith('--')) type = 'comment'
+    else if (text.startsWith('\'')) type = 'string'
+    else if (/^\d/.test(text)) type = 'number'
+    else if (SQL_KEYWORDS.has(text.toUpperCase())) type = 'keyword'
+    out.push({ text, type })
+  }
+  return out
 }
 
 function unwrap(res) {
@@ -250,17 +308,23 @@ async function loadDatasources() {
 
 async function loadSidePanels() {
   try {
-    const [snipRes, histRes] = await Promise.all([
+    const [snipRes, histRes, dictRes] = await Promise.all([
       listWorkbenchSnippets({ datasourceId: selectedDatasourceId.value }),
-      listWorkbenchHistory({ datasourceId: selectedDatasourceId.value, page: 1, pageSize: 20 })
+      listWorkbenchHistory({ datasourceId: selectedDatasourceId.value, page: 1, pageSize: 20 }),
+      selectedDatasourceId.value
+        ? getSchemaDictionary({ datasourceId: selectedDatasourceId.value, schemaName: schemaName.value, format: 'JSON' }).catch(() => null)
+        : Promise.resolve(null)
     ])
     const snipData = unwrap(snipRes)
     const histData = unwrap(histRes)
+    const dictData = unwrap(dictRes)
     snippets.value = Array.isArray(snipData) ? snipData : []
     history.value = Array.isArray(histData?.records) ? histData.records : []
+    schemaTables.value = Array.isArray(dictData?.tables) ? dictData.tables : []
   } catch {
     snippets.value = []
     history.value = []
+    schemaTables.value = []
   }
 }
 
@@ -272,23 +336,29 @@ async function runSql(explain = false) {
   running.value = true
   errorMessage.value = ''
   try {
-    const res = await executeWorkbenchSql({
-      datasourceId: selectedDatasourceId.value,
-      schemaName: schemaName.value,
-      sql: activeTab.value?.sql || '',
-      allowWrite: allowWrite.value,
-      maxRows: maxRows.value,
-      explain
-    })
+    const res = explain
+      ? await explainWorkbenchSql({
+          datasourceId: selectedDatasourceId.value,
+          schemaName: schemaName.value,
+          sql: activeTab.value?.sql || ''
+        })
+      : await executeWorkbenchSql({
+          datasourceId: selectedDatasourceId.value,
+          schemaName: schemaName.value,
+          sql: activeTab.value?.sql || '',
+          allowWrite: allowWrite.value,
+          maxRows: maxRows.value,
+          explain: false
+        })
     const payload = unwrap(res)
     if (payload && typeof payload === 'object') {
       result.value = payload
       await loadSidePanels()
     } else {
-      errorMessage.value = res?.message || 'Execution failed'
+      errorMessage.value = res?.message || t('workbench.execFailed')
     }
   } catch (err) {
-    errorMessage.value = err?.message || 'Execution failed'
+    errorMessage.value = err?.message || t('workbench.execFailed')
   } finally {
     running.value = false
   }
@@ -318,12 +388,12 @@ async function exportResult(format) {
       ElMessage.success(t('workbench.exportSuccess'))
     }
   } catch (err) {
-    ElMessage.error(err?.message || 'Export failed')
+    ElMessage.error(err?.message || t('workbench.exportFailed'))
   }
 }
 
 function openSaveSnippet() {
-  snippetTitle.value = activeTab.value?.title || 'Snippet'
+  snippetTitle.value = activeTab.value?.title || t('workbench.defaultSnippetTitle')
   snippetDescription.value = ''
   snippetDialogVisible.value = true
 }
@@ -388,10 +458,41 @@ onMounted(loadDatasources)
   gap: 8px;
   flex-wrap: wrap;
 }
+.sql-highlight-preview {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--el-fill-color-light);
+  border: 1px solid var(--el-border-color-lighter);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.sql-tok-keyword {
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+.sql-tok-string {
+  color: var(--el-color-success);
+}
+.sql-tok-number {
+  color: var(--el-color-warning-dark-2);
+}
+.sql-tok-comment {
+  color: var(--el-text-color-placeholder);
+  font-style: italic;
+}
 .workbench-body {
   display: grid;
   grid-template-columns: 260px 1fr;
   gap: 14px;
+}
+@media (max-width: 960px) {
+  .workbench-body {
+    grid-template-columns: 1fr;
+  }
 }
 .workbench-sidebar {
   border: 1px solid var(--el-border-color-light);

@@ -120,8 +120,12 @@ final class FileDagProgram {
                 || ROUTE_OUTBOUND_CAPABILITY.equals(capability);
     }
 
+    static boolean isSourceKind(String kind) {
+        return "FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind);
+    }
+
     static boolean isSinkKind(String kind) {
-        return "JDBC_SINK".equals(kind) || OutboundSinkExecutor.isOutboundKind(kind);
+        return "JDBC_SINK".equals(kind) || "FILE_SINK".equals(kind) || OutboundSinkExecutor.isOutboundKind(kind);
     }
 
     static FileDagProgram parse(JsonNode snapshot) throws IOException {
@@ -184,18 +188,55 @@ final class FileDagProgram {
                     RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     sources.put(id, node);
                 }
-                case "JDBC_SINK" -> {
-                    // EXP-11D: a v6 graph freezes two to four sinks; every other capability one.
-                    if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
-                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                case "HTTP_SOURCE" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
+                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry",
+                            "secretRef", "authType", "authHeader");
+                    FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));
+                    RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
+                    sources.put(id, node);
+                }
+                case "JDBC_SOURCE" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
+                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "columns",
+                            "where", "whereCondition", "orderBy", "limit", "fetchSize", "maxRows", "timeoutSeconds",
+                            "watermarkMode", "watermarkColumns", "deleteFlagColumn");
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);
-                    if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();
+                    sources.put(id, node);
+                }
+                case "JDBC_SINK" -> {
+                    // EXP-11D: a v6 graph freezes two to four sinks; every other capability one.
+                    if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
+                    if (routeOutbound) {
+                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table",
+                                "writeMode", "conflictKeys", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                        if (config.has("writeMode")) {
+                            String wm = WorkerJson.text(config, "writeMode", 16, false);
+                            if (!"INSERT".equals(wm) && !"UPSERT".equals(wm)) throw WorkerJson.invalid();
+                        }
+                    } else {
+                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                        if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();
+                    }
+                    WorkerJson.bindingId(config);
+                    WorkerJson.identifier(config, "schema", true);
+                    WorkerJson.identifier(config, "table", false);
                     SnapshotPlan.optionalInteger(config, "batchSize", 200, 1, 500);
                     SnapshotPlan.optionalInteger(config, "maxRows", 10000, 1, 100000);
                     SnapshotPlan.optionalInteger(config, "timeoutSeconds", 300, 1, 600);
                     SnapshotPlan.optionalInteger(config, "maxValueBytes", 65536, 1024, 1048576);
+                }
+                case "FILE_SINK" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
+                    if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
+                    WorkerJson.allowed(config, "format", "maxRows", "timeoutSeconds", "maxValueBytes", "maxBytes");
+                    com.sqlmanager.etl.connector.file.FileOutputFormat.valueOf(WorkerJson.text(config, "format", 16, false));
+                    SnapshotPlan.optionalInteger(config, "maxRows", 10000, 1, 100000);
+                    SnapshotPlan.optionalInteger(config, "timeoutSeconds", 300, 1, 600);
+                    SnapshotPlan.optionalInteger(config, "maxValueBytes", 65536, 1024, 1048576);
+                    SnapshotPlan.optionalInteger(config, "maxBytes", 67_108_864L, 8L * 1024 * 1024, 64L * 1024 * 1024);
                 }
                 case "UNION_ALL" -> { WorkerJson.fields(config); unions++; }
                 case "LOOKUP" -> {
@@ -227,6 +268,9 @@ final class FileDagProgram {
                 case "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING",
                         "MASK", "EXPRESSION", "JSON_EXTRACT", "UNNEST" -> {
                     if ("STRING".equals(kind)) hasString = true;
+                }
+                case "NUMBER", "TEXT", "DATE", "ASSERT", "SORT", "DEDUP", "GROUP_BY" -> {
+                    if (!routeOutbound) throw WorkerJson.invalid();
                 }
                 case "ROUTE" -> {
                     if (!routeOutbound) throw WorkerJson.invalid();
@@ -291,7 +335,7 @@ final class FileDagProgram {
             String kind = item.getValue().get("kind").textValue();
             List<Incoming> inputs = incoming.get(id);
             int outgoing = children.get(id).size();
-            if ("FILE_SOURCE".equals(kind)) {
+            if (isSourceKind(kind)) {
                 if (!inputs.isEmpty() || outgoing == 0) throw WorkerJson.invalid();
             } else if (isSinkKind(kind)) {
                 if (inputs.size() != 1 || !"in".equals(inputs.getFirst().port()) || outgoing != 0) throw WorkerJson.invalid();
@@ -318,7 +362,10 @@ final class FileDagProgram {
             if (!"LOOKUP".equals(kind) && !"JOIN".equals(kind)) continue;
             String statePort = "LOOKUP".equals(kind) ? "lookup" : "right";
             Incoming state = incoming.get(id).stream().filter(input -> statePort.equals(input.port())).findFirst().orElseThrow();
-            if (!"FILE_SOURCE".equals(declarations.get(state.from()).get("kind").textValue())) throw WorkerJson.invalid();
+            String stateSourceKind = declarations.get(state.from()).get("kind").textValue();
+            if (routeOutbound ? !isSourceKind(stateSourceKind) : !"FILE_SOURCE".equals(stateSourceKind)) {
+                throw WorkerJson.invalid();
+            }
             List<Edge> sourceChildren = children.get(state.from());
             if (sourceChildren.size() != 1 || !id.equals(sourceChildren.getFirst().target())
                     || sourceChildren.getFirst().port() != Port.of(statePort, kind)) throw WorkerJson.invalid();
@@ -342,9 +389,14 @@ final class FileDagProgram {
         int index = 0;
         int maximum = 65536;
         for (JsonNode sinkNode : sinkNodes.values()) {
-            if ("JDBC_SINK".equals(sinkNode.get("kind").textValue())) {
+            String sk = sinkNode.get("kind").textValue();
+            if ("JDBC_SINK".equals(sk) || "FILE_SINK".equals(sk)) {
                 maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"), "maxValueBytes", 65536, 1024, 1048576));
             }
+        }
+        Map<String, JsonNode> planSourcesById = new HashMap<>();
+        for (JsonNode ps : WorkerJson.array(plan, "sources", 1, 8)) {
+            planSourcesById.put(SnapshotPlan.nodeId(ps, "nodeId"), ps);
         }
         Map<String, List<RecordSnapshotSupport.FieldSpec>> outputs = new HashMap<>();
         Map<String, Node> compiled = new LinkedHashMap<>();
@@ -356,8 +408,14 @@ final class FileDagProgram {
             List<RecordSnapshotSupport.FieldSpec> input;
             List<RecordSnapshotSupport.FieldSpec> output;
             TransformChain transform = null;
-            if ("FILE_SOURCE".equals(kind)) {
+            if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind)) {
                 input = RecordSnapshotSupport.fields((ArrayNode) node.get("config").get("fields"));
+                output = input;
+            } else if ("JDBC_SOURCE".equals(kind)) {
+                JsonNode ps = planSourcesById.get(id);
+                if (ps == null) throw WorkerJson.invalid();
+                SnapshotPlan.FrozenTable frozenSource = SnapshotPlan.table(ps, true);
+                input = RecordSnapshotSupport.fields(JdbcChainSnapshotPlan.fields(frozenSource));
                 output = input;
             } else {
                 List<Incoming> parents = incoming.get(id);
@@ -428,8 +486,13 @@ final class FileDagProgram {
                         output = RecordSnapshotSupport.fields(WorkerJson.array(step, "outputFields", 1, 256));
                         if (!input.equals(output)) throw WorkerJson.invalid();
                     } else {
-                        transform = TransformChain.compile(WorkerJson.JSON.createArrayNode().addAll((ArrayNode) step.get("inputFields")),
-                                WorkerJson.JSON.createArrayNode().add(step), maximum);
+                        ArrayNode inArr = WorkerJson.JSON.createArrayNode().addAll((ArrayNode) step.get("inputFields"));
+                        ArrayNode stepArr = WorkerJson.JSON.createArrayNode().add(step);
+                        if (routeOutbound) {
+                            transform = TransformChain.compileQuality(inArr, stepArr, maximum, true);
+                        } else {
+                            transform = TransformChain.compile(inArr, stepArr, maximum);
+                        }
                         output = transform.outputSpecs();
                     }
                 }

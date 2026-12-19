@@ -67,6 +67,38 @@ public class EtlAssetController {
         return Result.success(assets.listAssets(scopeType, scopeId, userId, role));
     }
 
+    @ApiOperation("资产库数据字典与全局指标目录检索")
+    @GetMapping("/catalog")
+    public Result<?> catalog(@RequestParam(defaultValue = "GLOBAL") String scopeType,
+                             @RequestParam(required = false) Long scopeId,
+                             @RequestParam(required = false) String kind,
+                             @RequestParam(required = false) String q,
+                             @RequestAttribute("userId") Long userId,
+                             @RequestAttribute("role") String role) {
+        assertReady();
+        List<java.util.Map<String, Object>> all = assets.listAssets(scopeType, scopeId, userId, role);
+        String kindFilter = kind == null ? "" : kind.trim().toUpperCase(java.util.Locale.ROOT);
+        String query = q == null ? "" : q.trim().toLowerCase(java.util.Locale.ROOT);
+        List<java.util.Map<String, Object>> filtered = new ArrayList<>();
+        for (java.util.Map<String, Object> item : all) {
+            String itemKind = String.valueOf(item.getOrDefault("kind", "")).toUpperCase(java.util.Locale.ROOT);
+            String itemName = String.valueOf(item.getOrDefault("name", "")).toLowerCase(java.util.Locale.ROOT);
+            if (!kindFilter.isEmpty() && !kindFilter.equals(itemKind)) {
+                continue;
+            }
+            if (!query.isEmpty() && !itemName.contains(query)) {
+                continue;
+            }
+            filtered.add(item);
+        }
+        java.util.Map<String, Object> resp = new java.util.LinkedHashMap<>();
+        resp.put("scopeType", scopeType);
+        resp.put("kind", kindFilter.isEmpty() ? "ALL" : kindFilter);
+        resp.put("total", filtered.size());
+        resp.put("items", filtered);
+        return Result.success(resp);
+    }
+
     @ApiOperation("资产详情与版本元数据")
     @GetMapping("/{assetId}")
     public Result<?> detail(@PathVariable String assetId,

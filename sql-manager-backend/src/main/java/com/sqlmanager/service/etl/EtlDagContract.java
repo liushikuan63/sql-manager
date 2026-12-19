@@ -23,8 +23,11 @@ final class EtlDagContract {
     /** EXP-11D: a v6 graph commits two to four JDBC sinks serially. */
     static final int MAX_SINKS = 4;
     private static final Set<String> KINDS = new HashSet<String>(Arrays.asList(
-            "FILE_SOURCE", "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "UNION_ALL", "LOOKUP", "JOIN",
-            "SUBFLOW", "JDBC_SINK",
+            "FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE",
+            "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "TEXT", "NUMBER", "DATE", "ASSERT",
+            "SORT", "DEDUP", "GROUP_BY",
+            "UNION_ALL", "LOOKUP", "JOIN",
+            "SUBFLOW", "JDBC_SINK", "FILE_SINK",
             EtlRouteOutboundContract.ROUTE_KIND,
             EtlRouteOutboundContract.KAFKA_SINK,
             EtlRouteOutboundContract.RABBITMQ_SINK,
@@ -43,11 +46,13 @@ final class EtlDagContract {
     static boolean applies(JsonNode definition) {
         JsonNode nodes = definition == null ? null : definition.get("nodes");
         int sinks = 0;
+        int sources = 0;
         if (nodes != null && nodes.isArray()) {
             for (JsonNode node : nodes) {
                 String kind = node.path("kind").asText();
-                // EXP-11D: two or more JDBC sinks is itself the v6 trigger, with no merge node.
-                if ("JDBC_SINK".equals(kind) && ++sinks >= 2) return true;
+                if (EtlRouteOutboundContract.isAnySource(kind) && ++sources >= 2) return true;
+                // EXP-11D / R5-B2: two or more sinks of any kind triggers multi-sink DAG without merge node.
+                if (EtlRouteOutboundContract.isAnySink(kind) && ++sinks >= 2) return true;
                 if ("UNION_ALL".equals(kind) || "LOOKUP".equals(kind) || "JOIN".equals(kind)
                         || EtlSubflowContract.CAPABILITY_KIND.equals(kind)
                         || EtlRouteOutboundContract.isRoute(kind)
@@ -99,7 +104,7 @@ final class EtlDagContract {
         boolean routeOutbound = EtlRouteOutboundContract.triggersV7(nodes);
         for (JsonNode node : nodes) {
             String kind = node.path("kind").asText();
-            if ("JDBC_SINK".equals(kind) || EtlRouteOutboundContract.isOutboundSink(kind)) declaredSinks++;
+            if (EtlRouteOutboundContract.isAnySink(kind)) declaredSinks++;
             else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) declaredSubflow = true;
         }
         boolean multiSink = !routeOutbound && declaredSinks >= 2;
@@ -110,6 +115,11 @@ final class EtlDagContract {
             String kind = text(node, "kind", 32, false);
             if (byId.put(id, node) != null) throw invalid("ETL_DUPLICATE_NODE");
             if (!KINDS.contains(kind)) throw invalid("ETL_OPERATOR_UNAVAILABLE");
+            if (!routeOutbound && ("NUMBER".equals(kind) || "TEXT".equals(kind) || "DATE".equals(kind)
+                    || "ASSERT".equals(kind) || "SORT".equals(kind) || "DEDUP".equals(kind)
+                    || "GROUP_BY".equals(kind))) {
+                throw invalid("ETL_OPERATOR_UNAVAILABLE");
+            }
             JsonNode config = node.get("config");
             if ("UNION_ALL".equals(kind)) {
                 fields(config);
@@ -134,11 +144,11 @@ final class EtlDagContract {
                 EtlRouteOutboundContract.validateOutboundSinkConfig(kind, config);
                 outboundSinks++;
             } else EtlChainContract.config(kind, config);
-            if ("FILE_SOURCE".equals(kind)) sources++;
+            if (EtlRouteOutboundContract.isAnySource(kind)) sources++;
             if ("JDBC_SINK".equals(kind)) {
                 sinks++;
                 jdbcSinks++;
-            } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
+            } else if ("FILE_SINK".equals(kind) || EtlRouteOutboundContract.isOutboundSink(kind)) {
                 sinks++;
             }
             in.put(id, 0);
@@ -175,11 +185,11 @@ final class EtlDagContract {
             if (EtlRouteOutboundContract.isRoute(sourceKind)) {
                 Set<String> allowedSourcePorts = routePorts.get(from);
                 if (allowedSourcePorts == null || !allowedSourcePorts.contains(sourcePort)
-                        || "FILE_SOURCE".equals(targetKind)) {
+                        || EtlRouteOutboundContract.isAnySource(targetKind)) {
                     throw invalid("ETL_INVALID_PORT");
                 }
             } else if (!"out".equals(sourcePort)
-                    || EtlRouteOutboundContract.isAnySink(sourceKind) || "FILE_SOURCE".equals(targetKind)) {
+                    || EtlRouteOutboundContract.isAnySink(sourceKind) || EtlRouteOutboundContract.isAnySource(targetKind)) {
                 throw invalid("ETL_INVALID_PORT");
             }
             if ("UNION_ALL".equals(targetKind)) {
@@ -201,7 +211,7 @@ final class EtlDagContract {
             String kind = entry.getValue().get("kind").textValue();
             int inputs = in.get(id);
             int outputs = out.get(id);
-            if ("FILE_SOURCE".equals(kind)) {
+            if (EtlRouteOutboundContract.isAnySource(kind)) {
                 if (inputs != 0 || outputs < 1) throw invalid("ETL_INVALID_GRAPH");
             } else if (EtlRouteOutboundContract.isAnySink(kind)) {
                 if (inputs != 1 || outputs != 0) throw invalid("ETL_INVALID_GRAPH");
@@ -232,18 +242,21 @@ final class EtlDagContract {
             if (lookupState || joinState) {
                 String code = lookupState ? "ETL_LOOKUP_INVALID" : "ETL_JOIN_INVALID";
                 String from = edge.get("source").textValue();
-                if (!"FILE_SOURCE".equals(byId.get(from).get("kind").textValue()) || out.get(from) != 1) {
+                if (!EtlRouteOutboundContract.isAnySource(byId.get(from).get("kind").textValue()) || out.get(from) != 1) {
                     throw invalid(code);
                 }
             }
         }
-        if (multiSink || jdbcSinks >= 2) multiSinkTargets(nodes);
+        if (multiSink) multiSinkTargets(nodes, true);
+        else if (routeOutbound && jdbcSinks >= 2) multiSinkTargets(nodes, false);
         topological(definition);
         ObjectNode result = definition.deepCopy();
         for (JsonNode node : result.get("nodes")) {
             String kind = node.get("kind").textValue();
             if ("JDBC_SINK".equals(kind)) {
                 EtlChainContract.sinkDefaults((ObjectNode) node.get("config"));
+            } else if ("FILE_SINK".equals(kind)) {
+                EtlFileOutputContract.defaults((ObjectNode) node.get("config"));
             } else if (EtlRouteOutboundContract.isRoute(kind)) {
                 EtlRouteOutboundContract.routeDefaults((ObjectNode) node.get("config"));
             } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
@@ -255,10 +268,10 @@ final class EtlDagContract {
 
     /**
      * EXP-11D section 1: every v6 sink shares one physical database, and no two sinks may address
-     * the same table. The frozen tableIdentity does not exist in a definition, so the duplicate
-     * identity is the (binding, schema, table) triple the compiler will later resolve.
+     * the same table. R5-B2 (v7): cross-database JDBC sinks are permitted, while duplicate
+     * (binding, schema, table) targets remain rejected.
      */
-    private static void multiSinkTargets(ArrayNode nodes) {
+    private static void multiSinkTargets(ArrayNode nodes, boolean requireSameDatabase) {
         String database = null;
         Set<String> targets = new HashSet<>();
         for (JsonNode node : nodes) {
@@ -267,8 +280,10 @@ final class EtlDagContract {
             String binding = config.has("dataSourceId")
                     ? "id:" + config.get("dataSourceId").asText()
                     : "ref:" + config.get("dataSourceRef").asText();
-            if (database == null) database = binding;
-            else if (!database.equals(binding)) throw invalid("ETL_MULTI_SINK_CROSS_DATABASE");
+            if (requireSameDatabase) {
+                if (database == null) database = binding;
+                else if (!database.equals(binding)) throw invalid("ETL_MULTI_SINK_CROSS_DATABASE");
+            }
             String target = binding + "\u0000" + text(config, "schema", 128, true)
                     + "\u0000" + text(config, "table", 128, false);
             if (!targets.add(target)) throw invalid("ETL_MULTI_SINK_DUPLICATE_TARGET");

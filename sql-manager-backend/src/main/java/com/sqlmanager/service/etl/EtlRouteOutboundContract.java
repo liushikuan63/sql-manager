@@ -49,15 +49,27 @@ final class EtlRouteOutboundContract {
         return OUTBOUND_SINK_KINDS.contains(kind);
     }
 
+    static boolean isAnySource(String kind) {
+        return "FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind);
+    }
+
     static boolean isAnySink(String kind) {
-        return "JDBC_SINK".equals(kind) || isOutboundSink(kind);
+        return "JDBC_SINK".equals(kind) || "FILE_SINK".equals(kind) || isOutboundSink(kind);
+    }
+
+    static boolean isValidSecretRef(String secretRef) {
+        return secretRef != null && !secretRef.isEmpty() && secretRef.length() <= 128
+                && secretRef.matches("[A-Za-z0-9._:/@-]+");
     }
 
     static boolean triggersV7(JsonNode nodes) {
         if (nodes == null || !nodes.isArray()) return false;
         for (JsonNode node : nodes) {
             String kind = node.path("kind").asText();
-            if (isRoute(kind) || isOutboundSink(kind)) return true;
+            if (isRoute(kind) || isOutboundSink(kind)
+                    || "HTTP_SOURCE".equals(kind) || "JDBC_SOURCE".equals(kind) || "FILE_SINK".equals(kind)) {
+                return true;
+            }
         }
         return false;
     }
@@ -321,7 +333,7 @@ final class EtlRouteOutboundContract {
     private static void validateCommonOutbound(JsonNode config) {
         if (config.has("secretRef")) {
             String secretRef = text(config, "secretRef", 128, true);
-            if (!secretRef.isEmpty() && !secretRef.matches("[A-Za-z0-9._:/-]+")) {
+            if (!secretRef.isEmpty() && !isValidSecretRef(secretRef)) {
                 throw invalid("ETL_OUTBOUND_SINK_INVALID");
             }
         }

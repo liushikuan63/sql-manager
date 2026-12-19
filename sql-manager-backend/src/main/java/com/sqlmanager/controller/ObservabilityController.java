@@ -29,13 +29,17 @@ public class ObservabilityController {
     }
 
     @GetMapping(value = "/runs/{runId}/logs/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
-    public SseEmitter streamRunLogs(@PathVariable String runId) {
-        return observabilityService.subscribeRunLogs(runId);
+    public SseEmitter streamRunLogs(
+            @PathVariable String runId,
+            @org.springframework.web.bind.annotation.RequestParam(value = "afterSeq", required = false, defaultValue = "0") long afterSeq) {
+        return observabilityService.subscribeRunLogs(runId, afterSeq);
     }
 
     @GetMapping("/runs/{runId}/logs")
-    public Result<List<Map<String, Object>>> listRunLogs(@PathVariable String runId) {
-        return Result.success(observabilityService.getRunLogs(runId));
+    public Result<List<Map<String, Object>>> listRunLogs(
+            @PathVariable String runId,
+            @org.springframework.web.bind.annotation.RequestParam(value = "afterSeq", required = false, defaultValue = "0") long afterSeq) {
+        return Result.success(observabilityService.getRunLogs(runId, afterSeq));
     }
 
     @PostMapping("/runs/{runId}/logs")
@@ -57,6 +61,13 @@ public class ObservabilityController {
     @GetMapping("/dashboard/trends")
     public Result<Map<String, Object>> dashboardTrends() {
         return Result.success(observabilityService.getDashboardTrends());
+    }
+
+    @GetMapping("/trends/timeseries")
+    public Result<Map<String, Object>> timeseriesTrends(
+            @org.springframework.web.bind.annotation.RequestParam(value = "range", required = false, defaultValue = "24h") String range,
+            @org.springframework.web.bind.annotation.RequestParam(value = "bucket", required = false, defaultValue = "1h") String bucket) {
+        return Result.success(observabilityService.getTimeseriesTrends(range, bucket));
     }
 
     @GetMapping("/schedules/dag")

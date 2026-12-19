@@ -38,10 +38,10 @@ public final class EtlP5TransformContract {
                     "ORACLE", "SQLSERVER", "MSSQL", "CLICKHOUSE", "DORIS", "STARROCKS", "DAMENG", "DM")));
 
     public static final Set<String> HTTP_AUTH_TYPES = Collections.unmodifiableSet(
-            new HashSet<String>(Arrays.asList("NONE", "BEARER", "BASIC", "API_KEY")));
+            new HashSet<String>(Arrays.asList("NONE", "BEARER", "BASIC", "API_KEY", "OAUTH2")));
 
     public static final Set<String> HTTP_PAGINATION_MODES = Collections.unmodifiableSet(
-            new HashSet<String>(Arrays.asList("NONE", "PAGE_NUMBER", "CURSOR")));
+            new HashSet<String>(Arrays.asList("NONE", "PAGE_NUMBER", "OFFSET", "CURSOR")));
 
     private static final int MAX_UNNEST_EXPAND = 10000;
     private static final int MAX_HTTP_PAGES = 1000;

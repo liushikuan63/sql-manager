@@ -112,8 +112,8 @@ public final class EtlWorkerMain {
                 reject = outcome.reject();
             } else if (start.fileOutputPlan != null) {
                 executorEntered = true;
-                result = new FileArtifactExecutor().execute(start.fileOutputPlan, start.fileRoot, start.httpPolicy, start.fileOutputRoot,
-                        start.fileOutputArtifactId, hooks, hooks, started, nodes);
+                result = new FileArtifactExecutor().execute(start.fileOutputPlan, start.fileRoot, start.httpPolicy,
+                        start.secrets, start.fileOutputRoot, start.fileOutputArtifactId, hooks, hooks, started, nodes);
             } else if (start.jdbcFileOutputPlan != null) {
                 FileArtifactExecutor executor = new FileArtifactExecutor();
                 source = opener.open(start.connections.get(start.jdbcFileOutputPlan.source.connectionId));
@@ -128,7 +128,7 @@ public final class EtlWorkerMain {
             } else if (start.httpPlan != null) {
                 target = opener.open(start.connections.get(start.httpPlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.httpPlan.sink);
-                RecordSource records = start.httpPlan.source(start.httpPolicy, hooks, started, nodes);
+                RecordSource records = start.httpPlan.source(start.httpPolicy, start.secrets, hooks, started, nodes);
                 executorEntered = true;
                 result = new RecordJdbcExecutor().execute(records, target, start.httpPlan.records, hooks,
                         sinkObservations(nodes, start.httpPlan.sink.nodeId));
@@ -140,14 +140,24 @@ public final class EtlWorkerMain {
                 result = new RecordJdbcExecutor().execute(records, target, start.filePlan.records, hooks,
                         sinkObservations(nodes, start.filePlan.sink.nodeId));
             } else if (start.fileDagPlan != null && start.fileDagPlan.multiSink()) {
-                // EXP-11D: one serial tour per frozen sink, each with its own connection and commit.
+                // EXP-11D / R5-B2: serial per-sink commit tours with single-pass shared source replay cache.
                 executorEntered = true;
-                MultiSinkExecutor.Outcome outcome = new MultiSinkExecutor().execute(start.fileDagPlan,
-                        sink -> sink.source(start.fileDagRoots, hooks, started, nodes),
-                        connectionId -> opener.open(start.connections.get(connectionId)),
-                        hooks, hooks, started, nodes);
-                result = outcome.primary;
-                sinkSection = outcome.sinks;
+                java.util.Map<String, java.util.List<com.sqlmanager.etl.core.TypedRecord>> sourceCache =
+                        start.fileDagPlan.sinks.size() > 1 ? new java.util.HashMap<>() : null;
+                MultiSinkExecutor.Connections dagConnections =
+                        connectionId -> opener.open(start.connections.get(connectionId));
+                try {
+                    long maxCachedRows = start.fileDagPlan.maxSinkRows();
+                    MultiSinkExecutor.Outcome outcome = new MultiSinkExecutor().execute(start.fileDagPlan,
+                            sink -> sink.source(start.fileDagRoots, start.fileDagHttpPolicies, dagConnections,
+                                    start.secrets, sourceCache, maxCachedRows, hooks, started, nodes),
+                            dagConnections, hooks, hooks, started, nodes,
+                            start.fileDagOutputs, hooks, start.secrets);
+                    result = outcome.primary;
+                    sinkSection = outcome.sinks;
+                } finally {
+                    if (sourceCache != null) sourceCache.clear();
+                }
             } else if (start.fileDagPlan != null) {
                 target = opener.open(start.connections.get(start.fileDagPlan.sink.connectionId));
                 PhysicalConnectionVerifier.verify(target, start.fileDagPlan.sink);
@@ -156,13 +166,13 @@ public final class EtlWorkerMain {
                 result = new RecordJdbcExecutor().execute(records, target, start.fileDagPlan.records, hooks,
                         sinkObservations(nodes, start.fileDagPlan.sink.nodeId));
             } else if (start.jdbcChainPlan != null) {
-                source = opener.open(start.connections.get(start.jdbcChainPlan.source.connectionId));
-                PhysicalConnectionVerifier.verify(source, start.jdbcChainPlan.source);
+                source = opener.open(start.connections.get(start.jdbcChainPlan.sourceId()));
+                start.jdbcChainPlan.verifySource(source);
                 hooks.checkMayWrite();
                 target = opener.open(start.connections.get(start.jdbcChainPlan.sink.connectionId));
                 if (source == target) throw new PhysicalConnectionVerifier.PreflightFailure(FailureCode.INVALID_CONNECTION);
                 PhysicalConnectionVerifier.verify(target, start.jdbcChainPlan.sink);
-                RecordSource records = start.jdbcChainPlan.source(source, hooks, started, nodes);
+                RecordSource records = start.jdbcChainPlan.executeSource(source, hooks, started, nodes, start.queryParameters);
                 executorEntered = true;
                 result = new RecordJdbcExecutor().execute(records, target, start.jdbcChainPlan.records, hooks,
                         sinkObservations(nodes, start.jdbcChainPlan.sink.nodeId));
@@ -209,6 +219,16 @@ public final class EtlWorkerMain {
             if (source != target) close(source);
         }
         try {
+            if ("1".equals(System.getenv("SQL_MANAGER_ETL_TELEMETRY"))) {
+                try {
+                    hooks.emitProgress("pipeline", result.readRows(), result.batchedRows(), result.elapsedMillis());
+                    hooks.emitLog("INFO", "worker",
+                            "Run finished status=" + result.status() + " rowsRead=" + result.readRows()
+                                    + " rowsWritten=" + result.batchedRows() + " durationMs=" + result.elapsedMillis());
+                } catch (Exception ignoredTelemetry) {
+                    // Best-effort telemetry; never mask the authoritative RESULT frame.
+                }
+            }
             if (sinkSection != null) {
                 hooks.result(result, nodes, sinkSection);
             } else {
@@ -274,6 +294,14 @@ public final class EtlWorkerMain {
             properties.setProperty("connectTimeout", "10");
             properties.setProperty("socketTimeout", "10");
             properties.setProperty("loginTimeout", "10");
+        }
+        if (credentials.driverJarPath != null && !credentials.driverJarPath.isBlank()) {
+            return com.sqlmanager.etl.connector.jdbc.DynamicJdbcDriverLoader.connect(
+                    credentials.driverJarPath,
+                    credentials.driverClass,
+                    credentials.driverSha256,
+                    credentials.url,
+                    properties);
         }
         return DriverManager.getConnection(credentials.url, properties);
     }

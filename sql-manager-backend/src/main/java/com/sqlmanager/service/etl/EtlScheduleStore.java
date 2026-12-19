@@ -244,11 +244,95 @@ public class EtlScheduleStore {
         }
     }
 
+    /** Returns existing slot keys for a schedule in [from, to] to support accurate dry-run backfill previews. */
+    public Set<String> existingSlotKeys(String scheduleId, Instant from, Instant to) {
+        try {
+            return new HashSet<>(jdbc.query(
+                    "SELECT slot_key FROM t_etl_schedule_slot WHERE schedule_id=? AND planned_at_utc>=? AND planned_at_utc<=?",
+                    (row, index) -> row.getString(1), scheduleId, Timestamp.from(from), Timestamp.from(to)));
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
     public List<DependencyRecord> upstreamDependencies(String scheduleId) {
         try {
             return jdbc.query("SELECT upstream_schedule_id,window_offset_seconds FROM t_etl_schedule_dependency"
                             + " WHERE downstream_schedule_id=? ORDER BY upstream_schedule_id",
                     (row, index) -> new DependencyRecord(row.getString(1), row.getLong(2)), scheduleId);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /**
+     * Returns the full schedule dependency DAG topology (nodes, edges, topological order, cycle flag).
+     */
+    public Map<String, Object> topology() {
+        try {
+            List<Map<String, Object>> nodes = jdbc.query(
+                    "SELECT id, name, flow_id, version_id, cron_expr, enabled FROM t_etl_schedule ORDER BY id",
+                    (rs, idx) -> {
+                        Map<String, Object> node = new java.util.LinkedHashMap<>();
+                        node.put("id", rs.getString("id"));
+                        node.put("name", rs.getString("name"));
+                        node.put("flowId", rs.getString("flow_id"));
+                        node.put("versionId", rs.getString("version_id"));
+                        node.put("cronExpr", rs.getString("cron_expr"));
+                        node.put("enabled", rs.getInt("enabled") != 0);
+                        return node;
+                    });
+            List<Map<String, Object>> edges = jdbc.query(
+                    "SELECT upstream_schedule_id, downstream_schedule_id, window_offset_seconds"
+                            + " FROM t_etl_schedule_dependency ORDER BY upstream_schedule_id, downstream_schedule_id",
+                    (rs, idx) -> {
+                        Map<String, Object> edge = new java.util.LinkedHashMap<>();
+                        edge.put("source", rs.getString("upstream_schedule_id"));
+                        edge.put("target", rs.getString("downstream_schedule_id"));
+                        edge.put("windowOffsetSeconds", rs.getLong("window_offset_seconds"));
+                        return edge;
+                    });
+
+            Map<String, Integer> inDegree = new java.util.LinkedHashMap<>();
+            Map<String, List<String>> adj = new java.util.LinkedHashMap<>();
+            for (Map<String, Object> n : nodes) {
+                String id = String.valueOf(n.get("id"));
+                inDegree.put(id, 0);
+                adj.put(id, new ArrayList<>());
+            }
+            for (Map<String, Object> e : edges) {
+                String src = String.valueOf(e.get("source"));
+                String dst = String.valueOf(e.get("target"));
+                if (adj.containsKey(src) && inDegree.containsKey(dst)) {
+                    adj.get(src).add(dst);
+                    inDegree.put(dst, inDegree.get(dst) + 1);
+                }
+            }
+            Deque<String> queue = new ArrayDeque<>();
+            for (Map.Entry<String, Integer> entry : inDegree.entrySet()) {
+                if (entry.getValue() == 0) {
+                    queue.add(entry.getKey());
+                }
+            }
+            List<String> topoOrder = new ArrayList<>();
+            while (!queue.isEmpty()) {
+                String curr = queue.poll();
+                topoOrder.add(curr);
+                for (String next : adj.getOrDefault(curr, Collections.emptyList())) {
+                    int deg = inDegree.get(next) - 1;
+                    inDegree.put(next, deg);
+                    if (deg == 0) {
+                        queue.add(next);
+                    }
+                }
+            }
+            boolean hasCycle = topoOrder.size() < nodes.size();
+            Map<String, Object> result = new java.util.LinkedHashMap<>();
+            result.put("nodes", nodes);
+            result.put("edges", edges);
+            result.put("topoOrder", topoOrder);
+            result.put("hasCycle", hasCycle);
+            return result;
         } catch (DataAccessException unavailable) {
             throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
         }

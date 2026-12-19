@@ -375,6 +375,149 @@ const TEMPLATES = [
       }
       return draft
     }
+  },
+  {
+    id: 'jdbc-route-multi-sink',
+    titleKey: 'jobs.templates.jdbcRouteMultiSinkTitle',
+    descKey: 'jobs.templates.jdbcRouteMultiSinkDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.jdbcRouteMultiSinkName')
+      draft.description = t('jobs.templates.jdbcRouteMultiSinkDesc')
+      draft.sourceKind = 'JDBC_SOURCE'
+      draft.dag = {
+        enabled: true,
+        definition: {
+          protocolVersion: 2,
+          nodes: [
+            {
+              id: 'orders_db',
+              kind: 'JDBC_SOURCE',
+              config: {
+                dataSourceId: null,
+                schema: 'public',
+                table: 'orders',
+                whereCondition: 'status = 1'
+              }
+            },
+            {
+              id: 'route_orders',
+              kind: 'ROUTE',
+              config: {
+                matchMode: 'FIRST_MATCH',
+                defaultPort: 'default',
+                cases: [
+                  { port: 'case_0', label: 'VIP', predicate: { op: 'GE', field: 'amount', value: 1000 } }
+                ]
+              }
+            },
+            {
+              id: 'sink_vip_kafka',
+              kind: 'KAFKA_SINK',
+              config: {
+                bootstrapServers: '127.0.0.1:9092',
+                topic: 'orders.vip',
+                keyField: 'order_id',
+                acks: 'all',
+                batchSize: 100,
+                timeoutSeconds: 30,
+                format: 'JSON'
+              }
+            },
+            {
+              id: 'sink_dw_jdbc',
+              kind: 'JDBC_SINK',
+              config: {
+                dataSourceId: null,
+                schema: 'dw',
+                table: 'dwd_orders',
+                writeMode: 'INSERT',
+                batchSize: 500
+              }
+            }
+          ],
+          edges: [
+            { id: 'e_src', source: 'orders_db', sourcePort: 'out', target: 'route_orders', targetPort: 'in' },
+            { id: 'e_vip', source: 'route_orders', sourcePort: 'case_0', target: 'sink_vip_kafka', targetPort: 'in' },
+            { id: 'e_dw', source: 'route_orders', sourcePort: 'default', target: 'sink_dw_jdbc', targetPort: 'in' }
+          ]
+        }
+      }
+      return draft
+    }
+  },
+  {
+    id: 'http-route-file-db',
+    titleKey: 'jobs.templates.httpRouteFileDbTitle',
+    descKey: 'jobs.templates.httpRouteFileDbDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('jobs.templates.httpRouteFileDbName')
+      draft.description = t('jobs.templates.httpRouteFileDbDesc')
+      draft.sourceKind = 'HTTP_SOURCE'
+      draft.dag = {
+        enabled: true,
+        definition: {
+          protocolVersion: 2,
+          nodes: [
+            {
+              id: 'api_orders',
+              kind: 'HTTP_SOURCE',
+              config: {
+                url: 'https://api.example.com/v1/orders',
+                format: 'JSON_ARRAY',
+                maxBytes: 67108864,
+                maxPages: 1,
+                fields: [
+                  { name: 'id', type: 'INT64', nullable: false },
+                  { name: 'region', type: 'STRING', nullable: false, maxLength: 32 },
+                  { name: 'amount', type: 'INT64', nullable: false }
+                ]
+              }
+            },
+            {
+              id: 'route_region',
+              kind: 'ROUTE',
+              config: {
+                matchMode: 'FIRST_MATCH',
+                defaultPort: 'default',
+                cases: [
+                  { port: 'case_0', label: 'EXPORT_XLSX', predicate: { op: 'GE', field: 'amount', value: 500 } }
+                ]
+              }
+            },
+            {
+              id: 'export_xlsx',
+              kind: 'FILE_SINK',
+              config: {
+                format: 'XLSX',
+                maxRows: 50000,
+                timeoutSeconds: 120,
+                maxValueBytes: 65536,
+                maxBytes: 16777216
+              }
+            },
+            {
+              id: 'archive_db',
+              kind: 'JDBC_SINK',
+              config: {
+                dataSourceId: null,
+                schema: 'public',
+                table: 'ods_api_orders',
+                writeMode: 'INSERT',
+                batchSize: 200
+              }
+            }
+          ],
+          edges: [
+            { id: 'e_api', source: 'api_orders', sourcePort: 'out', target: 'route_region', targetPort: 'in' },
+            { id: 'e_xlsx', source: 'route_region', sourcePort: 'case_0', target: 'export_xlsx', targetPort: 'in' },
+            { id: 'e_db', source: 'route_region', sourcePort: 'default', target: 'archive_db', targetPort: 'in' }
+          ]
+        }
+      }
+      return draft
+    }
   }
 ]
 

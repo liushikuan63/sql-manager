@@ -22,3 +22,29 @@ export function enableSchedule(id) {
 export function disableSchedule(id) {
   return request({ url: `/etl/schedules/${segment(id)}/disable`, method: 'post', data: {}, silent: true })
 }
+
+export function getScheduleTopology() {
+  return request({ url: '/etl/schedules/topology', method: 'get', silent: true })
+}
+
+export function getScheduleDependencies(id) {
+  return request({ url: `/etl/schedules/${segment(id)}/dependencies`, method: 'get', silent: true })
+}
+
+export function replaceScheduleDependencies(id, upstreamScheduleIds) {
+  return request({
+    url: `/etl/schedules/${segment(id)}/dependencies`,
+    method: 'put',
+    data: { upstreamScheduleIds },
+    silent: true
+  })
+}
+
+export function backfillSchedule(id, data) {
+  return request({
+    url: `/etl/schedules/${segment(id)}/backfill`,
+    method: 'post',
+    data,
+    silent: true
+  })
+}

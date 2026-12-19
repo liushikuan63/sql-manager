@@ -20,7 +20,7 @@
     </template>
     <p v-if="downloading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.downloading') }}</p>
     <p v-if="downloadError" role="alert" class="inline-error">{{ downloadError }}</p>
-    <RejectReplayDrawer v-if="replayDrawerVisible" v-model:visible="replayDrawerVisible" :run-id="props.run?.id || ''" />
+      <RejectReplayDrawer v-if="replayDrawerVisible" v-model:visible="replayDrawerVisible" :run-id="props.run?.id || ''" @replayed="loadObservation" />
   </section>
 </template>
 

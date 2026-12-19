@@ -66,6 +66,23 @@ describe('request 拦截器', () => {
     respondWith(csv)
     await expect(service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })).resolves.toBe(csv)
 
+    const xlsxBytes = new Uint8Array(128)
+    xlsxBytes[0] = 0x50
+    xlsxBytes[1] = 0x4b
+    xlsxBytes[2] = 0x03
+    xlsxBytes[3] = 0x04
+    const xlsx = new Blob([xlsxBytes], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    })
+    respondWith(xlsx)
+    await expect(service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })).resolves.toBe(xlsx)
+
+    const truncatedXlsx = new Blob([new Uint8Array([0x50, 0x4b, 0x03, 0x04])], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    })
+    respondWith(truncatedXlsx)
+    await expect(service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true })).rejects.toThrow('ETL_ARTIFACT_INVALID_RESPONSE')
+
     const payload = { code: 409, message: 'ETL_ARTIFACT_UNAVAILABLE' }
     respondWith(new Blob([JSON.stringify(payload)], { type: 'application/json' }))
     const error = await service.get('/etl/runs/0d161abc-6641-452f-9f7b-fc62ed84ee39/artifacts/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download', { responseType: 'blob', silent: true }).catch(failure => failure)

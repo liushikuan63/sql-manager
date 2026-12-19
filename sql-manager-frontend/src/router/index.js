@@ -98,6 +98,12 @@ const routes = [
     meta: { titleKey: 'routes.schedules', icon: 'Timer' }
   },
   {
+    path: '/validation',
+    name: 'ValidationStandalone',
+    component: () => import('@/views/validation/ValidationReport.vue'),
+    meta: { titleKey: 'routes.validation', icon: 'Checked' }
+  },
+  {
     path: '/validation/:taskId',
     name: 'ValidationReport',
     component: () => import('@/views/validation/ValidationReport.vue'),
@@ -144,6 +150,12 @@ const routes = [
     name: 'SystemConfig',
     component: () => import('@/views/config/SystemConfig.vue'),
     meta: { titleKey: 'routes.config', icon: 'Setting' }
+  },
+  {
+    path: '/config/users',
+    name: 'UserManagement',
+    component: () => import('@/views/config/UserManagement.vue'),
+    meta: { titleKey: 'routes.config', icon: 'User', roles: ['ADMIN'] }
   },
   {
     path: '/assets',

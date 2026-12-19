@@ -30,8 +30,8 @@ public final class HttpSourceV2Executor {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     public static final int MAX_PAGES_HARD_CAP = 1000;
 
-    public enum AuthType { NONE, BEARER, BASIC, API_KEY }
-    public enum PaginationMode { NONE, PAGE_NUMBER, CURSOR }
+    public enum AuthType { NONE, BEARER, BASIC, API_KEY, OAUTH2 }
+    public enum PaginationMode { NONE, PAGE_NUMBER, OFFSET, CURSOR }
 
     public record RequestSpec(
             String url,
@@ -53,30 +53,71 @@ public final class HttpSourceV2Executor {
             String nextCursorPath,
             int maxPages,
             String recordsPath,
-            int timeoutSeconds
-    ) { }
+            int timeoutSeconds,
+            String oauthTokenUrl
+    ) {
+        public RequestSpec(
+                String url,
+                String method,
+                Map<String, String> headers,
+                String requestBody,
+                AuthType authType,
+                String authToken,
+                String authUsername,
+                String authPassword,
+                String apiKeyName,
+                String apiKeyLocation,
+                PaginationMode paginationMode,
+                String pageParam,
+                String sizeParam,
+                int startPage,
+                int pageSize,
+                String cursorParam,
+                String nextCursorPath,
+                int maxPages,
+                String recordsPath,
+                int timeoutSeconds) {
+            this(url, method, headers, requestBody, authType, authToken, authUsername, authPassword,
+                    apiKeyName, apiKeyLocation, paginationMode, pageParam, sizeParam, startPage, pageSize,
+                    cursorParam, nextCursorPath, maxPages, recordsPath, timeoutSeconds, null);
+        }
+    }
 
     public List<Map<String, Object>> fetchAll(RequestSpec spec) throws IOException {
+        return fetchAll(spec, null);
+    }
+
+    public List<Map<String, Object>> fetchAll(RequestSpec spec, HttpEndpointPolicy policy) throws IOException {
         int maxPages = Math.min(Math.max(1, spec.maxPages() <= 0 ? 100 : spec.maxPages()), MAX_PAGES_HARD_CAP);
         int timeoutSec = Math.min(Math.max(1, spec.timeoutSeconds() <= 0 ? 30 : spec.timeoutSeconds()), 120);
         RequestConfig config = RequestConfig.custom()
                 .setConnectionRequestTimeout(Timeout.ofSeconds(timeoutSec))
                 .setResponseTimeout(Timeout.ofSeconds(timeoutSec))
+                .setRedirectsEnabled(false)
                 .build();
 
         List<Map<String, Object>> allRows = new ArrayList<>();
+        org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager connMgr =
+                buildPinnedManagerIfApplicable(spec.url(), policy);
         try (CloseableHttpClient client = HttpClients.custom()
                 .disableRedirectHandling()
+                .setConnectionManager(connMgr)
                 .setDefaultRequestConfig(config)
                 .build()) {
-            int page = Math.max(0, spec.startPage());
+            RequestSpec effectiveSpec = resolveOAuth2IfNeeded(client, spec, policy);
+            int page = Math.max(0, effectiveSpec.startPage());
+            int offset = Math.max(0, effectiveSpec.startPage());
             String cursor = null;
 
             for (int fetchedPages = 0; fetchedPages < maxPages; fetchedPages++) {
-                String targetUrl = buildPageUrl(spec, page, cursor);
-                String responseBody = executeOnce(client, spec, targetUrl);
+                int indexValue = effectiveSpec.paginationMode() == PaginationMode.OFFSET ? offset : page;
+                String targetUrl = buildPageUrl(effectiveSpec, indexValue, cursor);
+                if (policy != null) {
+                    policy.authorize(targetUrl);
+                }
+                String responseBody = executeOnce(client, effectiveSpec, targetUrl);
                 JsonNode root = MAPPER.readTree(responseBody);
-                JsonNode recordsNode = navigate(root, spec.recordsPath());
+                JsonNode recordsNode = navigate(root, effectiveSpec.recordsPath());
                 if (recordsNode == null || !recordsNode.isArray() || recordsNode.isEmpty()) {
                     break;
                 }
@@ -90,20 +131,94 @@ public final class HttpSourceV2Executor {
                         allRows.add(row);
                     }
                 }
-                if (spec.paginationMode() == null || spec.paginationMode() == PaginationMode.NONE) {
+                if (effectiveSpec.paginationMode() == null || effectiveSpec.paginationMode() == PaginationMode.NONE) {
                     break;
                 }
-                if (spec.paginationMode() == PaginationMode.PAGE_NUMBER) {
-                    if (spec.pageSize() > 0 && recordsNode.size() < spec.pageSize()) break;
+                if (effectiveSpec.paginationMode() == PaginationMode.PAGE_NUMBER) {
+                    if (effectiveSpec.pageSize() > 0 && recordsNode.size() < effectiveSpec.pageSize()) break;
                     page++;
-                } else if (spec.paginationMode() == PaginationMode.CURSOR) {
-                    JsonNode nextNode = navigate(root, spec.nextCursorPath());
+                } else if (effectiveSpec.paginationMode() == PaginationMode.OFFSET) {
+                    int step = effectiveSpec.pageSize() > 0 ? effectiveSpec.pageSize() : recordsNode.size();
+                    if (effectiveSpec.pageSize() > 0 && recordsNode.size() < effectiveSpec.pageSize()) break;
+                    offset += step;
+                } else if (effectiveSpec.paginationMode() == PaginationMode.CURSOR) {
+                    JsonNode nextNode = navigate(root, effectiveSpec.nextCursorPath());
                     if (nextNode == null || nextNode.isNull() || nextNode.asText().isBlank()) break;
                     cursor = nextNode.asText();
                 }
             }
         }
         return allRows;
+    }
+
+    private org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager buildPinnedManagerIfApplicable(
+            String url, HttpEndpointPolicy policy) throws IOException {
+        if (policy == null) {
+            return org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder.create().build();
+        }
+        HttpEndpointPolicy.ValidatedTarget validated = policy.authorize(url);
+        java.net.InetAddress pinned = validated.pinnedAddresses().get(0);
+        String expectedHost = validated.uri().getHost();
+        return org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManagerBuilder.create()
+                .setDnsResolver(new org.apache.hc.client5.http.DnsResolver() {
+                    @Override
+                    public java.net.InetAddress[] resolve(String host) throws java.net.UnknownHostException {
+                        if (expectedHost != null && expectedHost.equalsIgnoreCase(host)) {
+                            return new java.net.InetAddress[] { pinned };
+                        }
+                        return java.net.InetAddress.getAllByName(host);
+                    }
+
+                    @Override
+                    public String resolveCanonicalHostname(String host) {
+                        return host;
+                    }
+                })
+                .build();
+    }
+
+    private RequestSpec resolveOAuth2IfNeeded(
+            CloseableHttpClient client, RequestSpec spec, HttpEndpointPolicy policy) throws IOException {
+        if (spec.authType() != AuthType.OAUTH2) {
+            return spec;
+        }
+        if (spec.oauthTokenUrl() == null || spec.oauthTokenUrl().isBlank()) {
+            throw new IOException("HTTP_SOURCE_OAUTH2_TOKEN_URL_MISSING");
+        }
+        com.sqlmanager.etl.runtime.WorkerNetworkGuard.validateHttpUrl(spec.oauthTokenUrl(), "HTTP_SOURCE_OAUTH2");
+        if (policy != null) {
+            policy.authorize(spec.oauthTokenUrl());
+        }
+        String clientId = spec.authUsername() != null ? spec.authUsername() : "";
+        String clientSecret = spec.authPassword() != null ? spec.authPassword() : "";
+        if (clientId.isEmpty() && spec.authToken() != null && spec.authToken().contains(":")) {
+            int idx = spec.authToken().indexOf(':');
+            clientId = spec.authToken().substring(0, idx);
+            clientSecret = spec.authToken().substring(idx + 1);
+        }
+        HttpPost post = new HttpPost(spec.oauthTokenUrl());
+        String form = "grant_type=client_credentials&client_id=" + enc(clientId)
+                + "&client_secret=" + enc(clientSecret);
+        post.setEntity(new StringEntity(form, ContentType.APPLICATION_FORM_URLENCODED));
+        String tokenBody = client.execute(post, resp -> {
+            int code = resp.getCode();
+            String b = resp.getEntity() == null ? "" : readBoundedBody(resp.getEntity());
+            if (code < 200 || code >= 300) {
+                throw new IOException("HTTP_SOURCE_OAUTH2_STATUS_" + code);
+            }
+            return b;
+        });
+        JsonNode tokenJson = MAPPER.readTree(tokenBody);
+        String accessToken = tokenJson.path("access_token").asText("");
+        if (accessToken.isBlank()) {
+            throw new IOException("HTTP_SOURCE_OAUTH2_NO_ACCESS_TOKEN");
+        }
+        return new RequestSpec(
+                spec.url(), spec.method(), spec.headers(), spec.requestBody(),
+                AuthType.BEARER, accessToken, null, null, spec.apiKeyName(), spec.apiKeyLocation(),
+                spec.paginationMode(), spec.pageParam(), spec.sizeParam(), spec.startPage(), spec.pageSize(),
+                spec.cursorParam(), spec.nextCursorPath(), spec.maxPages(), spec.recordsPath(),
+                spec.timeoutSeconds(), spec.oauthTokenUrl());
     }
 
     private String buildPageUrl(RequestSpec spec, int page, String cursor) {
@@ -115,9 +230,11 @@ public final class HttpSourceV2Executor {
                     .append(enc(spec.apiKeyName())).append('=').append(enc(spec.authToken() == null ? "" : spec.authToken()));
             hasQuery = true;
         }
-        if (spec.paginationMode() == PaginationMode.PAGE_NUMBER) {
-            String pp = spec.pageParam() != null && !spec.pageParam().isBlank() ? spec.pageParam() : "page";
-            String sp = spec.sizeParam() != null && !spec.sizeParam().isBlank() ? spec.sizeParam() : "size";
+        if (spec.paginationMode() == PaginationMode.PAGE_NUMBER || spec.paginationMode() == PaginationMode.OFFSET) {
+            String defaultPage = spec.paginationMode() == PaginationMode.OFFSET ? "offset" : "page";
+            String defaultSize = spec.paginationMode() == PaginationMode.OFFSET ? "limit" : "size";
+            String pp = spec.pageParam() != null && !spec.pageParam().isBlank() ? spec.pageParam() : defaultPage;
+            String sp = spec.sizeParam() != null && !spec.sizeParam().isBlank() ? spec.sizeParam() : defaultSize;
             sb.append(hasQuery ? '&' : '?').append(enc(pp)).append('=').append(page);
             hasQuery = true;
             if (spec.pageSize() > 0) {
@@ -191,7 +308,7 @@ public final class HttpSourceV2Executor {
                     req.setHeader(spec.apiKeyName(), spec.authToken() == null ? "" : spec.authToken());
                 }
             }
-            case NONE -> { }
+            case OAUTH2, NONE -> { }
         }
     }
 

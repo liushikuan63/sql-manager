@@ -17,6 +17,6 @@ describe('P6 Alert Center and Observability routes & API', () => {
     expect(typeof observabilityApi.getDashboardTrends).toBe('function')
     expect(typeof observabilityApi.getScheduleDag).toBe('function')
     expect(typeof observabilityApi.getPrometheusMetrics).toBe('function')
-    expect(observabilityApi.getRunLogsStreamUrl('run-1')).toBe('/api/observability/runs/run-1/logs/stream')
+    expect(observabilityApi.getRunLogsStreamUrl('run-1')).toBe('/sql-manager/api/observability/runs/run-1/logs/stream')
   })
 })

@@ -57,15 +57,22 @@ final class OutboundSinkExecutor {
         return "KAFKA_SINK".equals(kind) || "RABBITMQ_SINK".equals(kind)
                 || "ROCKETMQ_SINK".equals(kind) || "HTTP_SINK".equals(kind)
                 || "ELASTICSEARCH_SINK".equals(kind) || "REDIS_SINK".equals(kind)
-                || "OBJECT_STORAGE_SINK".equals(kind);
+                || "MONGODB_SINK".equals(kind) || "OBJECT_STORAGE_SINK".equals(kind);
     }
 
     ExecutionResult execute(String nodeId, String sinkKind, JsonNode config, RecordSchema schema,
                             RecordSource source, JdbcBudgets budgets, ExecutionHooks hooks,
                             long started, NodeMetrics metrics) {
-        int batchSize = config.has("batchSize") ? Math.max(1, Math.min(500, config.get("batchSize").asInt(100))) : 100;
-        String keyField = config.has("keyField") && !config.get("keyField").isNull()
-                ? config.get("keyField").asText("") : "";
+        return execute(nodeId, sinkKind, config, schema, source, budgets, hooks, started, metrics, Map.of());
+    }
+
+    ExecutionResult execute(String nodeId, String sinkKind, JsonNode config, RecordSchema schema,
+                            RecordSource source, JdbcBudgets budgets, ExecutionHooks hooks,
+                            long started, NodeMetrics metrics, Map<String, String> secrets) {
+        JsonNode runtimeConfig = applySecrets(sinkKind, config, secrets);
+        int batchSize = runtimeConfig.has("batchSize") ? Math.max(1, Math.min(500, runtimeConfig.get("batchSize").asInt(100))) : 100;
+        String keyField = runtimeConfig.has("keyField") && !runtimeConfig.get("keyField").isNull()
+                ? runtimeConfig.get("keyField").asText("") : "";
         int keyIndex = -1;
         if (!keyField.isEmpty()) {
             for (int i = 0; i < schema.size(); i++) {
@@ -77,13 +84,15 @@ final class OutboundSinkExecutor {
         }
         final int resolvedKeyIndex = keyIndex;
         boolean isObjectStorage = "OBJECT_STORAGE_SINK".equals(sinkKind);
-        boolean hasBatchPlaceholder = isObjectStorage && config.path("uri").asText("").contains("{batch}");
+        boolean hasBatchPlaceholder = isObjectStorage && runtimeConfig.path("uri").asText("").contains("{batch}");
         final long maxSingleObjectBytes = 16L * 1024L * 1024L;
         int[] batchNo = {0};
+        List<List<OutboundTransport.Message>> pendingBatches = new ArrayList<>();
         List<OutboundTransport.Message> buffer = new ArrayList<>(batchSize);
         long[] readRows = {0L};
         long[] sentRows = {0L};
         long[] valueBytes = {0L};
+        boolean commitStarted = false;
         try (RecordSource owned = source) {
             owned.read(row -> {
                 if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
@@ -101,35 +110,102 @@ final class OutboundSinkExecutor {
                 }
                 buffer.add(new OutboundTransport.Message(key, payload));
                 if (buffer.size() >= batchSize && (!isObjectStorage || hasBatchPlaceholder)) {
-                    JsonNode batchConfig = hasBatchPlaceholder
-                            ? withResolvedBatchUri(config, ++batchNo[0])
-                            : config;
-                    transport.sendBatch(sinkKind, batchConfig, List.copyOf(buffer));
-                    sentRows[0] += buffer.size();
-                    if (metrics != null) metrics.record(nodeId, NodeMetrics.Outcome.OUTPUT, buffer.size(), null);
+                    pendingBatches.add(List.copyOf(buffer));
                     buffer.clear();
                 }
             });
             if (!buffer.isEmpty()) {
-                hooks.checkMayWrite();
-                JsonNode batchConfig = hasBatchPlaceholder
-                        ? withResolvedBatchUri(config, ++batchNo[0])
-                        : config;
-                transport.sendBatch(sinkKind, batchConfig, List.copyOf(buffer));
-                sentRows[0] += buffer.size();
-                if (metrics != null) metrics.record(nodeId, NodeMetrics.Outcome.OUTPUT, buffer.size(), null);
+                pendingBatches.add(List.copyOf(buffer));
                 buffer.clear();
             }
+            hooks.checkMayWrite();
+            ExecutionHooks.CommitDecision decision = hooks.beforeCommit();
+            if (decision == ExecutionHooks.CommitDecision.REJECTED) {
+                hooks.afterRollback();
+                return failed(FailureCode.CANCELLED, readRows[0], 0L, valueBytes[0], started);
+            }
+            if (decision != ExecutionHooks.CommitDecision.ACKNOWLEDGED) {
+                try { hooks.outcomeUnknown(); } catch (Exception ignored) { }
+                long elapsed = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
+                return new ExecutionResult(ExecutionResult.Status.COMMIT_OUTCOME_UNKNOWN, FailureCode.COMMIT_ACK_FAILED,
+                        ExecutionResult.TargetState.UNKNOWN, readRows[0], 0L, valueBytes[0], elapsed);
+            }
+            commitStarted = true;
+            for (List<OutboundTransport.Message> batch : pendingBatches) {
+                if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                hooks.checkMayWrite();
+                JsonNode batchConfig = hasBatchPlaceholder
+                        ? withResolvedBatchUri(runtimeConfig, ++batchNo[0])
+                        : runtimeConfig;
+                transport.sendBatch(sinkKind, batchConfig, batch);
+                sentRows[0] += batch.size();
+                if (metrics != null) metrics.record(nodeId, NodeMetrics.Outcome.OUTPUT, batch.size(), null);
+            }
+            hooks.afterCommit();
             long elapsed = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
             return new ExecutionResult(ExecutionResult.Status.SUCCEEDED, FailureCode.NONE,
                     ExecutionResult.TargetState.COMMITTED, readRows[0], sentRows[0], valueBytes[0], elapsed);
         } catch (ExecutionHooks.Halt halt) {
-            return failed(halt.code(), readRows[0], sentRows[0], valueBytes[0], started);
+            if (commitStarted) {
+                try { hooks.outcomeUnknown(); } catch (Exception ignored) { }
+                long elapsed = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
+                return new ExecutionResult(ExecutionResult.Status.COMMIT_OUTCOME_UNKNOWN, halt.code(),
+                        ExecutionResult.TargetState.UNKNOWN, readRows[0], sentRows[0], valueBytes[0], elapsed);
+            }
+            try { hooks.afterRollback(); } catch (Exception ignored) { }
+            return failed(halt.code(), readRows[0], 0L, valueBytes[0], started);
         } catch (RecordSource.LimitExceeded limit) {
-            return failed(limit.code(), readRows[0], sentRows[0], valueBytes[0], started);
+            try { hooks.afterRollback(); } catch (Exception ignored) { }
+            return failed(limit.code(), readRows[0], 0L, valueBytes[0], started);
         } catch (Exception failure) {
-            return failed(FailureCode.COMMIT_FAILED, readRows[0], sentRows[0], valueBytes[0], started);
+            if (commitStarted) {
+                try { hooks.outcomeUnknown(); } catch (Exception ignored) { }
+                long elapsed = Math.max(0L, (System.nanoTime() - started) / 1_000_000L);
+                return new ExecutionResult(ExecutionResult.Status.COMMIT_OUTCOME_UNKNOWN, FailureCode.COMMIT_FAILED,
+                        ExecutionResult.TargetState.UNKNOWN, readRows[0], sentRows[0], valueBytes[0], elapsed);
+            }
+            try { hooks.afterRollback(); } catch (Exception ignored) { }
+            return failed(FailureCode.COMMIT_FAILED, readRows[0], 0L, valueBytes[0], started);
         }
+    }
+
+    static JsonNode applySecrets(String sinkKind, JsonNode config, Map<String, String> secrets) {
+        if (config == null || !config.isObject() || secrets == null || secrets.isEmpty()) return config;
+        String ref = config.path("secretRef").asText("").trim();
+        if (ref.isEmpty()) return config;
+        String secretValue = secrets.get(ref);
+        if (secretValue == null || secretValue.isEmpty()) return config;
+        ObjectNode copy = ((ObjectNode) config).deepCopy();
+        if ("REDIS_SINK".equals(sinkKind)) {
+            copy.put("_resolvedSecret", secretValue);
+            return copy;
+        }
+        if ("RABBITMQ_SINK".equals(sinkKind)) {
+            String auth = secretValue.regionMatches(true, 0, "Basic ", 0, 6)
+                    ? secretValue
+                    : secretValue.contains(":")
+                    ? "Basic " + Base64.getEncoder().encodeToString(secretValue.getBytes(StandardCharsets.UTF_8))
+                    : "Bearer " + secretValue;
+            copy.put("_resolvedAuthHeader", auth);
+            return copy;
+        }
+        if ("KAFKA_SINK".equals(sinkKind) || "ROCKETMQ_SINK".equals(sinkKind)) {
+            String auth = secretValue.contains(" ") ? secretValue : "Bearer " + secretValue;
+            copy.put("_resolvedAuthHeader", auth);
+            return copy;
+        }
+        // HTTP_SINK, ELASTICSEARCH_SINK, OBJECT_STORAGE_SINK
+        if ("OBJECT_STORAGE_SINK".equals(sinkKind)) {
+            copy.put("_resolvedSecret", secretValue);
+        }
+        String existing = resolveAuthHeader(copy);
+        if (existing.isEmpty()) {
+            ObjectNode headers = copy.has("headers") && copy.get("headers").isObject()
+                    ? (ObjectNode) copy.get("headers") : copy.putObject("headers");
+            String auth = secretValue.contains(" ") ? secretValue : "Bearer " + secretValue;
+            headers.put("Authorization", auth);
+        }
+        return copy;
     }
 
     private static ExecutionResult failed(FailureCode code, long readRows, long sentRows, long valueBytes, long started) {
@@ -172,6 +248,7 @@ final class OutboundSinkExecutor {
             case "ROCKETMQ_SINK" -> sendRocketMq(config, batch);
             case "ELASTICSEARCH_SINK" -> sendElasticsearch(config, batch);
             case "REDIS_SINK" -> sendRedis(config, batch);
+            case "MONGODB_SINK" -> sendMongoDb(config, batch);
             case "OBJECT_STORAGE_SINK" -> sendObjectStorage(config, batch);
             default -> throw new IOException("UNSUPPORTED_OUTBOUND_SINK: " + sinkKind);
         }
@@ -230,8 +307,9 @@ final class OutboundSinkExecutor {
         int ttlSeconds = config.path("ttlSeconds").asInt(0);
         int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(15)) * 1000;
         List<Map<String, Object>> docs = toDocList(batch);
+        String authSecret = config.path("_resolvedSecret").asText("");
         int written = com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeRedisBatch(
-                host, port, keyPrefix, keyField, ttlSeconds, docs, timeoutMs);
+                host, port, keyPrefix, keyField, ttlSeconds, docs, timeoutMs, authSecret.isEmpty() ? null : authSecret);
         if (written != docs.size()) {
             throw new IOException("REDIS_SINK skipped " + (docs.size() - written)
                     + " rows with null keyField '" + keyField + "'");
@@ -245,21 +323,45 @@ final class OutboundSinkExecutor {
         return copy;
     }
 
+    private static void sendMongoDb(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
+        String dataApiUrl = config.path("dataApiUrl").asText(config.path("endpointUrl").asText(""));
+        String database = config.path("database").asText("");
+        String collection = config.path("collection").asText("");
+        String authHeader = resolveAuthHeader(config);
+        int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(15)) * 1000;
+        com.sqlmanager.etl.connector.nosql.NonRelationalEtlSink.writeMongoDbBatch(
+                dataApiUrl, database, collection, toDocList(batch), authHeader, timeoutMs);
+    }
+
     private static void sendObjectStorage(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
         String targetUri = config.path("uri").asText("");
         com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.StorageLocation loc =
                 com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.parseUri(targetUri);
-        if (loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTP
-                && loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTPS) {
-            throw new IOException("OBJECT_STORAGE_SINK only permits http:// or https:// endpoints; local paths are forbidden");
-        }
         StringBuilder ndjson = new StringBuilder();
         for (OutboundTransport.Message msg : batch) {
             ndjson.append(msg.payload()).append('\n');
         }
         byte[] payload = ndjson.toString().getBytes(StandardCharsets.UTF_8);
-        String authHeader = resolveAuthHeader(config);
         int timeoutMs = Math.max(1, config.path("timeoutSeconds").asInt(30)) * 1000;
+        if (loc.scheme() == com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.S3
+                || loc.scheme() == com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.MINIO
+                || loc.scheme() == com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.OSS) {
+            String endpoint = config.path("endpointUrl").asText("");
+            String region = config.path("region").asText("us-east-1");
+            String accessKey = config.path("accessKey").asText("");
+            String secretKey = config.path("secretKey").asText(config.path("_resolvedSecret").asText(""));
+            com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.S3Credentials creds =
+                    new com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.S3Credentials(
+                            endpoint, region, accessKey, secretKey);
+            com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.putS3Object(
+                    targetUri, creds, payload, "application/x-ndjson", timeoutMs);
+            return;
+        }
+        if (loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTP
+                && loc.scheme() != com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.Scheme.HTTPS) {
+            throw new IOException("OBJECT_STORAGE_SINK only permits http://, https://, s3://, minio://, or oss:// endpoints; local paths are forbidden");
+        }
+        String authHeader = resolveAuthHeader(config);
         com.sqlmanager.etl.connector.file.RemoteObjectStorageClient.putObject(
                 targetUri, payload, "application/x-ndjson", authHeader, timeoutMs);
     }
@@ -344,49 +446,59 @@ final class OutboundSinkExecutor {
         String bootstrap = config.path("bootstrapServers").asText("");
         String topic = config.path("topic").asText("");
         int timeoutSeconds = Math.max(1, Math.min(300, config.path("timeoutSeconds").asInt(30)));
-        // Support Kafka REST Proxy directly when bootstrapServers is an HTTP(S) URL
-        if (bootstrap.startsWith("http://") || bootstrap.startsWith("https://")) {
-            String base = bootstrap.endsWith("/") ? bootstrap.substring(0, bootstrap.length() - 1) : bootstrap;
-            ObjectNode restPayload = WorkerJson.JSON.createObjectNode();
-            ArrayNode records = restPayload.putArray("records");
-            for (OutboundTransport.Message msg : batch) {
-                ObjectNode rec = records.addObject();
-                if (msg.key() != null) rec.put("key", msg.key());
-                rec.set("value", WorkerJson.JSON.readTree(msg.payload()));
-            }
-            postJson(base + "/topics/" + topic, restPayload.toString(), timeoutSeconds, "application/vnd.kafka.json.v2+json");
-            return;
+        if (!bootstrap.startsWith("http://") && !bootstrap.startsWith("https://")) {
+            throw new IOException("ETL_MQ_HTTP_BRIDGE_REQUIRED: KAFKA_SINK requires an http(s):// Kafka REST Proxy endpoint; raw TCP framing is disabled");
         }
-        // Fallback TCP connectivity + JSON-lines framing to first bootstrap broker
-        String firstBroker = bootstrap.split(",")[0].trim();
-        String[] hp = firstBroker.split(":");
-        String host = hp[0];
-        int port = hp.length > 1 ? Integer.parseInt(hp[1]) : 9092;
-        sendTcpFrames(host, port, timeoutSeconds, "KAFKA", topic, batch);
+        String base = bootstrap.endsWith("/") ? bootstrap.substring(0, bootstrap.length() - 1) : bootstrap;
+        ObjectNode restPayload = WorkerJson.JSON.createObjectNode();
+        ArrayNode records = restPayload.putArray("records");
+        for (OutboundTransport.Message msg : batch) {
+            ObjectNode rec = records.addObject();
+            if (msg.key() != null) rec.put("key", msg.key());
+            rec.set("value", WorkerJson.JSON.readTree(msg.payload()));
+        }
+        String respBody = postJson(base + "/topics/" + topic, restPayload.toString(), timeoutSeconds,
+                "application/vnd.kafka.json.v2+json", config.path("_resolvedAuthHeader").asText(""));
+        if (!respBody.isBlank()) {
+            JsonNode root = WorkerJson.JSON.readTree(respBody);
+            JsonNode offsets = root.path("offsets");
+            if (offsets.isArray()) {
+                for (JsonNode off : offsets) {
+                    if (off.has("error_code") && !off.get("error_code").isNull() && off.get("error_code").asInt(0) != 0) {
+                        throw new IOException("ETL_MQ_ACK_REJECTED: Kafka REST Proxy returned error_code=" + off.get("error_code").asInt());
+                    }
+                }
+            }
+        }
     }
 
     private static void sendRabbitMq(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
         String host = config.path("host").asText("");
-        int port = config.path("port").asInt(5672);
         String vhost = config.path("virtualHost").asText("/");
         String exchange = config.path("exchange").asText("");
         String routingKey = config.path("routingKey").asText("");
         int timeoutSeconds = Math.max(1, Math.min(300, config.path("timeoutSeconds").asInt(30)));
-        if (host.startsWith("http://") || host.startsWith("https://")) {
-            String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
-            String encodedVhost = "/".equals(vhost) ? "%2F" : vhost;
-            String url = base + "/api/exchanges/" + encodedVhost + "/" + exchange + "/publish";
-            for (OutboundTransport.Message msg : batch) {
-                ObjectNode body = WorkerJson.JSON.createObjectNode();
-                body.putObject("properties");
-                body.put("routing_key", routingKey);
-                body.put("payload", msg.payload());
-                body.put("payload_encoding", "string");
-                postJson(url, body.toString(), timeoutSeconds, "application/json");
-            }
-            return;
+        if (!host.startsWith("http://") && !host.startsWith("https://")) {
+            throw new IOException("ETL_MQ_HTTP_BRIDGE_REQUIRED: RABBITMQ_SINK requires an http(s):// RabbitMQ Management HTTP API endpoint; raw TCP framing is disabled");
         }
-        sendTcpFrames(host, port, timeoutSeconds, "RABBITMQ", exchange + ":" + routingKey, batch);
+        String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
+        String encodedVhost = "/".equals(vhost) ? "%2F" : vhost;
+        String url = base + "/api/exchanges/" + encodedVhost + "/" + exchange + "/publish";
+        for (OutboundTransport.Message msg : batch) {
+            ObjectNode body = WorkerJson.JSON.createObjectNode();
+            body.putObject("properties");
+            body.put("routing_key", routingKey);
+            body.put("payload", msg.payload());
+            body.put("payload_encoding", "string");
+            String respBody = postJson(url, body.toString(), timeoutSeconds, "application/json",
+                    config.path("_resolvedAuthHeader").asText(""));
+            if (!respBody.isBlank()) {
+                JsonNode root = WorkerJson.JSON.readTree(respBody);
+                if (root.has("routed") && !root.get("routed").asBoolean(true)) {
+                    throw new IOException("ETL_MQ_ACK_REJECTED: RabbitMQ publish returned routed=false");
+                }
+            }
+        }
     }
 
     private static void sendRocketMq(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
@@ -394,28 +506,33 @@ final class OutboundSinkExecutor {
         String topic = config.path("topic").asText("");
         String tag = config.path("tag").asText("");
         int timeoutSeconds = Math.max(1, Math.min(300, config.path("timeoutSeconds").asInt(30)));
-        if (namesrv.startsWith("http://") || namesrv.startsWith("https://")) {
-            String base = namesrv.endsWith("/") ? namesrv.substring(0, namesrv.length() - 1) : namesrv;
-            ObjectNode body = WorkerJson.JSON.createObjectNode();
-            body.put("topic", topic);
-            if (!tag.isEmpty()) body.put("tag", tag);
-            ArrayNode msgs = body.putArray("messages");
-            for (OutboundTransport.Message msg : batch) {
-                ObjectNode m = msgs.addObject();
-                if (msg.key() != null) m.put("key", msg.key());
-                m.put("body", msg.payload());
-            }
-            postJson(base + "/topics/" + topic + "/messages", body.toString(), timeoutSeconds, "application/json");
-            return;
+        if (!namesrv.startsWith("http://") && !namesrv.startsWith("https://")) {
+            throw new IOException("ETL_MQ_HTTP_BRIDGE_REQUIRED: ROCKETMQ_SINK requires an http(s):// RocketMQ HTTP Bridge endpoint; raw TCP framing is disabled");
         }
-        String first = namesrv.split(";")[0].split(",")[0].trim();
-        String[] hp = first.split(":");
-        String host = hp[0];
-        int port = hp.length > 1 ? Integer.parseInt(hp[1]) : 9876;
-        sendTcpFrames(host, port, timeoutSeconds, "ROCKETMQ", topic, batch);
+        String base = namesrv.endsWith("/") ? namesrv.substring(0, namesrv.length() - 1) : namesrv;
+        ObjectNode body = WorkerJson.JSON.createObjectNode();
+        body.put("topic", topic);
+        if (!tag.isEmpty()) body.put("tag", tag);
+        ArrayNode msgs = body.putArray("messages");
+        for (OutboundTransport.Message msg : batch) {
+            ObjectNode m = msgs.addObject();
+            if (msg.key() != null) m.put("key", msg.key());
+            m.put("body", msg.payload());
+        }
+        String respBody = postJson(base + "/topics/" + topic + "/messages", body.toString(), timeoutSeconds,
+                "application/json", config.path("_resolvedAuthHeader").asText(""));
+        if (!respBody.isBlank()) {
+            JsonNode root = WorkerJson.JSON.readTree(respBody);
+            if (root.has("success") && !root.get("success").asBoolean(true)) {
+                throw new IOException("ETL_MQ_ACK_REJECTED: RocketMQ HTTP bridge returned success=false");
+            }
+            if (root.has("error") && !root.get("error").isNull() && !root.get("error").asText("").isBlank()) {
+                throw new IOException("ETL_MQ_ACK_REJECTED: RocketMQ HTTP bridge error=" + root.get("error").asText());
+            }
+        }
     }
 
-    private static void postJson(String url, String jsonBody, int timeoutSeconds, String mime) throws IOException {
+    private static String postJson(String url, String jsonBody, int timeoutSeconds, String mime, String authHeader) throws IOException {
         URI uri = URI.create(url);
         validateOutboundHttpHost(uri);
         RequestConfig reqCfg = RequestConfig.custom()
@@ -427,35 +544,19 @@ final class OutboundSinkExecutor {
                 .setDefaultRequestConfig(reqCfg)
                 .build()) {
             HttpPost post = new HttpPost(uri);
+            if (authHeader != null && !authHeader.isEmpty()) {
+                post.setHeader("Authorization", authHeader);
+            }
             post.setEntity(new StringEntity(jsonBody, ContentType.create(mime, StandardCharsets.UTF_8)));
-            int status = client.execute(post, response -> {
+            return client.execute(post, response -> {
                 int code = response.getCode();
-                if (response.getEntity() != null) EntityUtils.consumeQuietly(response.getEntity());
-                return code;
+                String respStr = response.getEntity() != null
+                        ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8) : "";
+                if (code < 200 || code >= 300) {
+                    throw new IOException("OUTBOUND_HTTP_STATUS_" + code);
+                }
+                return respStr;
             });
-            if (status < 200 || status >= 300) {
-                throw new IOException("OUTBOUND_HTTP_STATUS_" + status);
-            }
-        }
-    }
-
-    private static void sendTcpFrames(String host, int port, int timeoutSeconds, String protocol, String target,
-                                      List<OutboundTransport.Message> batch) throws IOException {
-        WorkerNetworkGuard.validateHost(host, "OUTBOUND_TCP_SINK");
-        int timeoutMs = timeoutSeconds * 1000;
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(host, port), timeoutMs);
-            socket.setSoTimeout(timeoutMs);
-            OutputStream out = socket.getOutputStream();
-            for (OutboundTransport.Message msg : batch) {
-                ObjectNode frame = WorkerJson.JSON.createObjectNode();
-                frame.put("protocol", protocol);
-                frame.put("target", target);
-                if (msg.key() != null) frame.put("key", msg.key());
-                frame.put("payload", msg.payload());
-                out.write((frame.toString() + "\n").getBytes(StandardCharsets.UTF_8));
-            }
-            out.flush();
         }
     }
 

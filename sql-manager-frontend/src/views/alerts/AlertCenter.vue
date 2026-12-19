@@ -10,15 +10,19 @@
 
     <el-tabs v-model="activeTab" type="border-card">
       <el-tab-pane :label="t('alerts.channelsTab')" name="channels">
-        <div class="toolbar">
+        <div v-if="userStore.canOperate" class="toolbar">
           <el-button type="primary" size="small" @click="openChannelDialog()">
             {{ t('alerts.addChannel') }}
           </el-button>
         </div>
-        <el-table :data="channels" border size="small">
+        <el-table v-loading="loading" :data="channels" border size="small">
           <el-table-column prop="name" :label="t('alerts.channelName')" min-width="160" />
-          <el-table-column prop="channelType" :label="t('alerts.channelType')" width="130" />
-          <el-table-column :label="t('alerts.endpoint')" min-width="240">
+          <el-table-column prop="channelType" :label="t('alerts.channelType')" width="130">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain">{{ channelTypeLabel(row.channelType) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column :label="t('alerts.endpoint')" min-width="240" show-overflow-tooltip>
             <template #default="{ row }">
               {{ row.config?.webhookUrl || row.config?.to || '-' }}
             </template>
@@ -30,7 +34,7 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column :label="t('alerts.actions')" width="180">
+          <el-table-column v-if="userStore.canOperate" :label="t('alerts.actions')" width="180">
             <template #default="{ row }">
               <el-button link type="primary" size="small" @click="handleTestChannel(row)">
                 {{ t('alerts.testSend') }}
@@ -40,44 +44,66 @@
               </el-button>
             </template>
           </el-table-column>
+          <template #empty>
+            <el-empty :description="t('alerts.emptyChannels')" :image-size="64" />
+          </template>
         </el-table>
       </el-tab-pane>
 
       <el-tab-pane :label="t('alerts.rulesTab')" name="rules">
-        <div class="toolbar">
+        <div v-if="userStore.canOperate" class="toolbar">
           <el-button type="primary" size="small" @click="openRuleDialog()">
             {{ t('alerts.addRule') }}
           </el-button>
         </div>
-        <el-table :data="rules" border size="small">
+        <el-table v-loading="loading" :data="rules" border size="small">
           <el-table-column prop="name" :label="t('alerts.ruleName')" min-width="160" />
-          <el-table-column prop="scopeType" :label="t('alerts.scope')" width="120" />
-          <el-table-column prop="eventType" :label="t('alerts.eventType')" width="160" />
+          <el-table-column prop="scopeType" :label="t('alerts.scope')" width="150">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain">{{ scopeTypeLabel(row.scopeType) }}</el-tag>
+              <span v-if="row.scopeId" class="scope-id-hint"> ({{ row.scopeId }})</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="eventType" :label="t('alerts.eventType')" width="160">
+            <template #default="{ row }">{{ eventTypeLabel(row.eventType) }}</template>
+          </el-table-column>
           <el-table-column prop="cooldownSeconds" :label="t('alerts.cooldown')" width="110" />
-          <el-table-column :label="t('alerts.actions')" width="110">
+          <el-table-column v-if="userStore.canOperate" :label="t('alerts.actions')" width="110">
             <template #default="{ row }">
               <el-button link type="danger" size="small" @click="handleDeleteRule(row)">
                 {{ t('alerts.delete') }}
               </el-button>
             </template>
           </el-table-column>
+          <template #empty>
+            <el-empty :description="t('alerts.emptyRules')" :image-size="64" />
+          </template>
         </el-table>
       </el-tab-pane>
 
       <el-tab-pane :label="t('alerts.deliveriesTab')" name="deliveries">
-        <el-table :data="deliveries" border size="small">
-          <el-table-column prop="eventType" :label="t('alerts.eventType')" width="150" />
-          <el-table-column prop="channelId" :label="t('alerts.channelId')" width="150" />
+        <el-table v-loading="loading" :data="deliveries" border size="small">
+          <el-table-column prop="eventType" :label="t('alerts.eventType')" width="150">
+            <template #default="{ row }">{{ eventTypeLabel(row.eventType) }}</template>
+          </el-table-column>
+          <el-table-column prop="channelId" :label="t('alerts.channelId')" min-width="150">
+            <template #default="{ row }">{{ channelNameById(row.channelId) }}</template>
+          </el-table-column>
           <el-table-column prop="status" :label="t('alerts.status')" width="170">
             <template #default="{ row }">
               <el-tag :type="row.status === 'SENT' ? 'success' : row.status === 'SUPPRESSED_COOLDOWN' ? 'warning' : 'danger'" size="small">
-                {{ row.status }}
+                {{ deliveryStatusLabel(row.status) }}
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="httpStatus" label="HTTP" width="80" />
-          <el-table-column prop="errorMessage" :label="t('alerts.detail')" min-width="200" />
-          <el-table-column prop="deliveredAt" :label="t('alerts.time')" width="180" />
+          <el-table-column prop="httpStatus" :label="t('alerts.httpStatus')" width="90" />
+          <el-table-column prop="errorMessage" :label="t('alerts.detail')" min-width="200" show-overflow-tooltip />
+          <el-table-column prop="deliveredAt" :label="t('alerts.time')" width="180">
+            <template #default="{ row }">{{ formatTime(row.deliveredAt) }}</template>
+          </el-table-column>
+          <template #empty>
+            <el-empty :description="t('alerts.emptyDeliveries')" :image-size="64" />
+          </template>
         </el-table>
       </el-tab-pane>
     </el-tabs>
@@ -89,14 +115,32 @@
         </el-form-item>
         <el-form-item :label="t('alerts.channelType')">
           <el-select v-model="channelForm.channelType" style="width: 100%">
-            <el-option v-for="ct in channelTypes" :key="ct" :label="ct" :value="ct" />
+            <el-option v-for="ct in channelTypes" :key="ct" :label="channelTypeLabel(ct)" :value="ct" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('alerts.endpoint')">
-          <el-input v-model="channelForm.endpoint" placeholder="https://... or ops@example.com" />
+        <el-form-item :label="channelForm.channelType === 'EMAIL' ? t('alerts.recipientEmail') : t('alerts.endpoint')">
+          <el-input v-model="channelForm.endpoint" :placeholder="channelForm.channelType === 'EMAIL' ? t('alerts.recipientPlaceholder') : t('alerts.endpointPlaceholder')" />
         </el-form-item>
-        <el-form-item label="Secret Ref">
-          <el-input v-model="channelForm.secretRef" placeholder="optional secret key" />
+        <template v-if="channelForm.channelType === 'EMAIL'">
+          <el-form-item :label="t('alerts.smtpHost')">
+            <el-input v-model="channelForm.smtpHost" placeholder="smtp.example.com" data-testid="alert-smtp-host" />
+          </el-form-item>
+          <el-form-item :label="t('alerts.smtpPort')">
+            <el-input-number v-model="channelForm.smtpPort" :min="1" :max="65535" data-testid="alert-smtp-port" />
+          </el-form-item>
+          <el-form-item :label="t('alerts.smtpFrom')">
+            <el-input v-model="channelForm.from" placeholder="noreply@example.com" data-testid="alert-smtp-from" />
+          </el-form-item>
+          <el-form-item :label="t('alerts.smtpUser')">
+            <el-input v-model="channelForm.smtpUser" placeholder="alerts@example.com" data-testid="alert-smtp-user" />
+          </el-form-item>
+          <el-form-item :label="t('alerts.smtpSecurity')">
+            <el-checkbox v-model="channelForm.starttls" data-testid="alert-smtp-starttls">STARTTLS</el-checkbox>
+            <el-checkbox v-model="channelForm.ssl" data-testid="alert-smtp-ssl">SSL/TLS</el-checkbox>
+          </el-form-item>
+        </template>
+        <el-form-item :label="t('alerts.secretRef')">
+          <el-input v-model="channelForm.secretRef" :placeholder="t('alerts.secretRefPlaceholder')" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -112,14 +156,17 @@
         </el-form-item>
         <el-form-item :label="t('alerts.scope')">
           <el-select v-model="ruleForm.scopeType" style="width: 100%">
-            <el-option label="GLOBAL" value="GLOBAL" />
-            <el-option label="FLOW" value="FLOW" />
-            <el-option label="SCHEDULE" value="SCHEDULE" />
+            <el-option :label="t('alerts.scopes.GLOBAL')" value="GLOBAL" />
+            <el-option :label="t('alerts.scopes.FLOW')" value="FLOW" />
+            <el-option :label="t('alerts.scopes.SCHEDULE')" value="SCHEDULE" />
           </el-select>
+        </el-form-item>
+        <el-form-item v-if="ruleForm.scopeType !== 'GLOBAL'" :label="t('alerts.scopeId')">
+          <el-input v-model="ruleForm.scopeId" :placeholder="t('alerts.scopeIdPlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('alerts.eventType')">
           <el-select v-model="ruleForm.eventType" style="width: 100%">
-            <el-option v-for="et in eventTypes" :key="et" :label="et" :value="et" />
+            <el-option v-for="et in eventTypes" :key="et" :label="eventTypeLabel(et)" :value="et" />
           </el-select>
         </el-form-item>
         <el-form-item :label="t('alerts.channelsTab')">
@@ -140,12 +187,15 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { alertApi } from '@/api/observability'
+import { useUserStore } from '@/stores/user'
 
 const { t } = useI18n()
+const userStore = useUserStore()
+const loading = ref(false)
 const activeTab = ref('channels')
 const channels = ref([])
 const rules = ref([])
@@ -153,24 +203,76 @@ const deliveries = ref([])
 const channelTypes = ['DINGTALK', 'WECOM', 'FEISHU', 'EMAIL', 'WEBHOOK']
 const eventTypes = ['RUN_FAILED', 'RUN_TIMEOUT', 'REJECT_THRESHOLD', 'WORKER_OFFLINE', 'SLA_BREACH']
 
+const channelMap = computed(() => {
+  const map = new Map()
+  for (const c of channels.value) {
+    if (c?.id) map.set(c.id, c.name || c.id)
+  }
+  return map
+})
+
 const channelDialogVisible = ref(false)
-const channelForm = reactive({ name: '', channelType: 'WEBHOOK', endpoint: '', secretRef: '' })
+const channelForm = reactive({
+  name: '',
+  channelType: 'WEBHOOK',
+  endpoint: '',
+  smtpHost: '',
+  smtpPort: 587,
+  from: '',
+  smtpUser: '',
+  starttls: true,
+  ssl: false,
+  secretRef: ''
+})
 
 const ruleDialogVisible = ref(false)
-const ruleForm = reactive({ name: '', scopeType: 'GLOBAL', eventType: 'RUN_FAILED', channelIds: [], cooldownSeconds: 600 })
+const ruleForm = reactive({ name: '', scopeType: 'GLOBAL', scopeId: '', eventType: 'RUN_FAILED', channelIds: [], cooldownSeconds: 600 })
+
+function channelTypeLabel(ct) {
+  const key = `alerts.channelTypes.${ct}`
+  return t(key) === key ? ct : t(key)
+}
+
+function scopeTypeLabel(scope) {
+  const key = `alerts.scopes.${scope}`
+  return t(key) === key ? scope : t(key)
+}
+
+function eventTypeLabel(et) {
+  const key = `alerts.events.${et}`
+  return t(key) === key ? et : t(key)
+}
+
+function deliveryStatusLabel(status) {
+  const key = `alerts.deliveryStatuses.${status}`
+  return t(key) === key ? status : t(key)
+}
+
+function channelNameById(id) {
+  return channelMap.value.get(id) || id || '-'
+}
+
+function formatTime(value) {
+  if (!value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+}
 
 async function reloadAll() {
+  loading.value = true
   try {
     const [chRes, ruleRes, dlvRes] = await Promise.all([
-      alertApi.listChannels(),
-      alertApi.listRules(),
-      alertApi.listDeliveries(50)
+      alertApi.listChannels({ silent: true }),
+      alertApi.listRules({ silent: true }),
+      alertApi.listDeliveries(50, { silent: true })
     ])
-    channels.value = chRes?.data || chRes || []
-    rules.value = ruleRes?.data || ruleRes || []
-    deliveries.value = dlvRes?.data || dlvRes || []
+    channels.value = Array.isArray(chRes) ? chRes : (chRes?.data || [])
+    rules.value = Array.isArray(ruleRes) ? ruleRes : (ruleRes?.data || [])
+    deliveries.value = Array.isArray(dlvRes) ? dlvRes : (dlvRes?.data || [])
   } catch (e) {
-    ElMessage.error(e?.message || 'Failed to load alert center')
+    ElMessage.error(e?.message || t('alerts.loadFailed'))
+  } finally {
+    loading.value = false
   }
 }
 
@@ -178,6 +280,12 @@ function openChannelDialog() {
   channelForm.name = ''
   channelForm.channelType = 'WEBHOOK'
   channelForm.endpoint = ''
+  channelForm.smtpHost = ''
+  channelForm.smtpPort = 587
+  channelForm.from = ''
+  channelForm.smtpUser = ''
+  channelForm.starttls = true
+  channelForm.ssl = false
   channelForm.secretRef = ''
   channelDialogVisible.value = true
 }
@@ -185,7 +293,15 @@ function openChannelDialog() {
 async function submitChannel() {
   try {
     const config = channelForm.channelType === 'EMAIL'
-      ? { to: channelForm.endpoint }
+      ? {
+          to: channelForm.endpoint,
+          smtpHost: channelForm.smtpHost,
+          smtpPort: channelForm.smtpPort,
+          from: channelForm.from,
+          smtpUser: channelForm.smtpUser,
+          starttls: channelForm.starttls,
+          ssl: channelForm.ssl
+        }
       : { webhookUrl: channelForm.endpoint }
     await alertApi.saveChannel({
       name: channelForm.name,
@@ -193,7 +309,7 @@ async function submitChannel() {
       config,
       secretRef: channelForm.secretRef,
       enabled: true
-    })
+    }, { silent: true })
     channelDialogVisible.value = false
     ElMessage.success(t('alerts.saved'))
     await reloadAll()
@@ -204,9 +320,9 @@ async function submitChannel() {
 
 async function handleTestChannel(row) {
   try {
-    const res = await alertApi.testChannel(row.id)
+    const res = await alertApi.testChannel(row.id, undefined, { silent: true })
     const data = res?.data || res
-    ElMessage.info(`${data?.status || 'DONE'}`)
+    ElMessage.info(deliveryStatusLabel(data?.status || 'SENT'))
     await reloadAll()
   } catch (e) {
     ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
@@ -216,7 +332,7 @@ async function handleTestChannel(row) {
 async function handleDeleteChannel(row) {
   try {
     await ElMessageBox.confirm(t('common.confirmDelete'), t('common.warning'), { type: 'warning' })
-    await alertApi.deleteChannel(row.id)
+    await alertApi.deleteChannel(row.id, { silent: true })
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel') {
@@ -228,6 +344,7 @@ async function handleDeleteChannel(row) {
 function openRuleDialog() {
   ruleForm.name = ''
   ruleForm.scopeType = 'GLOBAL'
+  ruleForm.scopeId = ''
   ruleForm.eventType = 'RUN_FAILED'
   ruleForm.channelIds = []
   ruleForm.cooldownSeconds = 600
@@ -236,7 +353,12 @@ function openRuleDialog() {
 
 async function submitRule() {
   try {
-    await alertApi.saveRule({ ...ruleForm, enabled: true })
+    const payload = {
+      ...ruleForm,
+      scopeId: ruleForm.scopeType === 'GLOBAL' ? null : (ruleForm.scopeId?.trim() || null),
+      enabled: true
+    }
+    await alertApi.saveRule(payload, { silent: true })
     ruleDialogVisible.value = false
     ElMessage.success(t('alerts.saved'))
     await reloadAll()
@@ -248,7 +370,7 @@ async function submitRule() {
 async function handleDeleteRule(row) {
   try {
     await ElMessageBox.confirm(t('common.confirmDelete'), t('common.warning'), { type: 'warning' })
-    await alertApi.deleteRule(row.id)
+    await alertApi.deleteRule(row.id, { silent: true })
     await reloadAll()
   } catch (e) {
     if (e !== 'cancel') {
@@ -277,5 +399,10 @@ onMounted(reloadAll)
 }
 .toolbar {
   margin-bottom: 12px;
+}
+.scope-id-hint {
+  margin-left: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

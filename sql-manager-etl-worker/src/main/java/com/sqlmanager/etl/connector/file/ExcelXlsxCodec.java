@@ -118,7 +118,7 @@ public final class ExcelXlsxCodec {
             Map<String, String> rec = new LinkedHashMap<>();
             for (int c = 0; c < headers.size(); c++) {
                 String key = headers.get(c);
-                String val = c < row.size() ? row.get(c) : "";
+                String val = c < row.size() ? row.get(c) : null;
                 rec.put(key, val);
             }
             records.add(rec);
@@ -153,8 +153,12 @@ public final class ExcelXlsxCodec {
                 List<String> rowVals = new ArrayList<>(cells.getLength());
                 for (int c = 0; c < cells.getLength(); c++) {
                     Element cell = (Element) cells.item(c);
+                    int targetCol = parseColumnIndex(cell.getAttribute("r"), rowVals.size());
+                    while (rowVals.size() < targetCol) {
+                        rowVals.add(null);
+                    }
                     String type = cell.getAttribute("t");
-                    String val = "";
+                    String val = null;
                     if ("s".equals(type)) {
                         NodeList vs = cell.getElementsByTagName("v");
                         if (vs.getLength() > 0) {
@@ -163,16 +167,26 @@ public final class ExcelXlsxCodec {
                         }
                     } else if ("inlineStr".equals(type)) {
                         NodeList ts = cell.getElementsByTagName("t");
-                        if (ts.getLength() > 0) {
-                            val = ts.item(0).getTextContent();
+                        val = ts.getLength() > 0 ? ts.item(0).getTextContent() : "";
+                    } else if ("b".equals(type)) {
+                        NodeList vs = cell.getElementsByTagName("v");
+                        if (vs.getLength() > 0) {
+                            String rawBool = vs.item(0).getTextContent().trim();
+                            val = ("1".equals(rawBool) || "true".equalsIgnoreCase(rawBool)) ? "true" : "false";
                         }
+                    } else if ("e".equals(type)) {
+                        val = null;
                     } else {
                         NodeList vs = cell.getElementsByTagName("v");
                         if (vs.getLength() > 0) {
                             val = vs.item(0).getTextContent();
                         }
                     }
-                    rowVals.add(val);
+                    if (targetCol < rowVals.size()) {
+                        rowVals.set(targetCol, val);
+                    } else {
+                        rowVals.add(val);
+                    }
                 }
                 rows.add(rowVals);
             }
@@ -195,10 +209,12 @@ public final class ExcelXlsxCodec {
         for (int i = 0; i < values.size(); i++) {
             Object v = values.get(i);
             String ref = colRef(i) + rowNum;
-            if (v instanceof Number) {
+            if (v == null) {
+                sb.append("<c r=\"").append(ref).append("\"/>");
+            } else if (v instanceof Number) {
                 sb.append("<c r=\"").append(ref).append("\"><v>").append(v).append("</v></c>");
             } else {
-                String s = v == null ? "" : escapeXml(String.valueOf(v));
+                String s = escapeXml(String.valueOf(v));
                 sb.append("<c r=\"").append(ref).append("\" t=\"inlineStr\"><is><t>").append(s).append("</t></is></c>");
             }
         }
@@ -229,11 +245,39 @@ public final class ExcelXlsxCodec {
         zos.closeEntry();
     }
 
+    private static final int MAX_XML_ENTRY_BYTES = 32 * 1024 * 1024;
+    private static final int MAX_COLUMNS = 16384;
+
+    private static int parseColumnIndex(String ref, int fallbackIndex) throws IOException {
+        if (ref == null || ref.isEmpty()) return fallbackIndex;
+        int col = 0;
+        int letters = 0;
+        for (int i = 0; i < ref.length(); i++) {
+            char ch = ref.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') {
+                col = col * 26 + (ch - 'A' + 1);
+                letters++;
+            } else if (ch >= 'a' && ch <= 'z') {
+                col = col * 26 + (ch - 'a' + 1);
+                letters++;
+            } else {
+                break;
+            }
+            if (col > MAX_COLUMNS) throw new IOException("XLSX column index exceeds safety limit");
+        }
+        return letters > 0 ? col - 1 : fallbackIndex;
+    }
+
     private static byte[] readAll(InputStream is) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[4096];
+        int total = 0;
         int n;
         while ((n = is.read(buf)) != -1) {
+            total += n;
+            if (total > MAX_XML_ENTRY_BYTES) {
+                throw new IOException("XLSX XML entry exceeds safety limit");
+            }
             bos.write(buf, 0, n);
         }
         return bos.toByteArray();

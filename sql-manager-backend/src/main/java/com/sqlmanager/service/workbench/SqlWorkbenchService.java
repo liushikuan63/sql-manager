@@ -377,6 +377,49 @@ public class SqlWorkbenchService {
     }
 
     /**
+     * R8-B11: Real read-only dialect EXPLAIN execution against the target datasource.
+     * Rejects non-SELECT/WITH statements via SqlWorkbenchGuard before touching the database.
+     */
+    public Map<String, Object> explain(Long userId, String clientIp, Long datasourceId,
+                                       String schemaName, String sql) throws Exception {
+        if (sql == null || sql.trim().isEmpty()) {
+            throw new IllegalArgumentException("sql is required");
+        }
+        String trimmed = sql.trim();
+        SqlWorkbenchGuard.GuardDecision preCheck = SqlWorkbenchGuard.validate(trimmed, false, null, null, false);
+        if (!"SELECT".equals(preCheck.statementType) && !"WITH".equals(preCheck.statementType)) {
+            throw new IllegalArgumentException("EXPLAIN_SELECT_ONLY");
+        }
+        if (datasourceId == null) {
+            throw new IllegalArgumentException("datasourceId is required");
+        }
+        DataSource ds = requireDataSource(datasourceId);
+        String dialect = ds.getDbType() == null ? "" : ds.getDbType().trim().toUpperCase(Locale.ROOT);
+        String explainSql;
+        if ("POSTGRESQL".equals(dialect) || "POSTGRES".equals(dialect) || "PG".equals(dialect)) {
+            explainSql = "EXPLAIN (FORMAT JSON) " + preCheck.normalizedSql;
+        } else if ("SQLITE".equals(dialect)) {
+            explainSql = "EXPLAIN QUERY PLAN " + preCheck.normalizedSql;
+        } else {
+            explainSql = "EXPLAIN " + preCheck.normalizedSql;
+        }
+
+        ExecuteRequest execReq = new ExecuteRequest();
+        execReq.setDatasourceId(datasourceId);
+        execReq.setSchemaName(schemaName);
+        execReq.setSql(explainSql);
+        execReq.setAllowWrite(false);
+        execReq.setExplain(false);
+        execReq.setMaxRows(500);
+        execReq.setTimeoutSeconds(30);
+        Map<String, Object> result = execute(userId, clientIp, execReq);
+        result.put("explainSql", explainSql);
+        result.put("dialect", dialect);
+        result.put("readOnly", true);
+        return result;
+    }
+
+    /**
      * Converts a verified read-only SELECT query into an ETL flow draft (file-dag-v7)
      * with a pre-configured JDBC_SOURCE node.
      */
@@ -392,6 +435,7 @@ public class SqlWorkbenchService {
         sourceConfig.put("datasourceName", ds.getName());
         sourceConfig.put("dbType", ds.getDbType());
         sourceConfig.put("schemaName", schemaName == null ? "" : schemaName);
+        sourceConfig.put("sourceMode", "QUERY");
         sourceConfig.put("querySql", decision.normalizedSql);
 
         Map<String, Object> sourceNode = new LinkedHashMap<>();

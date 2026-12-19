@@ -131,6 +131,18 @@ public final class NonRelationalEtlSink {
             int ttlSeconds,
             List<Map<String, Object>> records,
             int timeoutMs) throws IOException {
+        return writeRedisBatch(host, port, keyPrefix, keyField, ttlSeconds, records, timeoutMs, null);
+    }
+
+    public static int writeRedisBatch(
+            String host,
+            int port,
+            String keyPrefix,
+            String keyField,
+            int ttlSeconds,
+            List<Map<String, Object>> records,
+            int timeoutMs,
+            String authSecret) throws IOException {
         if (records == null || records.isEmpty()) {
             return 0;
         }
@@ -151,6 +163,18 @@ public final class NonRelationalEtlSink {
             socket.setSoTimeout(effectiveTimeoutMs);
             OutputStream os = socket.getOutputStream();
             BufferedReader reader = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
+            if (authSecret != null && !authSecret.isEmpty()) {
+                int colon = authSecret.indexOf(':');
+                String authCmd = colon > 0 && colon < authSecret.length() - 1
+                        ? respArray("AUTH", authSecret.substring(0, colon), authSecret.substring(colon + 1))
+                        : respArray("AUTH", authSecret);
+                os.write(authCmd.getBytes(StandardCharsets.UTF_8));
+                os.flush();
+                String authResp = reader.readLine();
+                if (authResp == null || !authResp.startsWith("+")) {
+                    throw new IOException("Redis AUTH failed: " + authResp);
+                }
+            }
             for (Map<String, Object> rec : records) {
                 Object keyVal = rec.get(keyField);
                 if (keyVal == null) {
@@ -171,6 +195,83 @@ public final class NonRelationalEtlSink {
             }
         }
         return written;
+    }
+
+    /**
+     * R8-B10 (REQ-R8-14): Writes a batch of documents to MongoDB via Data API / HTTP Bridge (/action/insertMany).
+     * Validates HTTP 2xx status and insertedIds response array.
+     */
+    public static int writeMongoDbBatch(
+            String dataApiUrl,
+            String database,
+            String collection,
+            List<Map<String, Object>> docs,
+            String authHeader,
+            int timeoutMs) throws IOException {
+        if (docs == null || docs.isEmpty()) {
+            return 0;
+        }
+        if (dataApiUrl == null || dataApiUrl.isBlank()) {
+            throw new IllegalArgumentException("MONGODB_SINK dataApiUrl is required");
+        }
+        if (database == null || database.isBlank() || collection == null || collection.isBlank()) {
+            throw new IllegalArgumentException("MONGODB_SINK database and collection are required");
+        }
+        String base = dataApiUrl.endsWith("/") ? dataApiUrl.substring(0, dataApiUrl.length() - 1) : dataApiUrl;
+        String urlStr = base.endsWith("/action/insertMany") ? base : base + "/action/insertMany";
+        validateHttpTarget(urlStr);
+
+        java.util.LinkedHashMap<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("database", database);
+        body.put("collection", collection);
+        body.put("documents", docs);
+        byte[] payload = MAPPER.writeValueAsBytes(body);
+
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setRequestMethod("POST");
+        int effectiveTimeoutMs = Math.max(1000, timeoutMs);
+        conn.setConnectTimeout(Math.min(effectiveTimeoutMs, 10_000));
+        conn.setReadTimeout(effectiveTimeoutMs);
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+        String trimmedAuth = authHeader == null ? "" : authHeader.trim();
+        if (!trimmedAuth.isEmpty()) {
+            conn.setRequestProperty("Authorization", trimmedAuth);
+        }
+        try (OutputStream os = conn.getOutputStream()) {
+            os.write(payload);
+        }
+        int code = conn.getResponseCode();
+        StringBuilder respBody = new StringBuilder();
+        try (java.io.InputStream is = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream()) {
+            if (is != null) {
+                try (BufferedReader reader = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                    char[] buf = new char[4096];
+                    int read;
+                    while ((read = reader.read(buf)) != -1 && respBody.length() < 1024 * 1024) {
+                        respBody.append(buf, 0, read);
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect();
+        }
+        if (code < 200 || code >= 300) {
+            throw new IOException("MongoDB insertMany failed with HTTP " + code);
+        }
+        if (respBody.length() > 0) {
+            com.fasterxml.jackson.databind.JsonNode root = MAPPER.readTree(respBody.toString());
+            if (root != null && root.has("error") && !root.get("error").isNull()) {
+                throw new IOException("MongoDB insertMany reported error: " + root.get("error").asText());
+            }
+            if (root != null && root.has("insertedIds") && root.get("insertedIds").isArray()
+                    && root.get("insertedIds").size() != docs.size()) {
+                throw new IOException("MongoDB insertMany partial ACK: expected " + docs.size()
+                        + " insertedIds, got " + root.get("insertedIds").size());
+            }
+        }
+        return docs.size();
     }
 
     private static String respArray(String... args) {

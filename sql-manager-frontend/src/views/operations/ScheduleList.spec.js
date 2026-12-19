@@ -13,13 +13,25 @@ const api = vi.hoisted(() => ({
   createSchedule: vi.fn(),
   enableSchedule: vi.fn(),
   disableSchedule: vi.fn(),
+  getScheduleDependencies: vi.fn(),
+  replaceScheduleDependencies: vi.fn(),
+  backfillSchedule: vi.fn(),
+  getEtlFlows: vi.fn(),
+  getEtlFlowVersions: vi.fn(),
   user: null
 }))
 vi.mock('@/api/schedule', () => ({
   getSchedules: api.getSchedules,
   createSchedule: api.createSchedule,
   enableSchedule: api.enableSchedule,
-  disableSchedule: api.disableSchedule
+  disableSchedule: api.disableSchedule,
+  getScheduleDependencies: api.getScheduleDependencies,
+  replaceScheduleDependencies: api.replaceScheduleDependencies,
+  backfillSchedule: api.backfillSchedule
+}))
+vi.mock('@/api/etl', () => ({
+  getEtlFlows: api.getEtlFlows,
+  getEtlFlowVersions: api.getEtlFlowVersions
 }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 
@@ -60,6 +72,11 @@ beforeEach(() => {
   api.createSchedule.mockResolvedValue(schedule())
   api.enableSchedule.mockResolvedValue(schedule())
   api.disableSchedule.mockResolvedValue(schedule({ enabled: false }))
+  api.getScheduleDependencies.mockResolvedValue({ upstream: [] })
+  api.replaceScheduleDependencies.mockResolvedValue({ upstream: [] })
+  api.backfillSchedule.mockResolvedValue({ dryRun: true, considered: 2, wouldCreate: 2, created: 0, existing: 0, skippedGap: 0, slots: [] })
+  api.getEtlFlows.mockResolvedValue({ records: [] })
+  api.getEtlFlowVersions.mockResolvedValue({ records: [] })
   localStorage.clear()
   localStorage.setItem('token', 'session-A')
   api.user = reactive({ token: 'session-A', sessionRevision: 1, userInfo: { id: 7 }, userRole: 'DBA', isIdentityReady: true, canOperate: true })

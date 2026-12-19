@@ -43,7 +43,7 @@ final class EtlDagPlanner {
      * wins over SUBFLOW, JOIN, LOOKUP, STRING.
      */
     static String capability(JsonNode graph) {
-        boolean routeOrOutbound = false;
+        boolean routeOrOutbound = EtlRouteOutboundContract.triggersV7(graph.get("nodes"));
         boolean subflow = false;
         boolean lookup = false;
         boolean join = false;
@@ -51,9 +51,7 @@ final class EtlDagPlanner {
         int sinks = 0;
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
-            if (EtlRouteOutboundContract.isRoute(kind) || EtlRouteOutboundContract.isOutboundSink(kind)) {
-                routeOrOutbound = true;
-            } else if ("JDBC_SINK".equals(kind)) sinks++;
+            if ("JDBC_SINK".equals(kind)) sinks++;
             else if (EtlSubflowContract.CAPABILITY_KIND.equals(kind)) subflow = true;
             else if ("JOIN".equals(kind)) join = true;
             else if ("LOOKUP".equals(kind)) lookup = true;
@@ -73,17 +71,21 @@ final class EtlDagPlanner {
      * rather than published with an incomplete plan.
      */
     static ObjectNode compile(JsonNode definition) {
-        ObjectNode graph = EtlDagContract.validate(definition);
-        if (SUBFLOW_CAPABILITY.equals(capability(graph))) throw invalid("ETL_SUBFLOW_INVALID");
-        return derivePlain(graph);
+        return compile(definition, null, null);
     }
 
     /** Publication-time compile: inlines every SUBFLOW and freezes the reference set. */
     static ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver) {
+        return compile(definition, resolver, null);
+    }
+
+    /** Publication-time compile with pre-inspected frozen sources (required when DAG contains JDBC_SOURCE). */
+    static ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver, Map<String, JsonNode> frozenSources) {
         ObjectNode graph = EtlDagContract.validate(definition);
-        EtlSubflowContract.Expansion expansion =
-                EtlSubflowContract.expand(graph, resolver, EtlSubflowContract.Mode.PUBLISH);
-        ObjectNode result = expansion == null ? derivePlain(graph) : deriveExpanded(expansion, graph);
+        if (resolver == null && SUBFLOW_CAPABILITY.equals(capability(graph))) throw invalid("ETL_SUBFLOW_INVALID");
+        EtlSubflowContract.Expansion expansion = resolver == null
+                ? null : EtlSubflowContract.expand(graph, resolver, EtlSubflowContract.Mode.PUBLISH);
+        ObjectNode result = expansion == null ? derivePlain(graph, frozenSources) : deriveExpanded(expansion, graph, frozenSources);
         if (result.get("steps").size() > MAX_STEPS) {
             String cap = capability(graph);
             throw invalid((MULTI_SINK_CAPABILITY.equals(cap) || ROUTE_OUTBOUND_CAPABILITY.equals(cap))
@@ -94,16 +96,20 @@ final class EtlDagPlanner {
 
     /** Step derivation for an already-expanded plain graph; no SUBFLOW node may remain. */
     static ObjectNode derivePlain(ObjectNode graph) {
+        return derivePlain(graph, null);
+    }
+
+    static ObjectNode derivePlain(ObjectNode graph, Map<String, JsonNode> frozenSources) {
         for (JsonNode node : graph.get("nodes")) {
             if (EtlSubflowContract.CAPABILITY_KIND.equals(node.get("kind").textValue())) {
                 throw invalid("ETL_SUBFLOW_INVALID");
             }
         }
-        return derive(graph, null);
+        return derive(graph, null, frozenSources);
     }
 
-    private static ObjectNode deriveExpanded(EtlSubflowContract.Expansion expansion, ObjectNode outer) {
-        ObjectNode result = derive(expansion.graph, expansion);
+    private static ObjectNode deriveExpanded(EtlSubflowContract.Expansion expansion, ObjectNode outer, Map<String, JsonNode> frozenSources) {
+        ObjectNode result = derive(expansion.graph, expansion, frozenSources);
         ObjectNode plan = JsonNodeFactory.instance.objectNode();
         plan.set("steps", result.get("steps"));
         plan.set("outputFields", result.get("outputFields"));
@@ -112,7 +118,7 @@ final class EtlDagPlanner {
         return plan;
     }
 
-    private static ObjectNode derive(ObjectNode graph, EtlSubflowContract.Expansion expansion) {
+    private static ObjectNode derive(ObjectNode graph, EtlSubflowContract.Expansion expansion, Map<String, JsonNode> frozenSources) {
         // Port-aware parents: LOOKUP splits main/lookup, JOIN splits left/right, and
         // UNION_ALL keeps its existing in0..in7 ordering.
         Map<String, Map<String, String>> parents = new HashMap<String, Map<String, String>>();
@@ -127,7 +133,8 @@ final class EtlDagPlanner {
         Map<String, String> sinkKinds = new TreeMap<String, String>();
         int maximum = 0;
         for (JsonNode node : graph.get("nodes")) {
-            if ("JDBC_SINK".equals(node.get("kind").textValue())) {
+            String k = node.get("kind").textValue();
+            if ("JDBC_SINK".equals(k) || "FILE_SINK".equals(k)) {
                 maximum = Math.max(maximum, (int) integer(node.get("config"), "maxValueBytes", 1, 1048576));
             }
         }
@@ -135,8 +142,14 @@ final class EtlDagPlanner {
         for (JsonNode node : EtlDagContract.topological(graph)) {
             String id = node.get("id").textValue();
             String kind = node.get("kind").textValue();
-            if ("FILE_SOURCE".equals(kind)) {
+            if ("FILE_SOURCE".equals(kind) || "HTTP_SOURCE".equals(kind)) {
                 outputs.put(id, EtlFileSchema.validateFields(node.get("config").get("fields")).deepCopy());
+                continue;
+            }
+            if ("JDBC_SOURCE".equals(kind)) {
+                JsonNode frozen = frozenSources == null ? null : frozenSources.get(id);
+                if (frozen == null) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                outputs.put(id, EtlChainPlanner.jdbcFields(frozen));
                 continue;
             }
             Map<String, String> incoming = parents.get(id);
@@ -270,18 +283,33 @@ final class EtlDagPlanner {
                 // Section 3.2: a frozen inline graph that no longer validates is treated as tampering.
                 throw invalid("ETL_CHAIN_SCHEMA_INVALID");
             }
-            if (!EtlChainPlanner.same(expansion.graph, frozenExpanded)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");            derived = deriveExpanded(expansion, graph);
+            if (!EtlChainPlanner.same(expansion.graph, frozenExpanded)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            derived = deriveExpanded(expansion, graph, null);
             if (derived.get("steps").size() > MAX_STEPS) throw invalid("ETL_SUBFLOW_INVALID");
             stepGraph = frozenExpanded;
         } else {
-            derived = derivePlain(graph);
+            Map<String, JsonNode> frozenSources = null;
+            if (routeOutbound) {
+                JsonNode planSources = snapshot.path("plan").path("sources");
+                if (planSources.isArray()) {
+                    frozenSources = new HashMap<String, JsonNode>();
+                    for (JsonNode s : planSources) {
+                        if (s.isObject() && s.has("nodeId") && s.get("nodeId").isTextual()) {
+                            frozenSources.put(s.get("nodeId").textValue(), s);
+                        }
+                    }
+                }
+            }
+            derived = derivePlain(graph, frozenSources);
         }
         JsonNode plan = snapshot.get("plan");
         Map<String, JsonNode> sources = new TreeMap<String, JsonNode>();
         Map<String, JsonNode> sinkNodes = new TreeMap<String, JsonNode>();
         for (JsonNode node : graph.get("nodes")) {
             String kind = node.get("kind").textValue();
-            if ("FILE_SOURCE".equals(kind)) sources.put(node.get("id").textValue(), node);
+            if (routeOutbound ? EtlRouteOutboundContract.isAnySource(kind) : "FILE_SOURCE".equals(kind)) {
+                sources.put(node.get("id").textValue(), node);
+            }
             if (EtlRouteOutboundContract.isAnySink(kind)) sinkNodes.put(node.get("id").textValue(), node);
         }
         if (routeOutbound) {
@@ -430,19 +458,50 @@ final class EtlDagPlanner {
         }
         JsonNode frozen = plan.get("sources");
         if (frozen.size() != sources.size()) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+        Map<Long, String> refs = new TreeMap<Long, String>();
         String previous = "";
         for (JsonNode source : frozen) {
-            fields(source, "nodeId", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
             String id = text(source, "nodeId", 128, false);
             JsonNode node = sources.remove(id);
-            if (source.size() != 7 || node == null || previous.compareTo(id) >= 0) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            if (node == null || previous.compareTo(id) >= 0) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
             previous = id;
-            for (String key : Arrays.asList("assetId", "format", "fields")) {
-                if (!EtlChainPlanner.same(node.get("config").get(key), source.get(key))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            String sourceKind = node.get("kind").textValue();
+            if ("FILE_SOURCE".equals(sourceKind)) {
+                fields(source, "nodeId", "kind", "assetId", "sizeBytes", "sha256", "storageIdentity", "format", "fields");
+                int expectedSize = source.has("kind") ? 8 : 7;
+                if (source.size() != expectedSize
+                        || (source.has("kind") && !"FILE_SOURCE".equals(text(source, "kind", 32, false)))) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                for (String key : Arrays.asList("assetId", "format", "fields")) {
+                    if (!EtlChainPlanner.same(node.get("config").get(key), source.get(key))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                integer(source, "sizeBytes", 1, 67108864);
+                if (!text(source, "sha256", 64, false).matches("[0-9a-f]{64}")
+                        || !text(source, "storageIdentity", 64, false).matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+            } else if ("HTTP_SOURCE".equals(sourceKind)) {
+                if (!"HTTP_SOURCE".equals(text(source, "kind", 32, false))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                EtlHttpSourceContract.validate(node, source, ROUTE_OUTBOUND_CAPABILITY);
+            } else if ("JDBC_SOURCE".equals(sourceKind)) {
+                fields(source, "nodeId", "kind", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
+                        "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns",
+                        "primaryKeys", "whereCondition");
+                if (source.size() != 16 || !"JDBC_SOURCE".equals(text(source, "kind", 32, false))
+                        || !source.has("whereCondition")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                EtlChainPlanner.bindTable(source, node, refs);
+                String predicate = node.get("config").has("whereCondition")
+                        ? node.get("config").get("whereCondition").textValue().trim() : "";
+                if (!predicate.equals(text(source, "whereCondition", 1024, true))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                String dialect = text(source, "dialect", 16, false);
+                if (!EtlP5TransformContract.isSupportedJdbcDialect(dialect)
+                        || !text(source, "tableIdentity", 64, false).matches("[0-9a-f]{64}")
+                        || !text(source, "serverIdentity", 64, false).matches("[0-9a-f]{64}")) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                EtlChainPlanner.jdbcFields(source);
+            } else {
+                throw invalid("ETL_CHAIN_SCHEMA_INVALID");
             }
-            integer(source, "sizeBytes", 1, 67108864);
-            if (!text(source, "sha256", 64, false).matches("[0-9a-f]{64}")
-                    || !text(source, "storageIdentity", 64, false).matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
         }
         JsonNode sinks = plan.get("sinks");
         JsonNode expected = derived.get("sinks");
@@ -450,7 +509,6 @@ final class EtlDagPlanner {
                 || expected.size() != sinks.size() || sinkNodes.size() != sinks.size()) {
             throw invalid("ETL_CHAIN_SCHEMA_INVALID");
         }
-        Map<Long, String> refs = new TreeMap<Long, String>();
         List<String> identities = new ArrayList<String>();
         String previousSink = "";
         int index = 0;
@@ -481,6 +539,24 @@ final class EtlDagPlanner {
                 String identity = text(sink, "tableIdentity", 64, false);
                 if (!identity.matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
                 identities.add(identity);
+            } else if ("FILE_SINK".equals(kind)) {
+                fields(sink, "nodeId", "kind", "targetKey", "format", "storageIdentity", "outputFields", "mappings", "budgets");
+                if (sink.size() != 8 || !EtlChainPlanner.same(sinkNode.get("config"), sink.get("budgets"))) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                String format = text(sink, "format", 16, false);
+                EtlArtifactFormat.fromName(format);
+                if (!format.equals(sinkNode.path("config").path("format").asText())) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                String storage = text(sink, "storageIdentity", 64, false);
+                if (!storage.matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                String targetKey = text(sink, "targetKey", 64, false);
+                String expectedKey = EtlFileOutputContract.targetKey(storage + "\n" + nodeId);
+                if (!targetKey.matches("[0-9a-f]{64}") || !expectedKey.equals(targetKey)) {
+                    throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                }
+                identities.add(targetKey);
             } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
                 fields(sink, "nodeId", "kind", "targetKey", "config", "outputFields", "mappings");
                 if (sink.size() != 6 || !EtlChainPlanner.same(sinkNode.get("config"), sink.get("config"))) {

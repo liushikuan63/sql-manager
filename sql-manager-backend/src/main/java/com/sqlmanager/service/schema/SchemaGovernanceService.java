@@ -1,5 +1,6 @@
 package com.sqlmanager.service.schema;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.engine.ddl.DDLGenerator;
 import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
@@ -10,13 +11,21 @@ import com.sqlmanager.engine.metadata.model.IndexMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
+import com.sqlmanager.service.audit.OperationEventService;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -24,6 +33,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Schema Governance Service (P4-B2):
@@ -35,11 +46,32 @@ import java.util.Objects;
 @Service
 public class SchemaGovernanceService {
 
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final long CONFIRM_TOKEN_TTL_MS = 10L * 60L * 1000L;
+
     private final DataSourceMapper dataSourceMapper;
     private final JdbcConnectionFactory connectionFactory;
     private final MetadataExtractorFactory metadataExtractorFactory;
     private final DDLGeneratorFactory ddlGeneratorFactory;
+    private volatile JdbcTemplate jdbcTemplate;
+    private volatile OperationEventService operationEventService;
+    private final Map<String, PendingDdlToken> pendingTokens = new ConcurrentHashMap<>();
 
+    private static final class PendingDdlToken {
+        final Long datasourceId;
+        final String schemaName;
+        final String statementsHash;
+        final long expiresAtMs;
+
+        PendingDdlToken(Long datasourceId, String schemaName, String statementsHash, long expiresAtMs) {
+            this.datasourceId = datasourceId;
+            this.schemaName = schemaName;
+            this.statementsHash = statementsHash;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
+
+    @Autowired
     public SchemaGovernanceService(DataSourceMapper dataSourceMapper,
                                    JdbcConnectionFactory connectionFactory,
                                    MetadataExtractorFactory metadataExtractorFactory,
@@ -48,6 +80,16 @@ public class SchemaGovernanceService {
         this.connectionFactory = connectionFactory;
         this.metadataExtractorFactory = metadataExtractorFactory;
         this.ddlGeneratorFactory = ddlGeneratorFactory;
+    }
+
+    @Autowired(required = false)
+    public void setJdbcTemplate(JdbcTemplate jdbcTemplate) {
+        this.jdbcTemplate = jdbcTemplate;
+    }
+
+    @Autowired(required = false)
+    public void setOperationEventService(OperationEventService operationEventService) {
+        this.operationEventService = operationEventService;
     }
 
     @Data
@@ -381,6 +423,253 @@ public class SchemaGovernanceService {
             }
         }
         return result;
+    }
+
+    /**
+     * R8-B11: Controlled DDL dry-run inspection that also issues a single-use confirm token
+     * bound to (datasourceId, schemaName, statementsHash).
+     */
+    public Map<String, Object> dryRunDdl(Long datasourceId, String schemaName, List<String> statements) {
+        if (statements == null || statements.isEmpty()) {
+            throw new IllegalArgumentException("statements is required");
+        }
+        String normalizedSchema = schemaName == null ? "" : schemaName.trim();
+        Map<String, Object> map = inspectDdlStatements(statements);
+        String statementsHash = sha256Hex(String.valueOf(datasourceId) + "|" + normalizedSchema + "|"
+                + String.join("\n;\n", statements));
+        String confirmToken = UUID.randomUUID().toString();
+        pruneExpiredTokens();
+        if (datasourceId != null) {
+            pendingTokens.put(confirmToken, new PendingDdlToken(
+                    datasourceId, normalizedSchema, statementsHash, System.currentTimeMillis() + CONFIRM_TOKEN_TTL_MS));
+        }
+        map.put("datasourceId", datasourceId);
+        map.put("schemaName", normalizedSchema);
+        map.put("statementsHash", statementsHash);
+        map.put("confirmToken", confirmToken);
+        return map;
+    }
+
+    /**
+     * R8-B11: Real controlled DDL execution against target datasource with pre-execution
+     * t_schema_baseline snapshot persistence, single-use confirm token validation for destructive DDL,
+     * and tamper-evident audit logging.
+     */
+    public Map<String, Object> applyDdl(Long datasourceId, String schemaName, List<String> statements,
+                                        boolean confirmDestructive, String confirmToken, Long operatorId) throws Exception {
+        if (datasourceId == null) {
+            throw new IllegalArgumentException("datasourceId is required");
+        }
+        if (statements == null || statements.isEmpty()) {
+            throw new IllegalArgumentException("statements is required");
+        }
+        String normalizedSchema = schemaName == null ? "" : schemaName.trim();
+        Map<String, Object> inspection = inspectDdlStatements(statements);
+        boolean destructive = Boolean.TRUE.equals(inspection.get("destructive"));
+        if (destructive && !confirmDestructive) {
+            throw new IllegalArgumentException("DESTRUCTIVE_DDL_CONFIRM_REQUIRED");
+        }
+
+        String statementsHash = sha256Hex(datasourceId + "|" + normalizedSchema + "|"
+                + String.join("\n;\n", statements));
+        if (destructive) {
+            if (confirmToken == null || confirmToken.trim().isEmpty()) {
+                throw new IllegalArgumentException("DDL_CONFIRM_TOKEN_REQUIRED");
+            }
+            PendingDdlToken token = pendingTokens.remove(confirmToken.trim());
+            if (token == null
+                    || System.currentTimeMillis() > token.expiresAtMs
+                    || !Objects.equals(token.datasourceId, datasourceId)
+                    || !Objects.equals(token.schemaName, normalizedSchema)
+                    || !Objects.equals(token.statementsHash, statementsHash)) {
+                throw new IllegalArgumentException("DDL_CONFIRM_TOKEN_INVALID");
+            }
+        } else if (confirmToken != null && !confirmToken.trim().isEmpty()) {
+            pendingTokens.remove(confirmToken.trim());
+        }
+
+        DataSource targetDs = requireDataSource(datasourceId);
+
+        // 1. Capture pre-execution schema baseline snapshot
+        List<TableMeta> preSnapshot;
+        try {
+            preSnapshot = loadFullTables(targetDs, normalizedSchema);
+        } catch (Exception ex) {
+            log.warn("Pre-DDL metadata snapshot fell back to empty table list: {}", ex.getMessage());
+            preSnapshot = Collections.emptyList();
+        }
+        String baselineId = UUID.randomUUID().toString();
+        String snapshotJson = JSON.writeValueAsString(preSnapshot);
+        String ddlJoined = String.join(";\n", statements);
+        persistBaseline(baselineId, datasourceId, normalizedSchema, snapshotJson, ddlJoined,
+                operatorId == null ? 0L : operatorId);
+
+        // 2. Execute DDL statements on real target JDBC connection
+        int executedCount = 0;
+        List<String> executedStatements = new ArrayList<>();
+        try (Connection conn = connectionFactory.getConnection(targetDs)) {
+            if (!normalizedSchema.isEmpty()) {
+                try {
+                    conn.setSchema(normalizedSchema);
+                } catch (Exception ignored) {
+                    // Some JDBC drivers do not support setSchema
+                }
+            }
+            for (int i = 0; i < statements.size(); i++) {
+                String sql = statements.get(i);
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.setQueryTimeout(60);
+                    stmt.execute(sql);
+                    executedCount++;
+                    executedStatements.add(sql);
+                } catch (Exception ex) {
+                    recordDdlAudit(operatorId, datasourceId, normalizedSchema, baselineId,
+                            executedCount, statements.size(), destructive, "FAILED: " + ex.getMessage());
+                    throw new IllegalStateException("DDL_EXECUTION_FAILED at statement #" + (i + 1)
+                            + " (" + sql + "): " + ex.getMessage(), ex);
+                }
+            }
+        }
+
+        recordDdlAudit(operatorId, datasourceId, normalizedSchema, baselineId,
+                executedCount, statements.size(), destructive, "SUCCESS");
+
+        Map<String, Object> result = new LinkedHashMap<>(inspection);
+        result.put("baselineId", baselineId);
+        result.put("datasourceId", datasourceId);
+        result.put("schemaName", normalizedSchema);
+        result.put("statementsHash", statementsHash);
+        result.put("applied", true);
+        result.put("executedCount", executedCount);
+        result.put("executedStatements", executedStatements);
+        result.put("confirmedDestructive", confirmDestructive);
+        return result;
+    }
+
+    public List<Map<String, Object>> listBaselines(Long datasourceId, String schemaName) {
+        return listBaselines(datasourceId, schemaName, null, null);
+    }
+
+    public List<Map<String, Object>> listBaselines(Long datasourceId, String schemaName, Long actorId, String globalRole) {
+        if (jdbcTemplate == null) return Collections.emptyList();
+        if (datasourceId == null) throw new IllegalArgumentException("datasourceId is required for schema baseline history");
+        requireDataSource(datasourceId);
+        StringBuilder sql = new StringBuilder(
+                "SELECT id, datasource_id, schema_name, ddl_executed, operator_id, created_at, snapshot_json "
+                        + "FROM t_schema_baseline WHERE datasource_id=?");
+        List<Object> params = new ArrayList<>();
+        params.add(datasourceId);
+        if (schemaName != null && !schemaName.trim().isEmpty()) {
+            sql.append(" AND schema_name = ?");
+            params.add(schemaName.trim());
+        }
+        sql.append(" ORDER BY created_at DESC");
+        List<Map<String, Object>> rows = jdbcTemplate.queryForList(sql.toString(), params.toArray());
+        List<Map<String, Object>> out = new ArrayList<>(rows.size());
+        for (Map<String, Object> row : rows) {
+            Object rawDatasource = row.get("datasource_id") != null ? row.get("datasource_id") : row.get("DATASOURCE_ID");
+            Long rowDatasource = rawDatasource instanceof Number ? ((Number) rawDatasource).longValue() : datasourceId;
+            if (actorId != null && !com.sqlmanager.service.ProjectAccessService.ADMIN.equals(globalRole)) {
+                List<Long> projects = jdbcTemplate.queryForList(
+                        "SELECT id FROM t_migration_project WHERE deleted=0 AND (src_source_id=? OR dest_source_id=?)",
+                        Long.class, rowDatasource, rowDatasource);
+                if (projects.isEmpty()) throw com.sqlmanager.common.security.ProjectAccessException.notFound();
+                boolean readable = false;
+                com.sqlmanager.service.ProjectAccessService access = new com.sqlmanager.service.ProjectAccessService(jdbcTemplate);
+                for (Long project : projects) {
+                    try { access.requireRead(project, actorId, globalRole); readable = true; break; }
+                    catch (com.sqlmanager.common.security.ProjectAccessException denied) { }
+                }
+                if (!readable) throw com.sqlmanager.common.security.ProjectAccessException.notFound();
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("id", row.get("id") != null ? row.get("id") : row.get("ID"));
+            item.put("datasourceId", rawDatasource);
+            item.put("schemaName", row.get("schema_name") != null ? row.get("schema_name") : row.get("SCHEMA_NAME"));
+            item.put("ddlExecuted", row.get("ddl_executed") != null ? row.get("ddl_executed") : row.get("DDL_EXECUTED"));
+            item.put("operatorId", row.get("operator_id") != null ? row.get("operator_id") : row.get("OPERATOR_ID"));
+            item.put("createdAt", row.get("created_at") != null ? row.get("created_at") : row.get("CREATED_AT"));
+            item.put("snapshotJson", row.get("snapshot_json") != null ? row.get("snapshot_json") : row.get("SNAPSHOT_JSON"));
+            out.add(item);
+        }
+        return out;
+    }
+
+    private static final java.util.regex.Pattern DESTRUCTIVE_DDL_PATTERN = java.util.regex.Pattern.compile(
+            "\\b(DROP\\s+(TABLE|DATABASE|SCHEMA|VIEW|INDEX|COLUMN)|TRUNCATE\\s+(TABLE\\s+)?\\S+|ALTER\\s+TABLE\\s+\\S+\\s+DROP\\b|DELETE\\s+FROM\\b)",
+            java.util.regex.Pattern.CASE_INSENSITIVE);
+
+    public static Map<String, Object> inspectDdlStatements(List<String> statements) {
+        List<String> warnings = new ArrayList<>();
+        boolean destructive = false;
+        for (String sql : statements) {
+            String normalized = sql == null ? "" : sql.replaceAll("\\s+", " ").trim();
+            if (DESTRUCTIVE_DDL_PATTERN.matcher(normalized).find()) {
+                destructive = true;
+                warnings.add("DESTRUCTIVE_DDL: " + sql);
+            }
+        }
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("statementCount", statements.size());
+        map.put("destructive", destructive);
+        map.put("warnings", warnings);
+        map.put("statements", statements);
+        return map;
+    }
+
+    private void persistBaseline(String baselineId, Long datasourceId, String schemaName,
+                                 String snapshotJson, String ddlExecuted, long operatorId) {
+        if (jdbcTemplate == null) {
+            return;
+        }
+        jdbcTemplate.update(
+                "INSERT INTO t_schema_baseline (id, datasource_id, schema_name, snapshot_json, ddl_executed, operator_id, created_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                baselineId, datasourceId, schemaName, snapshotJson, ddlExecuted, operatorId, Timestamp.from(Instant.now()));
+    }
+
+    private void recordDdlAudit(Long operatorId, Long datasourceId, String schemaName, String baselineId,
+                                int executedCount, int totalCount, boolean destructive, String status) {
+        if (operationEventService == null) {
+            return;
+        }
+        try {
+            Map<String, Object> detail = new LinkedHashMap<>();
+            detail.put("datasourceId", datasourceId);
+            detail.put("schemaName", schemaName);
+            detail.put("baselineId", baselineId);
+            detail.put("executedCount", executedCount);
+            detail.put("totalCount", totalCount);
+            detail.put("destructive", destructive);
+            detail.put("status", status);
+            operationEventService.appendDenied(
+                    operatorId == null ? 0L : operatorId,
+                    "SCHEMA_DDL_APPLY",
+                    "DATASOURCE",
+                    String.valueOf(datasourceId),
+                    detail);
+        } catch (Exception ex) {
+            log.warn("Failed to record SCHEMA_DDL_APPLY audit event: {}", ex.getMessage());
+        }
+    }
+
+    private void pruneExpiredTokens() {
+        long now = System.currentTimeMillis();
+        pendingTokens.entrySet().removeIf(e -> e.getValue().expiresAtMs < now);
+    }
+
+    private static String sha256Hex(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(String.format("%02x", b));
+            }
+            return sb.toString();
+        } catch (Exception ex) {
+            throw new IllegalStateException("SHA-256 unavailable", ex);
+        }
     }
 
     private DataSource requireDataSource(Long id) {

@@ -7,15 +7,33 @@ final class EtlHttpSourceContract {
     private EtlHttpSourceContract() { }
 
     static void validate(JsonNode sourceNode, JsonNode source, String capability) {
-        EtlGraphContract.fields(source, "nodeId", "url", "origin", "policyId", "policyHash", "format", "maxBytes", "maxPages", "fields", "retry");
-        int expectedSize = 8 + (source.has("maxPages") ? 1 : 0) + (EtlHttpRetryContract.requiresRetry(capability) ? 1 : 0);
+        EtlGraphContract.fields(source, "nodeId", "kind", "url", "origin", "policyId", "policyHash",
+                "format", "maxBytes", "maxPages", "fields", "retry",
+                "secretRef", "authType", "authHeader",
+                "method", "requestBody", "paginationMode", "pageParam", "sizeParam",
+                "startPage", "pageSize", "cursorParam", "nextCursorPath", "recordsPath", "oauthTokenUrl");
+        int expectedSize = 8 + (source.has("kind") ? 1 : 0)
+                + (source.has("maxPages") ? 1 : 0)
+                + (EtlHttpRetryContract.requiresRetry(capability) || source.has("retry") ? 1 : 0)
+                + (source.has("secretRef") ? 1 : 0)
+                + (source.has("authType") ? 1 : 0)
+                + (source.has("authHeader") ? 1 : 0);
+        for (String v2Key : EtlFileSchema.HTTP_V2_OPTIONAL_FIELDS) {
+            if (source.has(v2Key)) expectedSize++;
+        }
         if (source.size() != expectedSize
+                || (source.has("kind") && !"HTTP_SOURCE".equals(EtlGraphContract.text(source, "kind", 32, false)))
                 || !sourceNode.get("id").equals(source.get("nodeId"))
                 || !"http-public-v1".equals(EtlGraphContract.text(source, "policyId", 64, false))
                 || !EtlGraphContract.text(source, "policyHash", 64, false).matches("[0-9a-f]{64}")) throw invalid();
         JsonNode config = sourceNode.get("config");
         EtlFileSchema.validateHttpConfig(config);
-        EtlHttpRetryContract.bind(capability, config, source);
+        if (!EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) {
+            EtlHttpRetryContract.bind(capability, config, source);
+        } else if (config.has("retry") != source.has("retry")
+                || (config.has("retry") && !EtlChainPlanner.same(config.get("retry"), source.get("retry")))) {
+            throw invalid();
+        }
         String url = EtlGraphContract.text(source, "url", 4096, false);
         try {
             if (!url.equals(EtlHttpPolicy.persistenceUrl(EtlGraphContract.text(config, "url", 4096, false)))) throw invalid();
@@ -31,6 +49,18 @@ final class EtlHttpSourceContract {
         }
         for (String key : new String[]{"format", "maxBytes", "fields"}) {
             if (!EtlChainPlanner.same(config.get(key), source.get(key))) throw invalid();
+        }
+        for (String key : new String[]{"secretRef", "authType", "authHeader"}) {
+            if (config.has(key) != source.has(key)
+                    || (config.has(key) && !EtlChainPlanner.same(config.get(key), source.get(key)))) {
+                throw invalid();
+            }
+        }
+        for (String key : EtlFileSchema.HTTP_V2_OPTIONAL_FIELDS) {
+            if (config.has(key) != source.has(key)
+                    || (config.has(key) && !EtlChainPlanner.same(config.get(key), source.get(key)))) {
+                throw invalid();
+            }
         }
         if (EtlFileSchema.httpMaxPages(config) != EtlFileSchema.httpMaxPages(source)) throw invalid();
     }

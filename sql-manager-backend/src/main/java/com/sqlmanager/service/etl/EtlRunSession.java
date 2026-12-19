@@ -28,8 +28,10 @@ final class EtlRunSession {
     private final EtlArtifactStore artifacts;
     private final EtlRejectArtifactContract.Plan rejectPlan;
     private final EtlRejectConfirmation rejectConfirmation;
-    /** EXP-11D: ascending frozen sink node ids of a v6 run, otherwise null. */
+    /** EXP-11D: ascending frozen sink node ids of a v6/v7 run, otherwise null. */
     private final java.util.List<String> sinkNodeIds;
+    /** R5-B6: per-sink FILE_SINK artifact formats in a file-dag-v7 run (empty when none). */
+    private final java.util.Map<String, EtlArtifactFormat> dagFileSinkFormats;
     /** EXP-13A: the bounded cursor reported by the worker, null when absent. */
     private JsonNode resultWatermark;
     private ObjectNode confirmedArtifact;
@@ -40,6 +42,16 @@ final class EtlRunSession {
     private boolean exchanging;
     private boolean processExited;
     private Process owningProcess;
+    private TelemetrySink telemetrySink;
+
+    interface TelemetrySink {
+        void onLog(String runId, String level, String nodeId, String message);
+        void onProgress(String runId, String nodeId, long rowsRead, long rowsWritten, long durationMs);
+    }
+
+    void bindTelemetry(TelemetrySink telemetrySink) {
+        this.telemetrySink = telemetrySink;
+    }
 
     EtlRunSession(EtlFlowStore store, EtlAdmissionGuard admission, RuntimeExecutionGate gate,
                   String runId, long generation, String snapshotHash, String nonce) {
@@ -79,15 +91,38 @@ final class EtlRunSession {
                 throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
             }
         }
-        this.fileOutputSnapshot = fileOutput || reject ? snapshot.deepCopy() : null;
-        this.artifacts = fileOutput || reject ? artifacts : null;
         String cap = snapshot == null ? "" : snapshot.path("capabilityVersion").asText();
         this.sinkNodeIds = (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(cap)
                 || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(cap)) ? sinkNodeIds(snapshot, cap) : null;
+        this.dagFileSinkFormats = EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(cap)
+                ? sinkFileFormats(snapshot) : java.util.Collections.<String, EtlArtifactFormat>emptyMap();
+        if (!this.dagFileSinkFormats.isEmpty()) {
+            if (artifacts == null || !snapshotHash.equals(EtlJdbcCompiler.hash(
+                    EtlGraphContract.canonical(snapshot).toString()))) {
+                throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
+            }
+        }
+        this.fileOutputSnapshot = fileOutput || reject || !this.dagFileSinkFormats.isEmpty() ? snapshot.deepCopy() : null;
+        this.artifacts = fileOutput || reject || !this.dagFileSinkFormats.isEmpty() ? artifacts : null;
         this.protocol = new EtlWorkerProtocol(runId, generation, snapshotHash, nonce,
                 reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
                 EtlWorkerProtocol.cardinalityExpectation(snapshot), sinkNodeIds,
-                snapshot != null && snapshot.path("plan").path("source").has("watermarkMode"));
+                snapshot != null && snapshot.path("plan").path("source").has("watermarkMode"),
+                this.dagFileSinkFormats);
+    }
+
+    private static java.util.Map<String, EtlArtifactFormat> sinkFileFormats(JsonNode snapshot) {
+        java.util.Map<String, EtlArtifactFormat> formats = new java.util.LinkedHashMap<String, EtlArtifactFormat>();
+        JsonNode sinks = snapshot == null ? null : snapshot.path("plan").path("sinks");
+        if (sinks == null || !sinks.isArray()) return formats;
+        for (JsonNode sink : sinks) {
+            if ("FILE_SINK".equals(sink.path("kind").asText())) {
+                String nodeId = sink.path("nodeId").asText("");
+                if (nodeId.isEmpty()) throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
+                formats.put(nodeId, EtlArtifactFormat.fromName(sink.path("format").asText("")));
+            }
+        }
+        return java.util.Collections.unmodifiableMap(formats);
     }
 
     /** The trusted v6/v7 plan freezes sinks in ascending nodeId order; nothing is guessed. */
@@ -196,6 +231,33 @@ final class EtlRunSession {
     private String decide(ObjectNode frame, String type) throws IOException {
         Map<String, Object> run = current();
         String status = (String) run.get("status");
+        if ("LOG".equals(type)) {
+            if (telemetrySink != null) {
+                try {
+                    telemetrySink.onLog(
+                            runId,
+                            frame.path("level").asText("INFO"),
+                            frame.path("nodeId").asText(""),
+                            frame.path("message").asText(""));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return "ACKNOWLEDGED";
+        }
+        if ("PROGRESS".equals(type)) {
+            if (telemetrySink != null) {
+                try {
+                    telemetrySink.onProgress(
+                            runId,
+                            frame.path("nodeId").asText("pipeline"),
+                            frame.path("rowsRead").asLong(0L),
+                            frame.path("rowsWritten").asLong(0L),
+                            frame.path("durationMs").asLong(0L));
+                } catch (RuntimeException ignored) {
+                }
+            }
+            return "ACKNOWLEDGED";
+        }
         if ("MAY_WRITE".equals(type)) {
             if (rejectPlan != null && !protocol.rejectArtifactSelected()) throw invalid();
             if ("CANCEL_REQUESTED".equals(status) || "CANCELLED".equals(status)) return "CANCELLED";
@@ -254,7 +316,7 @@ final class EtlRunSession {
         }
         if ("AFTER_COMMIT".equals(type)) {
             if (!"COMMITTING".equals(status) || !writesPossible) throw invalid();
-            if (fileOutputSnapshot != null) {
+            if (fileOutputSnapshot != null && sinkNodeIds == null) {
                 store.checkExecutionLease(runId, generation, snapshotHash);
                 gate.assertReady();
                 // Publication is not success until the server has verified and durably confirmed the bytes.
@@ -266,13 +328,20 @@ final class EtlRunSession {
                 gate.assertReady();
             }
             if (sinkNodeIds != null) {
-                // EXP-11D: a per-sink commit is a durable fact of its own; the run only completes
-                // after the last sink's boundary has been acknowledged.
+                // EXP-11D / R5-B6: a per-sink commit is a durable fact of its own; FILE_SINK branches
+                // must also verify and durably confirm their artifact bytes before recording commit.
                 String sinkNodeId = frame.path("sinkNodeId").asText("");
                 int order = sinkNodeIds.indexOf(sinkNodeId);
                 if (order < 0) throw invalid();
                 store.checkExecutionLease(runId, generation, snapshotHash);
                 gate.assertReady();
+                if (dagFileSinkFormats.containsKey(sinkNodeId)) {
+                    confirmedArtifact = artifacts.confirmDagFileSink(
+                            fileOutputSnapshot, runId, generation, snapshotHash, sinkNodeId, frame.get("artifact"));
+                    run = current();
+                    if (!"COMMITTING".equals(run.get("status"))) throw invalid();
+                    gate.assertReady();
+                }
                 store.recordSinkCommit(runId, generation, snapshotHash, sinkNodeId, order + 1);
                 run = current();
                 if (!"COMMITTING".equals(run.get("status"))) throw invalid();

@@ -4,7 +4,9 @@
       <div class="vfc-legend" aria-hidden="true">
         <span class="vfc-dot is-source" /><span>{{ t('jobs.canvas.source') }}</span>
         <span class="vfc-dot is-transform" /><span>{{ t('jobs.canvas.transform') }}</span>
+        <span class="vfc-dot is-route" /><span>{{ t('jobs.canvas.route') }}</span>
         <span class="vfc-dot is-merge" /><span>{{ t('jobs.canvas.merge') }}</span>
+        <span class="vfc-dot is-subflow" /><span>{{ t('jobs.canvas.subflow') }}</span>
         <span class="vfc-dot is-sink" /><span>{{ t('jobs.canvas.sink') }}</span>
       </div>
       <div class="vfc-actions">
@@ -33,14 +35,15 @@
         @connect="onConnect"
         @edge-double-click="onEdgeDoubleClick"
       >
-        <Background :gap="18" :size="1" pattern-color="#cbd5e1" />
+        <Background :gap="18" :size="1" pattern-color="var(--workbench-border, #cbd5e1)" />
         <Controls position="bottom-left" :show-interactive="false" />
         <MiniMap v-if="showMinimap" position="bottom-right" pannable zoomable />
 
         <template #node-etl="nodeProps">
           <div
             class="vfc-node"
-            :class="[`role-${nodeProps.data.role}`, { 'is-selected': nodeProps.id === selectedId }]"
+            :class="[`role-${nodeProps.data.role}`, { 'is-selected': nodeProps.id === selectedId, 'has-multi-ports': nodeProps.data.outputs.length > 1 || nodeProps.data.inputs.length > 1 }]"
+            :style="nodeMinHeightStyle(nodeProps.data)"
             :data-node-id="nodeProps.id"
           >
             <Handle
@@ -71,6 +74,16 @@
             <div v-if="nodeProps.data.summary" class="vfc-node-summary" :title="nodeProps.data.summary">
               {{ nodeProps.data.summary }}
             </div>
+            <div v-if="nodeProps.data.outputDetails.length > 1" class="vfc-route-ports">
+              <span
+                v-for="port in nodeProps.data.outputDetails"
+                :key="port.id"
+                class="vfc-route-port-chip"
+                :title="port.label"
+              >
+                {{ port.label }}
+              </span>
+            </div>
 
             <Handle
               v-if="nodeProps.data.outputs.length === 1"
@@ -81,31 +94,45 @@
             />
             <template v-else-if="nodeProps.data.outputs.length > 1">
               <Handle
-                v-for="(port, idx) in nodeProps.data.outputs"
-                :key="port"
-                :id="port"
+                v-for="(port, idx) in nodeProps.data.outputDetails"
+                :key="port.id"
+                :id="port.id"
                 type="source"
                 :position="Position.Right"
-                :style="{ top: `${Math.round(((idx + 1) / (nodeProps.data.outputs.length + 1)) * 100)}%` }"
+                :style="{ top: `${Math.round(((idx + 1) / (nodeProps.data.outputDetails.length + 1)) * 100)}%` }"
                 class="vfc-handle is-route-port"
-                :title="port"
+                :title="port.label"
               />
             </template>
           </div>
         </template>
       </VueFlow>
       <div v-else class="vfc-fallback" data-testid="visual-flow-fallback">
-        <button
-          v-for="n in nodes"
-          :key="n.id"
-          type="button"
-          class="vfc-fallback-node"
-          :class="{ 'is-selected': selectedId === n.id }"
-          @click="emit('select', n.id)"
-        >
-          <span>{{ n.kind }}</span>
-          <strong>{{ n.label || n.id }}</strong>
-        </button>
+        <div class="vfc-fallback-nodes">
+          <button
+            v-for="n in nodes"
+            :key="n.id"
+            type="button"
+            class="vfc-fallback-node"
+            :class="[`role-${nodeRole(n.kind)}`, { 'is-selected': selectedId === n.id }]"
+            :data-vfc-node-id="n.id"
+            @click="emit('select', n.id)"
+          >
+            <span class="vfc-node-kind">{{ n.kind }}</span>
+            <strong class="vfc-node-title">{{ n.label || n.id }}</strong>
+            <span v-if="n.summary" class="vfc-node-summary">{{ n.summary }}</span>
+          </button>
+        </div>
+        <div v-if="flowEdges.length" class="vfc-fallback-edges" data-testid="visual-flow-fallback-edges">
+          <span
+            v-for="edge in flowEdges"
+            :key="edge.id"
+            class="vfc-fallback-edge"
+            :data-vfc-edge-id="edge.id"
+          >
+            {{ edge.source }} → {{ edge.target }}<template v-if="edge.label"> ({{ edge.label }})</template>
+          </span>
+        </div>
       </div>
     </div>
   </div>
@@ -137,16 +164,49 @@ const emit = defineEmits(['select', 'connect', 'remove-edge'])
 const { t } = useI18n()
 const canvasId = `vfc-${Math.random().toString(36).slice(2, 10)}`
 const { fitView } = useVueFlow(canvasId)
-const canRenderVueFlow = typeof SVGElement !== 'undefined' && typeof SVGElement.prototype.getBBox === 'function'
+
+function detectVueFlowSupport() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false
+  if (typeof SVGGraphicsElement !== 'undefined' && typeof SVGGraphicsElement.prototype?.getBBox === 'function') {
+    return true
+  }
+  if (typeof SVGElement !== 'undefined' && typeof SVGElement.prototype?.getBBox === 'function') {
+    return true
+  }
+  try {
+    const probe = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+    return typeof probe?.getBBox === 'function'
+  } catch {
+    return false
+  }
+}
+
+const canRenderVueFlow = detectVueFlowSupport()
 
 const manualPositions = reactive({})
 const flowNodes = ref([])
 const flowEdges = ref([])
 
 const SINK_KINDS = new Set(['JDBC_SINK', 'FILE_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK'])
+const SOURCE_KINDS = new Set(['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'])
+const PREDICATE_SYMBOLS = {
+  EQ: '=',
+  NE: '!=',
+  GT: '>',
+  GE: '>=',
+  GTE: '>=',
+  LT: '<',
+  LE: '<=',
+  LTE: '<=',
+  IS_NULL: 'IS NULL',
+  IS_NOT_NULL: 'IS NOT NULL',
+  CONTAINS: '~',
+  STARTS_WITH: '^=',
+  ENDS_WITH: '$='
+}
 
 function nodeRole(kind) {
-  if (kind === 'JDBC_SOURCE' || kind === 'FILE_SOURCE' || kind === 'HTTP_SOURCE') return 'source'
+  if (SOURCE_KINDS.has(kind)) return 'source'
   if (SINK_KINDS.has(kind)) return 'sink'
   if (kind === 'ROUTE') return 'route'
   if (kind === 'JOIN' || kind === 'LOOKUP' || kind === 'UNION_ALL') return 'merge'
@@ -154,21 +214,102 @@ function nodeRole(kind) {
   return 'transform'
 }
 
+function truncateText(text, maxLen = 34) {
+  const normalized = String(text || '').trim()
+  if (normalized.length <= maxLen) return normalized
+  return `${normalized.slice(0, maxLen - 1)}…`
+}
+
+function formatPredicate(predicate) {
+  if (!predicate || typeof predicate !== 'object') return ''
+  const op = String(predicate.op || '').toUpperCase()
+  const children = Array.isArray(predicate.args) ? predicate.args : (Array.isArray(predicate.items) ? predicate.items : null)
+  if ((op === 'AND' || op === 'OR') && children) {
+    const parts = children.map(item => formatPredicate(item)).filter(Boolean)
+    return parts.join(` ${op} `)
+  }
+  const innerNode = predicate.arg || predicate.item
+  if (op === 'NOT' && innerNode) {
+    const inner = formatPredicate(innerNode)
+    return inner ? `NOT (${inner})` : ''
+  }
+  const field = String(predicate.field || '').trim()
+  if (!field || !op) return ''
+  const symbol = PREDICATE_SYMBOLS[op] || op
+  if (op === 'IS_NULL' || op === 'IS_NOT_NULL') {
+    return `${field} ${symbol}`
+  }
+  const rawValue = predicate.value
+  const formattedValue = rawValue === undefined || rawValue === null ? '' : String(rawValue)
+  return formattedValue ? `${field} ${symbol} ${formattedValue}` : `${field} ${symbol}`
+}
+
 function outputPorts(node) {
   if (SINK_KINDS.has(node.kind)) return []
   if (node.kind === 'ROUTE') {
-    const cases = Array.isArray(node.outputs) && node.outputs.length ? node.outputs : ['case_0', 'default']
-    return cases
+    if (Array.isArray(node.outputs) && node.outputs.length) return node.outputs
+    const cases = Array.isArray(node.cases) ? node.cases : Array.isArray(node.config?.cases) ? node.config.cases : []
+    const defaultPort = node.defaultPort || node.config?.defaultPort || 'default'
+    const ports = cases.map(item => item?.port).filter(Boolean)
+    if (!ports.length) return ['case_0', defaultPort]
+    return ports.includes(defaultPort) ? ports : [...ports, defaultPort]
   }
+  if (Array.isArray(node.outputs) && node.outputs.length) return node.outputs
   return ['out']
 }
 
-function inputPorts(kind) {
-  if (kind === 'JDBC_SOURCE' || kind === 'FILE_SOURCE' || kind === 'HTTP_SOURCE') return []
+function resolvePortLabel(sourceNode, sourcePort) {
+  if (!sourcePort || sourcePort === 'out') return ''
+  if (sourceNode?.portLabels && sourceNode.portLabels[sourcePort]) {
+    return truncateText(sourceNode.portLabels[sourcePort])
+  }
+  if (sourceNode?.kind === 'ROUTE') {
+    const cases = Array.isArray(sourceNode.cases)
+      ? sourceNode.cases
+      : Array.isArray(sourceNode.config?.cases)
+        ? sourceNode.config.cases
+        : []
+    const matched = cases.find(item => item?.port === sourcePort)
+    if (matched) {
+      if (matched.label && String(matched.label).trim()) {
+        return truncateText(matched.label)
+      }
+      const pred = formatPredicate(matched.predicate)
+      if (pred) return truncateText(`${sourcePort}: ${pred}`)
+      return sourcePort
+    }
+    const defaultPort = sourceNode.defaultPort || sourceNode.config?.defaultPort || 'default'
+    if (sourcePort === defaultPort) {
+      return t('jobs.canvas.defaultBranch')
+    }
+  }
+  return truncateText(sourcePort)
+}
+
+function inputPorts(node, edges) {
+  if (Array.isArray(node.inputs) && node.inputs.length) return node.inputs
+  const kind = node.kind
+  if (SOURCE_KINDS.has(kind)) return []
   if (kind === 'JOIN') return ['left', 'right']
   if (kind === 'LOOKUP') return ['main', 'lookup']
-  if (kind === 'UNION_ALL') return ['in0', 'in1', 'in2', 'in3']
+  if (kind === 'UNION_ALL') {
+    let highestIndex = -1
+    for (const edge of edges) {
+      if (edge.target !== node.id) continue
+      const match = /^in(\d+)$/.exec(String(edge.targetPort || ''))
+      if (match) highestIndex = Math.max(highestIndex, Number(match[1]))
+    }
+    const baseCount = Math.max(2, highestIndex + 1)
+    const count = props.interactive && !props.readonly && baseCount < 8 ? baseCount + 1 : Math.min(8, baseCount)
+    return Array.from({ length: count }, (_, idx) => `in${idx}`)
+  }
   return ['in']
+}
+
+function nodeMinHeightStyle(data) {
+  const maxPorts = Math.max(data.inputs.length, data.outputs.length)
+  if (maxPorts <= 2) return undefined
+  return { minHeight: `${Math.max(84, maxPorts * 26 + 24)}px` }
 }
 
 function computeTopologicalPositions(nodes, edges) {
@@ -187,44 +328,86 @@ function computeTopologicalPositions(nodes, edges) {
     layers.set(id, depth)
     return depth
   }
-  const counts = new Map()
-  const positions = {}
+  const grouped = new Map()
   for (const node of nodes) {
     const layer = visit(node.id)
-    const row = counts.get(layer) || 0
-    counts.set(layer, row + 1)
-    positions[node.id] = { x: 36 + layer * 260, y: 36 + row * 124 }
+    if (!grouped.has(layer)) grouped.set(layer, [])
+    grouped.get(layer).push(node.id)
+  }
+  const maxRows = Math.max(1, ...[...grouped.values()].map(items => items.length))
+  const layerGap = 276
+  const rowGap = 136
+  const positions = {}
+  for (const [layer, ids] of grouped.entries()) {
+    const offsetY = ((maxRows - ids.length) * rowGap) / 2
+    ids.forEach((id, row) => {
+      positions[id] = { x: 36 + layer * layerGap, y: Math.round(36 + offsetY + row * rowGap) }
+    })
   }
   return positions
 }
 
+function buildEdgeLabel(edge, nodeMap) {
+  if (typeof edge.label === 'string' && edge.label.trim()) {
+    return truncateText(edge.label)
+  }
+  const sourceNode = nodeMap.get(edge.source)
+  const sourceLabel = resolvePortLabel(sourceNode, edge.sourcePort)
+  const targetLabel = edge.targetPort && edge.targetPort !== 'in' ? edge.targetPort : ''
+  return [sourceLabel, targetLabel].filter(Boolean).join(' → ')
+}
+
 function syncGraph() {
+  const nodeIds = new Set(props.nodes.map(node => node.id))
+  for (const key of Object.keys(manualPositions)) {
+    if (!nodeIds.has(key)) delete manualPositions[key]
+  }
+  const nodeMap = new Map(props.nodes.map(node => [node.id, node]))
   const autoPos = computeTopologicalPositions(props.nodes, props.edges)
-  flowNodes.value = props.nodes.map(node => ({
-    id: node.id,
-    type: 'etl',
-    position: manualPositions[node.id] || autoPos[node.id] || { x: 36, y: 36 },
-    data: {
-      kind: node.kind,
-      label: node.label || node.id,
-      summary: node.summary || '',
-      badge: node.badge || '',
-      role: nodeRole(node.kind),
-      inputs: inputPorts(node.kind),
-      outputs: outputPorts(node)
+  flowNodes.value = props.nodes.map(node => {
+    const outputs = outputPorts(node)
+    return {
+      id: node.id,
+      type: 'etl',
+      position: manualPositions[node.id] || autoPos[node.id] || { x: 36, y: 36 },
+      data: {
+        kind: node.kind,
+        label: node.label || node.id,
+        summary: node.summary || '',
+        badge: node.badge || '',
+        role: nodeRole(node.kind),
+        inputs: inputPorts(node, props.edges),
+        outputs,
+        outputDetails: outputs.map(port => ({
+          id: port,
+          label: resolvePortLabel(node, port) || port
+        }))
+      }
     }
-  }))
-  flowEdges.value = props.edges.map(edge => ({
-    id: edge.id,
-    source: edge.source,
-    target: edge.target,
-    sourceHandle: edge.sourcePort || 'out',
-    targetHandle: edge.targetPort || 'in',
-    label: [edge.sourcePort && edge.sourcePort !== 'out' ? edge.sourcePort : '', edge.targetPort && edge.targetPort !== 'in' ? edge.targetPort : ''].filter(Boolean).join(' → '),
-    animated: edge.source === props.selectedId || edge.target === props.selectedId,
-    markerEnd: MarkerType.ArrowClosed,
-    style: { stroke: edge.source === props.selectedId || edge.target === props.selectedId ? '#4f46e5' : '#64748b', strokeWidth: 1.8 }
-  }))
+  })
+  flowEdges.value = props.edges.map(edge => {
+    const sourceNode = nodeMap.get(edge.source)
+    const isHighlighted = edge.source === props.selectedId || edge.target === props.selectedId
+    const isRouteEdge = sourceNode?.kind === 'ROUTE'
+    const stroke = isHighlighted
+      ? 'var(--workbench-accent, #4f46e5)'
+      : isRouteEdge
+        ? '#ea580c'
+        : 'var(--workbench-text-muted, #64748b)'
+    return {
+      id: edge.id,
+      source: edge.source,
+      target: edge.target,
+      sourceHandle: edge.sourcePort || 'out',
+      targetHandle: edge.targetPort || 'in',
+      label: buildEdgeLabel(edge, nodeMap),
+      labelBgPadding: [6, 3],
+      labelBgBorderRadius: 4,
+      animated: isHighlighted,
+      markerEnd: MarkerType.ArrowClosed,
+      style: { stroke, strokeWidth: isHighlighted || isRouteEdge ? 2 : 1.8 }
+    }
+  })
 }
 
 watch([() => props.nodes, () => props.edges, () => props.selectedId], syncGraph, { deep: true, immediate: true })
@@ -274,10 +457,11 @@ function fitCanvas() {
 .visual-flow-canvas {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--el-border-color, #dcdfe6);
+  border: 1px solid var(--workbench-border, var(--el-border-color, #dcdfe6));
   border-radius: 10px;
   overflow: hidden;
-  background: #f8fafc;
+  background: var(--workbench-page, #f8fafc);
+  color: var(--workbench-text, #0f172a);
 }
 .vfc-toolbar {
   display: flex;
@@ -285,16 +469,17 @@ function fitCanvas() {
   justify-content: space-between;
   gap: 12px;
   padding: 8px 12px;
-  background: #ffffff;
-  border-bottom: 1px solid var(--el-border-color-lighter, #ebeef5);
+  background: var(--workbench-panel, #ffffff);
+  border-bottom: 1px solid var(--workbench-border, var(--el-border-color-lighter, #ebeef5));
   flex-wrap: wrap;
 }
 .vfc-legend {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
   font-size: 12px;
-  color: #475569;
+  color: var(--workbench-text-muted, #475569);
 }
 .vfc-dot {
   width: 8px;
@@ -304,7 +489,9 @@ function fitCanvas() {
 }
 .vfc-dot.is-source { background: #2563eb; }
 .vfc-dot.is-transform { background: #4f46e5; }
+.vfc-dot.is-route { background: #ea580c; }
 .vfc-dot.is-merge { background: #7c3aed; }
+.vfc-dot.is-subflow { background: #d97706; }
 .vfc-dot.is-sink { background: #059669; }
 .vfc-actions {
   display: flex;
@@ -313,18 +500,54 @@ function fitCanvas() {
 }
 .vfc-stage {
   flex: 1;
-  min-height: 260px;
+  min-height: 0;
   position: relative;
+}
+.vfc-stage :deep(.vue-flow) {
+  width: 100%;
+  height: 100%;
+  background: var(--workbench-page, #f8fafc);
+}
+.vfc-stage :deep(.vue-flow__edge-textbg) {
+  fill: var(--workbench-panel, #ffffff);
+  stroke: var(--workbench-border, #cbd5e1);
+  stroke-width: 1;
+}
+.vfc-stage :deep(.vue-flow__edge-text) {
+  fill: var(--workbench-text-regular, #334155);
+  font-size: 11px;
+  font-weight: 500;
+}
+.vfc-stage :deep(.vue-flow__controls) {
+  background: var(--workbench-panel, #ffffff);
+  border: 1px solid var(--workbench-border, #cbd5e1);
+  border-radius: 6px;
+  box-shadow: var(--workbench-shadow, 0 2px 6px rgba(15, 23, 42, 0.08));
+  overflow: hidden;
+}
+.vfc-stage :deep(.vue-flow__controls-button) {
+  background: var(--workbench-panel, #ffffff);
+  color: var(--workbench-text, #0f172a);
+  border-bottom: 1px solid var(--workbench-border, #e2e8f0);
+  fill: currentColor;
+}
+.vfc-stage :deep(.vue-flow__controls-button:hover) {
+  background: var(--workbench-panel-hover, #f1f5f9);
+}
+.vfc-stage :deep(.vue-flow__minimap) {
+  background: var(--workbench-panel, #ffffff);
+  border: 1px solid var(--workbench-border, #cbd5e1);
+  border-radius: 6px;
 }
 .vfc-node {
   min-width: 196px;
-  max-width: 230px;
+  max-width: 240px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: #ffffff;
-  border: 1.5px solid #cbd5e1;
+  background: var(--workbench-panel, #ffffff);
+  border: 1.5px solid var(--workbench-border, #cbd5e1);
   border-left-width: 4px;
-  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+  box-shadow: var(--workbench-shadow, 0 2px 6px rgba(15, 23, 42, 0.06));
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
   cursor: pointer;
 }
@@ -335,8 +558,8 @@ function fitCanvas() {
 .vfc-node.role-route { border-left-color: #ea580c; }
 .vfc-node.role-sink { border-left-color: #059669; }
 .vfc-node.is-selected {
-  border-color: #4f46e5;
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.18);
+  border-color: var(--workbench-accent, #4f46e5);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--workbench-accent, #4f46e5) 22%, transparent);
 }
 .vfc-node-head {
   display: flex;
@@ -349,21 +572,21 @@ function fitCanvas() {
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.04em;
-  color: #64748b;
+  color: var(--workbench-text-muted, #64748b);
   text-transform: uppercase;
 }
 .vfc-node-badge {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: #eef2ff;
-  color: #4338ca;
+  background: var(--workbench-accent-soft, #eef2ff);
+  color: var(--workbench-accent, #4338ca);
   font-weight: 600;
 }
 .vfc-node-title {
   font-size: 13px;
   font-weight: 600;
-  color: #0f172a;
+  color: var(--workbench-text, #0f172a);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -371,7 +594,27 @@ function fitCanvas() {
 .vfc-node-summary {
   margin-top: 3px;
   font-size: 11px;
-  color: #64748b;
+  color: var(--workbench-text-muted, #64748b);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vfc-route-ports {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+.vfc-route-port-chip {
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  line-height: 1.4;
+  background: var(--workbench-panel-muted, #f1f5f9);
+  color: var(--workbench-text-regular, #334155);
+  border: 1px solid var(--workbench-border, #e2e8f0);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -379,7 +622,64 @@ function fitCanvas() {
 .vfc-handle {
   width: 9px;
   height: 9px;
-  background: #4f46e5;
-  border: 2px solid #ffffff;
+  background: var(--workbench-accent, #4f46e5);
+  border: 2px solid var(--workbench-panel, #ffffff);
+}
+.vfc-handle.is-route-port {
+  background: #ea580c;
+}
+.vfc-fallback {
+  height: 100%;
+  padding: 14px;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  background: var(--workbench-page, #f8fafc);
+}
+.vfc-fallback-nodes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: stretch;
+}
+.vfc-fallback-node {
+  min-width: 168px;
+  max-width: 220px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1.5px solid var(--workbench-border, #cbd5e1);
+  border-left-width: 4px;
+  background: var(--workbench-panel, #ffffff);
+  color: var(--workbench-text, #0f172a);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+}
+.vfc-fallback-node.role-source { border-left-color: #2563eb; }
+.vfc-fallback-node.role-transform { border-left-color: #4f46e5; }
+.vfc-fallback-node.role-merge { border-left-color: #7c3aed; }
+.vfc-fallback-node.role-subflow { border-left-color: #d97706; }
+.vfc-fallback-node.role-route { border-left-color: #ea580c; }
+.vfc-fallback-node.role-sink { border-left-color: #059669; }
+.vfc-fallback-node.is-selected {
+  border-color: var(--workbench-accent, #4f46e5);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--workbench-accent, #4f46e5) 22%, transparent);
+}
+.vfc-fallback-edges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.vfc-fallback-edge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--workbench-panel-muted, #f1f5f9);
+  border: 1px solid var(--workbench-border, #e2e8f0);
+  color: var(--workbench-text-regular, #334155);
 }
 </style>

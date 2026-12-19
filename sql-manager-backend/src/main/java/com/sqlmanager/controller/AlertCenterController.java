@@ -24,13 +24,19 @@ import java.util.Map;
 public class AlertCenterController {
 
     private final AlertCenterService alertCenterService;
+    private final com.sqlmanager.service.ProjectAccessService projectAccessService;
 
-    public AlertCenterController(AlertCenterService alertCenterService) {
+    public AlertCenterController(AlertCenterService alertCenterService,
+                                 com.sqlmanager.service.ProjectAccessService projectAccessService) {
         this.alertCenterService = alertCenterService;
+        this.projectAccessService = projectAccessService;
     }
 
     @GetMapping("/channels")
-    public Result<List<Map<String, Object>>> listChannels() {
+    public Result<List<Map<String, Object>>> listChannels(HttpServletRequest request) {
+        Object role = request == null ? null : request.getAttribute("role");
+        if (!(role instanceof String)) throw new com.sqlmanager.common.security.ProjectAccessException(401,"auth.required","认证失败");
+        projectAccessService.requireAdmin(String.valueOf(role));
         return Result.success(alertCenterService.listChannels());
     }
 
@@ -70,8 +76,14 @@ public class AlertCenterController {
     }
 
     @GetMapping("/rules")
-    public Result<List<Map<String, Object>>> listRules() {
-        return Result.success(alertCenterService.listRules());
+    public Result<List<Map<String, Object>>> listRules(HttpServletRequest request) {
+        Object actor = request == null ? null : request.getAttribute("userId");
+        Object role = request == null ? null : request.getAttribute("role");
+        if (!(actor instanceof Number) || !(role instanceof String) || alertCenterService == null) {
+            throw new com.sqlmanager.common.security.ProjectAccessException(401, "auth.required", "认证失败");
+        }
+        return Result.success(alertCenterService.listRules(((Number) actor).longValue(), (String) role,
+                projectAccessService));
     }
 
     @PostMapping("/rules")
@@ -93,7 +105,11 @@ public class AlertCenterController {
 
     @GetMapping("/deliveries")
     public Result<List<Map<String, Object>>> listDeliveries(
-            @RequestParam(defaultValue = "50") int limit) {
+            @RequestParam(defaultValue = "50") int limit,
+            HttpServletRequest request) {
+        Object role = request == null ? null : request.getAttribute("role");
+        if (!(role instanceof String)) throw new com.sqlmanager.common.security.ProjectAccessException(401,"auth.required","认证失败");
+        if (!"ADMIN".equals(role)) projectAccessService.requireAdmin(String.valueOf(role));
         return Result.success(alertCenterService.listDeliveries(limit));
     }
 }

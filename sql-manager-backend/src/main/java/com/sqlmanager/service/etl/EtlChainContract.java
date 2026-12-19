@@ -53,6 +53,23 @@ public final class EtlChainContract {
             config(kind, node.get("config"));
         }
         if (sourceId == null || sinkId == null) throw invalid("ETL_P2_LINEAR_GRAPH_REQUIRED");
+        JsonNode sourceConfig = byId.get(sourceId).path("config");
+        if ("QUERY".equals(sourceConfig.path("sourceMode").asText())) {
+            JsonNode sink = byId.get(sinkId);
+            if (!"JDBC_SINK".equals(sink.path("kind").asText())
+                    || !"INSERT".equals(sink.path("config").path("writeMode").asText("INSERT"))) {
+                throw invalid("ETL_QUERY_TOPOLOGY_UNSUPPORTED");
+            }
+            if (!sameDataSourceBinding(sourceConfig, sink.path("config"))) {
+                throw invalid("ETL_QUERY_TOPOLOGY_UNSUPPORTED");
+            }
+            QuerySqlContract.Validated sql;
+            try { sql = QuerySqlContract.validate(sourceConfig.path("querySql").textValue()); }
+            catch (RuntimeException rejected) { throw invalid("ETL_QUERY_SQL_REJECTED"); }
+            Set<String> names = new HashSet<>();
+            for (JsonNode parameter : definition.path("parameters")) names.add(parameter.path("name").textValue());
+            if (!names.equals(sql.parameterNames)) throw invalid("ETL_PARAMETER_SCHEMA");
+        }
         // Stateful operators buffer across records: only the JDBC sink chain may carry them here.
         if ("FILE_SINK".equals(byId.get(sinkId).path("kind").asText())) {
             for (JsonNode node : byId.values()) {
@@ -349,6 +366,15 @@ public final class EtlChainContract {
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");
             }
         }
+    }
+
+    private static boolean sameDataSourceBinding(JsonNode source, JsonNode sink) {
+        boolean sourceById = source.has("dataSourceId");
+        boolean sinkById = sink.has("dataSourceId");
+        if (sourceById != sinkById) return false;
+        if (sourceById) return source.path("dataSourceId").asLong(-1L) == sink.path("dataSourceId").asLong(-2L);
+        return source.has("dataSourceRef") && sink.has("dataSourceRef")
+                && source.path("dataSourceRef").asText("").equals(sink.path("dataSourceRef").asText(""));
     }
 
     private static void sink(JsonNode config) {

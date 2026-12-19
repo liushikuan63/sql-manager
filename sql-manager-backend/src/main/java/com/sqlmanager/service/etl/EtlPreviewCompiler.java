@@ -210,6 +210,10 @@ public class EtlPreviewCompiler {
             }
             frozenSource = compiler.inspectHttp(sourceNode);
         } else {
+            if ("QUERY".equals(sourceNode.path("config").path("sourceMode").asText())) {
+                // jdbc-preview-v1 has no sealed run values or query descriptor. Never preview as a table.
+                throw new EtlFlowException("ETL_QUERY_PREVIEW_UNSUPPORTED", 422);
+            }
             frozenSource = compiler.inspect(sourceNode, false, references);
             compiler.validatePredicate(frozenSource, sourceNode.get("config"),
                     EtlChainPlanner.identityMappings(EtlChainPlanner.jdbcFields(frozenSource)));

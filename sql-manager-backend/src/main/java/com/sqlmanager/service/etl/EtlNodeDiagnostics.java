@@ -21,7 +21,10 @@ final class EtlNodeDiagnostics {
     static final int MAX_EVENTS = 8;
     private static final Set<String> KINDS = set("FILE_SOURCE", "HTTP_SOURCE", "JDBC_SOURCE", "FILE_SINK", "JDBC_SINK",
             "MAP", "FILTER", "TYPE_CAST", "NULL_POLICY", "STRING", "NUMBER", "TEXT", "DATE", "ASSERT", "UNION_ALL",
-            "LOOKUP", "JOIN", "SORT", "DEDUP", "GROUP_BY");
+            "LOOKUP", "JOIN", "SORT", "DEDUP", "GROUP_BY",
+            "ROUTE", "MASK", "EXPRESSION", "JSON_EXTRACT", "UNNEST",
+            "KAFKA_SINK", "RABBITMQ_SINK", "ROCKETMQ_SINK", "HTTP_SINK",
+            "ELASTICSEARCH_SINK", "REDIS_SINK", "OBJECT_STORAGE_SINK");
     private static final Set<String> CODES = set("TRANSFORM_VALUE_INVALID", "SOURCE_READ_FAILED", "SINK_WRITE_FAILED", "CANCELLED", "TIMEOUT",
             "STATE_LIMIT_EXCEEDED", "LOOKUP_DUPLICATE_KEY", "LOOKUP_LIMIT_EXCEEDED", "JOIN_LIMIT_EXCEEDED", "JOIN_CARDINALITY_EXCEEDED");
     private EtlNodeDiagnostics() { }
@@ -30,12 +33,38 @@ final class EtlNodeDiagnostics {
         try {
             Map<String, String> expected = identities(snapshot);
             // Each source can reach bounded DAG branches. Include the one row that exposes a row-limit failure.
-            long maxRows = number(snapshot.path("plan").path("budgets"), "maxRows", 1);
+            long maxRows = resolveMaxRows(snapshot.path("plan"));
             if (maxRows > 100_000) throw invalid();
             return normalizeExpected(diagnostics, expected, maxRows);
         } catch (RuntimeException unsafe) {
             throw invalid(); // Never retain Jackson, identity, configuration or data text in an error.
         }
+    }
+
+    private static long resolveMaxRows(JsonNode plan) {
+        JsonNode budgets = plan.path("budgets");
+        if (budgets.isObject() && budgets.has("maxRows")) {
+            return number(budgets, "maxRows", 1);
+        }
+        JsonNode sinks = plan.path("sinks");
+        if (sinks.isArray() && sinks.size() >= 1) {
+            long max = 0;
+            for (JsonNode sink : sinks) {
+                JsonNode sb = sink.path("budgets");
+                if (sb.isObject() && sb.has("maxRows")) {
+                    max = Math.max(max, number(sb, "maxRows", 1));
+                } else {
+                    JsonNode sc = sink.path("config");
+                    if (sc.isObject() && sc.has("maxRows")) {
+                        max = Math.max(max, number(sc, "maxRows", 1));
+                    } else {
+                        max = Math.max(max, 100_000L);
+                    }
+                }
+            }
+            if (max >= 1) return max;
+        }
+        throw invalid();
     }
 
     static ObjectNode normalizePreview(JsonNode diagnostics, Map<String, String> expectedPrefixNodes, long maxReadRows) {
@@ -64,8 +93,8 @@ final class EtlNodeDiagnostics {
                 long input = number(node, "input", 0), output = number(node, "output", 0);
                 long dropped = number(node, "dropped", 0), rejected = number(node, "rejected", 0);
                 if (input > bound) throw invalid();
-                if ("JOIN".equals(kind)) {
-                    // A JOIN may emit one row per matching right row: output can exceed input.
+                if ("JOIN".equals(kind) || "UNNEST".equals(kind)) {
+                    // JOIN and UNNEST may emit multiple rows per input row: output can exceed input.
                     if (output > bound || dropped > input || rejected > input - dropped) throw invalid();
                 } else {
                     // Subtraction avoids overflow, and permits unresolved inputs after cancellation/write failure.

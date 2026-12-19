@@ -43,22 +43,19 @@ class P7EcosystemServiceTest {
         Map<String, Object> listed = service.listRejects("run-1001", 50);
         assertEquals(2, listed.get("totalReturned"));
 
-        Map<String, Object> replay1 = service.replayRejects("run-1001", Collections.<String, Object>singletonMap("status", "FIXED"));
-        Map<String, Object> replay2 = service.replayRejects("run-1001", Collections.<String, Object>singletonMap("status", "FIXED"));
+        assertThrows(com.sqlmanager.service.etl.EtlFlowException.class,
+                () -> service.replayRejects("run-1001", Collections.<String, Object>singletonMap("status", "FIXED")));
+        assertThrows(com.sqlmanager.service.etl.EtlFlowException.class,
+                () -> service.replayRejects("run-1001", Collections.<String, Object>singletonMap("status", "FIXED")));
 
-        assertEquals("run-1001", replay1.get("parentRunId"));
-        assertNotEquals(replay1.get("replayRunId"), replay2.get("replayRunId"));
-        assertEquals(2, replay1.get("replayed"));
-        assertEquals(0, replay1.get("failed"));
-        List<Map<String, Object>> sample = (List<Map<String, Object>>) replay1.get("samplePatched");
-        assertEquals("FIXED", sample.get(0).get("status"));
-        assertTrue(!sample.get(0).containsKey("_rejectReason"));
+        assertEquals(2, listed.get("totalReturned"));
     }
 
     @Test
     void rejectsPathTraversalAndMissingRun() {
         EcosystemService service = new EcosystemService(tempDir.toString());
         assertThrows(IllegalArgumentException.class, () -> service.listRejects("../etc/passwd", 10));
-        assertThrows(IllegalArgumentException.class, () -> service.replayRejects("missing-run", Collections.<String, Object>emptyMap()));
+        assertThrows(com.sqlmanager.service.etl.EtlFlowException.class,
+                () -> service.replayRejects("missing-run", Collections.<String, Object>emptyMap()));
     }
 }

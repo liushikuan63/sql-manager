@@ -42,7 +42,15 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.runningTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--primary"><el-icon :size="26"><VideoPlay /></el-icon></div>
             <div class="stat-meta">
@@ -56,7 +64,16 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card" :class="{ 'stat-card--alert': stats.failedCount > 0 }">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          :class="{ 'stat-card--alert': stats.failedCount > 0 }"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.failedTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--danger"><el-icon :size="26"><CircleCloseFilled /></el-icon></div>
             <div class="stat-meta">
@@ -67,7 +84,15 @@
         </el-card>
       </el-col>
       <el-col :xs="12" :sm="6">
-        <el-card shadow="never" class="stat-card">
+        <el-card
+          shadow="never"
+          class="stat-card stat-card--action"
+          role="link"
+          tabindex="0"
+          :aria-label="t('dashboard.completedTasks')"
+          @click="router.push('/operations')"
+          @keyup.enter.space.prevent="router.push('/operations')"
+        >
           <div class="stat-inner">
             <div class="stat-icon stat-icon--success"><el-icon :size="26"><CircleCheckFilled /></el-icon></div>
             <div class="stat-meta">
@@ -93,7 +118,7 @@
           <span>{{ t('jobs.runtime.schema') }}: <strong>v{{ runtimeMetrics.schemaVersion ?? '-' }}</strong></span>
           <span>{{ t('jobs.runtime.workerPool') }}: <strong>{{ runtimeMetrics.worker?.workerActiveThreads ?? 0 }}/{{ runtimeMetrics.worker?.workerMaxConcurrency ?? '-' }} ({{ runtimeMetrics.worker?.workerQueuedTasks ?? 0 }}/{{ runtimeMetrics.worker?.workerQueueCapacity ?? '-' }})</strong></span>
           <span>{{ t('jobs.runtime.workerHeap') }}: <strong>{{ runtimeMetrics.worker?.workerXms ?? '-' }} ~ {{ runtimeMetrics.worker?.workerXmx ?? '-' }}</strong></span>
-          <span>{{ t('jobs.runtime.notifyChannel') }}: <strong>{{ runtimeMetrics.notifyChannel || 'LOG' }}</strong></span>
+          <span>{{ t('jobs.runtime.notifyChannel') }}: <strong>{{ notifyChannelLabel(runtimeMetrics.notifyChannel) }}</strong></span>
         </div>
       </div>
     </el-card>
@@ -133,12 +158,21 @@
             <span v-else style="color: var(--el-text-color-secondary)">-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip />
+        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip>
+          <template #default="{ row }">{{ formatTime(row.createTime) }}</template>
+        </el-table-column>
         <el-table-column :label="t('common.operation')" width="90" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="router.push(`/project/${row.id}`)">{{ t('common.details') }}</el-button>
           </template>
         </el-table-column>
+        <template #empty>
+          <el-empty :description="t('dashboard.emptyProjects')" :image-size="64">
+            <el-button v-if="userStore.canOperate" type="primary" size="small" @click="router.push('/project/create')">
+              {{ t('dashboard.createProject') }}
+            </el-button>
+          </el-empty>
+        </template>
       </el-table>
       <div v-if="statsTruncated" class="truncated-hint">
         {{ t('dashboard.truncated', { limit: STAT_FETCH_SIZE }) }}
@@ -290,6 +324,18 @@ const greeting = computed(() => {
 
 function taskStatusLabel(status) {
   return getTaskStatusLabel(status, t)
+}
+
+function notifyChannelLabel(channel) {
+  const code = (channel || 'LOG').toUpperCase()
+  const key = `jobs.runtime.channels.${code}`
+  return t(key) === key ? code : t(key)
+}
+
+function formatTime(value) {
+  if (!value) return '-'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
 }
 
 function sourceName(sourceId) {

@@ -15,7 +15,9 @@ describe('flowTemplates', () => {
       'jdbc-delete-marked',
       'clean-dedup-chain',
       'file-dag-join',
-      'route-outbound-dispatch'
+      'route-outbound-dispatch',
+      'jdbc-route-multi-sink',
+      'http-route-file-db'
     ])
     for (const item of templates) {
       expect(item.title).toBeTruthy()

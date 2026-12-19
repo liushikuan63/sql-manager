@@ -100,8 +100,12 @@
 
           <!-- 面包屑导航 -->
           <el-breadcrumb separator="/">
-          <el-breadcrumb-item :to="{ path: '/' }">{{ t('nav.home') }}</el-breadcrumb-item>
+            <el-breadcrumb-item :to="{ path: '/' }">{{ t('nav.home') }}</el-breadcrumb-item>
             <el-breadcrumb-item v-if="route.path.startsWith('/jobs/')" :to="{ path: '/jobs' }">{{ t('nav.jobs') }}</el-breadcrumb-item>
+            <el-breadcrumb-item v-else-if="route.path.startsWith('/project/')" :to="{ path: '/project' }">{{ t('nav.project') }}</el-breadcrumb-item>
+            <el-breadcrumb-item v-else-if="route.path.startsWith('/operations/')" :to="{ path: '/operations' }">{{ t('nav.operations') }}</el-breadcrumb-item>
+            <el-breadcrumb-item v-else-if="route.path.startsWith('/config/')" :to="{ path: '/config' }">{{ t('nav.config') }}</el-breadcrumb-item>
+            <el-breadcrumb-item v-else-if="route.path.startsWith('/validation/')" :to="{ path: '/project' }">{{ t('nav.project') }}</el-breadcrumb-item>
             <el-breadcrumb-item v-if="currentTitle">
               {{ currentTitle }}
             </el-breadcrumb-item>
@@ -109,6 +113,17 @@
         </div>
 
         <div class="header-right">
+          <el-button
+            class="cmd-trigger-btn"
+            text
+            :aria-label="t('commandPalette.title')"
+            :title="t('commandPalette.shortcutHint')"
+            data-testid="command-palette-trigger"
+            @click="commandPaletteOpen = true"
+          >
+            <span>{{ t('commandPalette.triggerLabel') }}</span>
+            <kbd class="header-kbd">Ctrl+K</kbd>
+          </el-button>
           <el-dropdown class="appearance-dropdown" trigger="click" @command="selectStyle">
             <el-button
               class="style-btn"
@@ -161,8 +176,8 @@
             </button>
             <template #dropdown>
               <el-dropdown-menu>
-                <el-dropdown-item>
-                  {{ t('app.role', { role: userStore.userRole || t('auth.identityUnknown') }) }}
+                <el-dropdown-item disabled class="user-role-item">
+                  {{ t('app.role', { role: localizedRole }) }}
                 </el-dropdown-item>
                 <el-dropdown-item divided @click="handleLogout">
                   {{ t('app.logout') }}
@@ -183,6 +198,14 @@
       </el-main>
     </el-container>
     </el-container>
+    <CommandPalette
+      v-if="!isPublicPage && userStore.isIdentityReady"
+      v-model="commandPaletteOpen"
+      :navigation-groups="navigationGroups"
+      :can-operate="userStore.canOperate"
+      @toggle-theme="toggleTheme"
+      @toggle-locale="toggleLocale"
+    />
   </el-config-provider>
 </template>
 
@@ -197,10 +220,11 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
 import { ElMessage, ElNotification } from 'element-plus'
-import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer, Collection, Key, Upload } from '@element-plus/icons-vue'
+import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer, Collection, Key, Upload, Share, DataAnalysis, Bell } from '@element-plus/icons-vue'
 import { activeLocale, setLocale } from '@/i18n'
 import { getElementPlusLocale } from '@/i18n/element-plus'
 import IdentityRecovery from '@/views/IdentityRecovery.vue'
+import CommandPalette from '@/components/CommandPalette.vue'
 import { currentIdentityRedirect } from '@/utils/identityRedirect'
 import { useTheme } from '@/composables/useTheme'
 
@@ -214,7 +238,7 @@ const navigationGroups = computed(() => [
     { path: '/jobs', key: 'jobs', icon: Position },
     { path: '/project', key: 'project', icon: FolderOpened },
     { path: '/workbench', key: 'sqlWorkbench', icon: Document },
-    { path: '/schema-governance', key: 'schemaGovernance', icon: Switch }
+    { path: '/schema-governance', key: 'schemaGovernance', icon: Share }
   ] },
   { key: 'resources', items: [
     ...(userStore.canOperate ? [{ path: '/datasource', key: 'datasource', icon: Connection }] : []),
@@ -224,8 +248,8 @@ const navigationGroups = computed(() => [
   { key: 'operations', items: [
     { path: '/operations', key: 'operations', icon: Monitor },
     { path: '/operations/schedules', key: 'schedules', icon: Timer },
-    { path: '/observability', key: 'observability', icon: Position },
-    { path: '/alerts', key: 'alertCenter', icon: Setting }
+    { path: '/observability', key: 'observability', icon: DataAnalysis },
+    { path: '/alerts', key: 'alertCenter', icon: Bell }
   ] },
   { key: 'administration', items: [
     ...(userStore.isAdmin ? [{ path: '/config/drivers', key: 'driverManagement', icon: Upload }] : []),
@@ -233,6 +257,12 @@ const navigationGroups = computed(() => [
     ...(userStore.isAdmin ? [{ path: '/secrets', key: 'secrets', icon: Key }, { path: '/audit', key: 'audit', icon: Document }] : [])
   ] }
 ])
+const localizedRole = computed(() => {
+  const role = userStore.userRole
+  if (!role) return t('auth.identityUnknown')
+  const key = `app.roles.${role}`
+  return te(key) ? t(key) : role
+})
 let sessionSyncDisposed = false
 
 /** 跨标签 token 变动立即撤销旧角色；确认新身份后重新经过目标路由的角色守卫。 */
@@ -261,6 +291,10 @@ async function onSessionStorage(event) {
 }
 
 const localeOptions = ['zh-CN', 'en-US']
+const commandPaletteOpen = ref(false)
+function toggleLocale() {
+  setLocale(activeLocale.value === 'zh-CN' ? 'en-US' : 'zh-CN')
+}
 const selectedLocale = computed({
   get: () => activeLocale.value,
   set: (value) => setLocale(value)
@@ -599,6 +633,41 @@ onUnmounted(() => {
   .locale-select { width: 82px; }
   .user-info { min-width: 34px; min-height: 36px; justify-content: center; padding-inline: 8px; }
   .user-info .el-icon--right { display: none; }
+}
+.cmd-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--el-border-color, #cbd5e1);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.header-kbd {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--el-border-color, #cbd5e1);
+  color: var(--el-text-color-secondary, #64748b);
+}
+.batch-action-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px 14px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  background: var(--el-color-primary-light-9, #eff6ff);
+  border: 1px solid var(--el-color-primary-light-7, #bfdbfe);
+  font-size: 13px;
+}
+.monitor-row-check {
+  margin-right: 6px;
+  vertical-align: middle;
+}
+@media (max-width: 767px) {
+  .cmd-trigger-btn { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .page-reveal-enter-active, .page-reveal-leave-active { transition: none; }

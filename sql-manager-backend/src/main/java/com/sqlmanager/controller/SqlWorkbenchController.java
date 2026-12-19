@@ -104,6 +104,34 @@ public class SqlWorkbenchController {
         return deleted ? Result.success("deleted") : Result.fail(404, "Snippet not found");
     }
 
+    @ApiOperation("只读 SELECT 真实执行计划分析（EXPLAIN）")
+    @PostMapping("/explain")
+    public Result<?> explain(@RequestBody Map<String, Object> body, HttpServletRequest httpRequest) {
+        String sql = body == null || body.get("sql") == null ? "" : String.valueOf(body.get("sql")).trim();
+        if (sql.isEmpty()) {
+            return Result.fail(400, "sql is required");
+        }
+        Long datasourceId = null;
+        if (body.get("datasourceId") != null && !String.valueOf(body.get("datasourceId")).trim().isEmpty()) {
+            try {
+                datasourceId = Long.valueOf(String.valueOf(body.get("datasourceId")).trim());
+            } catch (NumberFormatException ex) {
+                return Result.fail(400, "Invalid datasourceId");
+            }
+        }
+        String schemaName = body.get("schemaName") == null ? "" : String.valueOf(body.get("schemaName"));
+        try {
+            Long userId = httpRequest == null ? 0L : currentUserId(httpRequest);
+            String remoteAddr = httpRequest == null ? "127.0.0.1" : httpRequest.getRemoteAddr();
+            return Result.success(workbenchService.explain(userId, remoteAddr, datasourceId, schemaName, sql));
+        } catch (IllegalArgumentException ex) {
+            return Result.fail(400, ex.getMessage());
+        } catch (Exception ex) {
+            log.warn("Workbench explain failed: {}", ex.getMessage());
+            return Result.fail(500, "SQL explain failed: " + ex.getMessage());
+        }
+    }
+
     @ApiOperation("一键将 SELECT 查询转换为 ETL JDBC_SOURCE 草稿")
     @PostMapping("/to-etl-draft")
     public Result<?> toEtlDraft(@RequestBody Map<String, Object> body) {

@@ -64,13 +64,14 @@ final class JdbcFileOutputSnapshotPlan {
         return "jdbc-file-output-v1".equals(capability) || "jdbc-file-output-v2".equals(capability)
                 || "jdbc-file-output-v5".equals(capability) || "jdbc-file-output-v6".equals(capability)
                 || "jdbc-file-output-v7".equals(capability) || "jdbc-file-output-v9".equals(capability)
+                || "jdbc-file-output-v10".equals(capability) || "jdbc-file-output-v12".equals(capability)
                 || valueTransforms(capability);
     }
 
     static boolean valueTransforms(String capability) {
         capability = QualityCapability.baseCapability(capability);
         return "jdbc-file-output-v3".equals(capability) || "jdbc-file-output-v4".equals(capability)
-                || "jdbc-file-output-v8".equals(capability);
+                || "jdbc-file-output-v8".equals(capability) || "jdbc-file-output-v11".equals(capability);
     }
 
     static FileOutputFormat outputFormat(String capability, String format) throws IOException {
@@ -81,6 +82,8 @@ final class JdbcFileOutputSnapshotPlan {
                 || "jdbc-file-output-v6".equals(capability)) && "JSON_ARRAY".equals(format)) return FileOutputFormat.JSON_ARRAY;
         if (("jdbc-file-output-v7".equals(capability) || "jdbc-file-output-v8".equals(capability)
                 || "jdbc-file-output-v9".equals(capability)) && "NDJSON".equals(format)) return FileOutputFormat.NDJSON;
+        if (("jdbc-file-output-v10".equals(capability) || "jdbc-file-output-v11".equals(capability)
+                || "jdbc-file-output-v12".equals(capability)) && "XLSX".equals(format)) return FileOutputFormat.XLSX;
         throw WorkerJson.invalid();
     }
 

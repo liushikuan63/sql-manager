@@ -4,7 +4,7 @@
     <p v-if="observation.state === 'unavailable'" role="status" class="field-hint">{{ t('jobs.evidence.unavailable') }}</p>
     <p v-else-if="observation.state === 'empty'" class="field-hint" data-testid="evidence-empty">{{ t('jobs.evidence.empty') }}</p>
     <p v-else class="field-hint">{{ t('jobs.evidence.hint') }}</p>
-    <button v-if="canRecheck" type="button" data-testid="recheck-evidence"
+    <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="recheck-evidence"
             :disabled="loading || checking" @click="recheck">{{ t('jobs.evidence.recheck') }}</button>
     <p v-if="recheckMessage" role="status" class="field-hint" data-testid="evidence-recheck-message">{{ t('jobs.evidence.recheckDone') }}</p>
     <p v-if="actionError" role="alert" class="inline-error" data-testid="evidence-action-error">{{ actionError }}</p>
@@ -29,13 +29,30 @@
         </tbody>
       </table>
     </div>
+    <div class="reconcile-block" data-testid="run-reconciliation-panel">
+      <div class="reconcile-header">
+        <h4>{{ t('jobs.evidence.reconciliationTitle') }}</h4>
+        <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="trigger-reconciliation"
+                :disabled="reconciling" @click="triggerReconcile">{{ t('jobs.evidence.reconcileNow') }}</button>
+      </div>
+      <p v-if="reconcileError" role="alert" class="inline-error">{{ reconcileError }}</p>
+      <p v-else-if="!reconciliation" class="field-hint">{{ t('jobs.evidence.reconciliationEmpty') }}</p>
+      <div v-else class="reconcile-summary">
+        <span>{{ t('common.status') }}: <strong>{{ reconciliation.status }}</strong></span>
+        <span data-testid="reconciliation-coverage">{{ t('jobs.evidence.coverageMode') }}: {{ reconciliation.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</span>
+        <span>{{ t('jobs.evidence.sourceRows') }}: {{ reconciliation.sourceCount }}</span>
+        <span>{{ t('jobs.evidence.targetRows') }}: {{ reconciliation.targetCount }}</span>
+        <span>{{ t('jobs.evidence.rejectRows') }}: {{ reconciliation.rejectCount }}</span>
+        <span>{{ t('jobs.evidence.diffRows') }}: {{ reconciliation.diffCount }}</span>
+      </div>
+    </div>
   </section>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getEtlRunEvidence, observeEtlRunEvidence } from '@/api/etl'
+import { getEtlRunEvidence, observeEtlRunEvidence, getEtlRunReconciliation, triggerEtlRunReconciliation } from '@/api/etl'
 import { evidenceErrorMessage, idempotentEvidenceKey, readEvidenceObservation } from './runEvidence'
 
 const props = defineProps({ run: { type: Object, required: true }, active: { type: Boolean, default: false } })
@@ -45,6 +62,9 @@ const loading = ref(false)
 const checking = ref(false)
 const recheckMessage = ref(false)
 const actionError = ref('')
+const reconciliation = ref(null)
+const reconciling = ref(false)
+const reconcileError = ref('')
 const canRecheck = computed(() => ['RUNNING', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
 let disposed = false
 let seq = 0
@@ -58,7 +78,37 @@ function reset() {
   checking.value = false
   recheckMessage.value = false
   actionError.value = ''
+  reconciliation.value = null
+  reconciling.value = false
+  reconcileError.value = ''
   observation.value = { state: 'empty' }
+}
+
+async function loadReconciliation(runId, current) {
+  try {
+    const res = await getEtlRunReconciliation(runId, { signal: controller?.signal })
+    if (disposed || current !== seq || props.run?.id !== runId) return
+    reconciliation.value = res || null
+  } catch (error) {
+    if (disposed || current !== seq) return
+    if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
+    reconciliation.value = null
+  }
+}
+
+async function triggerReconcile() {
+  if (disposed || !props.active || reconciling.value || !props.run?.id) return
+  const runId = props.run.id
+  reconciling.value = true
+  reconcileError.value = ''
+  try {
+    const res = await triggerEtlRunReconciliation(runId)
+    if (!disposed && props.run?.id === runId) reconciliation.value = res || null
+  } catch (error) {
+    if (!disposed) reconcileError.value = evidenceErrorMessage(error, t)
+  } finally {
+    if (!disposed) reconciling.value = false
+  }
 }
 
 async function load() {
@@ -72,6 +122,7 @@ async function load() {
     const result = await getEtlRunEvidence(runId, { signal: controller.signal })
     if (disposed || current !== seq || props.run?.id !== runId) return
     observation.value = readEvidenceObservation(result)
+    loadReconciliation(runId, current)
   } catch (error) {
     if (disposed || current !== seq) return
     if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
@@ -120,10 +171,17 @@ h3 { margin: 0 0 8px; font-size: var(--workbench-font-section); }
 p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .field-hint { color: var(--workbench-text-muted); }
 .inline-error { color: var(--el-color-danger); }
+.evidence-recheck-btn { padding: 6px 12px; border: 1px solid var(--workbench-control-border, var(--el-border-color)); border-radius: 4px; background: var(--workbench-panel, var(--el-bg-color)); color: var(--workbench-text-strong, var(--el-text-color-primary)); font-size: 13px; cursor: pointer; transition: border-color 0.15s, color 0.15s; }
+.evidence-recheck-btn:hover:not(:disabled) { border-color: var(--el-color-primary); color: var(--el-color-primary); }
+.evidence-recheck-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .evidence-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--workbench-border); border-radius: 4px; }
 table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px; }
 th, td { padding: 10px 12px; text-align: start; border-bottom: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
 thead th { font-weight: 500; color: var(--workbench-text-muted); background: var(--workbench-panel-muted); }
 tbody tr:last-child td { border-bottom: 0; }
 .numeric { text-align: end; font-variant-numeric: tabular-nums; }
+.reconcile-block { width: 100%; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--workbench-border); }
+.reconcile-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+.reconcile-header h4 { margin: 0; font-size: 13px; }
+.reconcile-summary { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; font-variant-numeric: tabular-nums; }
 </style>

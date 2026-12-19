@@ -266,7 +266,8 @@ public class JdbcDriverStore {
             }
             Driver driver = (Driver) type.newInstance();
             return new ImportedJdbcDriver(dbType.toUpperCase(Locale.ROOT), driverClass, jarFileName,
-                    sha256, sizeBytes, uploadedAt, urlTemplate, driver, loader);
+                    sha256, sizeBytes, uploadedAt, urlTemplate, driver, loader,
+                    jarFile.toAbsolutePath().normalize().toString());
         } catch (ClassNotFoundException e) {
             closeQuietly(loader);
             throw new IllegalArgumentException("无法加载驱动类 " + driverClass + ": " + e.getMessage(), e);

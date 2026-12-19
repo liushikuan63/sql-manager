@@ -30,6 +30,7 @@ public final class ExternalSpillEngine implements Closeable {
 
     private final Path spillDir;
     private final long maxMemoryBytes;
+    private final long maxSpillBytes;
     private final Comparator<Map<String, Object>> comparator;
 
     private final List<Map<String, Object>> inMemoryBuffer = new ArrayList<>();
@@ -41,10 +42,16 @@ public final class ExternalSpillEngine implements Closeable {
     private final boolean ownedTempDir;
 
     public ExternalSpillEngine(Path spillDir, long maxMemoryBytes, Comparator<Map<String, Object>> comparator) throws IOException {
+        this(spillDir, maxMemoryBytes, 1_073_741_824L, comparator);
+    }
+
+    public ExternalSpillEngine(Path spillDir, long maxMemoryBytes, long maxSpillBytes,
+                               Comparator<Map<String, Object>> comparator) throws IOException {
         this.ownedTempDir = (spillDir == null);
         this.spillDir = spillDir != null ? spillDir : Files.createTempDirectory("dataforge-spill-");
         Files.createDirectories(this.spillDir);
         this.maxMemoryBytes = Math.max(1024L, maxMemoryBytes);
+        this.maxSpillBytes = maxSpillBytes <= 0 ? 1_073_741_824L : maxSpillBytes;
         this.comparator = comparator;
     }
 
@@ -70,7 +77,13 @@ public final class ExternalSpillEngine implements Closeable {
                 writer.write(line);
                 writer.newLine();
                 written += line.length() + 1L;
+                if (totalSpilledBytes + written > maxSpillBytes) {
+                    throw new IOException("ETL_SPILL_BUDGET_EXCEEDED");
+                }
             }
+        } catch (IOException ex) {
+            Files.deleteIfExists(chunk);
+            throw ex;
         }
         spillFiles.add(chunk);
         spillCount++;
@@ -176,11 +189,71 @@ public final class ExternalSpillEngine implements Closeable {
         if (a == null) return -1;
         if (b == null) return 1;
         if (a instanceof Number && b instanceof Number) {
-            return Double.compare(((Number) a).doubleValue(), ((Number) b).doubleValue());
+            return toBigDecimal((Number) a).compareTo(toBigDecimal((Number) b));
         }
         if (a instanceof Comparable && a.getClass().isInstance(b)) {
             return ((Comparable) a).compareTo(b);
         }
         return String.valueOf(a).compareTo(String.valueOf(b));
+    }
+
+    private static java.math.BigDecimal toBigDecimal(Number n) {
+        if (n instanceof java.math.BigDecimal bd) return bd;
+        if (n instanceof Long || n instanceof Integer || n instanceof Short || n instanceof Byte) {
+            return java.math.BigDecimal.valueOf(n.longValue());
+        }
+        if (n instanceof java.math.BigInteger bi) {
+            return new java.math.BigDecimal(bi);
+        }
+        return new java.math.BigDecimal(String.valueOf(n));
+    }
+
+    /**
+     * Spill-backed GROUP_BY aggregation: sorts by groupKeyField on disk, then streams
+     * contiguous groups to compute count and exact BigDecimal sum of valueField.
+     */
+    public void groupBySum(String groupKeyField, String valueField,
+                           java.util.function.Consumer<Map<String, Object>> consumer) throws IOException {
+        final Object[] currentKey = new Object[1];
+        final boolean[] hasGroup = new boolean[1];
+        final long[] count = new long[1];
+        final java.math.BigDecimal[] sum = new java.math.BigDecimal[]{java.math.BigDecimal.ZERO};
+
+        drainSorted(rec -> {
+            Object k = rec == null ? null : rec.get(groupKeyField);
+            if (!hasGroup[0]) {
+                hasGroup[0] = true;
+                currentKey[0] = k;
+                count[0] = 0L;
+                sum[0] = java.math.BigDecimal.ZERO;
+            } else if (compareValues(currentKey[0], k) != 0) {
+                Map<String, Object> out = new java.util.LinkedHashMap<>();
+                out.put(groupKeyField, currentKey[0]);
+                out.put("_count", count[0]);
+                out.put(valueField + "_sum", sum[0]);
+                consumer.accept(out);
+                currentKey[0] = k;
+                count[0] = 0L;
+                sum[0] = java.math.BigDecimal.ZERO;
+            }
+            count[0]++;
+            Object v = rec == null ? null : rec.get(valueField);
+            if (v instanceof Number n) {
+                sum[0] = sum[0].add(toBigDecimal(n));
+            } else if (v != null) {
+                try {
+                    sum[0] = sum[0].add(new java.math.BigDecimal(String.valueOf(v).trim()));
+                } catch (NumberFormatException ignored) {
+                    // skip non-numeric value
+                }
+            }
+        });
+        if (hasGroup[0]) {
+            Map<String, Object> out = new java.util.LinkedHashMap<>();
+            out.put(groupKeyField, currentKey[0]);
+            out.put("_count", count[0]);
+            out.put(valueField + "_sum", sum[0]);
+            consumer.accept(out);
+        }
     }
 }

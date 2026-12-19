@@ -152,6 +152,58 @@ final class TransformChain {
         return apply(row, metrics, null);
     }
 
+    boolean isStateful() { return stateful; }
+
+    boolean hasAssertion() { return stages.stream().anyMatch(bound -> bound.stage().assertion() != null); }
+
+    boolean hasFlatMap() { return stages.stream().anyMatch(bound -> bound.stage().flatMap() != null); }
+
+    List<TypedRecord> applyExpanded(TypedRecord row, NodeMetrics metrics) throws Exception {
+        if (stateful) throw statePipelineRequired();
+        if (hasAssertion()) throw valueInvalid();
+        try {
+            if (metrics != null) registerMetrics(metrics);
+            check(sourceSchema, sourceSpecs, row, maxValueBytes);
+            List<TypedRecord> current = List.of(row);
+            for (int index = 0; index < stages.size(); index++) {
+                BoundStage bound = stages.get(index);
+                Stage stage = bound.stage();
+                List<TypedRecord> nextRows = new ArrayList<>();
+                for (TypedRecord item : current) {
+                    if (stage.flatMap() != null) {
+                        List<TypedRecord> expanded;
+                        try {
+                            expanded = stage.flatMap().apply(item);
+                            for (TypedRecord out : expanded) {
+                                check(stage.schema(), stage.specs(), out, maxValueBytes);
+                                nextRows.add(out);
+                            }
+                            if (metrics != null) {
+                                metrics.recordJoin(bound.nodeId(), 1, expanded.size(), expanded.isEmpty() ? 1 : 0);
+                            }
+                        } catch (RuntimeException rejected) {
+                            if (metrics != null) {
+                                metrics.record(bound.nodeId(), NodeMetrics.Outcome.REJECTED, 1,
+                                        new NodeMetrics.ErrorDetail(NodeMetrics.ErrorCode.TRANSFORM_VALUE_INVALID,
+                                                rejected instanceof RuleFailure failure ? failure.ruleIndex : null,
+                                                rejected instanceof RuleFailure failure ? failure.fieldIndex : null));
+                            }
+                            throw valueInvalid();
+                        }
+                    } else {
+                        TypedRecord next = applyStage(index, bound, item, metrics, null);
+                        if (next != null) nextRows.add(next);
+                    }
+                }
+                if (nextRows.isEmpty()) return List.of();
+                current = nextRows;
+            }
+            return current;
+        } catch (RuntimeException rejected) {
+            throw valueInvalid();
+        }
+    }
+
     private TypedRecord apply(TypedRecord row, NodeMetrics metrics, Execution execution) throws Exception {
         try {
             // The collector belongs to the execution, so reusing a compiled plan cannot leak counts across runs.
@@ -418,37 +470,43 @@ final class TransformChain {
     // ---------------------------------------------------------------- buffered operators
 
     private static Stage sort(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
-        // maxRows and maxBufferBytes are optional; keys is not.
-        WorkerJson.allowed(config, "keys", "maxRows", "maxBufferBytes");
+        // maxRows, maxBufferBytes and spill options are optional; keys is not.
+        WorkerJson.allowed(config, "keys", "maxRows", "maxBufferBytes", "spillEnabled", "maxSpillBytes");
         RecordSchema schema = RecordSnapshotSupport.schema(input);
         List<KeySpec> keys = sortKeys(input, WorkerJson.array(config, "keys", 1, 8), schema);
         int maxRows = (int) SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, MAX_SORT_ROWS);
         long maxBytes = SnapshotPlan.optionalInteger(config, "maxBufferBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        boolean spillEnabled = config.has("spillEnabled") && WorkerJson.bool(config, "spillEnabled");
+        long maxSpillBytes = SnapshotPlan.optionalInteger(config, "maxSpillBytes", 1_073_741_824L, 1024, 10_737_418_240L);
         return new Stage(schema, input, null, null,
-                (StateFactory) () -> new SortState(schema, keys, maxRows, maxBytes, budget));
+                (StateFactory) () -> new SortState(schema, keys, maxRows, maxBytes, budget, spillEnabled, maxSpillBytes));
     }
 
     private static Stage dedup(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
-        WorkerJson.allowed(config, "keys", "keep", "maxRows", "maxBufferBytes");
+        WorkerJson.allowed(config, "keys", "keep", "maxRows", "maxBufferBytes", "spillEnabled", "maxSpillBytes");
         RecordSchema schema = RecordSnapshotSupport.schema(input);
         List<String> keys = identifiers(WorkerJson.array(config, "keys", 1, 8), schema);
         // Only FIRST is admitted in this batch; LAST would need a different retention contract.
         if (!"FIRST".equals(WorkerJson.text(config, "keep", 16, false))) throw invalid();
         int maxRows = (int) SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, MAX_SORT_ROWS);
         long maxBytes = SnapshotPlan.optionalInteger(config, "maxBufferBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        boolean spillEnabled = config.has("spillEnabled") && WorkerJson.bool(config, "spillEnabled");
+        long maxSpillBytes = SnapshotPlan.optionalInteger(config, "maxSpillBytes", 1_073_741_824L, 1024, 10_737_418_240L);
         List<RecordSnapshotSupport.FieldSpec> keySpecs = new ArrayList<>(keys.size());
         for (String key : keys) keySpecs.add(input.get(schema.indexOf(key)));
         return new Stage(schema, input, null, null,
-                (StateFactory) () -> new DedupState(keySpecs, maxRows, maxBytes, budget));
+                (StateFactory) () -> new DedupState(schema, keySpecs, maxRows, maxBytes, budget, spillEnabled, maxSpillBytes));
     }
 
     private static Stage groupBy(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config, int budget) throws IOException {
-        WorkerJson.allowed(config, "groupBy", "aggregates", "maxGroups", "maxStateBytes");
+        WorkerJson.allowed(config, "groupBy", "aggregates", "maxGroups", "maxStateBytes", "spillEnabled", "maxSpillBytes");
         RecordSchema schema = RecordSnapshotSupport.schema(input);
         List<String> groupNames = identifiers(WorkerJson.array(config, "groupBy", 0, 8), schema);
         ArrayNode declarations = WorkerJson.array(config, "aggregates", 1, 16);
         int maxGroups = (int) SnapshotPlan.optionalInteger(config, "maxGroups", 10_000, 1, MAX_SORT_ROWS);
         long maxBytes = SnapshotPlan.optionalInteger(config, "maxStateBytes", 8_388_608L, 1024, MAX_STATE_BYTES);
+        boolean spillEnabled = config.has("spillEnabled") && WorkerJson.bool(config, "spillEnabled");
+        long maxSpillBytes = SnapshotPlan.optionalInteger(config, "maxSpillBytes", 1_073_741_824L, 1024, 10_737_418_240L);
         Set<String> used = new HashSet<>(groupNames);
         List<Aggregate> aggregates = new ArrayList<>(declarations.size());
         List<RecordSnapshotSupport.FieldSpec> output = new ArrayList<>(groupNames.size() + declarations.size());
@@ -504,7 +562,7 @@ final class TransformChain {
         RecordSchema result = RecordSnapshotSupport.schema(output);
         return new Stage(result, output, null, null,
                 (StateFactory) () -> new GroupState(schema, groupNames, aggregates, result,
-                        maxGroups, maxBytes, budget));    }
+                        maxGroups, maxBytes, budget, spillEnabled, maxSpillBytes));    }
 
     private static List<KeySpec> sortKeys(List<RecordSnapshotSupport.FieldSpec> input, ArrayNode declarations,
                                           RecordSchema schema) throws IOException {
@@ -1151,76 +1209,225 @@ final class TransformChain {
 
     private record KeySpec(int index, boolean descending, boolean nullsFirst) { }
 
-    /** Bounded, stable multi-key sort. Rows are retained until flush; nothing is truncated. */
+    /** Serialize a TypedRecord into a lossless Map for ExternalSpillEngine with sequence tie-breaker. */
+    private static Map<String, Object> spillEncodeRow(RecordSchema schema, TypedRecord row, long seq) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("__seq", seq);
+        for (int i = 0; i < schema.size(); i++) {
+            FieldDefinition fd = schema.field(i);
+            Object v = row.get(i);
+            if (v == null) {
+                map.put(fd.name(), null);
+            } else if (v instanceof BigDecimal bd) {
+                map.put(fd.name(), bd.toPlainString());
+            } else if (v instanceof Long l) {
+                map.put(fd.name(), String.valueOf(l));
+            } else if (v instanceof Boolean b) {
+                map.put(fd.name(), b);
+            } else if (v instanceof byte[] bin) {
+                map.put(fd.name(), java.util.Base64.getEncoder().encodeToString(bin));
+            } else {
+                map.put(fd.name(), v.toString());
+            }
+        }
+        return map;
+    }
+
+    private static TypedRecord spillDecodeRow(RecordSchema schema, Map<String, Object> map) {
+        List<Object> values = new ArrayList<>(schema.size());
+        for (int i = 0; i < schema.size(); i++) {
+            FieldDefinition fd = schema.field(i);
+            Object raw = map.get(fd.name());
+            if (raw == null) {
+                values.add(null);
+            } else {
+                values.add(switch (fd.type()) {
+                    case BOOLEAN -> raw instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(raw));
+                    case INT64 -> raw instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(raw));
+                    case DECIMAL -> new BigDecimal(String.valueOf(raw));
+                    case STRING -> String.valueOf(raw);
+                    case BINARY -> java.util.Base64.getDecoder().decode(String.valueOf(raw));
+                    case DATE -> LocalDate.parse(String.valueOf(raw));
+                    case TIME -> LocalTime.parse(String.valueOf(raw));
+                    case LOCAL_DATETIME -> LocalDateTime.parse(String.valueOf(raw));
+                    case INSTANT -> Instant.parse(String.valueOf(raw));
+                });
+            }
+        }
+        return new TypedRecord(schema, values);
+    }
+
+    private static java.util.Comparator<Map<String, Object>> spillKeyComparator(RecordSchema schema, List<KeySpec> keys) {
+        return (leftMap, rightMap) -> {
+            TypedRecord left = spillDecodeRow(schema, leftMap);
+            TypedRecord right = spillDecodeRow(schema, rightMap);
+            int cmp = compareKeys(keys, schema, left, right);
+            if (cmp != 0) return cmp;
+            long ls = leftMap.get("__seq") instanceof Number n ? n.longValue() : 0L;
+            long rs = rightMap.get("__seq") instanceof Number n ? n.longValue() : 0L;
+            return Long.compare(ls, rs);
+        };
+    }
+
+    /** Bounded, stable multi-key sort with optional ExternalSpillEngine disk spill on budget pressure. */
     private static final class SortState implements StageState {
         private final List<KeySpec> keys;
         private final int maxRows;
         private final long maxBytes;
         private final int valueBudget;
         private final RecordSchema schema;
+        private final boolean spillEnabled;
+        private final long maxSpillBytes;
         private final List<TypedRecord> rows = new ArrayList<>();
+        private ExternalSpillEngine spillEngine;
         private long bytes;
+        private long totalAccepted;
 
-        SortState(RecordSchema schema, List<KeySpec> keys, int maxRows, long maxBytes, int valueBudget) {
+        SortState(RecordSchema schema, List<KeySpec> keys, int maxRows, long maxBytes, int valueBudget,
+                  boolean spillEnabled, long maxSpillBytes) {
             this.schema = schema;
             this.keys = keys;
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
             this.valueBudget = valueBudget;
+            this.spillEnabled = spillEnabled;
+            this.maxSpillBytes = maxSpillBytes;
+        }
+
+        private void activateSpill() throws Exception {
+            if (spillEngine == null) {
+                spillEngine = new ExternalSpillEngine(null, Math.max(4096L, maxBytes), maxSpillBytes,
+                        spillKeyComparator(schema, keys));
+                for (int i = 0; i < rows.size(); i++) {
+                    spillEngine.add(spillEncodeRow(schema, rows.get(i), i));
+                }
+                rows.clear();
+                bytes = 0;
+            }
         }
 
         @Override public void accept(TypedRecord row) throws Exception {
-            if (rows.size() == maxRows) throw new StateLimitExceeded();
             long size = 0;
             for (int i = 0; i < row.size(); i++) size += valueBytes(row.get(i), valueBudget);
-            if (bytes + size > maxBytes) throw new StateLimitExceeded();
+            if (spillEngine != null) {
+                spillEngine.add(spillEncodeRow(schema, row, totalAccepted++));
+                return;
+            }
+            if (rows.size() == maxRows || bytes + size > maxBytes) {
+                if (!spillEnabled) throw new StateLimitExceeded();
+                activateSpill();
+                spillEngine.add(spillEncodeRow(schema, row, totalAccepted++));
+                return;
+            }
             bytes += size;
             rows.add(row);
+            totalAccepted++;
         }
 
         @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
-            int size = rows.size();
-            // List.sort is stable; the original index is a second, explicit stability guard.
-            List<Integer> order = new ArrayList<>(size);
-            for (int i = 0; i < size; i++) order.add(i);
-            order.sort((left, right) -> {
-                int comparison = compareKeys(keys, schema, rows.get(left), rows.get(right));
-                return comparison != 0 ? comparison : Integer.compare(left, right);
-            });
-            for (int i = 0; i < size; i++) {
-                if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
-                out.accept(rows.get(order.get(i)));
+            try {
+                if (spillEngine != null) {
+                    final long[] emitted = {0L};
+                    final Exception[] error = {null};
+                    spillEngine.drainSorted(rec -> {
+                        if (error[0] != null) return;
+                        try {
+                            if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                            out.accept(spillDecodeRow(schema, rec));
+                            emitted[0]++;
+                        } catch (Exception ex) {
+                            error[0] = ex;
+                        }
+                    });
+                    if (error[0] != null) throw error[0];
+                    return new Flush(totalAccepted, emitted[0], 0);
+                }
+                int size = rows.size();
+                List<Integer> order = new ArrayList<>(size);
+                for (int i = 0; i < size; i++) order.add(i);
+                order.sort((left, right) -> {
+                    int comparison = compareKeys(keys, schema, rows.get(left), rows.get(right));
+                    return comparison != 0 ? comparison : Integer.compare(left, right);
+                });
+                for (int i = 0; i < size; i++) {
+                    if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                    out.accept(rows.get(order.get(i)));
+                }
+                return new Flush(size, size, 0);
+            } finally {
+                release();
             }
-            release();
-            return new Flush(size, size, 0);
         }
 
         @Override public void release() {
             rows.clear();
             bytes = 0;
+            if (spillEngine != null) {
+                try { spillEngine.close(); } catch (IOException ignored) { }
+                spillEngine = null;
+            }
         }
     }
 
-    /** Exact-key FIRST deduplication. Later duplicates are dropped, the first row is emitted verbatim. */
+    /** Exact-key FIRST deduplication with optional ExternalSpillEngine disk spill. */
     private static final class DedupState implements StageState {
+        private final RecordSchema schema;
         private final List<RecordSnapshotSupport.FieldSpec> keys;
         private final int maxRows;
         private final long maxBytes;
         private final int valueBudget;
+        private final boolean spillEnabled;
+        private final long maxSpillBytes;
         private final Map<Key, TypedRecord> retained = new LinkedHashMap<>();
+        private ExternalSpillEngine spillEngine;
         private long bytes;
         private long accepted;
         private long dropped;
 
-        DedupState(List<RecordSnapshotSupport.FieldSpec> keys, int maxRows, long maxBytes, int valueBudget) {
+        DedupState(RecordSchema schema, List<RecordSnapshotSupport.FieldSpec> keys, int maxRows, long maxBytes,
+                   int valueBudget, boolean spillEnabled, long maxSpillBytes) {
+            this.schema = schema;
             this.keys = keys;
             this.maxRows = maxRows;
             this.maxBytes = maxBytes;
             this.valueBudget = valueBudget;
+            this.spillEnabled = spillEnabled;
+            this.maxSpillBytes = maxSpillBytes;
+        }
+
+        private List<KeySpec> dedupKeySpecs() {
+            List<KeySpec> specs = new ArrayList<>(keys.size());
+            for (RecordSnapshotSupport.FieldSpec fs : keys) {
+                specs.add(new KeySpec(schema.indexOf(fs.field().name()), false, true));
+            }
+            return specs;
+        }
+
+        private void activateSpill() throws Exception {
+            if (spillEngine == null) {
+                List<KeySpec> keySpecs = dedupKeySpecs();
+                spillEngine = new ExternalSpillEngine(null, Math.max(4096L, maxBytes), maxSpillBytes,
+                        spillKeyComparator(schema, keySpecs));
+                long seq = 0L;
+                for (TypedRecord r : retained.values()) {
+                    spillEngine.add(spillEncodeRow(schema, r, seq++));
+                }
+                retained.clear();
+                bytes = 0;
+            }
         }
 
         @Override public void accept(TypedRecord row) throws Exception {
-            if (accepted == maxRows) throw new StateLimitExceeded();
+            if (spillEngine != null) {
+                spillEngine.add(spillEncodeRow(schema, row, accepted++));
+                return;
+            }
+            if (accepted == maxRows) {
+                if (!spillEnabled) throw new StateLimitExceeded();
+                activateSpill();
+                spillEngine.add(spillEncodeRow(schema, row, accepted++));
+                return;
+            }
             accepted++;
             Key key = Key.of(keys, row);
             if (retained.containsKey(key)) {
@@ -1229,31 +1436,68 @@ final class TransformChain {
             }
             long size = 0;
             for (int i = 0; i < row.size(); i++) size += valueBytes(row.get(i), valueBudget);
-            if (bytes + size > maxBytes) throw new StateLimitExceeded();
+            if (bytes + size > maxBytes) {
+                if (!spillEnabled) throw new StateLimitExceeded();
+                activateSpill();
+                spillEngine.add(spillEncodeRow(schema, row, accepted));
+                return;
+            }
             bytes += size;
             retained.put(key, row);
         }
 
         @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
-            long emitted = 0;
-            for (TypedRecord row : retained.values()) {
-                if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
-                out.accept(row);
-                emitted++;
+            try {
+                if (spillEngine != null) {
+                    final Key[] lastKey = {null};
+                    final long[] emitted = {0L};
+                    final long[] spillDropped = {0L};
+                    final Exception[] error = {null};
+                    spillEngine.drainSorted(rec -> {
+                        if (error[0] != null) return;
+                        try {
+                            if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                            TypedRecord row = spillDecodeRow(schema, rec);
+                            Key k = Key.of(keys, row);
+                            if (lastKey[0] == null || !lastKey[0].equals(k)) {
+                                lastKey[0] = k;
+                                out.accept(row);
+                                emitted[0]++;
+                            } else {
+                                spillDropped[0]++;
+                            }
+                        } catch (Exception ex) {
+                            error[0] = ex;
+                        }
+                    });
+                    if (error[0] != null) throw error[0];
+                    return new Flush(accepted, emitted[0], dropped + spillDropped[0]);
+                }
+                long emitted = 0;
+                for (TypedRecord row : retained.values()) {
+                    if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                    out.accept(row);
+                    emitted++;
+                }
+                return new Flush(accepted, emitted, dropped);
+            } finally {
+                release();
             }
-            Flush result = new Flush(accepted, emitted, dropped);
-            release();
-            return result;
         }
 
         @Override public void release() {
             retained.clear();
             bytes = 0;
+            if (spillEngine != null) {
+                try { spillEngine.close(); } catch (IOException ignored) { }
+                spillEngine = null;
+            }
         }
     }
 
-    /** Exact GROUP BY with COUNT/SUM/MIN/MAX; no partial group can escape before flush. */
+    /** Exact GROUP BY with COUNT/SUM/MIN/MAX and optional ExternalSpillEngine sort-merge grouping. */
     private static final class GroupState implements StageState {
+        private final RecordSchema inputSchema;
         private final List<String> groupNames;
         private final int[] groupIndexes;
         private final List<Aggregate> aggregates;
@@ -1261,32 +1505,72 @@ final class TransformChain {
         private final int maxGroups;
         private final long maxBytes;
         private final int valueBudget;
+        private final boolean spillEnabled;
+        private final long maxSpillBytes;
         private final Map<Key, Accumulator> groups = new LinkedHashMap<>();
+        private final List<TypedRecord> spillSeedRows = new ArrayList<>();
+        private ExternalSpillEngine spillEngine;
         private long bytes;
         private long accepted;
 
         GroupState(RecordSchema inputSchema, List<String> groupNames, List<Aggregate> aggregates,
-                   RecordSchema outputSchema, int maxGroups, long maxBytes, int valueBudget) {
+                   RecordSchema outputSchema, int maxGroups, long maxBytes, int valueBudget,
+                   boolean spillEnabled, long maxSpillBytes) {
+            this.inputSchema = inputSchema;
             this.groupNames = groupNames;
-            // Group keys are read from the INPUT row, so resolve them against the input schema.
             this.groupIndexes = groupNames.stream().mapToInt(inputSchema::indexOf).toArray();
             this.aggregates = aggregates;
             this.outputSchema = outputSchema;
             this.maxGroups = maxGroups;
             this.maxBytes = maxBytes;
             this.valueBudget = valueBudget;
+            this.spillEnabled = spillEnabled;
+            this.maxSpillBytes = maxSpillBytes;
+        }
+
+        private void activateSpill() throws Exception {
+            if (spillEngine == null) {
+                List<KeySpec> keySpecs = new ArrayList<>(groupIndexes.length);
+                for (int idx : groupIndexes) {
+                    keySpecs.add(new KeySpec(idx, false, true));
+                }
+                spillEngine = new ExternalSpillEngine(null, Math.max(4096L, maxBytes), maxSpillBytes,
+                        spillKeyComparator(inputSchema, keySpecs));
+                long seq = 0L;
+                for (TypedRecord r : spillSeedRows) {
+                    spillEngine.add(spillEncodeRow(inputSchema, r, seq++));
+                }
+                spillSeedRows.clear();
+                groups.clear();
+                bytes = 0;
+            }
         }
 
         @Override public void accept(TypedRecord row) throws Exception {
             accepted++;
+            if (spillEngine != null) {
+                spillEngine.add(spillEncodeRow(inputSchema, row, accepted));
+                return;
+            }
+            if (spillEnabled) {
+                spillSeedRows.add(row);
+                // Prevent unbounded memory growth when total row count is huge but group cardinality stays below maxGroups.
+                if (spillSeedRows.size() > Math.max(maxGroups * 4, 8192)) {
+                    activateSpill();
+                    return;
+                }
+            }
             Key key = Key.at(groupIndexes, row);
             Accumulator accumulator = groups.get(key);
             if (accumulator == null) {
-                if (groups.size() == maxGroups) throw new StateLimitExceeded();
                 long size = 0;
                 for (int index : groupIndexes) size += valueBytes(row.get(index), valueBudget);
                 size += 8L * aggregates.size();
-                if (bytes + size > maxBytes) throw new StateLimitExceeded();
+                if (groups.size() == maxGroups || bytes + size > maxBytes) {
+                    if (!spillEnabled) throw new StateLimitExceeded();
+                    activateSpill();
+                    return;
+                }
                 bytes += size;
                 accumulator = new Accumulator(row, groupIndexes, aggregates);
                 groups.put(key, accumulator);
@@ -1295,30 +1579,68 @@ final class TransformChain {
         }
 
         @Override public Flush flush(RecordSource.RowConsumer out) throws Exception {
-            long emitted = 0;
-            if (groups.isEmpty()) {
-                // A global aggregate over zero input is the one and only synthetic output row.
-                if (groupNames.isEmpty()) {
-                    List<Object> values = new ArrayList<>(aggregates.size());
-                    for (Aggregate aggregate : aggregates) values.add(aggregate.emptyResult());
-                    out.accept(new TypedRecord(outputSchema, values));
-                    emitted = 1;
+            try {
+                if (spillEngine != null) {
+                    final Key[] currentKey = {null};
+                    final Accumulator[] currentAcc = {null};
+                    final long[] emitted = {0L};
+                    final Exception[] error = {null};
+                    spillEngine.drainSorted(rec -> {
+                        if (error[0] != null) return;
+                        try {
+                            if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                            TypedRecord row = spillDecodeRow(inputSchema, rec);
+                            Key k = Key.at(groupIndexes, row);
+                            if (currentKey[0] == null) {
+                                currentKey[0] = k;
+                                currentAcc[0] = new Accumulator(row, groupIndexes, aggregates);
+                            } else if (!currentKey[0].equals(k)) {
+                                out.accept(currentAcc[0].row());
+                                emitted[0]++;
+                                currentKey[0] = k;
+                                currentAcc[0] = new Accumulator(row, groupIndexes, aggregates);
+                            }
+                            currentAcc[0].add(row);
+                        } catch (Exception ex) {
+                            error[0] = ex;
+                        }
+                    });
+                    if (error[0] != null) throw error[0];
+                    if (currentAcc[0] != null) {
+                        out.accept(currentAcc[0].row());
+                        emitted[0]++;
+                    }
+                    return new Flush(accepted, emitted[0], Math.max(0, accepted - emitted[0]));
                 }
-            } else {
-                for (Accumulator accumulator : groups.values()) {
-                    if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
-                    out.accept(accumulator.row());
-                    emitted++;
+                long emitted = 0;
+                if (groups.isEmpty()) {
+                    if (groupNames.isEmpty()) {
+                        List<Object> values = new ArrayList<>(aggregates.size());
+                        for (Aggregate aggregate : aggregates) values.add(aggregate.emptyResult());
+                        out.accept(new TypedRecord(outputSchema, values));
+                        emitted = 1;
+                    }
+                } else {
+                    for (Accumulator accumulator : groups.values()) {
+                        if (Thread.currentThread().isInterrupted()) throw new ExecutionHooks.Halt(FailureCode.CANCELLED);
+                        out.accept(accumulator.row());
+                        emitted++;
+                    }
                 }
+                return new Flush(accepted, emitted, Math.max(0, accepted - emitted));
+            } finally {
+                release();
             }
-            Flush result = new Flush(accepted, emitted, Math.max(0, accepted - emitted));
-            release();
-            return result;
         }
 
         @Override public void release() {
             groups.clear();
+            spillSeedRows.clear();
             bytes = 0;
+            if (spillEngine != null) {
+                try { spillEngine.close(); } catch (IOException ignored) { }
+                spillEngine = null;
+            }
         }
 
         private final class Accumulator {
@@ -1576,7 +1898,7 @@ final class TransformChain {
                 int scale = (int) SnapshotPlan.optionalInteger(r, "scale", 4, 0, 18);
                 FieldDefinition fd = new FieldDefinition(target, type, true,
                         type == ValueType.DECIMAL ? prec : null, type == ValueType.DECIMAL ? scale : null);
-                outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+                outSpecs.add(p5FieldSpec(fd, maxLen));
                 idx = outSpecs.size() - 1;
                 nameToIdx.put(target, idx);
             }
@@ -1628,7 +1950,7 @@ final class TransformChain {
                 int maxLen = (int) SnapshotPlan.optionalInteger(e, "maxLength", 1024, 1, 65536);
                 FieldDefinition fd = new FieldDefinition(target, type, true,
                         type == ValueType.DECIMAL ? 18 : null, type == ValueType.DECIMAL ? 4 : null);
-                outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+                outSpecs.add(p5FieldSpec(fd, maxLen));
                 targetIdx = outSpecs.size() - 1;
                 nameToIdx.put(target, targetIdx);
             }
@@ -1651,9 +1973,10 @@ final class TransformChain {
     private static Stage unnestStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
         WorkerJson.allowed(config, "sourceField", "targetField", "indexField", "delimiter",
                 "keepEmpty", "maxExpandPerRow", "targetType", "maxLength");
-        RecordSchema inSchema = RecordSnapshotSupport.schema(input);
+        Set<String> existingNames = new HashSet<>();
+        for (RecordSnapshotSupport.FieldSpec spec : input) existingNames.add(spec.field().name());
         String sourceField = WorkerJson.identifier(config, "sourceField", false);
-        if (inSchema.indexOf(sourceField) < 0) throw invalid();
+        if (!existingNames.contains(sourceField)) throw invalid();
         String targetField = WorkerJson.identifier(config, "targetField", false);
         String indexField = config.has("indexField") && !config.get("indexField").isNull()
                 && !config.get("indexField").asText().isBlank()
@@ -1669,19 +1992,26 @@ final class TransformChain {
         int maxLen = (int) SnapshotPlan.optionalInteger(config, "maxLength", 1024, 1, 65536);
 
         List<RecordSnapshotSupport.FieldSpec> outSpecs = new ArrayList<>(input);
-        if (inSchema.indexOf(targetField) < 0) {
+        if (existingNames.add(targetField)) {
             FieldDefinition fd = new FieldDefinition(targetField, targetType, true,
                     targetType == ValueType.DECIMAL ? 18 : null, targetType == ValueType.DECIMAL ? 4 : null);
-            outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, maxLen, 0));
+            outSpecs.add(p5FieldSpec(fd, maxLen));
         }
-        if (indexField != null && inSchema.indexOf(indexField) < 0) {
+        if (indexField != null && existingNames.add(indexField)) {
             FieldDefinition fd = new FieldDefinition(indexField, ValueType.INT64, true, null, null);
-            outSpecs.add(new RecordSnapshotSupport.FieldSpec(fd, 0, 0));
+            outSpecs.add(p5FieldSpec(fd, 0));
         }
         RecordSchema outSchema = RecordSnapshotSupport.schema(outSpecs);
         return new Stage(outSchema, outSpecs, null, null, null,
                 row -> TransformOperatorsP5.expandUnnest(row, outSchema, sourceField, targetField,
                         indexField, delimiter, keepEmpty, maxExpand));
+    }
+
+    private static RecordSnapshotSupport.FieldSpec p5FieldSpec(FieldDefinition fd, int maxLen) {
+        ValueType t = fd.type();
+        int ml = (t == ValueType.STRING || t == ValueType.BINARY) ? maxLen : 0;
+        int frac = (t == ValueType.TIME || t == ValueType.LOCAL_DATETIME || t == ValueType.INSTANT) ? 3 : -1;
+        return new RecordSnapshotSupport.FieldSpec(fd, ml, frac);
     }
     private record BoundStage(String nodeId, String kind, Stage stage) { }
     /** Numeric attribution only; never retain the operator exception or its potentially sensitive message. */

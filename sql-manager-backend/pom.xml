@@ -23,9 +23,16 @@
         <hutool.version>5.8.25</hutool.version>
         <knife4j.version>4.3.0</knife4j.version>
         <jjwt.version>0.9.1</jjwt.version>
+        <jsqlparser.version>4.5</jsqlparser.version>
     </properties>
 
     <dependencies>
+        <!-- JSqlParser is consumed under its Apache-2.0 dual-license option; SQL AST validation is fail-closed. -->
+        <dependency>
+            <groupId>com.github.jsqlparser</groupId>
+            <artifactId>jsqlparser</artifactId>
+            <version>${jsqlparser.version}</version>
+        </dependency>
         <!-- Spring Boot Web -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

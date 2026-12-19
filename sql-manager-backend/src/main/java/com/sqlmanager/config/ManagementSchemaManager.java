@@ -26,7 +26,7 @@ public class ManagementSchemaManager {
     static final int CURRENT_RUNTIME_VERSION = 7;
     /** This binary may read schema-8 datasource credential versions in read-only compatibility mode. */
     static final boolean SUPPORTS_SCHEMA_8_COMPAT = true;
-    public static final int MAX_COMPATIBLE_SCHEMA_VERSION = 11;
+    public static final int MAX_COMPATIBLE_SCHEMA_VERSION = 13;
     static final int PREVIOUS_VERSION = 6;
     private static final String VERSION_TABLE = "t_management_schema_version";
     private static final String MEMBER_TABLE = "t_project_member";
@@ -87,7 +87,7 @@ public class ManagementSchemaManager {
         try (Connection connection = dataSource.getConnection()) {
             Integer version = readVersion(connection);
             boolean anyBusinessTable = anyBusinessTable(connection);
-            if (version != null && (version == 8 || version == 9 || version == 10 || version == 11)) {
+            if (version != null && (version == 8 || version == 9 || version == 10 || version == 11 || version == 12 || version == 13)) {
                 if (!SUPPORTS_SCHEMA_8_COMPAT || !schema8CredentialCompatibilityEnabled
                         || !isCompatibleRuntime(connection)) {
                     throw new SQLException("schema v8 requires schema8-compatible-read=true in a v7-compatible runtime");
@@ -169,7 +169,7 @@ public class ManagementSchemaManager {
                 throw new SQLException("schema preflight must complete before validation/recording");
             }
             Integer version = readVersion(connection);
-            if (version != null && (version >= 8 && version <= 11) && SUPPORTS_SCHEMA_8_COMPAT) {
+            if (version != null && (version >= 8 && version <= MAX_COMPATIBLE_SCHEMA_VERSION) && SUPPORTS_SCHEMA_8_COMPAT) {
                 if (!schema8CredentialCompatibilityEnabled) {
                     throw new SQLException("schema8-compatible-read is disabled for this runtime");
                 }
@@ -232,6 +232,15 @@ public class ManagementSchemaManager {
         return preflightVersion;
     }
 
+    /** Reads the current durable ledger after a staged fresh-schema initialization. */
+    synchronized Integer currentSchemaVersion() {
+        try (Connection connection = dataSource.getConnection()) {
+            return readVersion(connection);
+        } catch (SQLException failure) {
+            throw new IllegalStateException("Failed to read management schema version after initialization", failure);
+        }
+    }
+
     private boolean anyBusinessTable(Connection connection) throws SQLException {
         java.util.Set<String> tables = new java.util.LinkedHashSet<>(REQUIRED.keySet());
         tables.addAll(ETL_REQUIRED.keySet());
@@ -249,7 +258,7 @@ public class ManagementSchemaManager {
             throw new SQLException("schema8-compatible-read is disabled for this runtime");
         }
         try (PreparedStatement statement = connection.prepareStatement("SELECT minimum_runtime_version FROM "
-                + VERSION_TABLE + " WHERE scope='management' AND schema_version IN (8, 9, 10, 11)");
+                + VERSION_TABLE + " WHERE scope='management' AND schema_version BETWEEN 8 AND " + MAX_COMPATIBLE_SCHEMA_VERSION);
              ResultSet rows = statement.executeQuery()) {
             if (!rows.next()) return false;
             int minimum = rows.getInt(1);
@@ -313,7 +322,7 @@ public class ManagementSchemaManager {
             }
             if (version <= CURRENT_VERSION) {
                 if (minimum != version) throw new SQLException("incompatible schema ledger");
-            } else if ((version >= 8 && version <= 11) && SUPPORTS_SCHEMA_8_COMPAT) {
+            } else if ((version >= 8 && version <= MAX_COMPATIBLE_SCHEMA_VERSION) && SUPPORTS_SCHEMA_8_COMPAT) {
                 if (minimum != 7) throw new SQLException("incompatible schema ledger");
             } else {
                 throw new SQLException("unsupported schema version");

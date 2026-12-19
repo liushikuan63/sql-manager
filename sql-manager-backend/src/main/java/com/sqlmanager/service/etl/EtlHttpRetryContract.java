@@ -16,7 +16,7 @@ final class EtlHttpRetryContract {
         for (String legacy : Arrays.asList("http-jdbc-v1", "http-chain-v1", "http-chain-v2", "http-chain-v3", "http-chain-v4",
                 "http-file-output-v1", "http-file-output-v2", "http-file-output-v3", "http-file-output-v4",
                 "http-file-output-v5", "http-file-output-v6", "http-file-output-v7", "http-file-output-v8",
-                "http-file-output-v9")) {
+                "http-file-output-v9", "http-file-output-v10", "http-file-output-v11", "http-file-output-v12")) {
             capabilities.put(legacy + "-retry-v1", legacy);
         }
         BASE_CAPABILITIES = Collections.unmodifiableMap(capabilities);
