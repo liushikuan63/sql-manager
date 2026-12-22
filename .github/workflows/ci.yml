@@ -26,11 +26,13 @@ jobs:
           java-version: "8"
           cache: maven
       - name: 编译、测试并打包
-        run: mvn -B -ntp -f sql-manager-backend/pom.xml verify
-      - name: 配置 Node.js 20（生成制品清单）
+        run: mvn -B -ntp -f sql-manager-backend/pom.xml clean verify
+      - name: 核对本次后端 Surefire 明细与 Linux 跳过范围
+        run: python3 -B scripts/ci-tests.py backend sql-manager-backend/target/surefire-reports
+      - name: 配置 Node.js 24 LTS（生成制品清单）
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - name: 生成后端制品清单
         shell: bash
         run: |
@@ -63,11 +65,13 @@ jobs:
           cache: maven
           cache-dependency-path: sql-manager-etl-worker/pom.xml
       - name: 编译、测试并打包
-        run: mvn -B -ntp -f sql-manager-etl-worker/pom.xml verify
-      - name: 配置 Node.js 20（生成制品清单）
+        run: mvn -B -ntp -f sql-manager-etl-worker/pom.xml clean verify
+      - name: 核对本次 Worker Surefire 明细与 Linux 跳过范围
+        run: python3 -B scripts/ci-tests.py etl-worker sql-manager-etl-worker/target/surefire-reports
+      - name: 配置 Node.js 24 LTS（生成制品清单）
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
       - name: 生成 ETL worker 制品清单
         shell: bash
         run: |
@@ -92,10 +96,10 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-      - name: 配置 Node.js 20
+      - name: 配置 Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: sql-manager-frontend/package-lock.json
       - name: 使用锁文件安装依赖
@@ -106,7 +110,9 @@ jobs:
         run: npm run lint
       - name: 单元测试（Vitest）
         working-directory: sql-manager-frontend
-        run: npm test
+        run: |
+          test ! -e "$RUNNER_TEMP/vitest-results.json"
+          npm test -- --reporter=default --reporter=json --outputFile="$RUNNER_TEMP/vitest-results.json"
       - name: 检查词条与源码静态引用
         working-directory: sql-manager-frontend
         run: npm run check:i18n
@@ -117,13 +123,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p artifacts
-          # `npm test` 仍只执行 `vitest run`，本流水线不为了 JSON 报告重复执行全量测试；
-          # 报告缺失时清单把 tests.vitest 记为 null（脚本会给出 WARN），不影响构建。
+          # 同一轮 Vitest 双 reporter，只上传清单中的计数，不上传原始日志。
           node scripts/ci-artifact-manifest.mjs \
             --module frontend \
             --output artifacts/frontend-manifest.json \
             --artifact sql-manager-frontend/dist \
-            --vitest sql-manager-frontend/vitest-results.json
+            --vitest "$RUNNER_TEMP/vitest-results.json"
       - name: 上传前端制品与清单
         uses: actions/upload-artifact@v4
         with:
@@ -131,6 +136,149 @@ jobs:
           path: |
             artifacts/frontend-manifest.json
             sql-manager-frontend/dist
+          if-no-files-found: error
+
+  interop:
+    name: PostgreSQL 16、真实 Worker 与拒绝产物
+    needs: [backend, etl-worker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: |
+            21
+            8
+          cache: maven
+          cache-dependency-path: |
+            sql-manager-backend/pom.xml
+            sql-manager-etl-worker/pom.xml
+      - uses: actions/download-artifact@v4
+        with:
+          name: etl-worker-artifacts
+          path: ${{ runner.temp }}/worker
+      - name: JDK 21 生产，JDK 8 消费；两个独占 PG16 容器，拒绝文件落在原生 Linux 路径
+        shell: bash
+        run: |
+          source scripts/ci-fixture.sh
+          export ETL_REJECT_CONTENT_WIRE_DIR="$ci_root/wire"
+          mkdir "$ETL_REJECT_CONTENT_WIRE_DIR" "$ci_root/reject" evidence
+          export R9_WORKER_JAVA="$JAVA_HOME_21_X64/bin/java"
+          pushd "$RUNNER_TEMP/worker" >/dev/null
+          worker=$(ci_jar etl-worker)
+          popd >/dev/null
+          export R9_WORKER_JAR="$worker"
+          digest=$(sha256sum "$worker")
+          digest=${digest%% *}
+          JAVA_HOME="$JAVA_HOME_21_X64" mvn -B -ntp -f sql-manager-etl-worker/pom.xml \
+            -Dtest=RejectContentProducerIT -DfailIfNoTests=true clean test
+          python3 -B scripts/ci-tests.py producer sql-manager-etl-worker/target/surefire-reports | tee evidence/producer.json
+          ci_pg r9_fixture
+          export R9_PG_FIXTURE_NAME="$pg_name" R9_PG_PORT="$pg_port" R9_PG_FIXTURE="$pg_password"
+          ci_pg df28_it
+          export DF28_PG_CONTAINER="$pg_name" DF28_PG_PORT="$pg_port" DF28_PG_DATABASE=df28_it
+          export DF28_PG_USER=ci_owner DF28_PG_PASSWORD="$pg_password"
+          export DF28_WORKER_JAVA="$R9_WORKER_JAVA" DF28_WORKER_JAR="$worker"
+          JAVA_HOME="$JAVA_HOME_8_X64" mvn -B -ntp -f sql-manager-backend/pom.xml \
+            -Dtest=R9QueryWorkerIT,EtlRejectRuntimeServiceIT,EtlRejectContentInteropIT,EtlJdbcRejectReplayIT \
+            -DfailIfNoTests=true -Detl.reject.runtime.java="$R9_WORKER_JAVA" \
+            -Detl.reject.runtime.workerJar="$worker" -Detl.reject.runtime.workerSha256="$digest" \
+            -Detl.reject.runtime.evidenceDir="$ci_root/reject" clean test | tee "$ci_root/backend.log"
+          grep -Eo 'R9_EVIDENCE postgres=16 calls=1 output=1 ack=COMMITTED realChildren=[1-9][0-9]*' \
+            "$ci_root/backend.log" > evidence/r9.txt
+          grep -Fo 'DF28_JDBC_REJECT_EVIDENCE postgres=16 worker=21 children=2 rejected=2 before=1 after=2 duplicate=2 sourceReads=0 receipts=1 unsupported=422 patchFiles=0' \
+            "$ci_root/backend.log" > evidence/replay.txt
+          python3 -B scripts/ci-tests.py interop sql-manager-backend/target/surefire-reports \
+            --evidence "$ci_root/reject" --sha "$digest" | tee evidence/interop.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: interop-evidence
+          path: evidence/
+          if-no-files-found: error
+
+  browser:
+    name: 浏览器登录、创建草稿与刷新复读
+    needs: [backend, frontend]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: sql-manager-frontend/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-artifacts
+      - name: 只装前端锁定依赖，预览同轮 dist
+        working-directory: sql-manager-frontend
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: 启动独占 PG16 和后端，使用 runner 的 Chrome 走真实页面
+        shell: bash
+        run: |
+          source scripts/ci-fixture.sh
+          # 官方 playwright-core 仅限本 job；先校验缓存/下载文件 SHA-512 再使用，不改应用依赖。
+          tgz="$ci_root/playwright-core.tgz"
+          curl -fsS --max-time 60 https://registry.npmjs.org/playwright-core/-/playwright-core-1.56.1.tgz -o "$tgz"
+          [[ $(openssl dgst -sha512 -binary "$tgz" | openssl base64 -A) == 'hutraynyn31F+Bifme+Ps9Vq59hKuUCz7H1kDOcBs+2oGguKkWTU50bBWrtz34OUWmIwpBTWDxaRPXrIXkgvmQ==' ]]
+          tar -xzf "$tgz" -C "$ci_root"
+          export CI_PLAYWRIGHT="$ci_root/package/index.mjs"
+          google-chrome --version
+          ci_dist
+          backend=$(ci_jar backend)
+          ci_pg ui_fixture
+          export APP_MANAGEMENT_DATABASE_PLATFORM=POSTGRESQL APP_MANAGEMENT_GUARD_MODE=GUARDED
+          export APP_DB_URL="jdbc:postgresql://127.0.0.1:$pg_port/ui_fixture"
+          export APP_DB_USERNAME=ci_owner APP_DB_PASSWORD="$pg_password"
+          # 只对上方刚建并独立验证空白的全新容器执行一次离线初始化；绝不重试或 clear。
+          java -jar "$backend" --management-guard-maintenance=initialize \
+            --confirm-all-processes-workers-jdbc-stopped --confirm-all-commit-outcomes-independently-reconciled \
+            --operator=github-ci --reason=disposable-empty-database --evidence="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-$pg_name"
+          export INITIAL_ADMIN_USERNAME="ci_$(openssl rand -hex 6)"
+          INITIAL_ADMIN_PASSWORD=$(openssl rand -hex 24)
+          JWT_SECRET=$(openssl rand -hex 32)
+          DATA_SOURCE_ENCRYPTION_KEY=$(openssl rand -base64 32)
+          for value in "$INITIAL_ADMIN_PASSWORD" "$JWT_SECRET" "$DATA_SOURCE_ENCRYPTION_KEY"; do echo "::add-mask::$value"; done
+          export INITIAL_ADMIN_PASSWORD
+          export SERVER_PORT=19081 APP_ALLOWED_ORIGINS=http://127.0.0.1:14173
+          JWT_SECRET="$JWT_SECRET" DATA_SOURCE_ENCRYPTION_KEY="$DATA_SOURCE_ENCRYPTION_KEY" \
+            SERVER_ADDRESS=127.0.0.1 SQL_INIT_MODE=always APP_BOOTSTRAP_ENABLED=true \
+            java -jar "$backend" > "$ci_root/server.log" 2>&1 &
+          ci_children+=("$!")
+          unset APP_DB_USERNAME APP_DB_PASSWORD APP_DB_URL
+          VITE_API_PROXY_TARGET="http://127.0.0.1:$SERVER_PORT" \
+            node sql-manager-frontend/node_modules/vite/bin/vite.js preview sql-manager-frontend \
+              --host 127.0.0.1 --port 14173 --strictPort > "$ci_root/vite.log" 2>&1 &
+          ci_children+=("$!")
+          for _ in {1..90}; do
+            kill -0 "${ci_children[0]}" && kill -0 "${ci_children[1]}" || exit 1
+            if curl --max-time 3 -fs http://127.0.0.1:14173/sql-manager/api/health/ready | \
+              jq -e '.code==0 and .data.status=="UP" and .data.database=="UP"' >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --max-time 3 -fsS http://127.0.0.1:14173/sql-manager/api/health/ready | \
+            jq -e '.code==0 and .data.status=="UP" and .data.database=="UP"'
+          node scripts/ci-browser.mjs
+          test -s evidence/draft.png
+          jq -e '.passed==1 and .failed==0 and .skipped==0 and .gitSha==env.GITHUB_SHA' evidence/browser.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser-evidence
+          path: evidence/
           if-no-files-found: error
 
   secret-scan:
@@ -156,10 +304,16 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
-      - name: 配置 Node.js 20
+      - name: 配置 Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
+      - name: 离线自检（含缺报告、零执行、跳过、篡改反例）
+        run: |
+          node scripts/ci-artifact-manifest.mjs --self-test
+          python3 -B scripts/ci-tests.py self-test
+          node --check scripts/ci-browser.mjs
+          bash -n scripts/ci-fixture.sh
       - name: 检查空白与行尾问题
         shell: bash
         run: git diff --check "$(git hash-object -t tree /dev/null)" HEAD
@@ -173,8 +327,14 @@ jobs:
             'README.md',
             'SECURITY.md',
             'CONTRIBUTING.md',
+            'docs/ci-integration-tests.md',
             'docs/wiki/Home.md',
             'docs/wiki/安装与运行.md',
+            'docs/wiki/Compose-部署与恢复.md',
+            'docs/wiki/多源工作流.md',
+            'docs/wiki/智能助手.md',
+            'docs/wiki/运行与数据核对.md',
+            'docs/wiki/ETL完整性对照.md',
             'docs/wiki/配置与密钥.md',
             'docs/wiki/迁移与恢复.md',
             'docs/wiki/兼容性矩阵.md',
@@ -193,7 +353,8 @@ jobs:
           const wikiPages = required
             .filter((file) => file.startsWith('docs/wiki/') && !file.endsWith('_Sidebar.md'))
             .map((file) => file.slice('docs/wiki/'.length, -'.md'.length));
-          const unlinked = wikiPages.filter((page) => !sidebar.includes(`](${page})`));
+          const unlinked = wikiPages.filter((page) =>
+            !sidebar.includes(`](${page}.md)`) && !sidebar.includes(`](${page})`));
           if (unlinked.length > 0) {
             throw new Error(`侧栏未链接的 Wiki 页面：${unlinked.join(', ')}`);
           }

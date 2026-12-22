@@ -17,12 +17,12 @@
  *   directories, sorted by normalized `/`-separated relative path, with
  *   SHA-256 and byte size.
  * - tests.surefire: sums `tests/failures/errors/skipped` from the surefire
- *   reports. For each report base name the XML report wins and the matching
- *   `.txt` file is ignored, so both reporters are never double counted.
- *   Missing directory, or a directory with no report files, is an error.
- * - tests.vitest: `numTotalTests/numPassedTests/numFailedTests` when the JSON
- *   report exists; null (with a stderr warning) when the file is absent.
- *   Passing a malformed report is an error.
+ *   XML reports. Every `.txt` report must match its XML sibling on all four
+ *   counts. Each suite must match its TEST-<name>.xml and occur only once.
+ *   No text-only fallback; only XML contributes to totals. Per-method skip
+ *   policy is enforced separately by scripts/ci-tests.py in CI.
+ * - Match regular reports against the repository's *Test.java and *.spec.js
+ *   files. Run at the repository root. A local dirty checkout has gitSha=null.
  *
  * A missing --artifact path or a missing --surefire directory exits 1 and
  * writes no manifest; nothing is synthesized.
@@ -176,6 +176,7 @@ async function buildFiles(artifacts, root) {
     }
     seen.set(key, filePath);
   }
+  if (!seen.size) fail('没有可写入清单的制品文件。');
   const files = [];
   for (const [key, filePath] of [...seen.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
     const { sha256, bytes } = await sha256OfFile(filePath);
@@ -185,12 +186,11 @@ async function buildFiles(artifacts, root) {
 }
 
 function parseAttributes(tagText) {
-  const attributes = {};
-  const pattern = /([A-Za-z][A-Za-z0-9_-]*)\s*=\s*"([^"]*)"/g;
-  let match = pattern.exec(tagText);
-  while (match !== null) {
-    attributes[match[1]] = match[2];
-    match = pattern.exec(tagText);
+  const attributes = Object.create(null);
+  const pattern = /\s([\w:.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (const [, key, quoted, singleQuoted] of tagText.matchAll(pattern)) {
+    if (key in attributes) fail(`surefire XML 属性重复：${key}`);
+    attributes[key] = quoted ?? singleQuoted;
   }
   return attributes;
 }
@@ -198,7 +198,7 @@ function parseAttributes(tagText) {
 function toCount(attributes, name, filePath) {
   const raw = attributes[name];
   if (raw === undefined) {
-    return 0;
+    fail(`surefire 报告 ${filePath} 缺少 ${name}。`);
   }
   if (!/^\d+$/.test(raw)) {
     fail(`surefire 报告 ${filePath} 的 ${name} 不是整数：${raw}`);
@@ -206,25 +206,41 @@ function toCount(attributes, name, filePath) {
   return Number(raw);
 }
 
-function parseSurefireFile(filePath) {
+function parseSurefireFile(filePath, seenSuites) {
   const text = fs.readFileSync(filePath, 'utf8');
   const extension = path.extname(filePath).toLowerCase();
   if (extension === '.xml') {
-    const match = /<testsuite\b[^>]*>/.exec(text);
-    if (!match) {
-      fail(`surefire XML 报告缺少 <testsuite>：${filePath}`);
+    // Do not mistake test output in CDATA/comments for Surefire elements.
+    const xml = text.replace(/<!\[CDATA\[[\s\S]*?\]\]>|<!--[\s\S]*?-->/g, '');
+    const match = /^\s*(?:<\?xml\s[^?]*\?>\s*)?(<testsuite(?=\s)(?:"[^"]*"|'[^']*'|[^"'<>])*>)/.exec(xml);
+    if (!match) fail(`surefire XML 报告缺少 <testsuite>：${filePath}`);
+    const attributes = parseAttributes(match[1]);
+    const suite = attributes.name;
+    if (!suite || path.basename(filePath) !== `TEST-${suite}.xml`) {
+      fail(`surefire XML 文件名与套件名不符：${filePath}`);
     }
-    const attributes = parseAttributes(match[0]);
+    if (seenSuites.has(suite)) fail(`surefire 跨文件重复的套件：${suite}`);
+    seenSuites.add(suite);
+    const tests = toCount(attributes, 'tests', filePath);
+    let cases = 0;
+    for (const [tag] of xml.matchAll(/<testcase(?=\s)(?:"[^"]*"|'[^']*'|[^"'<>])*>/g)) {
+      const owner = parseAttributes(tag).classname;
+      if (owner !== suite && !owner?.startsWith(`${suite}$`)) fail(`surefire 用例不属于当前套件：${filePath}`);
+      cases += 1;
+    }
+    if (cases !== tests) fail(`surefire XML 用例数不一致：${filePath}`);
+    if (!cases) fail(`surefire XML 存在空套件：${filePath}`);
     return {
-      tests: toCount(attributes, 'tests', filePath),
+      tests,
       failures: toCount(attributes, 'failures', filePath),
       errors: toCount(attributes, 'errors', filePath),
       skipped: toCount(attributes, 'skipped', filePath)
     };
   }
-  const match = /Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)/.exec(text);
-  if (!match) {
-    fail(`surefire 文本报告格式无法识别：${filePath}`);
+  const pattern = /^Tests run:\s*(\d+),\s*Failures:\s*(\d+),\s*Errors:\s*(\d+),\s*Skipped:\s*(\d+)(?=,|\s*$)/gm;
+  const [match, duplicate] = text.matchAll(pattern);
+  if (!match || duplicate) {
+    fail(`surefire 文本报告需要且只允许一条汇总：${filePath}`);
   }
   return {
     tests: Number(match[1]),
@@ -252,7 +268,32 @@ function listReportFiles(directory) {
   return reports;
 }
 
-function parseSurefire(directory) {
+// A Windows checkout may be entered via D: or d:. Keep the rest of the path case-sensitive.
+function specIdentity(file) {
+  const normalized = path.normalize(file);
+  return process.platform === 'win32' ? normalized.replace(/^[a-z]:/, drive => drive.toUpperCase()) : normalized;
+}
+
+// Compare identities, not a hard-coded minimum count. Vitest counts describe blocks too.
+function verifyCoverage(root, module, seen) {
+  const frontend = module === 'frontend';
+  const base = path.resolve(root, `sql-manager-${module}`, frontend ? 'src' : 'src/test/java');
+  const suffix = frontend ? '.spec.js' : 'Test.java';
+  const expected = new Set();
+  if (!fs.existsSync(base)) fail(`${module} 覆盖检查缺少测试源码目录。`);
+  for (const entry of fs.readdirSync(base, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(suffix)) continue;
+    const file = path.join(entry.parentPath, entry.name);
+    expected.add(frontend ? specIdentity(file) : path.relative(base, file).slice(0, -5).split(path.sep).join('.'));
+  }
+  const missing = [...expected].filter(key => !seen.has(key));
+  const extra = [...seen].filter(key => !expected.has(key));
+  if (!expected.size || missing.length || extra.length) {
+    fail(`${module} 测试覆盖不符：期望 ${expected.size}，缺少 ${missing.slice(0, 5)}，多出 ${extra.slice(0, 5)}。`);
+  }
+}
+
+function parseSurefire(directory, root, module) {
   let stat;
   try {
     stat = fs.statSync(directory);
@@ -271,34 +312,51 @@ function parseSurefire(directory) {
   }
   const byBase = new Map();
   for (const report of reports) {
-    const base = path.basename(report, path.extname(report));
-    const chosen = byBase.get(base);
-    if (!chosen || path.extname(report).toLowerCase() === '.xml') {
-      byBase.set(base, report);
-    }
+    // Maven writes TEST-com.example.Foo.xml alongside com.example.Foo.txt.
+    const base = path.join(path.dirname(report), path.basename(report, path.extname(report)).replace(/^TEST-/, ''));
+    const pair = byBase.get(base) ?? {};
+    const kind = path.extname(report).toLowerCase().slice(1);
+    if (pair[kind]) fail(`surefire 同一套件存在重复报告：${report}`);
+    pair[kind] = report;
+    byBase.set(base, pair);
   }
   const totals = { tests: 0, failures: 0, errors: 0, skipped: 0, files: 0 };
+  const seenSuites = new Set();
   for (const fileName of [...byBase.keys()].sort()) {
-    const parsed = parseSurefireFile(byBase.get(fileName));
+    const { xml, txt } = byBase.get(fileName);
+    if (!xml) fail(`surefire 文本报告缺少同名 XML：${txt}`);
+    const parsed = parseSurefireFile(xml, seenSuites);
+    if (txt) {
+      const summary = parseSurefireFile(txt);
+      if (Object.keys(parsed).some(key => parsed[key] !== summary[key])) {
+        fail(`surefire 文本与 XML 计数不一致：${txt}`);
+      }
+    }
     totals.tests += parsed.tests;
     totals.failures += parsed.failures;
     totals.errors += parsed.errors;
     totals.skipped += parsed.skipped;
     totals.files += 1;
   }
+  if (totals.tests <= totals.skipped || totals.failures || totals.errors) {
+    fail('surefire 无实际执行或存在失败。');
+  }
+  if (root) verifyCoverage(root, module, seenSuites);
   return totals;
 }
 
-function readVitest(filePath, warn) {
+function readVitest(filePath, root) {
   if (!fs.existsSync(filePath)) {
-    warn(`vitest JSON 报告不存在，tests.vitest 记为 null：${filePath}`);
-    return null;
+    fail(`vitest JSON 报告不存在：${filePath}`);
   }
   let report;
   try {
     report = JSON.parse(fs.readFileSync(filePath, 'utf8'));
   } catch (error) {
     fail(`vitest JSON 报告无法解析：${filePath}（${error.message}）`);
+  }
+  if (!report || report.success !== true || !Array.isArray(report.testResults)) {
+    fail('vitest 报告缺少成功标志或逐文件结果。');
   }
   const fields = ['numTotalTests', 'numPassedTests', 'numFailedTests'];
   const result = {};
@@ -308,23 +366,49 @@ function readVitest(filePath, warn) {
     }
     result[field] = report[field];
   }
+  // Vitest counts nested describe blocks as suites, so files only set the lower bound.
+  if (!Number.isSafeInteger(report.numTotalTestSuites) || report.numTotalTestSuites < report.testResults.length
+      || report.numPassedTestSuites !== report.numTotalTestSuites || report.numFailedTestSuites !== 0
+      || report.numPendingTestSuites !== 0) {
+    fail('vitest 套件汇总缺失、计数矛盾或存在未通过的套件。');
+  }
+  let passed = 0;
+  const files = new Set();
+  for (const suite of report.testResults) {
+    if (suite?.status !== 'passed' || !Array.isArray(suite.assertionResults) || !suite.assertionResults.length
+        || suite.assertionResults.some(test => test?.status !== 'passed')) {
+      fail('vitest 含未通过、跳过或缺失的用例结果。');
+    }
+    if (typeof suite.name !== 'string' || !path.isAbsolute(suite.name)) fail('vitest 覆盖检查缺少文件绝对路径。');
+    const file = specIdentity(suite.name);
+    if (files.has(file)) fail(`vitest 覆盖重复：${file}`);
+    files.add(file);
+    passed += suite.assertionResults.length;
+  }
+  if (!passed || result.numTotalTests !== passed || result.numPassedTests !== passed || result.numFailedTests !== 0
+      || report.numPendingTests !== 0 || (report.numTodoTests ?? 0) !== 0) {
+    fail('vitest 无执行、含未通过用例或汇总与逐项结果不一致。');
+  }
+  verifyCoverage(root, 'frontend', files);
   return result;
 }
 
 function readGitSha() {
+  const git = args => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  let sha = null;
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: process.cwd(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore']
-    }).trim();
-  } catch (error) {
-    const fromEnv = process.env.GITHUB_SHA || process.env.GIT_SHA || '';
-    return fromEnv.trim() || null;
+    const head = git(['rev-parse', '--verify', 'HEAD']);
+    if (/^[a-f0-9]{40}$/.test(head) && !git(['status', '--porcelain=v1', '--untracked-files=all'])) sha = head;
+  } catch {
+    // An environment variable alone is not evidence of the checked-out inputs.
   }
+  if (process.env.GITHUB_ACTIONS === 'true' && (!sha || sha !== process.env.GITHUB_SHA)) {
+    fail('Actions 工作区不干净或提交与 GITHUB_SHA 不符。');
+  }
+  return sha;
 }
 
-async function buildManifest({ module, artifacts, surefire, vitest, root, gitSha, generatedAt, warn }) {
+async function buildManifest({ module, artifacts, surefire, vitest, root, gitSha, generatedAt }) {
   if (!MODULES.has(module)) {
     fail(`--module 必须是 backend、etl-worker 或 frontend，实际为：${module}`);
   }
@@ -332,9 +416,12 @@ async function buildManifest({ module, artifacts, surefire, vitest, root, gitSha
     fail('至少需要一个 --artifact。');
   }
   const files = await buildFiles(artifacts, root);
+  if (module === 'frontend' ? !vitest : !surefire) {
+    fail(`${module} 缺少 ${module === 'frontend' ? '--vitest' : '--surefire'} 报告参数。`);
+  }
   const tests = {
-    surefire: surefire ? parseSurefire(path.resolve(root, surefire)) : null,
-    vitest: vitest ? readVitest(path.resolve(root, vitest), warn) : null
+    surefire: surefire ? parseSurefire(path.resolve(root, surefire), root, module) : null,
+    vitest: vitest ? readVitest(path.resolve(root, vitest), root) : null
   };
   return {
     schema: MANIFEST_SCHEMA,
@@ -370,8 +457,7 @@ async function runCli(options) {
     surefire: options.surefire,
     vitest: options.vitest,
     root: process.cwd(),
-    gitSha: readGitSha(),
-    warn: (message) => console.error(`WARN: ${message}`)
+    gitSha: readGitSha()
   });
   const outputPath = writeManifest(options.output, manifest);
   console.log(`MANIFEST_WRITTEN ${outputPath}`);
@@ -407,20 +493,137 @@ function runSelfTest() {
       const surefire = path.join(sandbox, 'surefire');
       fs.mkdirSync(surefire);
       fs.writeFileSync(
-        path.join(surefire, 'TEST-Alpha.xml'),
-        '<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="Alpha" tests="3" skipped="1" failures="1" errors="0" time="0.1">\n</testsuite>\n',
+        path.join(surefire, 'TEST-AlphaTest.xml'),
+        '<?xml version="1.0" encoding="UTF-8"?>\n<testsuite name="AlphaTest" tests="3" skipped="1" failures="0" errors="0" time="0.1">\n'
+          + '<testcase classname="AlphaTest" name="ok"/><testcase classname="AlphaTest" name="ignore"><skipped/></testcase>'
+          + '<testcase classname="AlphaTest$Nested" name="example()[1]"/></testsuite>\n',
         'utf8'
       );
-      // 同名 txt 故意写入不同数字，必须被 XML 取代而不是重复累加。
-      fs.writeFileSync(path.join(surefire, 'TEST-Alpha.txt'), 'Tests run: 99, Failures: 9, Errors: 9, Skipped: 9, Time elapsed: 1 s\n', 'utf8');
-      fs.writeFileSync(path.join(surefire, 'TEST-Beta.txt'), 'Tests run: 2, Failures: 0, Errors: 1, Skipped: 0, Time elapsed: 0.1 s\n', 'utf8');
+      fs.writeFileSync(path.join(surefire, 'AlphaTest.txt'), 'Tests run: 3, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 1 s\r\n');
+      fs.writeFileSync(path.join(surefire, 'TEST-BetaTest.xml'), '<testsuite name="BetaTest" tests="2" failures="0" errors="0" skipped="0">'
+        + '<testcase classname="BetaTest" name="value[1]"/><testcase classname="BetaTest" name="value[2]"/></testsuite>');
+
+      const backend = path.join(sandbox, 'sql-manager-backend', 'src', 'test', 'java');
+      fs.mkdirSync(backend, { recursive: true });
+      for (const name of ['AlphaTest', 'BetaTest', 'OtherIT']) {
+        fs.writeFileSync(path.join(backend, `${name}.java`), '');
+      }
+      const javaFiles = path.join(sandbox, 'java-reports');
+      fs.mkdirSync(javaFiles);
+      const writeSuite = name => fs.writeFileSync(path.join(javaFiles, `TEST-${name}.xml`),
+        `<testsuite name="${name}" tests="1" failures="0" errors="0" skipped="0">`
+        + `<testcase classname="${name}" name="ok"/></testsuite>`);
+      const javaManifest = () => buildManifest({ module: 'backend', artifacts: [fixtures], surefire: javaFiles, root: sandbox });
+      const rejectCoverage = async (name, fn, expected = '覆盖不符') => check(name, async () => {
+        let rejected;
+        try { await fn(); } catch (error) { rejected = error; }
+        assert(rejected instanceof ManifestError && rejected.message.includes(expected), `未识别${name}`);
+      });
+      writeSuite('AlphaTest');
+      await rejectCoverage('缺少整个 Java 套件', javaManifest);
+      writeSuite('BetaTest');
+      await check('完整 Java 文件集', async () => {
+        assert((await javaManifest()).tests.surefire.files === 2, '不应要求专项 IT');
+      });
+      writeSuite('OtherIT');
+      await rejectCoverage('混入额外 Java 套件', javaManifest);
+
+      // A passing subset must not hide B's missing XML or inconsistent summary.
+      const mixed = path.join(sandbox, 'mixed');
+      fs.mkdirSync(mixed);
+      fs.writeFileSync(path.join(mixed, 'TEST-A.xml'), '<testsuite name="A" tests="1" failures="0" errors="0" skipped="0">'
+        + '<testcase classname="A" name="ok"/></testsuite>');
+      const other = path.join(mixed, 'B.txt');
+      const summary = 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 1, Time elapsed: 0.1 s\n';
+      const rejectMixed = (name, expected) => check(`surefire 拒绝${name}`, () => {
+        let rejected;
+        try { parseSurefire(mixed); } catch (error) { rejected = error; }
+        assert(rejected instanceof ManifestError && rejected.message.includes(expected), `未正确拒绝${name}`);
+      });
+      fs.writeFileSync(other, summary);
+      await rejectMixed('孤立文本套件', '缺少同名 XML');
+      fs.writeFileSync(path.join(mixed, 'TEST-B.xml'), '<testsuite name="B" tests="1" failures="0" errors="0" skipped="0">'
+        + '<testcase classname="B" name="ok"/></testsuite>');
+      await rejectMixed('文本计数不符', '计数不一致');
+      fs.writeFileSync(other, summary + summary);
+      await rejectMixed('重复汇总', '只允许一条汇总');
+      fs.writeFileSync(other, summary.replace('Skipped: 1', 'Skipped: 0'));
+      await check('surefire 兼容仅 XML 与同名文本套件', () => {
+        const totals = parseSurefire(mixed);
+        assert(totals.tests === 2 && totals.files === 2 && totals.skipped === 0, '配对套件重复计数');
+      });
+
+      const a = path.join(mixed, 'TEST-A.xml');
+      const b = path.join(mixed, 'TEST-B.xml');
+      fs.copyFileSync(a, b);
+      await rejectMixed('将同一 XML 改名充当另一套件', '文件名与套件名不符');
+      fs.writeFileSync(b, fs.readFileSync(a, 'utf8').replace('name="A" tests=', 'name="B" tests='));
+      await rejectMixed('冒用其他套件的用例', '用例不属于当前套件');
+      fs.writeFileSync(b, '<testsuite name="B" tests="1" failures="0" errors="0" skipped="0"></testsuite>');
+      await rejectMixed('用例丢失', 'XML 用例数不一致');
+      fs.writeFileSync(b, '<testsuite name="B" tests="0" failures="0" errors="0" skipped="0"/>');
+      await rejectMixed('部分套件零执行', '空套件');
+      fs.writeFileSync(b, '<testsuite name="B" tests="1" failures="0" errors="0" skipped="0">'
+        + '<testcase classname="B$Nested" name="example()[1]"/><system-out><![CDATA[<testcase classname="X"/>]]></system-out></testsuite>');
+      await check('surefire 兼容嵌套类与参数化用例', () => {
+        assert(parseSurefire(mixed).tests === 2, '参数化或嵌套用例计数错误');
+      });
+      fs.mkdirSync(path.join(mixed, 'duplicate'));
+      fs.copyFileSync(b, path.join(mixed, 'duplicate', 'TEST-B.xml'));
+      await rejectMixed('跨目录重复套件', '跨文件重复的套件');
 
       const vitest = path.join(sandbox, 'vitest-results.json');
-      fs.writeFileSync(
-        vitest,
-        JSON.stringify({ numTotalTests: 7, numPassedTests: 6, numFailedTests: 1, numPendingTests: 0 }),
-        'utf8'
-      );
+      const frontend = path.join(sandbox, 'sql-manager-frontend', 'src');
+      fs.mkdirSync(path.join(frontend, 'jobs'), { recursive: true });
+      const spec = path.join(frontend, 'panel.spec.js');
+      const second = path.join(frontend, 'jobs', 'panel.spec.js');
+      fs.writeFileSync(spec, '');
+      const report = {
+        success: true, numTotalTests: 7, numPassedTests: 7, numFailedTests: 0, numPendingTests: 0,
+        numTotalTestSuites: 2, numPassedTestSuites: 2, numFailedTestSuites: 0, numPendingTestSuites: 0,
+        testResults: [{ name: spec, status: 'passed', assertionResults: Array.from({ length: 7 }, () => ({ status: 'passed' })) }]
+      };
+      fs.writeFileSync(vitest, JSON.stringify(report), 'utf8');
+      const frontendManifest = () => buildManifest({ module: 'frontend', artifacts: [fixtures], vitest, root: sandbox });
+      await check('嵌套 describe 不等于文件数', frontendManifest);
+      fs.writeFileSync(second, '');
+      await rejectCoverage('缺少整个 Vitest 文件', frontendManifest);
+      const split = name => fs.writeFileSync(vitest, JSON.stringify({ ...report, testResults: [
+        { ...report.testResults[0], assertionResults: report.testResults[0].assertionResults.slice(0, 5) },
+        { ...report.testResults[0], name, assertionResults: report.testResults[0].assertionResults.slice(5) }
+      ] }));
+      // All expected files are present; only the repeated identity makes this invalid.
+      const suite = report.testResults[0];
+      fs.writeFileSync(vitest, JSON.stringify({ ...report, numTotalTestSuites: 3, numPassedTestSuites: 3,
+        testResults: [
+          { ...suite, assertionResults: suite.assertionResults.slice(0, 3) },
+          { ...suite, name: second, assertionResults: suite.assertionResults.slice(3, 5) },
+          { ...suite, assertionResults: suite.assertionResults.slice(5) }
+        ]
+      }));
+      await rejectCoverage('重复 Vitest 文件', frontendManifest, '覆盖重复');
+      split(path.join(sandbox, 'outside.spec.js'));
+      await rejectCoverage('其他路径冒充测试文件', frontendManifest);
+      split(second);
+      await check('不同目录的同名文件', frontendManifest);
+      if (process.platform === 'win32' && /^[a-z]:/i.test(second)) {
+        split(second.replace(/^[a-z]:/i, drive => drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase()));
+        await check('同一工作树的盘符大小写', frontendManifest);
+      }
+      // Keep file identities and totals valid. Reject only because the assertion details are wrong.
+      const rejectDetails = (name, testResults) => check(`vitest 拒绝${name}`, async () => {
+        fs.writeFileSync(vitest, JSON.stringify({ ...report, testResults }));
+        let rejected;
+        try { await frontendManifest(); } catch (error) { rejected = error; }
+        assert(rejected instanceof ManifestError && rejected.message.includes('未通过、跳过或缺失的用例结果'),
+          `未正确拒绝${name}`);
+      });
+      await rejectDetails('部分文件零执行', [suite, { ...suite, name: second, assertionResults: [] }]);
+      fs.unlinkSync(second);
+      await rejectDetails('明细跳过', [{
+        ...suite, assertionResults: [{ status: 'pending' }, ...suite.assertionResults.slice(1)]
+      }]);
+      fs.writeFileSync(vitest, JSON.stringify(report));
 
       const manifest = await buildManifest({
         module: 'backend',
@@ -429,8 +632,7 @@ function runSelfTest() {
         vitest,
         root: sandbox,
         gitSha: '0123456789abcdef0123456789abcdef01234567',
-        generatedAt: '2026-12-10T00:00:00.000Z',
-        warn: (message) => fail(`自检不应产生警告：${message}`)
+        generatedAt: '2026-12-10T00:00:00.000Z'
       });
 
       await check('schema/module/gitSha/generatedAt', () => {
@@ -458,9 +660,9 @@ function runSelfTest() {
         assert(beta !== undefined && beta.bytes === 4 && beta.sha256 === expectedBeta, '嵌套二进制文件哈希错误');
       });
 
-      await check('surefire 汇总且 XML 优先去重', () => {
+      await check('surefire 核对文本副本且只按 XML 汇总', () => {
         assert(
-          JSON.stringify(manifest.tests.surefire) === JSON.stringify({ tests: 5, failures: 1, errors: 1, skipped: 1, files: 2 }),
+          JSON.stringify(manifest.tests.surefire) === JSON.stringify({ tests: 5, failures: 0, errors: 0, skipped: 1, files: 2 }),
           `surefire 汇总错误：${JSON.stringify(manifest.tests.surefire)}`
         );
       });
@@ -468,7 +670,7 @@ function runSelfTest() {
       await check('vitest 汇总', () => {
         assert(
           JSON.stringify(manifest.tests.vitest) ===
-            JSON.stringify({ numTotalTests: 7, numPassedTests: 6, numFailedTests: 1 }),
+            JSON.stringify({ numTotalTests: 7, numPassedTests: 7, numFailedTests: 0 }),
           `vitest 汇总错误：${JSON.stringify(manifest.tests.vitest)}`
         );
       });
@@ -491,8 +693,7 @@ function runSelfTest() {
             vitest: null,
             root: sandbox,
             gitSha: 'deadbeef',
-            generatedAt: '2026-12-10T00:00:00.000Z',
-            warn: () => {}
+            generatedAt: '2026-12-10T00:00:00.000Z'
           });
         } catch (error) {
           rejected = error;
@@ -501,20 +702,24 @@ function runSelfTest() {
         assert(rejected.message.includes('制品路径不存在'), `错误信息不明确：${rejected && rejected.message}`);
       });
 
-      await check('缺失 vitest 报告降级为 null', async () => {
-        const degraded = await buildManifest({
-          module: 'frontend',
-          artifacts: [fixtures],
-          surefire: null,
-          vitest: path.join(sandbox, 'no-such-vitest.json'),
-          root: sandbox,
-          gitSha: 'deadbeef',
-          generatedAt: '2026-12-10T00:00:00.000Z',
-          warn: (message) => assert(message.includes('vitest JSON 报告不存在'), `警告文案异常：${message}`)
+      const invalid = [
+        ['缺参数', null], ['缺文件', 'missing'], ['汇总不符', { numTotalTests: 8 }],
+        ['非成功', { success: false }], ['零执行', { numTotalTests: 0, numPassedTests: 0, testResults: [] }],
+        ['失败', { numFailedTests: 1 }], ['跳过', { numPendingTests: 1 }], ['无明细', { testResults: [] }],
+        ['失败套件', { numFailedTestSuites: 1, numPassedTestSuites: 1 }],
+        ['待运行套件', { numPendingTestSuites: 1, numPassedTestSuites: 1 }],
+        ['套件汇总矛盾', { numPassedTestSuites: 1 }]
+      ];
+      for (const [name, patch] of invalid) {
+        await check(`vitest 拒绝${name}`, async () => {
+          const file = patch === 'missing' ? path.join(sandbox, 'missing.json') : patch && vitest;
+          if (typeof patch === 'object' && patch) fs.writeFileSync(file, JSON.stringify({ ...report, ...patch }));
+          let rejected;
+          try { await buildManifest({ module: 'frontend', artifacts: [fixtures], vitest: file, root: sandbox }); }
+          catch (error) { rejected = error; }
+          assert(rejected instanceof ManifestError, `未拒绝${name}`);
         });
-        assert(degraded.tests.vitest === null, '缺失 vitest 报告应为 null');
-        assert(degraded.tests.surefire === null, '未提供 surefire 时应为 null');
-      });
+      }
 
       console.log(`SELF_TEST_CASES ${results.length}`);
       console.log('SELF_TEST_OK');
