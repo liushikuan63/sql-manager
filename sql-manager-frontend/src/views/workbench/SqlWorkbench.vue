@@ -7,12 +7,12 @@
           {{ allowWrite ? t('workbench.writeMode') : t('workbench.readOnlyMode') }}
         </el-tag>
       </div>
-      <div class="workbench-controls">
+      <div v-if="userStore.canOperate" class="workbench-controls">
         <el-select
           v-model="selectedDatasourceId"
           :placeholder="t('workbench.selectDatasource')"
           style="width: 220px"
-          @change="loadSidePanels"
+          :aria-label="t('workbench.selectDatasource')"
         >
           <el-option
             v-for="ds in datasources"
@@ -23,13 +23,17 @@
         </el-select>
         <el-input
           v-model="schemaName"
+          :aria-label="t('workbench.schemaPlaceholder')"
           :placeholder="t('workbench.schemaPlaceholder')"
+          @change="loadSchema"
           style="width: 150px"
           clearable
         />
+        <span>{{ t('dfWorkbench.queryLimit') }}</span>
         <el-input-number
           v-model="maxRows"
-          :min="10"
+          :aria-label="t('dfWorkbench.queryLimit')"
+          :min="1"
           :max="5000"
           :step="100"
           size="small"
@@ -45,23 +49,30 @@
       </div>
     </div>
 
-    <div class="workbench-body">
+    <el-alert v-if="!userStore.canOperate" :title="t('dfWorkbench.viewerHint')" type="info" :closable="false" />
+    <el-alert v-else-if="sourceError" :title="sourceError" type="error" :closable="false" />
+    <div v-else-if="sourcesLoading" role="status">{{ t('dfWorkbench.loading') }}</div>
+    <el-empty v-else-if="!datasources.length" :description="t('dfWorkbench.noSources')" />
+    <div v-else class="workbench-body">
       <aside class="workbench-sidebar">
         <el-tabs v-model="sideTab" stretch>
           <el-tab-pane :label="t('workbench.schemaTree')" name="schema">
             <div class="side-list" data-testid="workbench-schema-tree">
-              <div
+              <button
                 v-for="tbl in schemaTables"
                 :key="tbl.tableName"
-                class="side-item"
+                type="button"
+                class="side-item history-item"
                 @click="insertTableQuery(tbl.tableName)"
               >
-                <div class="side-item-title">{{ tbl.tableName }}</div>
-                <div class="side-item-sub">
+                <span class="side-item-title">{{ tbl.tableName }}</span>
+                <span class="side-item-sub">
                   {{ (tbl.columns || []).slice(0, 4).map(c => c.columnName || c.name).join(', ') }}
-                </div>
-              </div>
-              <el-empty v-if="schemaTables.length === 0" :image-size="48" :description="t('workbench.emptySchemaTree')" />
+                </span>
+              </button>
+              <span v-if="schemaLoading" role="status">{{ t('dfWorkbench.loading') }}</span>
+              <el-alert v-else-if="schemaError" :title="schemaError" type="error" :closable="false" />
+              <el-empty v-else-if="schemaTables.length === 0" :image-size="48" :description="t('workbench.emptySchemaTree')" />
             </div>
           </el-tab-pane>
           <el-tab-pane :label="t('workbench.snippets')" name="snippets">
@@ -80,10 +91,13 @@
           </el-tab-pane>
           <el-tab-pane :label="t('workbench.history')" name="history">
             <div class="side-list">
-              <div
+              <span v-if="historyLoading" role="status">{{ t('dfWorkbench.loading') }}</span>
+              <el-alert v-else-if="historyError" :title="historyError" type="error" :closable="false" />
+              <button
                 v-for="item in history"
                 :key="item.id"
-                class="side-item"
+                type="button"
+                class="side-item history-item"
                 @click="applySql(item.sql_text)"
               >
                 <div class="side-item-title">
@@ -93,23 +107,26 @@
                   <span>{{ item.duration_ms }}ms</span>
                 </div>
                 <div class="side-item-sub">{{ (item.sql_text || '').slice(0, 60) }}</div>
-              </div>
-              <el-empty v-if="history.length === 0" :image-size="48" :description="t('workbench.emptyHistory')" />
+                <div v-if="item.error_message" class="side-item-sub">{{ t('dfWorkbench.reference', [item.error_message]) }}</div>
+              </button>
+              <el-empty v-if="!historyLoading && !historyError && history.length === 0" :image-size="48" :description="t('workbench.emptyHistory')" />
             </div>
           </el-tab-pane>
         </el-tabs>
       </aside>
 
       <main class="workbench-main">
+        <el-checkbox v-if="retentionDays" v-model="saveHistory" :disabled="running" data-testid="workbench-history-opt-in">
+          {{ t('dfWorkbench.saveHistory', { days: retentionDays }) }}
+        </el-checkbox>
         <div class="editor-toolbar">
-          <el-button type="primary" :loading="running" @click="runSql(false)">
+          <el-button data-testid="workbench-ai" :disabled="running || exporting" @click="openAiAssistant('SQL')">{{ t('dfAi.tasks.SQL') }}</el-button>
+          <el-button type="primary" data-testid="workbench-execute" :disabled="exporting" :loading="running" @click="runSql(false)">
             {{ t('workbench.run') }}
           </el-button>
-          <el-button :loading="running" @click="runSql(true)">
+          <el-button :disabled="exporting" :loading="running" @click="runSql(true)">
             {{ t('workbench.explain') }}
           </el-button>
-          <el-button @click="exportResult('CSV')">{{ t('workbench.exportCsv') }}</el-button>
-          <el-button @click="exportResult('JSON')">{{ t('workbench.exportJson') }}</el-button>
           <el-button @click="openSaveSnippet">{{ t('workbench.saveSnippet') }}</el-button>
           <el-button v-if="userStore.canOperate" type="success" plain @click="convertToEtl">
             {{ t('workbench.toEtlDraft') }}
@@ -140,12 +157,29 @@
           </el-tab-pane>
         </el-tabs>
 
+        <section class="export-controls" data-testid="workbench-requery">
+          <strong>{{ t('dfWorkbench.requery') }}</strong>
+          <span>{{ t('dfWorkbench.scope', [sourceName, schemaName || t('dfWorkbench.defaultScope')]) }}</span>
+          <span>{{ t('dfWorkbench.contextNote') }}</span>
+          <span>{{ t('dfWorkbench.exportLimit') }}</span>
+          <el-input-number v-model="exportMaxRows" :aria-label="t('dfWorkbench.exportLimit')" :min="1" :max="50000" size="small" controls-position="right" />
+          <el-button v-for="format in formats" :key="format" :data-testid="`workbench-requery-${format}`"
+                     :disabled="running || exporting || !activeTab?.sql?.trim() || !exportMaxRows" size="small" @click="exportResult(format, false)">
+            {{ t('dfWorkbench.requeryButton', [format]) }}
+          </el-button>
+          <span v-if="exporting" role="status">{{ t('dfWorkbench.loading') }}</span>
+        </section>
+        <el-alert v-if="receipt" data-testid="workbench-export-receipt" :title="receipt.message" :type="receipt.truncated ? 'warning' : 'success'" :closable="false" show-icon />
+        <div v-if="receipt?.mapping" class="mapping">{{ receipt.mapping }}</div>
+
         <div v-if="errorMessage" class="result-alert">
           <el-alert :title="errorMessage" type="error" show-icon :closable="false" />
         </div>
 
         <div v-if="result" class="result-panel">
-          <div class="result-meta">
+          <div class="result-meta" data-testid="workbench-result-scope">
+            <span>{{ t('dfWorkbench.scope', [result.sourceName, result.schemaName || t('dfWorkbench.defaultScope')]) }}</span>
+            <span>{{ t('dfWorkbench.queryLimit') }}: <strong>{{ result.maxRows }}</strong></span>
             <span>{{ t('workbench.statementType') }}: <strong>{{ result.statementType }}</strong></span>
             <span>{{ t('workbench.rows') }}: <strong>{{ result.rowCount }}</strong></span>
             <span>{{ t('workbench.duration') }}: <strong>{{ result.durationMs }}ms</strong></span>
@@ -153,6 +187,14 @@
               {{ t('workbench.truncated') }}
             </el-tag>
           </div>
+          <div v-if="result.columns?.length" class="export-controls">
+            <strong>{{ t('dfWorkbench.snapshot') }}</strong>
+            <el-button v-for="format in formats" :key="format" :data-testid="`workbench-snapshot-${format}`"
+                       :disabled="running || exporting" size="small" @click="exportResult(format, true)">
+              {{ t('dfWorkbench.snapshotButton', [format]) }}
+            </el-button>
+          </div>
+          <div v-if="mappingText(result.columns)" class="mapping">{{ mappingText(result.columns) }}</div>
           <el-table
             v-if="result.columns && result.columns.length > 0"
             :data="result.rows || []"
@@ -163,12 +205,14 @@
           >
             <el-table-column
               v-for="col in result.columns"
-              :key="col.label"
-              :prop="col.label"
+              :key="columnKey(col)"
+              :prop="columnKey(col)"
               :label="col.label"
               min-width="120"
               show-overflow-tooltip
-            />
+            >
+              <template #default="{ row }">{{ cellValue(row, col) ?? 'NULL' }}</template>
+            </el-table-column>
           </el-table>
         </div>
       </main>
@@ -192,12 +236,14 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { registerAiPage, openAiAssistant } from '@/components/ai/aiBridge'
+import { cellValue, columnKey, downloadExport, snapshotExport } from './workbenchExport'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
-import { getSourceList } from '@/api/datasource'
+import { loadSourceOptions } from '@/utils/sourceOptions'
 import {
   convertWorkbenchSqlToEtlDraft,
   executeWorkbenchSql,
@@ -224,7 +270,21 @@ const snippets = ref([])
 const history = ref([])
 const running = ref(false)
 const errorMessage = ref('')
-const result = ref(null)
+const result = shallowRef(null)
+const formats = ['CSV', 'JSON']
+const exportMaxRows = ref(50000)
+const exporting = ref(false)
+const receipt = ref(null)
+const saveHistory = ref(false)
+const retentionDays = ref(null)
+const historyError = ref('')
+const historyLoading = ref(false)
+const sourceError = ref('')
+const sourcesLoading = ref(true)
+const schemaError = ref('')
+const schemaLoading = ref(false)
+const selectedSource = computed(() => datasources.value.find(ds => ds.id === selectedDatasourceId.value))
+const sourceName = computed(() => selectedSource.value?.name || '')
 
 const tabs = ref([
   { name: 'tab-1', title: t('workbench.queryTab', { index: 1 }), sql: 'SELECT 1 AS ok;' }
@@ -258,10 +318,21 @@ function applySql(sql) {
   }
 }
 
+const backtickDialects = new Set(['MYSQL', 'MARIADB', 'TIDB', 'OCEANBASE', 'GBASE8A', 'DORIS', 'STARROCKS', 'HIVE', 'TDENGINE'])
+
 function insertTableQuery(tableName) {
-  if (!tableName) return
-  const prefix = schemaName.value ? `${schemaName.value}.` : ''
-  applySql(`SELECT * FROM ${prefix}${tableName} LIMIT 50;`)
+  if (typeof tableName !== 'string' || !tableName) return
+  const dialect = selectedSource.value?.dbType?.trim().toUpperCase()
+  // Metadata is a single physical name, not a dotted path. Leave resolution to the
+  // current JDBC namespace; changing context must never rewrite editor SQL.
+  if (dialect === 'SQLSERVER') {
+    applySql(`SELECT TOP (50) * FROM [${tableName.replace(/]/g, ']]')}];`)
+    return
+  }
+  const quote = backtickDialects.has(dialect) ? '`' : '"'
+  const table = quote + tableName.split(quote).join(quote + quote) + quote
+  const limit = ['ORACLE', 'DAMENG', 'OSCAR'].includes(dialect) ? 'WHERE ROWNUM <= 50' : 'LIMIT 50'
+  applySql(`SELECT * FROM ${table} ${limit};`)
 }
 
 const SQL_KEYWORDS = new Set([
@@ -291,104 +362,195 @@ function unwrap(res) {
   return res && typeof res === 'object' && 'code' in res && 'data' in res ? res.data : res
 }
 
+let session = 0
+let sourceRevision = 0
+let queryRevision = 0
+let historyRevision = 0
+let schemaRevision = 0
+
+function safeError(error) {
+  const id = error?.messageArgs?.[0]
+  if (typeof id === 'string' && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
+    const keys = ['dfWorkbench.invalid', 'dfWorkbench.failed', 'dfWorkbench.namespaceFailed', 'dfWorkbench.forbidden']
+    return t(keys.includes(error.messageKey) ? error.messageKey : 'dfWorkbench.failed', [id])
+  }
+  return error?.code === 403 || error?.response?.status === 403 ? t('dfWorkbench.denied') : t('dfWorkbench.unavailable')
+}
+
+function mappingText(columns) {
+  const renamed = (columns || []).filter(col => columnKey(col) !== col.label)
+  return renamed.length ? t('dfWorkbench.keyMap', [renamed.map(col => `#${col.ordinal} ${col.label} → ${col.key}`).join(', ')]) : ''
+}
+
 async function loadDatasources() {
+  if (!userStore.canOperate) return
+  const version = session
   try {
-    const res = await getSourceList({ page: 1, size: 100 }, { silent: true })
-    const payload = unwrap(res)
-    const records = payload?.records || payload || []
-    datasources.value = Array.isArray(records) ? records : []
-    if (!selectedDatasourceId.value && datasources.value.length > 0) {
-      selectedDatasourceId.value = datasources.value[0].id
-      await loadSidePanels()
-    }
-  } catch {
-    datasources.value = []
+    const options = await loadSourceOptions({ silent: true, current: () => session === version })
+    if (session !== version) return
+    datasources.value = options
+    selectedDatasourceId.value = datasources.value[0]?.id ?? null
+  } catch (error) {
+    if (session === version) sourceError.value = safeError(error)
+  } finally {
+    if (session === version) sourcesLoading.value = false
   }
 }
 
-async function loadSidePanels() {
+async function loadSnippets() {
+  const version = sourceRevision
   try {
-    const [snipRes, histRes, dictRes] = await Promise.all([
-      listWorkbenchSnippets({ datasourceId: selectedDatasourceId.value }),
-      listWorkbenchHistory({ datasourceId: selectedDatasourceId.value, page: 1, pageSize: 20 }),
-      selectedDatasourceId.value
-        ? getSchemaDictionary({ datasourceId: selectedDatasourceId.value, schemaName: schemaName.value, format: 'JSON' }).catch(() => null)
-        : Promise.resolve(null)
-    ])
-    const snipData = unwrap(snipRes)
-    const histData = unwrap(histRes)
-    const dictData = unwrap(dictRes)
-    snippets.value = Array.isArray(snipData) ? snipData : []
-    history.value = Array.isArray(histData?.records) ? histData.records : []
-    schemaTables.value = Array.isArray(dictData?.tables) ? dictData.tables : []
+    const data = unwrap(await listWorkbenchSnippets({ datasourceId: selectedDatasourceId.value }))
+    if (version === sourceRevision) snippets.value = Array.isArray(data) ? data : []
   } catch {
-    snippets.value = []
-    history.value = []
-    schemaTables.value = []
+    if (version === sourceRevision) snippets.value = []
   }
+}
+
+async function loadHistory() {
+  const version = ++historyRevision
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const data = unwrap(await listWorkbenchHistory({ datasourceId: selectedDatasourceId.value, page: 1, pageSize: 20 }))
+    if (version !== historyRevision) return
+    history.value = Array.isArray(data?.records) ? data.records : []
+    retentionDays.value = data?.retentionDays
+  } catch (error) {
+    if (version !== historyRevision) return
+    history.value = []
+    saveHistory.value = false
+    retentionDays.value = null
+    historyError.value = safeError(error)
+  } finally {
+    if (version === historyRevision) historyLoading.value = false
+  }
+}
+
+async function loadSchema() {
+  const version = ++schemaRevision
+  schemaLoading.value = true
+  schemaError.value = ''
+  try {
+    const params = { datasourceId: selectedDatasourceId.value, schemaName: schemaName.value, format: 'JSON' }
+    const data = unwrap(await getSchemaDictionary(params, { silent: true }))
+    if (version === schemaRevision) schemaTables.value = Array.isArray(data?.tables) ? data.tables : []
+  } catch (error) {
+    if (version === schemaRevision) schemaError.value = safeError(error)
+  } finally {
+    if (version === schemaRevision) schemaLoading.value = false
+  }
+}
+
+function invalidateRequests() {
+  ++sourceRevision
+  ++historyRevision
+  ++schemaRevision
+  ++queryRevision
+}
+
+watch([schemaName, activeTabName], () => {
+  ++queryRevision
+  errorMessage.value = ''
+  receipt.value = null
+  saveHistory.value = false
+}, { flush: 'sync' })
+
+watch(schemaName, () => {
+  ++schemaRevision
+  schemaTables.value = []
+  schemaError.value = ''
+  schemaLoading.value = false
+}, { flush: 'sync' })
+
+watch(selectedDatasourceId, id => {
+  invalidateRequests()
+  schemaName.value = ''
+  allowWrite.value = false
+  saveHistory.value = false
+  retentionDays.value = null
+  snippets.value = []
+  history.value = []
+  schemaTables.value = []
+  result.value = null
+  errorMessage.value = ''
+  receipt.value = null
+  if (id) {
+    loadSchema()
+    loadHistory()
+    loadSnippets()
+  }
+}, { flush: 'sync' })
+
+watch(() => userStore.sessionRevision, () => {
+  ++session
+  selectedDatasourceId.value = null
+  datasources.value = []
+  tabs.value.forEach(tab => { tab.sql = '' })
+  snippetDialogVisible.value = false
+  sourcesLoading.value = false
+}, { flush: 'sync' })
+
+onBeforeUnmount(() => {
+  ++session
+  invalidateRequests()
+})
+
+function currentQuery() {
+  return { datasourceId: selectedDatasourceId.value, schemaName: schemaName.value, sql: activeTab.value?.sql || '' }
 }
 
 async function runSql(explain = false) {
-  if (!selectedDatasourceId.value) {
-    ElMessage.warning(t('workbench.selectDatasource'))
-    return
-  }
+  if (running.value || exporting.value || !selectedDatasourceId.value) return
+  const version = ++queryRevision
+  const source = sourceName.value
+  const query = currentQuery()
+  const retain = !explain && saveHistory.value
+  if (!explain) saveHistory.value = false
   running.value = true
   errorMessage.value = ''
+  result.value = null
+  receipt.value = null
   try {
     const res = explain
-      ? await explainWorkbenchSql({
-          datasourceId: selectedDatasourceId.value,
-          schemaName: schemaName.value,
-          sql: activeTab.value?.sql || ''
-        })
-      : await executeWorkbenchSql({
-          datasourceId: selectedDatasourceId.value,
-          schemaName: schemaName.value,
-          sql: activeTab.value?.sql || '',
-          allowWrite: allowWrite.value,
-          maxRows: maxRows.value,
-          explain: false
-        })
+      ? await explainWorkbenchSql(query)
+      : await executeWorkbenchSql({ ...query, allowWrite: allowWrite.value, maxRows: maxRows.value, explain: false, saveHistory: retain })
+    if (version !== queryRevision) return
     const payload = unwrap(res)
-    if (payload && typeof payload === 'object') {
-      result.value = payload
-      await loadSidePanels()
-    } else {
-      errorMessage.value = res?.message || t('workbench.execFailed')
-    }
-  } catch (err) {
-    errorMessage.value = err?.message || t('workbench.execFailed')
+    if (!Array.isArray(payload?.columns) || !Array.isArray(payload?.rows)) throw new Error('INVALID_RESULT')
+    result.value = { ...payload, sourceName: source, schemaName: query.schemaName }
+    if (retain && !payload.historySaved) ElMessage.warning(t('dfWorkbench.historyNotSaved'))
+  } catch (error) {
+    if (version === queryRevision) errorMessage.value = safeError(error)
   } finally {
     running.value = false
+    if (version === queryRevision && retain) loadHistory()
   }
 }
 
-async function exportResult(format) {
-  if (!selectedDatasourceId.value) {
-    ElMessage.warning(t('workbench.selectDatasource'))
-    return
-  }
+async function exportResult(format, snapshot) {
+  if (running.value || exporting.value || !selectedDatasourceId.value) return
+  const version = queryRevision
+  const scope = snapshot ? result.value : { ...currentQuery(), sourceName: sourceName.value }
+  errorMessage.value = ''
+  receipt.value = null
+  exporting.value = true
   try {
-    const res = await exportWorkbenchSql({
-      datasourceId: selectedDatasourceId.value,
-      schemaName: schemaName.value,
-      sql: activeTab.value?.sql || '',
-      format
-    })
-    const payload = unwrap(res)
-    if (payload?.content != null) {
-      const blob = new Blob([payload.content], { type: payload.contentType || 'text/plain;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = payload.fileName || `export.${format.toLowerCase()}`
-      a.click()
-      URL.revokeObjectURL(url)
-      ElMessage.success(t('workbench.exportSuccess'))
-    }
-  } catch (err) {
-    ElMessage.error(err?.message || t('workbench.exportFailed'))
+    const data = snapshot
+      ? snapshotExport(result.value, format)
+      : unwrap(await exportWorkbenchSql({ ...currentQuery(), maxRows: exportMaxRows.value, format }))
+    if (version !== queryRevision) return
+    downloadExport(data)
+    const mode = snapshot ? t('dfWorkbench.snapshot') : t('dfWorkbench.requery')
+    const range = t('dfWorkbench.scope', [scope.sourceName, scope.schemaName || t('dfWorkbench.defaultScope')])
+    const message = t(data.truncated ? 'dfWorkbench.partial' : 'dfWorkbench.complete', [mode, format, data.rowCount, data.maxRows, range])
+    receipt.value = { message, truncated: data.truncated, mapping: format === 'JSON' ? mappingText(data.columns) : '' }
+    if (data.truncated) ElMessage.warning(message)
+    else ElMessage.success(message)
+  } catch (error) {
+    if (version === queryRevision) errorMessage.value = safeError(error)
+  } finally {
+    exporting.value = false
   }
 }
 
@@ -409,7 +571,7 @@ async function confirmSaveSnippet() {
   })
   snippetDialogVisible.value = false
   ElMessage.success(t('workbench.snippetSaved'))
-  await loadSidePanels()
+  await loadSnippets()
 }
 
 async function convertToEtl() {
@@ -430,6 +592,32 @@ async function convertToEtl() {
   }
 }
 
+// A suggestion is always a new tab. Editor text never becomes a context field or a request stamp.
+let unregisterAi
+const aiEdit = ref(0)
+watch([() => activeTab.value?.sql, activeTabName, selectedDatasourceId, schemaName, allowWrite], () => { aiEdit.value++ }, { flush: 'sync' })
+function aiSnapshot() {
+  const dialect = selectedSource.value?.dbType?.toUpperCase() || 'ANSI'
+  return { dialect, canApply: userStore.canOperate && userStore.isIdentityReady && !!selectedSource.value && !running.value && !exporting.value && !snippetDialogVisible.value,
+    stamp: JSON.stringify([session, userStore.sessionRevision, userStore.userInfo?.id,
+    aiEdit.value, activeTabName.value, running.value, exporting.value, snippetDialogVisible.value]) }
+}
+onMounted(() => {
+  unregisterAi = registerAiPage({
+    snapshot: aiSnapshot,
+    apply(proposal, stamp) {
+      if (!unregisterAi || !aiSnapshot().canApply
+        || aiSnapshot().stamp !== stamp || proposal?.type !== 'SQL' || typeof proposal.sql !== 'string'
+        || !/^\s*select\b\s*\S/i.test(proposal.sql) || /;|--|\/\*|\*\/|#/.test(proposal.sql)) return false
+      handleTabsEdit(null, 'add')
+      allowWrite.value = false
+      result.value = null
+      applySql(proposal.sql)
+      return true
+    }
+  })
+})
+onBeforeUnmount(() => { unregisterAi?.(); unregisterAi = null })
 onMounted(loadDatasources)
 </script>
 
@@ -530,6 +718,7 @@ onMounted(loadDatasources)
   font-family: monospace;
 }
 .workbench-main {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -542,7 +731,35 @@ onMounted(loadDatasources)
 .sql-textarea :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+.history-item {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  text-align: start;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.export-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.mapping {
+  font-size: 13px;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.workbench-main :deep(.el-checkbox) {
+  height: auto;
+  white-space: normal;
+}
 .result-meta {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   display: flex;
   gap: 16px;
   align-items: center;

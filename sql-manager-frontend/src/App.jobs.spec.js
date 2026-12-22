@@ -59,11 +59,25 @@ describe('P1 jobs entry in the existing workbench menus', () => {
     expect(wrapper.get('[data-active="/jobs"]').exists()).toBe(true)
   })
 
+  it('shows a single unobtrusive delay notice and clears it after recovery', async () => {
+    await render()
+    const notify = api.subscribe.mock.calls.at(-1)[1]
+    expect(wrapper.find('.realtime-delay').exists()).toBe(false)
+    notify(true)
+    notify(true)
+    await flushPromises()
+    expect(wrapper.findAll('.realtime-delay')).toHaveLength(1)
+    expect(wrapper.get('.realtime-delay').text()).toBe(translate('app.realtimeDelayed'))
+    notify(false)
+    await flushPromises()
+    expect(wrapper.find('.realtime-delay').exists()).toBe(false)
+  })
+
   it.each(['ADMIN', 'DBA', 'VIEWER'])('groups the same permitted navigation on both surfaces for %s', async role => {
     await render({ role })
     const surfaces = wrapper.findAll('nav')
     expect(surfaces).toHaveLength(2)
-    const expected = ['/dashboard', '/jobs', '/project', '/workbench', '/schema-governance', ...(role === 'VIEWER' ? [] : ['/datasource']), '/assets', '/typemapping', '/operations', '/operations/schedules', '/observability', '/alerts', ...(role === 'ADMIN' ? ['/config/drivers'] : []), '/config', ...(role === 'ADMIN' ? ['/secrets', '/audit'] : [])]
+    const expected = ['/dashboard', '/jobs', '/project', '/workbench', '/schema-governance', ...(role === 'VIEWER' ? [] : ['/datasource']), '/assets', '/typemapping', '/operations', '/operations/schedules', '/observability', '/alerts', ...(role === 'ADMIN' ? ['/config/drivers'] : []), '/config', ...(role === 'ADMIN' ? ['/config/users', '/secrets', '/audit'] : [])]
     for (const surface of surfaces) {
       expect(surface.findAll('a').map(item => item.attributes('href'))).toEqual(expected)
       const groups = surface.findAll('[data-menu-group]')

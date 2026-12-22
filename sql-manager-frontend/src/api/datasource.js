@@ -21,10 +21,11 @@ export function getSourceList(params, { silent = false } = {}) {
  * 获取单个数据源详情
  * @param {number} id 数据源 ID
  */
-export function getSourceDetail(id) {
+export function getSourceDetail(id, { silent = false } = {}) {
   return request({
     url: `/sources/${id}`,
-    method: 'get'
+    method: 'get',
+    silent
   })
 }
 
@@ -100,15 +101,24 @@ export function copySource(id) {
   })
 }
 
+// 仅允许调用方管理元数据请求的取消和错误提示，不能覆盖路径、方法或查询参数。
+function metadataOptions(options) {
+  const config = {}
+  if (options?.signal) config.signal = options.signal
+  if (options?.silent === true) config.silent = true
+  return config
+}
+
 /**
  * 获取指定数据源下 Schema 列表
  * @param {number} sourceId 数据源 ID
  * @returns {Promise<string[]>} Schema 名称列表
  */
-export function getSourceSchemas(sourceId) {
+export function getSourceSchemas(sourceId, options) {
   return request({
     url: `/sources/${sourceId}/schemas`,
-    method: 'get'
+    method: 'get',
+    ...metadataOptions(options)
   })
 }
 
@@ -118,19 +128,21 @@ export function getSourceSchemas(sourceId) {
  * @param {string} [schema] 可选，按 Schema 过滤
  * @returns {Promise<Array>} 表名列表
  */
-export function getSourceTables(sourceId, schema) {
+export function getSourceTables(sourceId, schema, options) {
   return request({
     url: `/sources/${sourceId}/tables`,
     method: 'get',
-    params: schema ? { schema } : {}
+    params: schema ? { schema } : {},
+    ...metadataOptions(options)
   })
 }
 
-export function getSourceColumns(sourceId, schema, table) {
+export function getSourceColumns(sourceId, schema, table, options) {
   return request({
     url: `/sources/${sourceId}/columns`,
     method: 'get',
-    params: { schema, table }
+    params: { schema, table },
+    ...metadataOptions(options)
   })
 }
 

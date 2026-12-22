@@ -38,7 +38,7 @@
       <el-table :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
         <el-table-column prop="name" :label="t('project.name')" min-width="150" />
-        <el-table-column :label="t('project.sourceToTarget')" min-width="220">
+        <el-table-column v-if="userStore.canOperate" :label="t('project.sourceToTarget')" min-width="220">
           <template #default="{ row }">
             <span>{{ getSourceName(row.srcSourceId) }}</span>
             <el-icon style="margin: 0 6px; color: var(--el-color-primary)"><Right /></el-icon>
@@ -135,13 +135,13 @@
  * 迁移项目列表页
  * 展示所有项目，支持搜索、创建、删除
  */
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { getProjectList, deleteProject } from '@/api/project'
-import { getSourceList } from '@/api/datasource'
+import { loadSourceOptions } from '@/utils/sourceOptions'
 import { executeProjectTasks } from '@/api/task'
 import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, dbTypeLabel } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
@@ -205,11 +205,13 @@ async function loadData() {
 }
 
 /** 加载数据源列表（用于显示名称） */
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 async function loadSources() {
   if (!userStore.canOperate) { sourceMap.value = {}; return }
   try {
-    const res = await getSourceList({ page: 1, size: 100 })
-    const list = res.records || []
+    const list = await loadSourceOptions({ current: () => !disposed && userStore.canOperate })
+    if (disposed || !userStore.canOperate) return
     const map = {}
     list.forEach(ds => { map[ds.id] = ds })
     sourceMap.value = map

@@ -4,8 +4,10 @@
       <h2>{{ t('schemaGov.title') }}</h2>
     </div>
 
+    <el-alert v-if="!userStore.canOperate" type="info" :closable="false" :title="t('schemaGov.viewerHint')" />
+    <el-alert v-else-if="sourcesFailed" type="error" :closable="false" :title="t('wizard.sourcesUnavailable')" />
     <el-tabs v-model="activeTab">
-      <el-tab-pane :label="t('schemaGov.diffTab')" name="diff">
+      <el-tab-pane v-if="userStore.canOperate" :label="t('schemaGov.diffTab')" name="diff">
         <div class="gov-toolbar">
           <el-select v-model="srcDatasourceId" :placeholder="t('schemaGov.sourceDatasource')" style="width: 210px">
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
@@ -26,7 +28,7 @@
             <el-tag type="warning">~{{ diffResult.modifiedTableCount }} {{ t('schemaGov.modified') }}</el-tag>
             <el-tag type="danger">-{{ diffResult.droppedTableCount }} {{ t('schemaGov.dropped') }}</el-tag>
             <el-button
-              v-if="diffResult.ddlStatements && diffResult.ddlStatements.length > 0"
+              v-if="canInspect"
               size="small"
               type="warning"
               plain
@@ -37,20 +39,40 @@
               {{ t('schemaGov.dryRunDdl') }}
             </el-button>
             <el-button
-              v-if="ddlInspection"
+              v-if="canInspect && ddlInspection"
               size="small"
               type="danger"
               data-testid="schema-ddl-apply-btn"
+              :disabled="confirmationPending"
               :loading="ddlBusy"
               @click="executeDdlApply"
             >
               {{ t('schemaGov.applyDdl') }}
             </el-button>
           </div>
-          <div v-if="ddlInspection" class="ddl-inspection-box" data-testid="schema-ddl-inspection">
+          <el-alert
+            v-if="diffResult.blocked || pgChanges.length"
+            class="ddl-impact"
+            data-testid="schema-ddl-impact"
+            :type="diffResult.blocked ? 'error' : 'warning'"
+            :title="diffResult.blocked ? t('dfSchema.blocked') : t('dfSchema.lock')"
+            :closable="false"
+            show-icon
+          >
+            <div v-if="diffResult.blocked">{{ t('dfSchema.lock') }}</div>
+            <div v-for="change in pgChanges" :key="change.name">
+              <strong>{{ change.name }}</strong> · {{ change.nullabilityAction || 'TYPE' }}
+              <span v-if="change.beforeType && change.afterType"> · {{ change.beforeType }} → {{ change.afterType }}</span>
+              <span v-if="change.nullCount != null"> · NULL: {{ change.nullCount }}</span>
+              <span v-if="change.blockedReason === 'NULL_BACKFILL_REQUIRED'"> · {{ t('dfSchema.backfill') }}</span>
+              <span v-else-if="change.blockedReason"> · {{ t('dfSchema.unavailable') }}</span>
+            </div>
+          </el-alert>
+          <div v-if="canInspect && ddlInspection" class="ddl-inspection-box" data-testid="schema-ddl-inspection">
             <el-alert
               :type="ddlInspection.destructive ? 'warning' : 'info'"
-              :title="ddlInspection.destructive ? t('schemaGov.destructiveWarning') : t('schemaGov.safeDdlNotice')"
+              :title="inspectionTitle"
+              :description="ddlInspection.otherDestructive ? t('schemaGov.destructiveWarning') : undefined"
               show-icon
               :closable="false"
             />
@@ -80,7 +102,7 @@
         <el-empty v-else :description="t('schemaGov.emptyDiff')" :image-size="64" />
       </el-tab-pane>
 
-      <el-tab-pane :label="t('schemaGov.dictionaryTab')" name="dictionary">
+      <el-tab-pane v-if="userStore.canOperate" :label="t('schemaGov.dictionaryTab')" name="dictionary">
         <div class="gov-toolbar">
           <el-select v-model="dictDatasourceId" :placeholder="t('schemaGov.sourceDatasource')" style="width: 220px">
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
@@ -97,7 +119,7 @@
         <el-empty v-else :description="t('schemaGov.emptyDict')" :image-size="64" />
       </el-tab-pane>
 
-      <el-tab-pane :label="t('schemaGov.erTab')" name="er">
+      <el-tab-pane v-if="userStore.canOperate" :label="t('schemaGov.erTab')" name="er">
         <div class="gov-toolbar">
           <el-select v-model="erDatasourceId" :placeholder="t('schemaGov.sourceDatasource')" style="width: 220px">
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
@@ -128,14 +150,16 @@
 
       <el-tab-pane :label="t('schemaGov.baselinesTab')" name="baselines">
         <div class="gov-toolbar">
-          <el-select v-model="baselineDatasourceId" :placeholder="t('schemaGov.targetDatasource')" clearable style="width: 220px">
+          <el-select v-if="userStore.canOperate" v-model="baselineDatasourceId" :placeholder="t('schemaGov.targetDatasource')" clearable style="width: 220px">
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
           </el-select>
-          <el-button type="primary" :loading="loading" data-testid="schema-baselines-refresh-btn" @click="loadBaselines">
+          <el-input v-else v-model.trim="baselineDatasourceId" inputmode="numeric" maxlength="16"
+            :aria-label="t('schemaGov.authorizedSourceId')" :placeholder="t('schemaGov.authorizedSourceId')" clearable style="width: 220px" />
+          <el-button type="primary" :disabled="!baselineId" :loading="baselinesLoading" data-testid="schema-baselines-refresh-btn" @click="loadBaselines">
             {{ t('schemaGov.loadBaselines') }}
           </el-button>
         </div>
-        <el-table :data="baselines" border size="small" data-testid="schema-baselines-table">
+        <el-table :data="baselines" border size="small" data-testid="schema-baselines-table" :empty-text="baselineId ? undefined : t('schemaGov.selectForHistory')">
           <el-table-column prop="id" :label="t('schemaGov.baselineId')" width="220" show-overflow-tooltip />
           <el-table-column prop="datasourceId" :label="t('schemaGov.targetDatasource')" width="120" />
           <el-table-column prop="schemaName" :label="t('schemaGov.targetSchema')" width="140" />
@@ -148,11 +172,12 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { VueFlow } from '@vue-flow/core'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { getSourceList } from '@/api/datasource'
+import { useUserStore } from '@/stores/user'
+import { loadSourceOptions } from '@/utils/sourceOptions'
 import {
   applySchemaDdl,
   dryRunSchemaDdl,
@@ -164,8 +189,10 @@ import {
 
 const { t } = useI18n()
 
-const activeTab = ref('diff')
+const userStore = useUserStore()
+const activeTab = ref(userStore.canOperate ? 'diff' : 'baselines')
 const datasources = ref([])
+const sourcesFailed = ref(false)
 const loading = ref(false)
 
 const srcDatasourceId = ref(null)
@@ -176,8 +203,39 @@ const diffResult = ref(null)
 const ddlInspection = ref(null)
 const confirmDestructive = ref(false)
 const ddlBusy = ref(false)
+const canInspect = computed(() => !diffResult.value?.blocked && diffResult.value?.ddlStatements?.length > 0)
+const confirmationPending = computed(() => Boolean(ddlInspection.value?.destructive && !confirmDestructive.value))
+const inspectionTitle = computed(() => {
+  if (ddlInspection.value?.temporalPrecisionReview) return t('dfSchema.temporalPrecision')
+  return ddlInspection.value?.destructive ? t('schemaGov.destructiveWarning') : t('schemaGov.safeDdlNotice')
+})
+const pgChanges = computed(() => (diffResult.value?.tables || []).flatMap(table =>
+  (table.columnChanges || []).filter(change => change.lockMode === 'ACCESS EXCLUSIVE')
+    .map(change => ({ ...change, name: `${table.tableName}.${change.columnName}` }))
+))
+let diffVersion = 0
+
+function invalidateDiff() {
+  diffVersion++
+  diffResult.value = null
+  ddlInspection.value = null
+  confirmDestructive.value = false
+}
+
+watch([srcDatasourceId, srcSchema, dstDatasourceId, dstSchema], invalidateDiff, { flush: 'sync' })
 const baselineDatasourceId = ref(null)
 const baselines = ref([])
+const baselinesLoading = ref(false)
+const baselineId = computed(() => {
+  const value = baselineDatasourceId.value
+  return /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value)) ? Number(value) : null
+})
+let baselineRequest = 0
+watch(baselineDatasourceId, () => {
+  baselineRequest++
+  baselinesLoading.value = false
+  baselines.value = []
+}, { flush: 'sync' })
 
 const dictDatasourceId = ref(null)
 const dictSchema = ref('')
@@ -204,14 +262,16 @@ function changeTypeLabel(type) {
   return type || '-'
 }
 
+let disposed = false
+onBeforeUnmount(() => { disposed = true })
 async function loadDatasources() {
+  if (!userStore.canOperate) return
+  const current = () => !disposed && userStore.canOperate
   try {
-    const res = await getSourceList({ page: 1, size: 100 }, { silent: true })
-    const payload = unwrap(res)
-    const records = payload?.records || payload || []
-    datasources.value = Array.isArray(records) ? records : []
+    const options = await loadSourceOptions({ silent: true, current })
+    if (current()) datasources.value = options
   } catch {
-    datasources.value = []
+    if (current()) sourcesFailed.value = true
   }
 }
 
@@ -220,6 +280,8 @@ async function executeDiff() {
     ElMessage.warning(t('schemaGov.selectBoth'))
     return
   }
+  invalidateDiff()
+  const version = diffVersion
   loading.value = true
   try {
     const res = await runSchemaDiff({
@@ -228,16 +290,16 @@ async function executeDiff() {
       targetDatasourceId: dstDatasourceId.value,
       targetSchema: dstSchema.value
     })
-    diffResult.value = unwrap(res) || null
-    ddlInspection.value = null
-    confirmDestructive.value = false
+    if (version === diffVersion) diffResult.value = unwrap(res) || null
   } finally {
     loading.value = false
   }
 }
 
 async function runDdlDryRun() {
-  if (!dstDatasourceId.value || !diffResult.value?.ddlStatements?.length) return
+  if (!dstDatasourceId.value || !canInspect.value) return
+  const version = diffVersion
+  ddlInspection.value = null
   ddlBusy.value = true
   try {
     const res = await dryRunSchemaDdl({
@@ -245,49 +307,60 @@ async function runDdlDryRun() {
       schemaName: dstSchema.value,
       statements: diffResult.value.ddlStatements
     })
+    if (version !== diffVersion) return
     ddlInspection.value = unwrap(res) || null
     confirmDestructive.value = false
   } catch (err) {
-    ElMessage.error(err?.message || t('schemaGov.ddlDryRunFailed'))
+    if (version === diffVersion) ElMessage.error(err?.message || t('schemaGov.ddlDryRunFailed'))
   } finally {
     ddlBusy.value = false
   }
 }
 
 async function executeDdlApply() {
-  if (!dstDatasourceId.value || !ddlInspection.value) return
+  if (!userStore.canOperate || !dstDatasourceId.value || !canInspect.value || !ddlInspection.value || confirmationPending.value) return
+  const version = diffVersion
+  const targetId = dstDatasourceId.value
   ddlBusy.value = true
   try {
     await applySchemaDdl({
-      datasourceId: dstDatasourceId.value,
+      datasourceId: targetId,
       schemaName: dstSchema.value,
       statements: ddlInspection.value.statements || diffResult.value?.ddlStatements || [],
       confirmDestructive: confirmDestructive.value,
       confirmToken: ddlInspection.value.confirmToken
     })
     ElMessage.success(t('schemaGov.ddlApplySuccess'))
-    ddlInspection.value = null
-    confirmDestructive.value = false
-    await loadBaselines()
+    if (version === diffVersion && !disposed && userStore.canOperate) {
+      invalidateDiff()
+      baselineDatasourceId.value = targetId
+      await loadBaselines()
+    }
   } catch (err) {
-    ElMessage.error(err?.message || t('schemaGov.ddlApplyFailed'))
+    if (err?.message?.includes('NULL_BACKFILL_REQUIRED')) {
+      if (version === diffVersion) invalidateDiff()
+      ElMessage.error(t('dfSchema.backfill'))
+    } else {
+      ElMessage.error(err?.message || t('schemaGov.ddlApplyFailed'))
+    }
   } finally {
     ddlBusy.value = false
   }
 }
 
 async function loadBaselines() {
-  loading.value = true
+  const datasourceId = baselineId.value
+  if (!datasourceId || disposed || baselinesLoading.value) return
+  const request = ++baselineRequest
+  const current = () => !disposed && request === baselineRequest
+  baselinesLoading.value = true
   try {
-    const res = await listSchemaBaselines({
-      datasourceId: baselineDatasourceId.value || undefined
-    })
-    const payload = unwrap(res)
-    baselines.value = Array.isArray(payload) ? payload : []
+    const payload = unwrap(await listSchemaBaselines({ datasourceId }))
+    if (current()) baselines.value = Array.isArray(payload) ? payload : []
   } catch {
-    baselines.value = []
+    if (current()) baselines.value = []
   } finally {
-    loading.value = false
+    if (current()) baselinesLoading.value = false
   }
 }
 
@@ -331,10 +404,16 @@ async function loadErGraph() {
   }
 }
 
-onMounted(async () => {
-  await loadDatasources()
-  await loadBaselines()
+watch(() => userStore.canOperate, allowed => {
+  if (!allowed) {
+    activeTab.value = 'baselines'
+    datasources.value = []
+    baselineDatasourceId.value = null
+    invalidateDiff()
+  }
 })
+
+onMounted(loadDatasources)
 </script>
 
 <style scoped>
@@ -349,7 +428,12 @@ onMounted(async () => {
 }
 .diff-summary {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
+}
+.ddl-impact {
+  margin-top: 10px;
+  overflow-wrap: anywhere;
 }
 .ddl-pre,
 .markdown-preview {

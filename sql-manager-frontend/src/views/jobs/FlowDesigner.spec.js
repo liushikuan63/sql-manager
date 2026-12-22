@@ -1,3 +1,5 @@
+import { captureAiPage } from '@/components/ai/aiBridge'
+import { buildFlowStart } from './flowTemplates'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, webcrypto } from 'node:crypto'
 import { readFileSync } from 'node:fs'
@@ -8,14 +10,17 @@ import { createI18n } from 'vue-i18n'
 import FlowDesigner from './FlowDesigner.vue'
 import FlowList from './FlowList.vue'
 import FileDagEditor from './FileDagEditor.vue'
+import VisualFlowCanvas from './VisualFlowCanvas.vue'
 import { cloneJson, createFileDagDefinition, draftPayload, emptyDraft, fileOutputFormat } from './flowDefinition'
 import { isEtlExactNumber, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({
+  catalog: vi.fn(), listEtlSecrets: vi.fn(), getFlowScope: vi.fn(), getFlowVersionRefs: vi.fn(), setFlowVersionRefs: vi.fn(),
   getFlows: vi.fn(), getFlow: vi.fn(), createFlow: vi.fn(), saveFlowDraft: vi.fn(), validateFlow: vi.fn(), validateFlowVersion: vi.fn(), publishFlow: vi.fn(),
   diffFlowPromotion: vi.fn(), diffFlowSchema: vi.fn(), createFlowRelease: vi.fn(), getFlowReleases: vi.fn(), rollbackFlowRelease: vi.fn(),
+  previewTargetTable: vi.fn(), createTargetTable: vi.fn(),
   getEtlEnvironment: vi.fn(), resolveEtlDataSource: vi.fn(),
   cloneFlow: vi.fn(), importFlow: vi.fn(), exportFlow: vi.fn(), restoreFlowVersion: vi.fn(),
   getFlowVersions: vi.fn(), getFlowVersion: vi.fn(), getFlowRuns: vi.fn(), getEtlRun: vi.fn(), getEtlRunArtifacts: vi.fn(), downloadEtlArtifact: vi.fn(), getEtlRunRejectArtifact: vi.fn(), downloadEtlRejectArtifact: vi.fn(), startFlowRun: vi.fn(), cancelEtlRun: vi.fn(),
@@ -24,8 +29,9 @@ const api = vi.hoisted(() => ({
   getSourceList: vi.fn(), getSourceSchemas: vi.fn(), getSourceTables: vi.fn(), getSourceColumns: vi.fn(),
   push: vi.fn(), replace: vi.fn(), confirm: vi.fn(), leave: null, update: null, user: null, route: null
 }))
-vi.mock('@/api/etl', () => ({ getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, diffFlowPromotion: api.diffFlowPromotion, createFlowRelease: api.createFlowRelease, getFlowReleases: api.getFlowReleases, rollbackFlowRelease: api.rollbackFlowRelease, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion, diffFlowSchema: api.diffFlowSchema }))
+vi.mock('@/api/etl', () => ({ previewTargetTable: api.previewTargetTable, createTargetTable: api.createTargetTable, listEtlSecrets: api.listEtlSecrets, getFlows: api.getFlows, getFlow: api.getFlow, createFlow: api.createFlow, saveFlowDraft: api.saveFlowDraft, validateFlow: api.validateFlow, validateFlowVersion: api.validateFlowVersion, publishFlow: api.publishFlow, diffFlowPromotion: api.diffFlowPromotion, createFlowRelease: api.createFlowRelease, getFlowReleases: api.getFlowReleases, rollbackFlowRelease: api.rollbackFlowRelease, getEtlEnvironment: api.getEtlEnvironment, resolveEtlDataSource: api.resolveEtlDataSource, getFlowVersions: api.getFlowVersions, getFlowVersion: api.getFlowVersion, getFlowRuns: api.getFlowRuns, getEtlRun: api.getEtlRun, getEtlRunArtifacts: api.getEtlRunArtifacts, downloadEtlArtifact: api.downloadEtlArtifact, getEtlRunRejectArtifact: api.getEtlRunRejectArtifact, downloadEtlRejectArtifact: api.downloadEtlRejectArtifact, startFlowRun: api.startFlowRun, cancelEtlRun: api.cancelEtlRun, uploadEtlFile: api.uploadEtlFile, getEtlFileUpload: api.getEtlFileUpload, getEtlFile: api.getEtlFile, isEtlUuid: api.isEtlUuid, startFlowPreview: api.startFlowPreview, getFlowPreview: api.getFlowPreview, cancelFlowPreview: api.cancelFlowPreview, cloneFlow: api.cloneFlow, importFlow: api.importFlow, exportFlow: api.exportFlow, restoreFlowVersion: api.restoreFlowVersion, diffFlowSchema: api.diffFlowSchema }))
 vi.mock('@/api/datasource', () => ({ getSourceList: api.getSourceList, getSourceSchemas: api.getSourceSchemas, getSourceTables: api.getSourceTables, getSourceColumns: api.getSourceColumns }))
+vi.mock('@/api/etlAsset', () => ({ etlAssetApi: api }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
 vi.mock('vue-router', () => ({ useRoute: () => api.route, useRouter: () => ({ push: api.push, replace: api.replace }), onBeforeRouteLeave: guard => { api.leave = guard }, onBeforeRouteUpdate: guard => { api.update = guard } }))
 vi.mock('element-plus', () => ({ ElMessageBox: { confirm: api.confirm } }))
@@ -38,7 +44,7 @@ const Slot = defineComponent({ setup(_props, { slots }) { return () => h('div', 
 const Alert = defineComponent({ props: ['title', 'type'], setup(props) { return () => h('div', { 'data-type': props.type }, props.title) } })
 const Button = defineComponent({ props: ['disabled', 'loading'], emits: ['click'], setup(props, { slots, emit }) { return () => h('button', { disabled: props.disabled || props.loading, onClick: () => emit('click') }, slots.default?.()) } })
 const Table = defineComponent({ props: ['data'], setup(props) { return () => h('div', (props.data || []).map(row => h('div', JSON.stringify(row)))) } })
-const widgets = { ElForm: Slot, ElFormItem: Slot, ElDialog: true, ElCard: Slot, ElAlert: Alert, ElButton: Button, ElTag: Slot, ElSwitch: Slot, ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: Table, ElTableColumn: true, ElPagination: true, RouterLink: Slot }
+const widgets = { FlowNodeDialog: Slot, ElForm: Slot, ElFormItem: Slot, ElDialog: true, ElCard: Slot, ElAlert: Alert, ElButton: Button, ElTag: Slot, ElSwitch: Slot, ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: Table, ElTableColumn: true, ElPagination: true, RouterLink: Slot }
 const deferred = () => {
   let resolve, reject
   const promise = new Promise((yes, no) => { resolve = yes; reject = no })
@@ -228,6 +234,465 @@ beforeEach(() => {
 })
 afterEach(() => { wrapper?.unmount(); wrapper = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = '' })
 
+describe('draft action and environment labels', () => {
+  it.each([true, false])('describes draft persistence, separate from publishing (new: %s)', async fresh => {
+    await render(FlowDesigner, { fresh })
+    expect(wrapper.get('[data-testid="save-flow"]').text()).toBe('保存草稿')
+    expect(wrapper.get('[data-testid="current-environment"]').attributes('title')).toContain('按数据源名称解析')
+    if (fresh) {
+      expect(wrapper.get('[data-testid="validate-flow"]').attributes('title')).toContain('先保存草稿')
+      expect(wrapper.get('[data-testid="publish-flow"]').attributes('disabled')).toBeDefined()
+    }
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+})
+
+describe('designer asset binding', () => {
+  const globalScope = { scopeType: 'GLOBAL', scopeId: 0 }
+  const projectScope = { scopeType: 'PROJECT', scopeId: 5 }
+  const row = { ...globalScope, assetId, name: 'Sales', currentVersionNo: 3, lifecycleState: 'PUBLISHED' }
+  const projectRow = { ...row, ...projectScope, name: 'Project sales' }
+  const globalCatalog = (...items) => ({ scopeType: 'GLOBAL', items })
+  const projectCatalog = (...items) => ({ scopeType: 'PROJECT', items })
+  const target = { flowId, flowVersionNo: 7 }
+  const existing = { refSlot: 'customer', assetId: otherAssetId, mode: 'LATEST', versionNo: null }
+  const initial = { ...target, headRevision: 4, refs: [existing] }
+  const receipt = { ...target, revision: 5, refCount: 2 }
+  beforeEach(() => {
+    api.getFlowScope.mockResolvedValue({ flowId, ...globalScope })
+    api.catalog.mockResolvedValue(globalCatalog(row))
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion({ versionNo: 7 })]))
+    api.getFlowVersionRefs.mockResolvedValue(initial)
+    api.setFlowVersionRefs.mockResolvedValue(receipt)
+  })
+  it('project scope: only offers authorized project rows and binds only a published catalog version', async () => {
+    api.getFlowScope.mockResolvedValue({ flowId, ...projectScope })
+    const unrelated = [row, { ...projectRow, scopeId: 8 }, { ...projectRow, scopeId: undefined },
+      { ...projectRow, lifecycleState: 'ARCHIVED' }, { ...projectRow, lifecycleState: 'DRAFT' }]
+    api.catalog.mockResolvedValue(projectCatalog(...unrelated, projectRow))
+    const vm = await render()
+    await vm.openAssetCatalog()
+    expect(api.getFlowScope).toHaveBeenCalledWith(flowId)
+    expect(api.catalog.mock.calls).toEqual([[projectScope]])
+    expect(vm.assetCatalogItems).toEqual([projectRow])
+    for (const item of [...unrelated, { ...projectRow, currentVersionNo: 4 }, { ...projectRow, assetId: otherAssetId }]) {
+      await vm.applyAssetToFlow(item)
+    }
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    expect(vm.form.description).toBe('')
+    await vm.applyAssetToFlow(vm.assetCatalogItems[0])
+    expect(api.setFlowVersionRefs).toHaveBeenCalledWith(flowId, 7, {
+      expectedHeadRevision: 4, refs: [existing, { assetId, mode: 'IMMUTABLE', versionNo: 3, refSlot: `asset:${assetId}` }]
+    }, expect.stringMatching(/^etl-/))
+    expect(vm.notice).toContain('绑定成功')
+  })
+  it('project scope: resolves the persisted job scope even without a published version', async () => {
+    api.getFlowScope.mockResolvedValue({ flowId, ...projectScope })
+    api.catalog.mockResolvedValue(projectCatalog(projectRow))
+    api.getFlowVersions.mockResolvedValue(page([]))
+    const vm = await render()
+    await vm.openAssetCatalog()
+    expect(api.catalog).toHaveBeenCalledWith(projectScope)
+    await vm.applyAssetToFlow(projectRow)
+    expect(vm.notice).toContain('已加入草稿')
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it.each([
+    ['missing', undefined], ['other job', { flowId: otherId, ...projectScope }],
+    ['unknown type', { flowId, scopeType: 'ALL', scopeId: 0 }], ['missing ID', { flowId, scopeType: 'PROJECT' }],
+    ['empty project', { flowId, ...projectScope, scopeId: 0 }], ['invalid number', { flowId, ...projectScope, scopeId: '5' }],
+    ['invalid global', { flowId, ...globalScope, scopeId: 5 }]
+  ])('project scope: refuses %s without requesting any catalog or binding', async (_case, scope) => {
+    api.getFlowScope.mockResolvedValue(scope)
+    const vm = await render()
+    await vm.openAssetCatalog()
+    expect(vm.catalogError).toBe('dfDesign.catalogFailed')
+    expect(vm.assetCatalogItems).toEqual([])
+    expect(api.catalog).not.toHaveBeenCalled()
+    await vm.applyAssetToFlow(row)
+    expect(vm.form.description).toBe('')
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it('project scope: denies forbidden reads and inconsistent catalogs; retries with the new authorized project', async () => {
+    api.getFlowScope.mockRejectedValueOnce(httpFailure(403)).mockResolvedValue({ flowId, ...projectScope })
+    const vm = await render()
+    await vm.openAssetCatalog()
+    expect(vm.catalogError).toBe('dfDesign.assetForbidden')
+    expect(api.catalog).not.toHaveBeenCalled()
+    for (const invalid of [globalCatalog(projectRow), { items: [projectRow] }, { ...projectCatalog(projectRow), scopeId: 8 }]) {
+      api.catalog.mockResolvedValueOnce(invalid)
+      await vm.openAssetCatalog()
+      expect(vm.catalogError).toBe('dfDesign.catalogFailed')
+      expect(vm.assetCatalogItems).toEqual([])
+    }
+    api.catalog.mockResolvedValue(projectCatalog(projectRow))
+    await vm.openAssetCatalog()
+    expect(vm.catalogError).toBe('')
+    expect(vm.assetCatalogItems).toEqual([projectRow])
+    expect(api.catalog).not.toHaveBeenCalledWith({ scopeType: 'GLOBAL' })
+  })
+  it('project scope: invalidates a failed binding if the owning project changes before retry', async () => {
+    api.getFlowScope.mockResolvedValue({ flowId, ...projectScope })
+    api.catalog.mockResolvedValue(projectCatalog(projectRow))
+    api.setFlowVersionRefs.mockRejectedValueOnce(httpFailure(503))
+    const vm = await render()
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow(projectRow)
+    expect(vm.failedAssetId).toBe(assetId)
+    const before = vm.form.description
+    api.getFlowScope.mockResolvedValue({ flowId, ...projectScope, scopeId: 8 })
+    await vm.applyAssetToFlow(projectRow)
+    expect(vm.catalogError).toBe('dfDesign.scopeChanged')
+    expect(vm.assetCatalogItems).toEqual([])
+    expect(vm.form.description).toBe(before)
+    expect(api.getFlowVersionRefs).toHaveBeenCalledTimes(1)
+    expect(api.setFlowVersionRefs).toHaveBeenCalledTimes(1)
+    const next = { ...projectRow, assetId: otherAssetId, scopeId: 8 }
+    api.catalog.mockResolvedValue(projectCatalog(next))
+    await vm.openAssetCatalog()
+    expect(api.catalog).toHaveBeenLastCalledWith({ scopeType: 'PROJECT', scopeId: 8 })
+    expect(vm.assetCatalogItems).toEqual([next])
+    await vm.applyAssetToFlow(projectRow)
+    expect(api.getFlowVersionRefs).toHaveBeenCalledTimes(1)
+    api.getFlowVersionRefs.mockResolvedValueOnce({ ...target, headRevision: 0, refs: [] })
+    api.setFlowVersionRefs.mockResolvedValueOnce({ ...target, revision: 1, refCount: 1 })
+    await vm.applyAssetToFlow(next)
+    const [original, rebound] = api.setFlowVersionRefs.mock.calls
+    expect(rebound[2]).toEqual({ expectedHeadRevision: 0, refs: [
+      { refSlot: `asset:${otherAssetId}`, assetId: otherAssetId, mode: 'IMMUTABLE', versionNo: 3 }
+    ] })
+    expect(rebound[3]).not.toBe(original[3])
+    expect(vm.notice).toContain('绑定成功')
+  })
+  it('project scope: discards stale scope resolution after switching to a global flow', async () => {
+    const pending = deferred()
+    api.getFlowScope.mockReturnValueOnce(pending.promise).mockResolvedValue({ flowId: otherId, ...globalScope })
+    const vm = await render()
+    const loading = vm.openAssetCatalog()
+    api.getFlow.mockResolvedValueOnce(savedFlow({ id: otherId }))
+    api.route.params.id = otherId
+    await flushPromises()
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion({ flowId: otherId, versionNo: 2 })]))
+    api.catalog.mockResolvedValue(globalCatalog(row, projectRow))
+    await vm.openAssetCatalog()
+    pending.resolve({ flowId, ...projectScope })
+    await loading
+    expect(api.catalog.mock.calls).toEqual([[{ scopeType: 'GLOBAL' }]])
+    expect(vm.assetCatalogItems).toEqual([row])
+    expect(vm.assetTarget).toBe(2)
+    await vm.applyAssetToFlow(projectRow)
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it('project scope: treats lost access before import as a blocking error, not a draft or successful binding', async () => {
+    api.getFlowScope.mockResolvedValue({ flowId, ...projectScope })
+    api.catalog.mockResolvedValue(projectCatalog(projectRow))
+    const vm = await render()
+    await vm.openAssetCatalog()
+    api.getFlowScope.mockRejectedValueOnce(httpFailure(403))
+    await vm.applyAssetToFlow(projectRow)
+    expect(vm.catalogError).toBe('dfDesign.assetForbidden')
+    expect(vm.form.description).toBe('')
+    expect(vm.assetCatalogItems).toEqual([])
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it('adds a single local tag per ID and retranslates the draft-only notice', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.setField('description', 'Notes')
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow(row)
+    const first = vm.form.description
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow(row)
+    expect(vm.form.description).toBe(first)
+    expect(first).toContain('Notes')
+    expect(first).toContain(assetId)
+    expect(vm.notice).toContain('已加入草稿')
+    wrapper.vm.$i18n.locale = 'en-US'
+    await nextTick()
+    expect(vm.notice).toContain('added to the draft')
+    expect(vm.assetCatalogVisible).toBe(false)
+    expect(api.getFlowScope).not.toHaveBeenCalled()
+    expect(api.catalog).toHaveBeenCalledWith({ scopeType: 'GLOBAL' })
+    api.catalog.mockResolvedValue(globalCatalog(row, { ...row, assetId: otherAssetId }))
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow({ ...row, assetId: otherAssetId })
+    expect(vm.form.description).toContain(otherAssetId)
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it('updates a legacy draft tag by ID without truncating notes or adding an archived row', async () => {
+    api.getFlowVersions.mockResolvedValue(page([]))
+    api.catalog.mockResolvedValue(globalCatalog(row, { ...row, assetId: otherAssetId, lifecycleState: 'ARCHIVED' }))
+    const vm = await render()
+    vm.setField('description', 'Keep [asset:Sales@v3] notes')
+    await vm.openAssetCatalog()
+    expect(vm.assetCatalogItems).toEqual([row])
+    await vm.applyAssetToFlow(row)
+    expect(vm.form.description).toBe(`Keep [asset:${assetId}|Sales@v3] notes`)
+    const renamed = { ...row, name: 'New [sales]', currentVersionNo: 4 }
+    api.catalog.mockResolvedValue(globalCatalog(renamed))
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow(renamed)
+    expect(vm.form.description).toBe(`Keep [asset:${assetId}|New  sales @v4] notes`)
+    expect(vm.notice).toContain('尚未绑定')
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+  })
+  it('does not treat a missing version page as an unpublished job and can reload the catalog', async () => {
+    const vm = await render()
+    api.getFlowVersions.mockResolvedValueOnce({ total: 0, records: '' })
+    await vm.openAssetCatalog()
+    expect(vm.catalogError).toBe('dfDesign.catalogFailed')
+    expect(vm.assetCatalogItems).toEqual([])
+    await vm.applyAssetToFlow(row)
+    expect(vm.form.description).toBe('')
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    await vm.openAssetCatalog()
+    expect(vm.catalogError).toBe('')
+    expect(vm.assetTarget).toBe(7)
+    expect(vm.assetCatalogItems).toEqual([row])
+  })
+  it('preserves long notes and does not mark a subsequent save notice as a binding failure', async () => {
+    const vm = await render()
+    const notes = 'x'.repeat(1999)
+    vm.setField('description', notes)
+    await vm.openAssetCatalog()
+    await vm.applyAssetToFlow(row)
+    expect(vm.notice).toContain('2000')
+    expect(vm.form.description).toBe(notes)
+    expect(vm.failedAssetId).toBe(assetId)
+    expect(api.getFlowVersionRefs).not.toHaveBeenCalled()
+    vm.assetCatalogVisible = false
+    vm.noticeMessage = { key: 'common.saved' }
+    await nextTick()
+    expect(vm.failedAssetId).toBe('')
+  })
+  it('retains the failed row for retry and merges refs using CAS and the same idempotency key', async () => {
+    api.setFlowVersionRefs.mockRejectedValueOnce(httpFailure(503))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.openAssetCatalog()
+    await flushPromises()
+    const button = document.querySelector('[data-testid="bind-asset-btn"]')
+    expect(button).toBeTruthy()
+    button.click()
+    await flushPromises()
+    expect(vm.assetCatalogVisible).toBe(true)
+    expect(vm.notice).toContain('绑定失败')
+    const alert = () => document.querySelector('[data-testid="flow-asset-catalog-drawer"] [role="alert"]')
+    expect(alert().textContent).toContain('Sales')
+    const draft = vm.form.description
+    wrapper.vm.$i18n.locale = 'en-US'
+    await nextTick()
+    expect(alert().textContent).toContain('Binding failed')
+    expect(api.setFlowVersionRefs).toHaveBeenCalledTimes(1)
+    expect(api.getFlowVersionRefs).toHaveBeenCalledWith(flowId, 7)
+    expect(api.setFlowVersionRefs).toHaveBeenCalledWith(flowId, 7, {
+      expectedHeadRevision: 4, refs: [existing, { assetId, mode: 'IMMUTABLE', versionNo: 3, refSlot: `asset:${assetId}` }]
+    }, expect.stringMatching(/^etl-/))
+    const retry = document.querySelector('[data-testid="bind-asset-btn"]')
+    expect(retry.textContent).toContain('Retry')
+    retry.click()
+    await flushPromises()
+    expect(api.setFlowVersionRefs.mock.calls[1]).toEqual(api.setFlowVersionRefs.mock.calls[0])
+    expect(vm.assetCatalogVisible).toBe(false)
+    expect(vm.form.description).toBe(draft)
+    expect(vm.notice).toContain('bound to version 7')
+    expect(wrapper.findAll('[role="status"]').some(status => status.text().includes('bound to version 7'))).toBe(true)
+    wrapper.vm.$i18n.locale = 'zh-CN'
+    await nextTick()
+    expect(vm.notice).toContain('绑定成功')
+    expect(api.setFlowVersionRefs).toHaveBeenCalledTimes(2)
+  })
+  it('checks for a committed reference after a lost reply instead of replacing it again', async () => {
+    const vm = await render()
+    await vm.openAssetCatalog()
+    api.setFlowVersionRefs.mockRejectedValueOnce(new Error('network'))
+    await vm.applyAssetToFlow(row)
+    api.getFlowVersionRefs.mockResolvedValue({ ...target, headRevision: 5, refs: api.setFlowVersionRefs.mock.calls[0][2].refs })
+    await vm.applyAssetToFlow(row)
+    expect(api.setFlowVersionRefs).toHaveBeenCalledTimes(1)
+    expect(vm.notice).toContain('绑定成功')
+  })
+  it('refuses to replace an invalid or cross-flow snapshot and re-reads after a conflict', async () => {
+    const vm = await render()
+    await vm.openAssetCatalog()
+    api.getFlowVersionRefs.mockResolvedValueOnce({ ...initial, flowId: otherId })
+    await vm.applyAssetToFlow(row)
+    expect(vm.assetCatalogVisible).toBe(true)
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+    api.setFlowVersionRefs.mockRejectedValueOnce(httpFailure(409))
+    await vm.applyAssetToFlow(row)
+    expect(vm.notice).toContain('冲突')
+    expect(api.setFlowVersionRefs).toHaveBeenCalledTimes(1)
+    api.getFlowVersionRefs.mockResolvedValueOnce({ ...initial, headRevision: 5 })
+    api.setFlowVersionRefs.mockResolvedValueOnce({ ...receipt, revision: 6 })
+    await vm.applyAssetToFlow(row)
+    const [failed, retry] = api.setFlowVersionRefs.mock.calls
+    expect(retry[2].expectedHeadRevision).toBe(5)
+    expect(retry[3]).not.toBe(failed[3])
+    expect(vm.notice).toContain('绑定成功')
+  })
+  it('ignores double clicks and stale replies after switching flows', async () => {
+    const waiting = deferred()
+    api.getFlowVersionRefs.mockReturnValueOnce(waiting.promise)
+    const vm = await render()
+    await vm.openAssetCatalog()
+    const first = vm.applyAssetToFlow(row)
+    await vm.applyAssetToFlow(row)
+    await flushPromises()
+    expect(api.getFlowVersionRefs).toHaveBeenCalledTimes(1)
+    api.getFlow.mockResolvedValueOnce(savedFlow({ id: otherId }))
+    api.route.params.id = otherId
+    await flushPromises()
+    waiting.resolve(initial)
+    await first
+    expect(api.setFlowVersionRefs).not.toHaveBeenCalled()
+    expect(vm.form.description).toBe('')
+    expect(vm.notice).toBe('')
+    expect(vm.assetCatalogVisible).toBe(false)
+  })
+  it('does not treat an unconfirmed receipt as a success', async () => {
+    const vm = await render()
+    await vm.openAssetCatalog()
+    api.setFlowVersionRefs.mockResolvedValueOnce({ ...receipt, refCount: 0 })
+    await vm.applyAssetToFlow(row)
+    expect(vm.assetCatalogVisible).toBe(true)
+    expect(vm.notice).toContain('绑定失败')
+  })
+})
+
+async function closeNodeDialog() {
+  await wrapper.get('[data-testid="node-dialog-done"]').trigger('click')
+  await flushPromises()
+}
+async function configureStage(stage) {
+  if (setupState().linearDialogOpen) await closeNodeDialog()
+  await wrapper.get(`[data-vfc-node-id="${stage}"]`).trigger('click')
+  await wrapper.get('[data-testid="configure-linear-node"]').trigger('click')
+  expect(setupState().selectedStage).toBe(stage)
+}
+
+describe('canvas-first linear editor', () => {
+  it.each(['zh-CN', 'en-US'])('renders one full-width canvas; selecting and configuring are separate operations (%s)', async locale => {
+    const vm = await render(FlowDesigner, { realWidgets: true, locale })
+    const messages = locale === 'zh-CN' ? zh : en
+    const canvases = wrapper.findAllComponents(VisualFlowCanvas)
+    expect(canvases).toHaveLength(1)
+    const canvas = canvases[0]
+    expect(canvas.props('height')).toContain('100dvh')
+    expect(canvas.props('readonly')).toBe(false)
+    expect(canvas.props('interactive')).toBe(false)
+    expect(canvas.props('nodes').map(node => node.kind)).toEqual(['JDBC_SOURCE', 'MAP', 'JDBC_SINK'])
+    expect(canvas.props('edges').map(edge => [edge.source, edge.target])).toEqual([['source', 'mapping'], ['mapping', 'sink']])
+    expect(wrapper.find('.pipeline-nodes').exists()).toBe(false)
+    expect(wrapper.get('.pipeline-index').element.open).toBe(false)
+    expect(wrapper.get('#source-where').isVisible()).toBe(false)
+    const configure = wrapper.get('[data-testid="configure-linear-node"]')
+    expect(configure.text()).toBe(messages.dfDagEntry.configure)
+    await canvas.get('[data-vfc-node-id="mapping"]').trigger('click')
+    expect(vm.selectedStage).toBe('mapping')
+    expect(vm.linearDialogOpen).toBe(false)
+    await configure.trigger('click')
+    expect(vm.linearDialogOpen).toBe(true)
+    expect(wrapper.get('#node-panel-mapping').isVisible()).toBe(true)
+    expect(wrapper.get('#node-panel-source').isVisible()).toBe(false)
+    await closeNodeDialog()
+    expect(wrapper.get('#node-panel-mapping').isVisible()).toBe(false)
+    canvas.vm.$emit('configure', 'unavailable')
+    await nextTick()
+    expect(vm.linearDialogOpen).toBe(false)
+    await canvas.get('[data-vfc-node-id="source"]').trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    const input = wrapper.get('#source-where')
+    expect(input.isVisible()).toBe(true)
+    await input.setValue('id > 5')
+    await closeNodeDialog()
+    expect(input.isVisible()).toBe(false)
+    await configure.trigger('click')
+    expect(wrapper.get('#source-where').element).toBe(input.element)
+    expect(input.element.value).toBe('id > 5')
+    expect(vm.dirty).toBe(true)
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    api.route.query = { tab: 'settings' }
+    await nextTick()
+    expect(vm.linearDialogOpen).toBe(false)
+    expect(wrapper.get('#flow-name').isVisible()).toBe(true)
+  })
+
+  it('supports keyboard configuration from the collapsed index, isolates focus, and restores the opener on Escape', async () => {
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const index = wrapper.get('.pipeline-index')
+    index.element.open = true
+    const source = index.get('[data-stage="source"]')
+    source.element.focus()
+    await source.trigger('keydown', { key: 'Enter' })
+    const dialog = wrapper.get('[data-testid="node-dialog"]')
+    const close = dialog.get('[data-testid="node-dialog-close"]')
+    const done = dialog.get('[data-testid="node-dialog-done"]')
+    expect(dialog.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(dialog.get('h2').element)
+    expect(index.element.closest('[inert]')).not.toBeNull()
+    await dialog.get('h2').trigger('keydown', { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(done.element)
+    await done.trigger('keydown', { key: 'Tab' })
+    expect(document.activeElement).toBe(close.element)
+    const input = dialog.get('#source-where')
+    await input.setValue('id > 7')
+    await input.trigger('keydown', { key: 's', ctrlKey: true })
+    await input.trigger('keydown', { key: 'Escape' })
+    expect(dialog.isVisible()).toBe(false)
+    expect(document.activeElement).toBe(source.element)
+    expect(index.element.closest('[inert]')).toBeNull()
+    expect(vm.form.source.whereCondition).toBe('id > 7')
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+  })
+
+  it('opens new steps, follows step identity and jumps to a pending validation error without replacing input', async () => {
+    api.getFlow.mockResolvedValue(savedChainFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    expect(wrapper.get('#source-file').isVisible()).toBe(false)
+    await wrapper.get('[data-testid="linear-add-step"]').trigger('click')
+    const id = vm.form.chain.steps.at(-1).id
+    expect(vm.selectedStage).toBe(`chain:${id}`)
+    expect(vm.linearDialogOpen).toBe(true)
+    vm.moveChainStep(2, -1)
+    await nextTick()
+    expect(wrapper.getComponent(VisualFlowCanvas).props('nodes').map(node => node.id)).toEqual(['source', 'chain:map_first', `chain:${id}`, 'chain:filter_second', 'sink'])
+    vm.removeChainStep(1)
+    await nextTick()
+    expect(vm.linearDialogOpen).toBe(false)
+    expect(vm.selectedStage).toBe('source')
+    vm.updateChainPredicateJson(1, '{ broken')
+    await nextTick()
+    await wrapper.get('[data-testid="linear-fix-issue"]').trigger('click')
+    expect(vm.linearDialogOpen).toBe(true)
+    expect(vm.selectedStage).toBe('chain:filter_second')
+    expect(vm.predicateJsonDrafts.filter_second.text).toBe('{ broken')
+    expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+  })
+
+  it('keeps a selected file and the same preview instance while the dialog is closed and reopened', async () => {
+    api.getFlow.mockResolvedValue(savedFileFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const configure = wrapper.get('[data-testid="configure-linear-node"]')
+    await configure.trigger('click')
+    const preview = wrapper.get('#node-panel-source').getComponent({ name: 'NodeSamplePreview' })
+    const instance = preview.vm.$.uid
+    const file = chooseFile(vm)
+    await closeNodeDialog()
+    expect(wrapper.get('#source-file').isVisible()).toBe(false)
+    await configure.trigger('click')
+    expect(wrapper.get('#node-panel-source').getComponent({ name: 'NodeSamplePreview' }).vm.$.uid).toBe(instance)
+    expect(vm.selectedFile).toBe(file)
+    expect(wrapper.get('[data-testid="upload-file"]').isVisible()).toBe(true)
+    expect(api.uploadEtlFile).not.toHaveBeenCalled()
+  })
+})
+
 describe('node sample preview integration', () => {
   it('uses the existing DAG state and only mounts for source, mapping, and chain stages', async () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -237,15 +702,16 @@ describe('node sample preview integration', () => {
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
 
     expect(vm.dagEnabled).toBe(false)
+    await configureStage('source')
     expect(wrapper.get('[id="node-panel-source"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
 
-    await wrapper.get('[data-stage="chain:map_first"]').trigger('click')
+    await configureStage('chain:map_first')
     expect(wrapper.get('[id="node-panel-chain%3Amap_first"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
 
-    await wrapper.get('[data-stage="sink"]').trigger('click')
+    await configureStage('sink')
     expect(wrapper.get('[id="node-panel-sink"]').find('[data-testid="node-sample-preview"]').exists()).toBe(false)
 
-    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    await configureStage('chain:filter_second')
     expect(wrapper.get('[id="node-panel-chain%3Afilter_second"]').find('[data-testid="node-sample-preview"]').exists()).toBe(true)
     expect(warning.mock.calls.flat().join(' ')).not.toContain('isFileDag')
   })
@@ -255,7 +721,7 @@ describe('node sample preview integration', () => {
 
     await render(FlowDesigner, { realWidgets: true })
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
-    await wrapper.get('[data-stage="mapping"]').trigger('click')
+    await configureStage('mapping')
 
     const panel = wrapper.get('[id="node-panel-mapping"]')
     const preview = panel.findComponent({ name: 'NodeSamplePreview' })
@@ -338,6 +804,476 @@ describe('node sample preview integration', () => {
   })
 })
 
+describe('W11 target table controls in node dialogs', () => {
+  const el = id => wrapper.get(`[data-testid="${id}"]`)
+  const has = id => wrapper.find(`[data-testid="${id}"]`).exists()
+  const open = async (id = 'sink') => {
+    await wrapper.get(`[data-vfc-node-id="${id}"]`).trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    expect(el('node-dialog').isVisible()).toBe(true)
+  }
+  const plan = (changes = {}) => ({ nodeId: 'sink', mode: 'BEFORE_PUBLISH', dialect: 'POSTGRESQL', namespace: 'archive', table: 'orders_copy',
+    columns: [{ name: 'order_id', type: 'INT64', nullable: false }], primaryKeys: ['order_id'], ddl: 'CREATE TABLE archive.orders_copy (order_id bigint PRIMARY KEY)',
+    planHash: 'b'.repeat(64), exists: false, created: false, ...changes })
+  const saved = (flow = savedFlow(), mode = 'BEFORE_PUBLISH') => {
+    flow.definition.nodes.find(n => n.kind === 'JDBC_SINK').config.tableCreation = { mode, primaryKeys: ['order_id'] }
+    api.getFlow.mockResolvedValue(flow)
+    api.previewTargetTable.mockResolvedValue(plan({ mode }))
+  }
+  const preview = async () => { await el('table-preview').trigger('click'); await flushPromises() }
+  it('RC11 does not report a different plan as a successful creation', async () => {
+    saved()
+    api.createTargetTable.mockResolvedValue(plan({ exists: true, created: true, planHash: 'c'.repeat(64) }))
+    await render(FlowDesigner, { realWidgets: true })
+    await open()
+    await preview()
+    await el('table-ack').setValue(true)
+    await el('table-create').trigger('click')
+    await flushPromises()
+    expect(api.createTargetTable).toHaveBeenCalledTimes(1)
+    expect(has('table-created')).toBe(false)
+    expect(el('table-error').text()).toContain(zh.dfTableCreation.ETL_TABLE_CREATION_UNCERTAIN)
+  })
+  it('keeps mappings for a new table, permits aliases with no target metadata, blocks empty keys, and drops the policy when disabled', async () => {
+    api.getSourceColumns.mockImplementation(id => Promise.resolve(id === 1 ? columns : []))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await open()
+    expect(el('table-creation-mode').element.value).toBe('EXISTING')
+    expect(vm.mappingLocked).toBe(true)
+    await el('table-creation-mode').setValue('ON_RUN')
+    await wrapper.get('#sink-table').setValue('未建目标')
+    expect(vm.form.mappings).toEqual([{ source: 'id', target: 'order_id' }])
+    expect(vm.dirty).toBe(true)
+    expect(el('save-flow').element.disabled).toBe(true)
+    await el('table-primary-keys').setValue('new_id')
+    expect(el('table-preview').element.disabled).toBe(true)
+    expect(vm.mappingLocked).toBe(false)
+    await el('node-dialog-done').trigger('click')
+    await open('mapping')
+    await wrapper.get('#mapping-target-0').setValue('new_id')
+    await el('node-dialog-done').trigger('click')
+    await el('save-flow').trigger('click')
+    await flushPromises()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes[2].config).toMatchObject({ table: '未建目标', tableCreation: { mode: 'ON_RUN', primaryKeys: ['new_id'] } })
+    expect(vm.dirty).toBe(false)
+    await open()
+    expect(el('table-primary-keys').element.value).toBe('new_id')
+    await el('table-creation-mode').setValue('EXISTING')
+    expect(vm.draftBody.definition.nodes[2].config).not.toHaveProperty('tableCreation')
+    expect(vm.dirty).toBe(true)
+    expect(api.previewTargetTable).not.toHaveBeenCalled()
+    expect(api.createTargetTable).not.toHaveBeenCalled()
+  })
+  it('uses the actual saved chain id and requires both acknowledgement and an explicit click; a double click is one write', async () => {
+    const chain = savedChainFlow()
+    chain.definition.nodes.at(-1).id = 'warehouse'
+    chain.definition.edges.at(-1).target = 'warehouse'
+    saved(chain)
+    const result = plan({ nodeId: 'warehouse' })
+    api.previewTargetTable.mockResolvedValue(result)
+    const creating = deferred()
+    api.createTargetTable.mockReturnValue(creating.promise)
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await open()
+    expect(el('table-creation-mode').element.value).toBe('BEFORE_PUBLISH')
+    expect(el('table-primary-keys').element.value).toBe('order_id')
+    await preview()
+    const scope = { nodeId: 'warehouse', expectedRevision: 3, environmentCode: 'dev' }
+    expect(api.previewTargetTable).toHaveBeenCalledWith(flowId, scope)
+    expect(el('table-ddl').text()).toBe(result.ddl)
+    expect(el('table-create').element.disabled).toBe(true)
+    await el('table-ack').setValue(true)
+    expect(el('table-create').element.type).toBe('button')
+    el('table-primary-keys').element.form.requestSubmit()
+    await nextTick()
+    expect(api.createTargetTable).not.toHaveBeenCalled()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    const action = el('table-create').element
+    action.click(); action.click()
+    await nextTick()
+    expect(api.createTargetTable).toHaveBeenCalledTimes(1)
+    expect(api.createTargetTable).toHaveBeenCalledWith(flowId, { ...scope, planHash: result.planHash, confirm: true }, expect.stringMatching(/^etl-[0-9a-f]{32}$/))
+    expect(vm.editorLocked).toBe(true)
+    creating.resolve({ ...result, exists: true, created: true })
+    await flushPromises()
+    expect(el('table-created').isVisible()).toBe(true)
+    expect(has('table-create')).toBe(false)
+    expect(vm.editorLocked).toBe(false)
+    expect(vm.dirty).toBe(false)
+    vm.changeSinkKind('FILE_SINK')
+    vm.changeSinkKind('JDBC_SINK')
+    expect(vm.form.sink).not.toHaveProperty('tableCreation')
+  })
+  it('keeps DAG plans scoped to the open node; ON_RUN and an existing target have no create path', async () => {
+    saved(savedDagFlow(), 'ON_RUN')
+    const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
+    await open()
+    await preview()
+    expect(el('table-ddl').text()).toBe(plan().ddl)
+    expect(has('table-create')).toBe(false)
+    await el('table-creation-mode').setValue('BEFORE_PUBLISH')
+    expect(has('table-ddl')).toBe(false)
+    expect(el('table-preview').element.disabled).toBe(true)
+    await el('node-dialog-close').trigger('click')
+    await vm.saveDraft()
+    await flushPromises()
+    api.previewTargetTable.mockResolvedValue(plan({ exists: true, ddl: '' }))
+    await open()
+    await preview()
+    expect(el('table-exists').isVisible()).toBe(true)
+    expect(has('table-create')).toBe(false)
+    expect(api.createTargetTable).not.toHaveBeenCalled()
+  })
+  it('invalidates pending and ready plans on close, edits (even if undone), conflicts and malformed or nullable server projections', async () => {
+    saved()
+    const delayed = deferred()
+    api.previewTargetTable.mockReturnValueOnce(delayed.promise)
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await open()
+    await preview()
+    await el('node-dialog-done').trigger('click')
+    await open()
+    delayed.resolve(plan())
+    await flushPromises()
+    expect(has('table-ddl')).toBe(false)
+    await preview()
+    await el('table-ack').setValue(true)
+    await el('table-primary-keys').setValue('unknown')
+    await el('table-primary-keys').setValue('order_id')
+    expect(vm.dirty).toBe(false)
+    expect(has('table-create')).toBe(false)
+    for (const response of [{ nodeId: 'other' }, { table: 'other' }, { planHash: 'bad' }, { columns: [{ name: 'order_id', type: 'INT64', nullable: true }] }]) {
+      api.previewTargetTable.mockResolvedValueOnce(plan(response))
+      await preview()
+      expect(el('table-error').isVisible()).toBe(true)
+      expect(has('table-create')).toBe(false)
+    }
+    await preview()
+    api.createTargetTable.mockRejectedValueOnce(httpFailure(409, 'ETL_TABLE_PLAN_CHANGED'))
+    await el('table-ack').setValue(true)
+    await el('table-create').trigger('click')
+    await flushPromises()
+    expect(has('table-create')).toBe(false)
+    expect(el('table-error').text()).toContain(zh.dfTableCreation.ETL_TABLE_PLAN_CHANGED)
+    await preview()
+    expect(el('table-ack').element.checked).toBe(false)
+    expect(api.createTargetTable).toHaveBeenCalledTimes(1)
+  })
+  it.each([savedFlow, savedDagFlow])('does not query missing target columns or infer existence from suggestions; rechecks on explicit preview %#', async factory => {
+    saved(factory())
+    api.getSourceTables.mockResolvedValue([])
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await open()
+    await flushPromises()
+    expect(api.getSourceColumns.mock.calls.some(([id]) => id === 3)).toBe(false)
+    await preview()
+    expect(el('table-ddl').text()).toBe(plan().ddl)
+    api.createTargetTable.mockRejectedValueOnce(new Error('transport reset'))
+    await el('table-ack').setValue(true)
+    await el('table-create').trigger('click')
+    await flushPromises()
+    expect(el('table-error').text()).toContain(zh.dfTableCreation.ETL_TABLE_CREATION_UNCERTAIN)
+    expect(has('table-create')).toBe(false)
+    expect(vm.editorLocked).toBe(false)
+    api.previewTargetTable.mockResolvedValueOnce(plan({ exists: true, ddl: '' }))
+    await preview()
+    expect(vm.operationError).toBe('')
+    expect(el('table-exists').isVisible()).toBe(true)
+    expect(api.createTargetTable).toHaveBeenCalledTimes(1)
+    expect(api.previewTargetTable).toHaveBeenCalledTimes(2)
+    expect(vm.dirty).toBe(false)
+  })
+  it('does not expose a preview or permit mode changes to viewers', async () => {
+    saved()
+    await render(FlowDesigner, { viewer: true, realWidgets: true })
+    await open()
+    expect(el('table-creation-mode').element.disabled).toBe(true)
+    expect(has('table-preview')).toBe(false)
+    expect(api.previewTargetTable).not.toHaveBeenCalled()
+  })
+})
+
+describe('designer implicit submit', () => {
+  it.each([
+    ['new multi-source schema', true, 'source_1', '[data-testid="dag-jdbc-source-schema"]'],
+    ['existing linear reference', false, 'source', '#source-data-source-ref']
+  ])('leaves the %s input alone on Enter until an explicit save', async (_, fresh, nodeId, field) => {
+    const vm = await render(FlowDesigner, { fresh, realWidgets: true })
+    if (fresh) await wrapper.get('#flow-quick-name').setValue('New multi-source draft')
+    else vm.changeBindingMode('source', 'REF')
+    const opener = wrapper.get(`[data-vfc-node-id="${nodeId}"]`)
+    opener.element.focus()
+    await opener.trigger('keydown', { key: 'Enter' })
+    await nextTick()
+    const dialog = wrapper.get('[data-testid="node-dialog"]')
+    const input = dialog.get(field)
+    // Some webviews deliver the opening Enter's keypress to the newly focused
+    // control. jsdom does not perform the ensuing native button activation.
+    const focused = document.activeElement
+    const press = new KeyboardEvent('keypress', { key: 'Enter', bubbles: true, cancelable: true })
+    if (focused.dispatchEvent(press) && focused instanceof HTMLButtonElement) focused.click()
+    await nextTick()
+    expect(dialog.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(dialog.get('h2').element)
+    expect(input.isVisible()).toBe(true)
+    const form = input.element.form
+    expect(form).toBeInstanceOf(HTMLFormElement)
+    // A missing native button type also produces a submitter, even on a hidden panel.
+    expect(Array.from(form.elements).filter(control => control.type === 'submit' || control.type === 'image')).toEqual([])
+    const sibling = dialog.get(fresh ? '[data-testid="dag-jdbc-source-id"]' : '#source-where')
+    const enter = (control, isComposing = false) => control.element.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing }))
+    expect(enter(sibling)).toBe(true) // Native select or textarea newline.
+    input.element.focus()
+    expect(enter(input, true)).toBe(true)
+    await input.setValue('sales')
+    expect(enter(input)).toBe(true) // Keep native suggestions usable.
+    // jsdom does not synthesize implicit submission from a keydown. Exercise the
+    // real owning form's separate submit path, without a click or submitter.
+    const submitted = vi.fn()
+    form.addEventListener('submit', submitted, { once: true })
+    form.requestSubmit()
+    await flushPromises()
+    expect(submitted).toHaveBeenCalledTimes(1)
+    expect(submitted.mock.calls[0][0].defaultPrevented).toBe(true)
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.replace).not.toHaveBeenCalled()
+    expect(api.push).not.toHaveBeenCalled()
+    expect(dialog.isVisible()).toBe(true)
+    expect(document.activeElement).toBe(input.element)
+    expect(input.element.value).toBe('sales')
+    expect(vm.dirty).toBe(true)
+    await input.trigger('keydown', { key: 'Escape' })
+    expect(document.activeElement).toBe(opener.element)
+    if (fresh) await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    else await opener.trigger('keydown', { metaKey: true, key: 's' })
+    await flushPromises()
+    const save = fresh ? api.createFlow : api.saveFlowDraft
+    expect(save).toHaveBeenCalledTimes(1)
+    const body = save.mock.calls[0][fresh ? 0 : 1]
+    const source = body.definition.nodes.find(node => node.id === nodeId)
+    expect(source.config[fresh ? 'schema' : 'dataSourceRef']).toBe('sales')
+  })
+})
+
+describe('editable workflow entry', () => {
+  it.each(['zh-CN', 'en-US'])('exposes compact job and wiring controls without touching the draft (%s)', async locale => {
+    const messages = locale === 'en-US' ? en : zh
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true, locale })
+    const canvas = wrapper.getComponent(VisualFlowCanvas).element
+    for (const [toggle, label, target] of [['.action-toggle', messages.dfDagEntry.actions, 'save-flow'],
+      ['.dag-toggle-tools', messages.dfDagLinks.tools, 'dag-quick-source']]) {
+      const control = wrapper.get(toggle)
+      expect(control.text()).toContain(label)
+      const tools = wrapper.get(`#${control.attributes('aria-controls')}`)
+      expect(control.attributes('aria-expanded')).toBe('false')
+      await control.trigger('click')
+      expect(control.attributes('aria-expanded')).toBe('true')
+      expect(tools.classes()).toContain('expanded')
+      expect(tools.get(`[data-testid="${target}"]`).element.disabled).toBe(false)
+      await control.trigger('click')
+      expect(tools.classes()).not.toContain('expanded')
+    }
+    expect(wrapper.getComponent(VisualFlowCanvas).element).toBe(canvas)
+    expect(vm.dirty).toBe(false)
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+  it.each(['zh-CN', 'en-US'])('starts on the real editor, names, creates and reopens an unconfigured graph (%s)', async locale => {
+    const messages = locale === 'en-US' ? en : zh
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true, locale })
+    expect(wrapper.get('[data-testid="job-tab-design"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.getComponent(FileDagEditor).props('disabled')).toBe(false)
+    expect(wrapper.find('.pipeline-workspace').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="convert-workflow-dag"]').exists()).toBe(false)
+    expect(vm.dirty).toBe(false)
+    for (const id of ['union', 'join', 'route', 'fanout', 'linear']) {
+      const button = wrapper.get(`[data-testid="workflow-start-${id}"]`)
+      expect(button.isVisible()).toBe(true)
+      expect(button.text()).toBe(messages.dfDagEntry[id])
+    }
+    await wrapper.get('#flow-quick-name').setValue('Cross-database draft')
+    expect(wrapper.get('#flow-name').element.value).toBe('Cross-database draft')
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    expect(api.createFlow).toHaveBeenCalledTimes(1)
+    const [body] = api.createFlow.mock.calls[0]
+    expect(body.name).toBe('Cross-database draft')
+    expect(body.definition.nodes.filter(node => node.kind === 'JDBC_SOURCE')).toHaveLength(2)
+    expect(body.definition.nodes.filter(node => node.kind === 'MAP').map(node => node.config.mappings)).toEqual([[], []])
+    expect(body.definition.nodes.some(node => node.kind === 'UNION_ALL')).toBe(true)
+    expect(api.replace).toHaveBeenCalledWith({ name: 'FlowDesigner', params: { id: flowId } })
+    api.getFlow.mockResolvedValue({ ...cloneJson(body), id: flowId, revision: 1 })
+    api.route.name = 'FlowDesigner'
+    api.route.params = { id: flowId }
+    await flushPromises()
+    expect(api.getFlow).toHaveBeenCalledWith(flowId)
+    expect(wrapper.getComponent(FileDagEditor).props('definition')).toEqual(body.definition)
+    expect(wrapper.find('[data-testid="workflow-start-linear"]').exists()).toBe(false)
+    expect(vm.dirty).toBe(false)
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original settings flow and Ctrl+S for a new graph, including missing-name focus', async () => {
+    await render(FlowDesigner, { fresh: true, realWidgets: true })
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(wrapper.get('#flow-name').element)
+    await wrapper.get('#flow-name').setValue('Named in settings')
+    await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    expect(wrapper.get('#flow-quick-name').element.value).toBe('Named in settings')
+    window.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, key: 's' }))
+    await flushPromises()
+    expect(api.createFlow.mock.calls[0][0].name).toBe('Named in settings')
+    expect(api.createFlow.mock.calls[0][0].definition.protocolVersion).toBe(2)
+  })
+
+  it('shows the missing join keys or route condition and protects user wiring when changing starts', async () => {
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
+    await wrapper.get('#flow-quick-name').setValue('Keep this title')
+    await wrapper.get('[data-testid="workflow-start-join"]').trigger('click')
+    await flushPromises()
+    expect(api.confirm).not.toHaveBeenCalled()
+    expect(vm.form.dag.definition.nodes.some(node => node.kind === 'JOIN')).toBe(true)
+    expect(vm.initialDagSelection).toBe(vm.form.dag.definition.nodes.find(node => node.kind === 'JOIN').id)
+    expect(wrapper.text()).toContain(zh.dfDagEntry.needKeys)
+    expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+    await wrapper.get('[data-testid="workflow-start-route"]').trigger('click')
+    await flushPromises()
+    expect(vm.initialDagSelection).toBe(vm.form.dag.definition.nodes.find(node => node.kind === 'ROUTE').id)
+    expect(api.confirm).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(zh.dfDagEntry.needCondition)
+    expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+    const edited = cloneJson(vm.form.dag.definition)
+    edited.nodes[0].config.table = 'real_changes'
+    wrapper.getComponent(FileDagEditor).vm.$emit('update:definition', edited)
+    await wrapper.get('[data-testid="workflow-start-fanout"]').trigger('click')
+    await flushPromises()
+    expect(api.confirm).toHaveBeenCalledTimes(1)
+    expect(vm.form.dag.definition).toEqual(edited)
+    api.confirm.mockResolvedValueOnce('confirm')
+    await wrapper.get('[data-testid="workflow-start-fanout"]').trigger('click')
+    await flushPromises()
+    expect(vm.form.dag.definition.nodes.filter(node => node.kind === 'JDBC_SINK')).toHaveLength(2)
+    expect(vm.form.dag.definition.nodes.some(node => node.kind === 'ROUTE')).toBe(false)
+    expect(vm.form.name).toBe('Keep this title')
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+
+  it('does not let late confirmation replace a newer draft or cross sessions', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    const confirmation = deferred()
+    api.confirm.mockReturnValue(confirmation.promise)
+    vm.form.dag.definition.nodes[0].config.table = 'before'
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
+    expect(api.confirm).toHaveBeenCalledOnce()
+    api.user.sessionRevision++
+    await flushPromises()
+    vm.form.dag.definition.nodes[0].config.table = 'after'
+    confirmation.resolve('confirm')
+    await flushPromises()
+    expect(vm.form.dag.definition.nodes[0].config.table).toBe('after')
+    expect(vm.dagEnabled).toBe(true)
+  })
+
+  it('preserves file selection, pending uploads and operations when another start is requested', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
+    const picked = chooseFile(vm)
+    await nextTick()
+    expect(wrapper.get('[data-testid="workflow-start-join"]').element.disabled).toBe(true)
+    await vm.applyFlowTemplate('jdbc-sync')
+    expect(vm.selectedFile).toBe(picked)
+    expect(vm.form.sourceKind).toBe('FILE_SOURCE')
+    expect(vm.form.name).toBe('')
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(503, 'upload response lost'))
+    await vm.uploadFile()
+    const key = vm.pendingUpload.key
+    await vm.chooseStart('join')
+    expect(vm.pendingUpload.key).toBe(key)
+    expect(vm.pendingUpload.file).toBe(picked)
+    expect(vm.dagEnabled).toBe(false)
+  })
+
+  it('opens a saved simple job in its own editor and selects the last converted node without changing the saved job', async () => {
+    const vm = await render(FlowDesigner)
+    expect(vm.dagEnabled).toBe(false)
+    expect(wrapper.find('.pipeline-workspace').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="workflow-start-union"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="convert-workflow-dag"]').trigger('click')
+    expect(vm.dagEnabled).toBe(true)
+    expect(vm.initialDagSelection).toBe(vm.form.dag.definition.nodes.at(-1).id)
+    expect(vm.notice).toBe(zh.dfDagEntry.branchAdded)
+    expect(vm.flow).toEqual(savedFlow())
+    expect(api.saveFlowDraft).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+  })
+
+  it.each(['union', 'join'])('protects partial JSON on an unchanged %s starter until replacement is confirmed', async start => {
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
+    if (start === 'join') {
+      await wrapper.get('[data-testid="workflow-start-join"]').trigger('click')
+      expect(vm.draftBody).toBeNull()
+    }
+    const child = wrapper.getComponent(FileDagEditor)
+    const original = cloneJson(child.props('definition'))
+    const configure = child.get('[data-testid="dag-configure"]')
+    await child.get('[data-testid="dag-selected-node"]').setValue('map_1')
+    await configure.trigger('click')
+    await child.get('[data-testid="dag-toggle-json-mode"]').trigger('click')
+    const partial = '{"mappings":['
+    await child.get('[data-testid="dag-config-json"]').setValue(partial)
+    await child.get('[data-testid="node-dialog-done"]').trigger('click')
+    expect(vm.form.dag.definition).toEqual(original)
+    expect(api.confirm).not.toHaveBeenCalled()
+    const next = wrapper.get('[data-testid="workflow-start-fanout"]')
+    await next.trigger('click')
+    await flushPromises()
+    expect(api.confirm).toHaveBeenCalledOnce()
+    expect(wrapper.getComponent(FileDagEditor).element).toBe(child.element)
+    expect(vm.activeStart).toBe(start)
+    await configure.trigger('click')
+    expect(child.get('[data-testid="dag-config-json"]').element.value).toBe(partial)
+    await child.get('[data-testid="node-dialog-done"]').trigger('click')
+    api.confirm.mockResolvedValueOnce('confirm')
+    await next.trigger('click')
+    await flushPromises()
+    expect(api.confirm).toHaveBeenCalledTimes(2)
+    expect(vm.activeStart).toBe('fanout')
+    expect(vm.form.dag.definition.nodes.filter(node => node.kind === 'JDBC_SINK')).toHaveLength(2)
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
+    expect(vm.dagEnabled).toBe(false)
+    expect(api.confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not apply a late admin-only selection list to a later non-admin session', async () => {
+    const delayed = deferred()
+    api.user.isAdmin = true
+    api.listEtlSecrets.mockReturnValueOnce(delayed.promise)
+    const vm = await render(FlowDesigner, { fresh: true })
+    expect(api.listEtlSecrets).toHaveBeenCalledOnce()
+    api.user.isAdmin = false
+    api.user.sessionRevision++
+    await flushPromises()
+    delayed.resolve({ items: [{ name: 'unavailable' }] })
+    await flushPromises()
+    expect(vm.availableSecrets).toEqual([])
+    expect(wrapper.getComponent(FileDagEditor).props('secrets')).toEqual([])
+  })
+
+  it('does not offer creation actions to viewers or permit an indirect start', async () => {
+    const vm = await render(FlowDesigner, { fresh: true, viewer: true })
+    expect(wrapper.find('[data-testid="workflow-start-linear"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="save-flow"]').exists()).toBe(false)
+    await vm.applyFlowTemplate('jdbc-sync')
+    await vm.saveDraft()
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(vm.form.name).toBe('')
+  })
+})
+
 describe('job workspace navigation and linked run selection', () => {
   it.each(['runs', 'versions'])('opens new jobs with a %s query on the available settings panel', async tab => {
     api.route.query = { tab }
@@ -389,8 +1325,11 @@ describe('job workspace navigation and linked run selection', () => {
   it('returns an empty-name save to the settings field without losing the mounted source input', async () => {
     const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
+    await configureStage('source')
     expect(wrapper.get('#source-where').isVisible()).toBe(true)
     await wrapper.get('#source-where').setValue('id > 7')
+    await closeNodeDialog()
     await wrapper.get('[data-testid="save-flow"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('#flow-name').isVisible()).toBe(true)
@@ -402,8 +1341,9 @@ describe('job workspace navigation and linked run selection', () => {
   it('preserves invalid predicate input, selected upload and node identity across workspace tabs', async () => {
     api.getFlow.mockResolvedValue(savedChainFlow())
     const vm = await render(FlowDesigner, { realWidgets: true })
-    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    await configureStage('chain:filter_second')
     vm.updateChainPredicateJson(1, '{')
+    await closeNodeDialog()
     const file = chooseFile(vm)
     await wrapper.get('[data-testid="job-tab-settings"]').trigger('click')
     await wrapper.get('[data-testid="job-tab-definition"]').trigger('click')
@@ -498,6 +1438,74 @@ describe('file DAG designer integration', () => {
     expect(api.uploadEtlFile).not.toHaveBeenCalled()
     expect(api.startFlowRun).not.toHaveBeenCalled()
   })
+  it('lets an unwired route save and leave, but blocks preflight and publication even after saving', async () => {
+    const flow = savedDagFlow()
+    const { nodes, edges } = flow.definition
+    nodes.push({ id: 'split', kind: 'ROUTE', config: {
+      matchMode: 'FIRST_MATCH', defaultPort: 'default',
+      cases: [{ port: 'case_0', label: 'vip', predicate: { field: 'order_id', op: 'IS_NOT_NULL' } }]
+    } })
+    edges.find(edge => edge.source === 'project').target = 'split'
+    edges.push({ id: 'split_out', source: 'split', sourcePort: 'default', target: 'sink', targetPort: 'in' })
+    api.getFlow.mockResolvedValue(cloneJson(flow))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const child = wrapper.getComponent(FileDagEditor)
+    expect(child.emitted('publish-validity').at(-1)).toEqual([false])
+    expect(vm.fileDraftBlocked).toBe(false)
+    expect(vm.canValidate).toBe(false)
+    expect(api.leave()).toBe(true)
+    vm.setField('description', 'Finish the vip branch tomorrow')
+    await vm.saveDraft()
+    await flushPromises()
+    expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
+    expect(vm.dirty).toBe(false)
+    expect(vm.canValidate).toBe(false)
+    await vm.preflight()
+    await vm.publish()
+    expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(api.publishFlow).not.toHaveBeenCalled()
+    expect(api.leave()).toBe(true)
+  })
+  it.each(['publish', 'query'])('releases an open DAG dialog on %s navigation and keeps the editor mounted', async navigation => {
+    const pending = deferred()
+    api.publishFlow.mockReturnValueOnce(pending.promise)
+    api.getFlow.mockResolvedValue(savedDagFlow())
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    const child = wrapper.getComponent(FileDagEditor)
+    const tabList = wrapper.get('.workspace-tabs').element
+    const configure = child.get('[data-testid="dag-configure"]')
+    await child.get('[data-testid="dag-selected-node"]').setValue('project')
+    if (navigation === 'publish') {
+      await wrapper.get('[data-testid="validate-flow"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="publish-flow"]').trigger('click')
+      expect(api.publishFlow).toHaveBeenCalledOnce()
+      expect(child.props('disabled')).toBe(true)
+    }
+    configure.element.focus()
+    await configure.trigger('click')
+    expect(tabList.closest('[inert]')).not.toBeNull()
+    expect(document.activeElement).toBe(child.get('[data-testid="node-dialog"] h2').element)
+    if (navigation === 'publish') {
+      pending.resolve(publishedVersion())
+    } else {
+      await child.get('[data-testid="dag-toggle-json-mode"]').trigger('click')
+      await child.get('[data-testid="dag-config-json"]').setValue('{')
+      api.route.query = { tab: 'versions' }
+    }
+    await flushPromises()
+    expect(vm.activeTab).toBe('versions')
+    expect(tabList.closest('[inert]')).toBeNull()
+    expect(document.activeElement).toBe(wrapper.get('#job-tab-versions').element)
+    await wrapper.get('#job-tab-versions').trigger('keydown', { key: 'Home' })
+    expect(vm.activeTab).toBe('design')
+    expect(document.activeElement).toBe(wrapper.get('#job-tab-design').element)
+    expect(wrapper.getComponent(FileDagEditor).element).toBe(child.element)
+    expect(child.get('[data-testid="node-dialog"]').isVisible()).toBe(false)
+    await configure.trigger('click')
+    expect(child.get('[data-testid="node-dialog"]').isVisible()).toBe(true)
+    if (navigation === 'query') expect(child.get('[data-testid="dag-config-json"]').element.value).toBe('{')
+  })
   it('blocks save, preflight and publication while a real child contains invalid JSON', async () => {
     api.getFlow.mockResolvedValue(savedDagFlow())
     const vm = await render(FlowDesigner, { realWidgets: true })
@@ -505,10 +1513,20 @@ describe('file DAG designer integration', () => {
     expect(vm.canPublish).toBe(true)
     const child = wrapper.findComponent(FileDagEditor)
     await child.get('[data-testid="dag-selected-node"]').setValue('project')
+    const openSettings = child.get('[data-testid="dag-configure"]')
+    await openSettings.trigger('click')
+    expect(child.get('[data-testid="node-dialog"]').isVisible()).toBe(true)
+    expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(false)
+    await child.get('[data-testid="dag-toggle-json-mode"]').trigger('click')
+    expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(true)
     await child.get('[data-testid="dag-config-json"]').setValue('{')
+    await child.get('[data-testid="node-dialog-done"]').trigger('click')
+    expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(false)
+    expect(vm.fileDraftBlocked).toBe(true)
     await wrapper.get('[data-testid="job-tab-settings"]').trigger('click')
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
     expect(wrapper.findComponent(FileDagEditor).element).toBe(child.element)
+    await openSettings.trigger('click')
     expect(child.get('[data-testid="dag-config-json"]').element.value).toBe('{')
     expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(true)
     expect(vm.fileDraftBlocked).toBe(true)
@@ -533,6 +1551,9 @@ describe('file DAG designer integration', () => {
     const clean = new Event('beforeunload', { cancelable: true })
     window.dispatchEvent(clean)
     expect(clean.defaultPrevented).toBe(false)
+    await child.get('[data-testid="dag-configure"]').trigger('click')
+    await child.get('[data-testid="dag-toggle-json-mode"]').trigger('click')
+    expect(child.get('[data-testid="dag-config-json"]').isVisible()).toBe(true)
     await child.get('[data-testid="dag-config-json"]').setValue('{')
     expect(vm.dirty).toBe(false)
     expect(await api.leave()).toBe(false)
@@ -597,6 +1618,7 @@ describe('file DAG designer integration', () => {
   })
   it('creates a new explicit FILE DAG without uploading files, publishing or executing it', async () => {
     const vm = await render(FlowDesigner, { fresh: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     vm.changeSourceKind('FILE_SOURCE')
     vm.setField('name', 'New file DAG')
     vm.createFileDag()
@@ -769,6 +1791,7 @@ describe('P1 designer role and exact draft contract', () => {
   })
   it('creates an incomplete named draft with an immutable exact body and caller-owned idempotency key', async () => {
     const vm = await render(FlowDesigner, { fresh: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     await vm.saveDraft()
     expect(api.createFlow).not.toHaveBeenCalled()
     expect(vm.operationError).toBe(zh.jobs.nameRequired)
@@ -825,8 +1848,10 @@ describe('P1 designer role and exact draft contract', () => {
     expect(wrapper.get('#flow-name').attributes('disabled')).toBeDefined()
     expect(wrapper.get('#flow-name').attributes('aria-label')).toBe('Name')
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
+    await configureStage('source')
     expect(wrapper.get('#source-where').isVisible()).toBe(true)
     expect(wrapper.get('#source-where').attributes('disabled')).toBeDefined()
+    expect(wrapper.getComponent(VisualFlowCanvas).props('readonly')).toBe(true)
     expect(wrapper.text()).toContain('JDBC_SOURCE')
     expect(wrapper.text()).toContain('MAP')
     expect(wrapper.text()).toContain('JDBC_SINK')
@@ -986,6 +2011,14 @@ describe('revision-bound validation, publishing and safe uncertain writes', () =
     delayed.resolve({ valid: true, draftRevision: 3 })
     await pending
     expect(vm.validation).toBeNull()
+    expect(vm.canPublish).toBe(false)
+  })
+  it.each([['zh-CN', '检查库'], ['en-US', 'Check the database']])('explains a missing table during preflight without hiding its code: %s', async (locale, hint) => {
+    api.validateFlow.mockRejectedValue(httpFailure(422, 'ETL_TABLE_NOT_FOUND'))
+    const vm = await render(FlowDesigner, { locale })
+    await vm.preflight()
+    expect(vm.operationError).toContain('ETL_TABLE_NOT_FOUND')
+    expect(vm.operationError).toContain(hint)
     expect(vm.canPublish).toBe(false)
   })
   it('renders exact semantic validation failures without claiming execution success', async () => {
@@ -1149,6 +2182,67 @@ describe('read-only history, identity changes and leave safety', () => {
 })
 
 describe('frozen run acceptance and status-idempotent cancellation', () => {
+  it('shows wall time in both run views even when the worker elapsed time differs', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { startTime: '2026-12-21T01:01:01Z', endTime: '2026-12-21T01:01:05Z',
+      resultSummary: { readRows: 3, batchedRows: 3, targetState: 'COMMITTED', elapsedMillis: 320 } }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    expect(wrapper.get('[data-testid="run-summary"]').text()).toContain('4.0 秒')
+  })
+
+  it('separates an incremental target refusal from an uncertain DDL outcome', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('FAILED', { resultSummary: null,
+      tablePreparation: [{ nodeId: 'output', status: 'WATERMARK_BLOCKED' }] }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    const receipt = wrapper.get('[data-testid="table-preparation"]')
+    expect(receipt.text()).not.toContain(zh.dfTableCreation.ETL_TABLE_CREATION_UNCERTAIN)
+    expect(receipt.get('[role="alert"]').text()).toContain(zh.dfTableCreation.watermarkBlocked)
+  })
+
+  it('does not erase a confirmed data commit when its incremental checkpoint is pending', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { checkpointPending: true,
+      resultSummary: { readRows: 2, batchedRows: 2, targetState: 'COMMITTED', code: 'NONE' } }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    expect(wrapper.get('[data-testid="run-summary"]').text()).toContain('COMMITTED')
+    expect(wrapper.get('[data-testid="pending-checkpoint"]').text()).toContain(zh.dfTableCreation.pendingCheckpoint)
+  })
+
+  it('keeps DDL uncertainty visible without inventing a worker result', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('FAILED', { resultSummary: null,
+      tablePreparation: [{ nodeId: 'write_first', status: 'CREATED' }, { nodeId: 'write_second', status: 'UNCERTAIN', code: 'ETL_TABLE_CREATION_UNCERTAIN' }] }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    const receipt = wrapper.get('[data-testid="table-preparation"]')
+    expect(receipt.text()).toContain('write_first')
+    expect(receipt.text()).toContain('write_second')
+    expect(receipt.text()).toContain(zh.dfTableCreation.ETL_TABLE_CREATION_UNCERTAIN)
+    expect(wrapper.get('[data-testid="run-summary"]').text()).not.toContain('COMMITTED')
+  })
+
+  it('labels a multi-sink result as inputs received by the targets rather than source table reads', async () => {
+    api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', {
+      resultSummary: { readRows: 3, batchedRows: 3, targetState: 'COMMITTED', code: 'NONE' },
+      sinkReceipts: [{ nodeId: 'sink_1', commitOrder: 1, status: 'COMMITTED', targetState: 'COMMITTED', readRows: 3, batchedRows: 3 }]
+    }))
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    vm.activeTab = 'runs'
+    await vm.loadDetail('runs', runId)
+    await nextTick()
+    const summary = wrapper.get('[data-testid="run-summary"]').text()
+    expect(summary).toContain('各目标输入行数合计')
+    expect(summary).not.toContain('读取行数')
+  })
+
   it('shows node diagnostics with real zero counters in the formal run details', async () => {
     api.getEtlRun.mockResolvedValue(serverRun('SUCCEEDED', { nodeDiagnostics: {
       version: 1, nodes: [{ nodeId: 'source', kind: 'FILE_SOURCE', input: 0, output: 0, dropped: 0, rejected: 0, error: null }],
@@ -1638,6 +2732,7 @@ describe('FILE_SOURCE declaration, upload identity and generation guards', () =>
 
   it('edits all nine logical types with only their bounded type-specific keys and explicit nullability', async () => {
     const vm = await render(FlowDesigner, { fresh: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     vm.changeSourceKind('FILE_SOURCE')
     vm.addFileField()
     vm.updateFileField(0, 'name', 'value')
@@ -1801,6 +2896,18 @@ describe('FILE_SOURCE declaration, upload identity and generation guards', () =>
     expect(api.getEtlFileUpload).not.toHaveBeenCalled()
     vm.clearSelectedFile()
     expect(vm.fileDraftBlocked).toBe(false)
+  })
+
+  it('retains the upload timeout if the automatic same-key lookup is still inconclusive', async () => {
+    api.uploadEtlFile.mockRejectedValueOnce(httpFailure(504, 'Gateway timeout'))
+    const vm = await render()
+    const file = chooseFile(vm)
+    await vm.uploadFile()
+    expect(api.uploadEtlFile).toHaveBeenCalledTimes(1)
+    expect(api.getEtlFileUpload).toHaveBeenCalledWith(vm.pendingUpload.key, expect.anything())
+    expect(vm.pendingUpload.file).toBe(file)
+    expect(vm.fileError).toContain('Gateway timeout')
+    expect(vm.fileError).toContain('ETL_FILE_NOT_FOUND')
   })
 
   it('keeps file 409 separate from draft/run conflicts and offers read-only reconciliation, never a new-key POST', async () => {
@@ -2028,7 +3135,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
   async function pick(id, label) {
     await wrapper.get('[data-testid="job-tab-design"]').trigger('click')
     const stage = id.startsWith('sink-') ? 'sink' : id.startsWith('mapping-') ? 'mapping' : 'source'
-    await wrapper.get(`[data-stage="${stage}"]`).trigger('click')
+    await configureStage(stage)
     expect(wrapper.get(`#${id}`).isVisible()).toBe(true)
     await wrapper.get(`#${id}`).trigger('click')
     await flushPromises()
@@ -2040,7 +3147,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     await flushPromises()
   }
   async function clickText(label) {
-    if ([zh.jobs.addMapping, en.jobs.addMapping].includes(label)) await wrapper.get('[data-stage="mapping"]').trigger('click')
+    if ([zh.jobs.addMapping, en.jobs.addMapping].includes(label)) await configureStage('mapping')
     const button = wrapper.findAll('button').find(item => item.text() === label && item.isVisible())
     expect(button).toBeDefined()
     await button.trigger('click')
@@ -2214,6 +3321,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
 
   it('uses real DOM controls to select HTTP, declare a schema/map and save the exact body with sink-only metadata', async () => {
     await render(FlowDesigner, { fresh: true, realWidgets: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     await wrapper.get('#flow-name').setValue('HTTP body import')
     await pick('source-kind', zh.jobs.httpSource)
     expect(wrapper.find('#source-file').exists()).toBe(false)
@@ -2286,6 +3394,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
 
   it('edits all nine HTTP logical types through real controls and persists only each type’s explicit constraints', async () => {
     await render(FlowDesigner, { fresh: true, realWidgets: true, locale: 'en-US' })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     await wrapper.get('#flow-name').setValue('Nine explicit types')
     await pick('source-kind', en.jobs.httpSource)
     await wrapper.get('#http-url').setValue(httpUrl)
@@ -2315,8 +3424,10 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
   it('saves incomplete HTTP fields from real DOM but refuses duplicate names on preflight and publication', async () => {
     api.getFlow.mockResolvedValue(savedHttpFlow())
     await render(FlowDesigner, { realWidgets: true })
+    await configureStage('source')
     await wrapper.get('#http-url').setValue('')
     await wrapper.get('#http-field-name-1').setValue('record_id')
+    await closeNodeDialog()
     await wrapper.get('[data-testid="save-flow"]').trigger('click')
     await flushPromises()
     const config = api.saveFlowDraft.mock.calls[0][1].definition.nodes[0].config
@@ -2326,7 +3437,11 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
     await flushPromises()
     expect(wrapper.text()).toContain(zh.jobs.http.urlRequired)
     expect(api.validateFlow).not.toHaveBeenCalled()
+    expect(wrapper.get('.linear-issue').text()).toContain(zh.jobs.http.urlRequired)
+    await wrapper.get('[data-testid="linear-fix-issue"]').trigger('click')
+    expect(wrapper.get('#http-url').isVisible()).toBe(true)
     await wrapper.get('#http-url').setValue(httpUrl)
+    await closeNodeDialog()
     await wrapper.get('[data-testid="save-flow"]').trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="validate-flow"]').trigger('click')
@@ -2547,6 +3662,7 @@ describe('HTTP_SOURCE explicit configuration and server-owned transport', () => 
   it('retains the HTTP create body/key after an unknown result and refuses edits before same-operation reconciliation', async () => {
     api.createFlow.mockRejectedValueOnce(httpFailure(503, 'response lost'))
     const vm = await render(FlowDesigner, { fresh: true })
+    await wrapper.get('[data-testid="workflow-start-linear"]').trigger('click')
     vm.setField('name', 'HTTP draft')
     vm.changeSourceKind('HTTP_SOURCE')
     vm.updateHttpSource('url', httpUrl)
@@ -2776,11 +3892,9 @@ describe('HTTP file output chain designer', () => {
     flow.definition.nodes[1].config.mappings = [{ source: 'id', target: 'order_id' }]
     api.getFlow.mockResolvedValue(flow)
     const vm = await render(FlowDesigner, { realWidgets: true })
-    const sinkHeading = () => wrapper.findAll('.pipeline-stage h2').at(-1).text()
-
+    await configureStage('sink')
+    const sinkHeading = () => wrapper.getComponent({ name: 'FlowNodeDialog' }).props('title')
     expect(sinkHeading()).toContain(zh.jobs.stage.sink)
-
-    await wrapper.get('[data-stage="sink"]').trigger('click')
     expect(wrapper.get('#sink-kind').isVisible()).toBe(true)
     await wrapper.get('#sink-kind').trigger('click')
     await flushPromises()
@@ -2924,7 +4038,7 @@ describe('file-chain-v1 designer', () => {
   it('edits compound predicates precisely, blocks invalid expressions and resets their buffers on reload', async () => {
     api.getFlow.mockResolvedValue(savedChainFlow())
     const vm = await render(FlowDesigner, { realWidgets: true })
-    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    await configureStage('chain:filter_second')
     const integer = (2n ** 53n + 1n).toString()
     const expression = `{"op":"AND","args":[{"op":"GE","field":"order_id","value":${integer}},{"op":"NOT","arg":{"op":"IS_NULL","field":"order_id"}}]}`
     vm.openPredicateJson(1)
@@ -3142,7 +4256,7 @@ describe('file-chain-v2 STRING designer', () => {
   it('renders dedicated real STRING selectors with associated errors and no default-value input', async () => {
     api.getFlow.mockResolvedValue(stringFlow())
     const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
-    await wrapper.get('[data-stage="chain:filter_second"]').trigger('click')
+    await configureStage('chain:filter_second')
     const field = wrapper.get('[data-testid="chain-string-field-1-0"] input')
     expect(field.isVisible()).toBe(true)
     const action = wrapper.get('[data-testid="chain-string-action-1-0"] input')
@@ -3322,7 +4436,7 @@ describe('file-chain-v3 NUMBER designer', () => {
   it('renders accessible NUMBER controls and applies action and rounding selections', async () => {
     api.getFlow.mockResolvedValue(savedNumberChain())
     const vm = await render(FlowDesigner, { realWidgets: true, locale: 'en-US' })
-    await wrapper.get('[data-stage="chain:number_step"]').trigger('click')
+    await configureStage('chain:number_step')
     const fieldSelector = wrapper.get('[data-testid="chain-number-field-2-0"] input')
     expect(fieldSelector.isVisible()).toBe(true)
     const actionSelector = wrapper.get('[data-testid="chain-number-action-2-0"] input')
@@ -4029,7 +5143,9 @@ describe('advanced chain designer', () => {
     vm.addChainStep('ASSERT')
     vm.updateChainPredicate(2, 'field', 'order_id')
     await nextTick()
+    await configureStage(`chain:${vm.form.chain.steps[2].id}`)
     const select = wrapper.get('[data-testid="chain-quality-action-2"]')
+    expect(select.isVisible()).toBe(true)
     expect(select.text()).toContain(messages.jobs.chain.qualityActions.STRICT)
     await select.get('.el-select__wrapper').trigger('click')
     await flushPromises()
@@ -4059,7 +5175,12 @@ describe('advanced chain designer', () => {
     expect(ratio.element.value).toBe('0.001')
     expect(ratio.attributes('aria-invalid')).toBe('true')
     expect(document.getElementById(ratio.attributes('aria-describedby')).textContent).toBe(messages.jobs.chain.qualityInvalid)
+    await closeNodeDialog()
     expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+    expect(wrapper.get('.linear-issue').text()).toContain(messages.jobs.chain.qualityInvalid)
+    await wrapper.get('[data-testid="linear-fix-issue"]').trigger('click')
+    expect(ratio.isVisible()).toBe(true)
+    expect(ratio.element.value).toBe('0.001')
     await ratio.setValue('100')
     expect(vm.form.chain.steps[2].config.quality.maxFailureRatioBps).toBe(10000)
     await count.setValue('9223372036854775808')
@@ -4067,7 +5188,9 @@ describe('advanced chain designer', () => {
     expect(vm.chainDraftError).toBe(messages.jobs.chain.qualityInvalid)
     await count.setValue('0')
     await ratio.setValue('')
-    await vm.saveDraft()
+    await closeNodeDialog()
+    await wrapper.get('[data-testid="save-flow"]').trigger('click')
+    await flushPromises()
     expect(api.saveFlowDraft.mock.calls[0][1].definition.nodes.at(-2).config.quality).toEqual({ action: 'DROP', maxFailures: 0 })
   })
 
@@ -4137,19 +5260,21 @@ describe('advanced chain designer', () => {
     vm.updateChainPredicate(2, 'field', 'order_id')
     vm.updateAssertionAction(2, 'WARN')
     await nextTick()
-    const main = document.createElement('main')
-    main.className = 'app-main'
-    document.body.append(main)
-    main.append(wrapper.element)
+    await configureStage(`chain:${vm.form.chain.steps[2].id}`)
+    const page = wrapper.element
+    page.classList.add('app-main')
+    page.scrollBy = vi.fn()
+    const main = wrapper.get('.node-config-content').element
     const geometry = (top, bottom) => ({ top, bottom, left: 27, right: 348, width: 321, height: bottom - top })
-    main.getBoundingClientRect = () => geometry(52, 640)
-    main.scrollBy = vi.fn()
+    page.getBoundingClientRect = () => geometry(52, 640)
     wrapper.get('.designer-heading').element.getBoundingClientRect = () => geometry(52, 239)
+    main.getBoundingClientRect = () => geometry(239, 640)
+    main.scrollBy = vi.fn()
     const ratio = wrapper.get('[data-testid="chain-quality-ratio-2"]').element
     const label = main.querySelector(`label[for="${ratio.id}"]`)
     ratio.getBoundingClientRect = () => geometry(259.515625, 289.515625)
     label.getBoundingClientRect = () => geometry(228.515625, 250.515625)
-    const reflow = () => observers.filter(observer => observer.targets.some(element => element.matches('.quality-limits, .designer-heading'))).forEach(observer => observer.callback([]))
+    const reflow = () => observers.filter(observer => observer.targets.some(element => element.matches('.quality-limits, .node-config-content'))).forEach(observer => observer.callback([]))
     reflow()
     expect(main.scrollBy).toHaveBeenCalledWith({ top: -12, behavior: 'instant' })
     main.scrollBy.mockClear()
@@ -4170,7 +5295,9 @@ describe('advanced chain designer', () => {
     count.blur()
     reflow()
     expect(main.scrollBy).not.toHaveBeenCalled()
+    expect(page.scrollBy).not.toHaveBeenCalled()
     const qualityObserver = observers.find(observer => observer.targets.some(element => element.matches('.quality-limits')))
+    expect(qualityObserver.targets).toContain(main)
     wrapper.unmount(); wrapper = null
     expect(qualityObserver.disconnect).toHaveBeenCalledOnce()
   })
@@ -4230,6 +5357,57 @@ describe('formal REJECT configuration and independent run panel wiring', () => {
     expect(api.saveFlowDraft).toHaveBeenCalledTimes(1)
     vm.form.fileSink.format = 'NDJSON'
     expect(vm.chainDraftError).toBe('')
+  })
+  it.each(['zh-CN', 'en-US'])('JDBC REJECT template selects the dedicated graph and disables route conversion (%s)', async locale => {
+    const messages = locale === 'en-US' ? en : zh
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true, locale })
+    await wrapper.get('[data-testid="template-menu"]').trigger('click')
+    await flushPromises()
+    const item = [...document.querySelectorAll('.template-option strong')].find(el => el.textContent === messages.dfDesign.jdbcRejectTitle)
+    expect(item).toBeDefined()
+    item.click()
+    await flushPromises()
+    expect(vm.form.name).toBe(messages.dfDesign.jdbcRejectName)
+    expect(vm.assertionActions(0)).toContain('REJECT')
+    expect(vm.form.chain.steps[0].config.quality).toEqual({ action: 'REJECT' })
+    expect(vm.chainDraftError).toBe('')
+    await configureStage('chain:quality_guard')
+    expect(wrapper.get('[id="chain:quality_guard-quality-help"]').text()).toBe(messages.dfDesign.jdbcRejectHint)
+    expect(wrapper.get('[data-testid="convert-workflow-dag"]').element.disabled).toBe(true)
+    vm.convertToWorkflowDag()
+    expect(vm.form.dag.enabled).toBe(false)
+    vm.form.sink.writeMode = 'UPSERT'
+    await nextTick()
+    expect(vm.chainDraftError).toBe(messages.dfDesign.jdbcRejectTopology)
+    expect(wrapper.get('[data-testid="save-flow"]').element.disabled).toBe(true)
+    await vm.saveDraft()
+    expect(api.createFlow).not.toHaveBeenCalled()
+    expect(vm.form.chain.steps[0].config.quality.action).toBe('REJECT')
+    vm.form.sink.writeMode = 'INSERT'
+    vm.form.sink.dataSourceId = 3
+    vm.form.fileSource.assetId = assetId
+    expect(vm.chainDraftError).toBe('')
+    await vm.saveDraft()
+    expect(api.createFlow).toHaveBeenCalledTimes(1)
+    expect(api.createFlow.mock.calls[0][0].definition.nodes.map(node => node.kind)).toEqual(['FILE_SOURCE', 'ASSERT', 'JDBC_SINK'])
+  })
+  it('JDBC REJECT on an existing single assertion saves and reloads, then blocks incompatible source changes', async () => {
+    const flow = exactRejectFlow()
+    flow.definition.nodes[2] = savedChainFlow().definition.nodes[3]
+    api.getFlow.mockResolvedValue(flow)
+    const vm = await render()
+    expect(vm.assertionActions(0)).toContain('REJECT')
+    vm.updateAssertionAction(0, 'REJECT')
+    await vm.saveDraft()
+    const saved = api.saveFlowDraft.mock.calls[0][1]
+    expect(saved.definition.nodes[1].config.quality).toEqual({ action: 'REJECT' })
+    expect(saved.definition.nodes[2].config.writeMode).toBe('INSERT')
+    vm.changeSourceKind('JDBC_SOURCE')
+    expect(vm.chainDraftError).toBe(zh.dfDesign.jdbcRejectTopology)
+    expect(vm.canValidate).toBe(false)
+    expect(vm.canPublish).toBe(false)
+    vm.updateAssertionAction(0, 'WARN')
+    expect(vm.assertionActions(0)).not.toContain('REJECT')
   })
   it('does not offer or silently select REJECT on a general transform chain', async () => {
     api.getFlow.mockResolvedValue(savedChainFlow())
@@ -4772,5 +5950,109 @@ describe('EXP-11D partially committed runs', () => {
     await flushPromises()
     expect(vm.statusLabel('PARTIALLY_COMMITTED')).toBe(zh.jobs.status.PARTIALLY_COMMITTED)
     expect(vm.terminalRunStatuses.has('PARTIALLY_COMMITTED')).toBe(false)
+  })
+})
+
+describe('AI business bridge', () => {
+  function proposal() {
+    const definition = buildFlowStart('union').dag.definition
+    for (const node of definition.nodes) {
+      if (node.kind.startsWith('JDBC_')) {
+        node.config = { schema: 'demo', table: node.id, dataSourceRef: `AI_UNBOUND_${'a'.repeat(32)}_${node.id}` }
+        // The backend validates and normalizes the proposed graph before sending it to this editor.
+        if (node.kind === 'JDBC_SINK') Object.assign(node.config,
+          { batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536, writeMode: 'INSERT' })
+      } else if (node.kind === 'MAP') node.config.mappings = [{ source: 'code', target: 'id' }]
+    }
+    return { type: 'WORKFLOW', definition }
+  }
+  for (const fresh of [true, false]) {
+    it(`accepts only unbound proposals and restores the unsaved original, fresh=${fresh}`, async () => {
+      const vm = await render(FlowDesigner, { fresh, realWidgets: true })
+      const capture = () => captureAiPage(api.route)
+      const stale = capture()
+      expect(stale.handle).toBeTruthy()
+      expect(stale.refs).toEqual(fresh ? {} : { flowId, revision: 3 })
+      vm.form.name = 'Unsaved local name'
+      const original = cloneJson(vm.form)
+      expect(await stale.handle.provider.apply(proposal(), stale.stamp)).toBe(false)
+      const page = capture()
+      const bad = proposal()
+      bad.definition.nodes.find(n => n.kind === 'JDBC_SINK').config.tableCreation = { mode: 'ON_RUN', primaryKeys: ['id'] }
+      expect(await page.handle.provider.apply(bad, page.stamp)).toBe(false)
+      for (const [key, value] of [['writeMode', 'UPSERT'], ['batchSize', 201], ['maxRows', 99999],
+        ['maxValueBytes', 1048576], ['timeoutSeconds', 600], ['dataSourceRef', 'production'], ['dataSourceId', 7]]) {
+        const altered = proposal()
+        altered.definition.nodes.find(n => n.kind === 'JDBC_SINK').config[key] = value
+        expect(await page.handle.provider.apply(altered, page.stamp), key).toBe(false)
+      }
+      const draft = proposal()
+      expect(await page.handle.provider.apply(draft, page.stamp)).toBe(true)
+      await flushPromises()
+      expect(vm.form.name).toBe(original.name)
+      expect(vm.form.dag.definition.nodes.some(n => n.config.dataSourceRef?.startsWith('AI_UNBOUND_'))).toBe(true)
+      expect(await page.handle.provider.apply(draft, page.stamp)).toBe(false)
+      await wrapper.get('[data-testid="ai-undo-workflow"]').trigger('click')
+      await flushPromises()
+      expect(cloneJson(vm.form)).toEqual(original)
+      for (const method of ['createFlow', 'saveFlowDraft', 'publishFlow', 'startFlowRun', 'createTargetTable']) {
+        expect(api[method]).not.toHaveBeenCalled()
+      }
+    })
+  }
+  it('RC11 never overwrites intermediate edits on a second AI draft', async () => {
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
+    const first = captureAiPage(api.route)
+    expect(await first.handle.provider.apply(proposal(), first.stamp)).toBe(true)
+    await flushPromises()
+    vm.form.name = 'My intermediate changes'
+    vm.form.dag.definition.nodes[0].config.table = 'my_edited_table'
+    const edited = cloneJson(vm.form)
+    const second = captureAiPage(api.route)
+    expect(await second.handle.provider.apply(proposal(), second.stamp)).toBe(true)
+    await flushPromises()
+    await wrapper.get('[data-testid="ai-undo-workflow"]').trigger('click')
+    await flushPromises()
+    expect(cloneJson(vm.form)).toEqual(edited)
+    expect(wrapper.find('[data-testid="ai-undo-workflow"]').exists()).toBe(true)
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+  it('retains ten undo points, refusing an eleventh fill until undo', async () => {
+    const vm = await render(FlowDesigner, { fresh: true, realWidgets: true })
+    const snapshots = []
+    for (let step = 0; step < 10; step++) {
+      const page = captureAiPage(api.route)
+      expect(page.canApply).toBe(true)
+      snapshots.push(cloneJson(vm.form))
+      const next = proposal()
+      next.definition.nodes[0].config.table = `input_${step}`
+      expect(await page.handle.provider.apply(next, page.stamp)).toBe(true)
+      await flushPromises()
+    }
+    const full = captureAiPage(api.route)
+    expect(full.canApply).toBe(false)
+    expect(await full.handle.provider.apply(proposal(), full.stamp)).toBe(false)
+    for (const previous of snapshots.reverse()) {
+      await wrapper.get('[data-testid="ai-undo-workflow"]').trigger('click')
+      await flushPromises()
+      expect(cloneJson(vm.form)).toEqual(previous)
+      expect(captureAiPage(api.route).canApply).toBe(true)
+    }
+    expect(wrapper.find('[data-testid="ai-undo-workflow"]').exists()).toBe(false)
+    expect(api.createFlow).not.toHaveBeenCalled()
+  })
+  it('rejects a pending input, a changed identity and a read-only role', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    vm.dagPendingInput = true
+    let current = captureAiPage(api.route)
+    expect(current.canApply).toBe(false)
+    expect(await current.handle.provider.apply(proposal(), current.stamp)).toBe(false)
+    vm.dagPendingInput = false
+    current = captureAiPage(api.route)
+    api.user.sessionRevision++
+    expect(await current.handle.provider.apply(proposal(), current.stamp)).toBe(false)
+    api.user.canOperate = false
+    current = captureAiPage(api.route)
+    expect(await current.handle.provider.apply(proposal(), current.stamp)).toBe(false)
   })
 })

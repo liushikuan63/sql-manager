@@ -89,7 +89,7 @@
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.dagTab')" name="dag">
-        <div class="dag-edge-toolbar" data-testid="dag-edge-toolbar">
+        <div v-if="user.canOperate" class="dag-edge-toolbar" data-testid="dag-edge-toolbar">
           <el-select v-model="edgeUpstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeUpstream')">
             <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
           </el-select>
@@ -97,9 +97,11 @@
           <el-select v-model="edgeDownstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeDownstream')">
             <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
           </el-select>
-          <el-button size="small" type="primary" :loading="edgeSaving" data-testid="dag-add-edge-btn" @click="mutateDagEdge(true)">{{ t('observability.addEdge') }}</el-button>
-          <el-button size="small" type="danger" plain :loading="edgeSaving" data-testid="dag-remove-edge-btn" @click="mutateDagEdge(false)">{{ t('observability.removeEdge') }}</el-button>
+          <el-button size="small" type="primary" :disabled="!dependencies" data-testid="dag-add-edge-btn" @click="mutateDagEdge(true)">{{ t('observability.addEdge') }}</el-button>
+          <el-button size="small" type="danger" plain :disabled="!dependencies" data-testid="dag-remove-edge-btn" @click="mutateDagEdge(false)">{{ t('observability.removeEdge') }}</el-button>
         </div>
+        <ScheduleDependencyDialog v-if="user.canOperate && activeTab === 'dag'" ref="dependencies" :schedules="scheduleOptions" @saved="dependenciesSaved" />
+        <p v-if="dependencyDecision" role="status" data-testid="deps-result">{{ t('dfSchedule.result', dependencyDecision) }}</p>
         <div v-if="dagNodes.length" class="dag-container">
           <VueFlow :nodes="dagNodes" :edges="dagEdges" fit-view-on-init />
         </div>
@@ -169,17 +171,18 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { VueFlow } from '@vue-flow/core'
 import { observabilityApi } from '@/api/observability'
 import { ecosystemApi } from '@/api/ecosystem'
+import { useUserStore } from '@/stores/user'
 
-async function getScheduleApi() {
-  return import('@/api/schedule')
-}
+const ScheduleDependencyDialog = defineAsyncComponent(() => import('@/views/operations/ScheduleDependencyDialog.vue'))
+
+const user = useUserStore()
 
 const { t } = useI18n()
 const route = useRoute()
@@ -220,7 +223,13 @@ const dagEdges = ref([])
 const scheduleOptions = ref([])
 const edgeUpstreamId = ref('')
 const edgeDownstreamId = ref('')
-const edgeSaving = ref(false)
+const dependencies = ref(null)
+const dependencyDecision = ref(null)
+watch(() => [user.canOperate, user.token, user.sessionRevision], () => {
+  dependencyDecision.value = null
+  edgeUpstreamId.value = ''
+  edgeDownstreamId.value = ''
+})
 const prometheusText = ref('')
 const capabilities = ref(null)
 const runIdInput = ref('')
@@ -247,7 +256,7 @@ async function loadAll() {
     observabilityApi.getScheduleDag(),
     observabilityApi.getPrometheusMetrics(),
     ecosystemApi.getCapabilities(),
-    getScheduleApi().then((m) => m.getSchedules({ page: 1, pageSize: 100 })),
+    import('@/api/schedule').then(m => m.getSchedules({ page: 1, pageSize: 100 })),
     loadTimeseries()
   ])
   if (schedResult.status === 'fulfilled') {
@@ -279,7 +288,8 @@ async function loadAll() {
   }
 }
 
-async function mutateDagEdge(addEdge) {
+function mutateDagEdge(addEdge) {
+  if (!user.canOperate) return
   if (!edgeUpstreamId.value || !edgeDownstreamId.value) {
     ElMessage.warning(t('observability.selectEdgeSchedules'))
     return
@@ -288,23 +298,19 @@ async function mutateDagEdge(addEdge) {
     ElMessage.warning(t('observability.edgeCycleError'))
     return
   }
-  edgeSaving.value = true
-  try {
-    const schedApi = await getScheduleApi()
-    const depRes = await schedApi.getScheduleDependencies(edgeDownstreamId.value)
-    const depData = depRes?.data || depRes || {}
-    const current = Array.isArray(depData.upstream) ? depData.upstream : (Array.isArray(depData.upstreamScheduleIds) ? depData.upstreamScheduleIds : [])
-    const ids = new Set(current.map((item) => (typeof item === 'string' ? item : item.id)).filter(Boolean))
-    if (addEdge) ids.add(edgeUpstreamId.value)
-    else ids.delete(edgeUpstreamId.value)
-    await schedApi.replaceScheduleDependencies(edgeDownstreamId.value, Array.from(ids))
-    ElMessage.success(t('observability.edgeUpdated'))
-    await loadAll()
-  } catch (err) {
-    ElMessage.error(err?.response?.data?.message || err?.message || t('observability.edgeCycleError'))
-  } finally {
-    edgeSaving.value = false
+  const upstream = scheduleOptions.value.find(s => s.id === edgeUpstreamId.value)
+  const downstream = scheduleOptions.value.find(s => s.id === edgeDownstreamId.value)
+  if (!upstream || !downstream) {
+    ElMessage.warning(t('observability.selectEdgeSchedules'))
+    return
   }
+  dependencyDecision.value = null
+  dependencies.value?.open(downstream, { id: upstream.id, name: upstream.name, add: addEdge })
+}
+
+function dependenciesSaved(decision) {
+  dependencyDecision.value = decision
+  loadAll()
 }
 
 function disconnectSse() {

@@ -155,7 +155,7 @@ const routes = [
     path: '/config/users',
     name: 'UserManagement',
     component: () => import('@/views/config/UserManagement.vue'),
-    meta: { titleKey: 'routes.config', icon: 'User', roles: ['ADMIN'] }
+    meta: { titleKey: 'routes.userManagement', icon: 'User', roles: ['ADMIN'] }
   },
   {
     path: '/assets',

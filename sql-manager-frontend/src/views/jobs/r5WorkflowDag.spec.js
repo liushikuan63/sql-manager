@@ -12,7 +12,7 @@ const createTestI18n = () => createI18n({ legacy: false, locale: 'zh-CN', messag
 const stubs = { ElButton: { template: '<button><slot /></button>' } }
 
 describe('R5-B3 multi-branch workflow DAG designer', () => {
-  it('converts a linear JDBC draft into an editable v7 workflow DAG with ROUTE', () => {
+  it('converts a linear JDBC draft without diverting rows to a disconnected ROUTE case', () => {
     const draft = emptyDraft()
     draft.source.dataSourceId = 1
     draft.source.schema = 'public'
@@ -22,8 +22,13 @@ describe('R5-B3 multi-branch workflow DAG designer', () => {
     draft.sink.table = 'orders_vip'
     const dag = createWorkflowDagDefinition(draft)
     expect(dag.protocolVersion).toBe(2)
-    expect(dag.nodes.map(n => n.kind)).toEqual(['JDBC_SOURCE', 'ROUTE', 'JDBC_SINK'])
-    expect(fileDagOrder(dag)).toEqual(['source_1', 'route_1', 'sink_1'])
+    expect(dag.nodes.map(n => n.kind)).toEqual(['JDBC_SOURCE', 'MAP', 'JDBC_SINK', 'JDBC_SINK'])
+    expect(fileDagOrder(dag)).toEqual(['source', 'mapping', 'sink', 'sink_2'])
+    expect(dag.nodes[2].config).toMatchObject({ dataSourceId: 2, schema: 'dw', table: 'orders_vip' })
+    expect(dag.nodes[3].config).toMatchObject({ dataSourceId: null, schema: '', table: '' })
+    expect(dag.edges.filter(e => e.source === 'mapping').map(e => [e.sourcePort, e.target])).toEqual([
+      ['out', 'sink'], ['out', 'sink_2']
+    ])
     expect(canEditDefinition(dag)).toBe(true)
   })
 

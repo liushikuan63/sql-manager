@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   projectList: vi.fn(),
   assetList: vi.fn(),
   assetVersions: vi.fn(),
+  detail: vi.fn(), saveDraft: vi.fn(),
   secretList: vi.fn(),
   secretVersions: vi.fn(),
   directionSummary: vi.fn(),
@@ -21,7 +22,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('@/api/project', () => ({ getProjectList: mocks.projectList }))
 vi.mock('@/api/etlAsset', () => ({
-  etlAssetApi: { list: mocks.assetList, versions: mocks.assetVersions }
+  etlAssetApi: { list: mocks.assetList, versions: mocks.assetVersions, detail: mocks.detail, saveDraft: mocks.saveDraft }
 }))
 vi.mock('@/api/secret', () => ({
   secretApi: { list: mocks.secretList, versions: mocks.secretVersions }
@@ -99,6 +100,42 @@ afterEach(() => {
 })
 
 describe('R5-B4 sitewide UI & data unwrapping fixes', () => {
+  it('does not open a writable draft after a failed detail read', async () => {
+    mocks.detail.mockRejectedValueOnce(new Error('unavailable'))
+    wrapper = mount(AssetList, { global: { plugins: [makeI18n(), ElementPlus] } })
+    await flushPromises()
+    await wrapper.get('[data-testid="asset-edit-draft-btn"]').trigger('click')
+    await flushPromises()
+    expect(mocks.detail).toHaveBeenCalledWith('a1')
+    expect(wrapper.vm.draftVisible).toBe(false)
+    expect(mocks.saveDraft).not.toHaveBeenCalled()
+  })
+
+  it('accepts only the latest asset metadata and requires an explicit new definition', async () => {
+    const items = ['a1', 'a2'].map(assetId => ({ assetId, name: assetId, revision: 2, lifecycleState: 'DRAFT', kind: 'SCHEMA' }))
+    mocks.assetList.mockResolvedValue(items)
+    let finish
+    mocks.detail.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce({ ...items[1], revision: 3, versions: [] })
+    wrapper = mount(AssetList, { global: { plugins: [makeI18n(), ElementPlus] } })
+    await flushPromises()
+    const edit = wrapper.findAll('[data-testid="asset-edit-draft-btn"]')
+    await edit[0].trigger('click')
+    await edit[1].trigger('click')
+    await flushPromises()
+    finish({ ...items[0], revision: 9, versions: [] })
+    await flushPromises()
+    expect(wrapper.vm.draftForm).toMatchObject({ assetId: 'a2', expectedRevision: 3, definitionJson: '' })
+    const save = wrapper.get('[data-testid="save-asset-draft-btn"]')
+    expect(save.element.disabled).toBe(true)
+    await wrapper.vm.submitDraft()
+    expect(mocks.saveDraft).not.toHaveBeenCalled()
+    await wrapper.get('.el-dialog textarea').setValue('{"v":3}')
+    await save.trigger('click')
+    await flushPromises()
+    expect(mocks.saveDraft).toHaveBeenCalledWith('a2', { definitionJson: '{"v":3}', expectedRevision: 3 })
+  })
+
   it('renders unwrapped AssetList rows with localized kind and status tags', async () => {
     wrapper = mount(AssetList, { global: { plugins: [makeI18n(), ElementPlus] } })
     await flushPromises()

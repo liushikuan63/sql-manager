@@ -1,4 +1,5 @@
 import request from '@/utils/request'
+import { parseEtlJson } from '@/utils/etlJson'
 
 /**
  * P7 Ecosystem & Reject Replay API
@@ -7,17 +8,17 @@ export const ecosystemApi = {
   getCapabilities() {
     return request.get('/ecosystem/capabilities')
   },
-  listRejects(runId, params = {}) {
-    return request.get(`/ecosystem/runs/${runId}/rejects`, { params })
+  listRejects(runId, params = {}, signal) {
+    return request.get(`/ecosystem/runs/${runId}/rejects`, { params, signal, silent: true, transformResponse: [parseEtlJson] })
   },
   replayRejects(runId, payload = {}, idempotencyKey) {
     return request.post(`/ecosystem/runs/${runId}/rejects/replay`, payload,
-      idempotencyKey ? { headers: { 'Idempotency-Key': idempotencyKey } } : {})
+      { silent: true, headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {} })
   },
-  listReplayReceipts(runId) {
-    return request.get(`/ecosystem/runs/${runId}/rejects/receipts`)
+  listReplayReceipts(runId, signal) {
+    return request.get(`/ecosystem/runs/${runId}/rejects/receipts`, { signal, silent: true })
   },
   resolveReplayReceipt(runId, replayId, payload = {}) {
-    return request.post(`/ecosystem/runs/${runId}/rejects/receipts/${replayId}/resolve`, payload)
+    return request.post(`/ecosystem/runs/${runId}/rejects/receipts/${replayId}/resolve`, payload, { silent: true })
   }
 }

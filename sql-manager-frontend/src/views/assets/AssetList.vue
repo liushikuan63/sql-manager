@@ -51,7 +51,7 @@
         <el-table-column :label="t('common.actions')" width="380" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openVersions(row)">{{ t('secrets.versions') }}</el-button>
-            <el-button v-if="canWriteRow(row)" link type="primary" data-testid="asset-edit-draft-btn" @click="openDraftDialog(row)">
+            <el-button v-if="canWriteRow(row) && row.lifecycleState !== 'ARCHIVED'" link type="primary" data-testid="asset-edit-draft-btn" :loading="draftLoading === row.assetId" @click="openDraftDialog(row)">
               {{ t('assets.editDraft') }}
             </el-button>
             <el-button link type="primary" data-testid="asset-shares-btn" @click="openSharesDrawer(row)">
@@ -60,7 +60,7 @@
             <el-button v-if="canWriteRow(row) && row.lifecycleState === 'DRAFT'" link type="success" @click="handlePublish(row)">
               {{ t('assets.publish') }}
             </el-button>
-            <el-button v-if="canWriteRow(row) && row.lifecycleState !== 'ARCHIVED'" link type="warning" @click="handleArchive(row)">
+            <el-button v-if="canWriteRow(row) && row.lifecycleState === 'PUBLISHED'" link type="warning" @click="handleArchive(row)">
               {{ t('assets.archive') }}
             </el-button>
             <el-button v-if="canWriteRow(row) && row.lifecycleState === 'ARCHIVED'" link type="primary" @click="handleUnarchive(row)">
@@ -74,7 +74,7 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="createVisible" :title="t('assets.createTitle')" width="560px">
+    <el-dialog v-model="createVisible" :title="t('assets.createTitle')" width="min(560px, 94vw)">
       <el-form :model="createForm" label-width="100px">
         <el-form-item :label="t('assets.scopeType')">
           <el-select v-model="createForm.scopeType" style="width: 100%">
@@ -119,10 +119,11 @@
       </el-table>
     </el-drawer>
 
-    <el-dialog v-model="draftVisible" :title="t('assets.editDraftTitle')" width="560px">
-      <el-form :model="draftForm" label-width="110px">
+    <el-dialog v-model="draftVisible" :title="t('assets.editDraftTitle')" width="min(560px, 94vw)">
+      <p class="page-subtitle">{{ t('assets.newDefinitionHint') }}</p>
+      <el-form :model="draftForm" label-position="top" @submit.prevent>
         <el-form-item :label="t('assets.name')">
-          <el-input v-model="draftForm.name" />
+          <span>{{ draftForm.name }}</span>
         </el-form-item>
         <el-form-item :label="t('assets.definitionJson')">
           <el-input v-model="draftForm.definitionJson" type="textarea" :rows="8" />
@@ -130,7 +131,7 @@
       </el-form>
       <template #footer>
         <el-button @click="draftVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="draftSaving" data-testid="save-asset-draft-btn" @click="submitDraft">{{ t('common.save') }}</el-button>
+        <el-button type="primary" :disabled="!draftForm.definitionJson.trim()" :loading="draftSaving" data-testid="save-asset-draft-btn" @click="submitDraft">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
 
@@ -180,7 +181,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { Plus } from '@element-plus/icons-vue'
@@ -211,7 +212,11 @@ const versions = ref([])
 const activeAsset = ref(null)
 const draftVisible = ref(false)
 const draftSaving = ref(false)
-const draftForm = reactive({ assetId: '', name: '', definitionJson: '{}', expectedRevision: 0 })
+const draftForm = reactive({ assetId: '', name: '', definitionJson: '', expectedRevision: 0 })
+const draftLoading = ref('')
+let draftRequest = 0
+let listRequest = 0
+onBeforeUnmount(() => { listRequest++; draftRequest++ })
 const sharesVisible = ref(false)
 const sharesLoading = ref(false)
 const shareBusy = ref(false)
@@ -268,6 +273,11 @@ async function loadProjects() {
 }
 
 async function loadAssets() {
+  const seq = ++listRequest
+  draftRequest++
+  draftLoading.value = ''
+  assets.value = []
+  loading.value = false
   if (query.scopeType === 'PROJECT' && !query.scopeId) {
     assets.value = []
     return
@@ -277,11 +287,11 @@ async function loadAssets() {
     const params = { scopeType: query.scopeType }
     if (query.scopeType === 'PROJECT') params.scopeId = query.scopeId
     const res = await etlAssetApi.list(params)
-    assets.value = unwrapList(res, 'items')
+    if (seq === listRequest) assets.value = unwrapList(res, 'items')
   } catch {
-    assets.value = []
+    // The request layer reports load failures. Never retain another scope's rows.
   } finally {
-    loading.value = false
+    if (seq === listRequest) loading.value = false
   }
 }
 
@@ -311,11 +321,11 @@ async function submitCreate() {
     ElMessage.warning(t('secrets.selectProject'))
     return
   }
-  const rawJson = (createForm.definitionJson || '{}').trim()
+  const rawJson = createForm.definitionJson.trim()
   try {
     JSON.parse(rawJson)
   } catch {
-    ElMessage.warning(t('assets.validationRequired'))
+    ElMessage.warning(t('assets.invalidJson'))
     return
   }
   submitting.value = true
@@ -369,45 +379,49 @@ async function openVersions(row) {
 }
 
 async function openDraftDialog(row) {
-  draftForm.assetId = row.assetId
-  draftForm.name = row.name || ''
-  draftForm.expectedRevision = row.revision ?? 0
-  draftForm.definitionJson = '{}'
+  if (draftSaving.value || !canWriteRow(row) || row.lifecycleState === 'ARCHIVED') return
+  const seq = ++draftRequest
+  draftLoading.value = row.assetId
   try {
     const res = await etlAssetApi.detail(row.assetId)
-    const detail = res?.data || res || {}
-    if (detail.definitionJson) {
-      draftForm.definitionJson = typeof detail.definitionJson === 'string'
-        ? detail.definitionJson
-        : JSON.stringify(detail.definitionJson, null, 2)
+    if (seq !== draftRequest || !canWriteRow(row)) return
+    const detail = res?.data ?? res
+    if (detail?.assetId !== row.assetId || !Number.isSafeInteger(detail.revision) || detail.revision < 0 ||
+        detail.lifecycleState === 'ARCHIVED' || !canWriteRow(detail)) {
+      ElMessage.warning(t('assets.refreshRequired'))
+      return
     }
-    if (typeof detail.revision === 'number') {
-      draftForm.expectedRevision = detail.revision
-    }
+    // The detail endpoint returns version metadata only, not the definition body.
+    Object.assign(draftForm, { assetId: row.assetId, name: detail.name || row.name,
+      expectedRevision: detail.revision, definitionJson: '' })
+    draftVisible.value = true
   } catch {
-    // keep defaults
+    // The request layer reports the error. Never open a fallback draft.
+  } finally {
+    if (seq === draftRequest) draftLoading.value = ''
   }
-  draftVisible.value = true
 }
 
 async function submitDraft() {
-  const raw = (draftForm.definitionJson || '{}').trim()
+  if (!draftVisible.value || draftSaving.value || !canWriteCurrentScope.value) return
+  const raw = draftForm.definitionJson.trim()
   try {
     JSON.parse(raw)
   } catch {
-    ElMessage.warning(t('assets.validationRequired'))
+    ElMessage.warning(t('assets.invalidJson'))
     return
   }
   draftSaving.value = true
   try {
     await etlAssetApi.saveDraft(draftForm.assetId, {
-      name: draftForm.name.trim(),
       definitionJson: raw,
       expectedRevision: draftForm.expectedRevision
     })
     ElMessage.success(t('assets.draftSaved'))
     draftVisible.value = false
     await loadAssets()
+  } catch {
+    // The request layer reports the error; retain the entered definition for review.
   } finally {
     draftSaving.value = false
   }

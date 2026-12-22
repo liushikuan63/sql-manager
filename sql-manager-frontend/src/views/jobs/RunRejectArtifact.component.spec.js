@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash, webcrypto } from 'node:crypto'
 import { defineComponent, h, nextTick, reactive } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import RunRejectArtifact from './RunRejectArtifact.vue'
+import { ElDrawer, ElMessage, ElMessageBox } from 'element-plus'
+import { ecosystemApi } from '@/api/ecosystem'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 
 const api = vi.hoisted(() => ({ read: vi.fn(), download: vi.fn(), user: null }))
 vi.mock('@/api/etl', () => ({ getEtlRunRejectArtifact: api.read, downloadEtlRejectArtifact: api.download }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => api.user }))
+vi.mock('@/api/ecosystem', () => ({ ecosystemApi: { listRejects: vi.fn(), listReplayReceipts: vi.fn(), replayRejects: vi.fn() } }))
 const Button = defineComponent({ props: ['disabled', 'loading', 'nativeType'], emits: ['click'],
   setup(props, { slots, emit }) { return () => h('button', { type: props.nativeType,
     disabled: props.disabled || props.loading, onClick: () => emit('click') }, slots.default?.()) } })
@@ -153,6 +156,84 @@ describe.each(['zh-CN', 'en-US'])('independent rejection panel (%s)', locale => 
     await nextTick()
     expect(wrapper.text()).toContain(message.errors[key || 'read'])
     expect(wrapper.get('[data-testid="reject-status"]').text()).toBe(message.confirmed)
+  })
+})
+
+describe('confirmed artifact to receipt drawer', () => {
+  const artifactId = descriptor().artifactId
+  const status = () => document.querySelector('[data-testid="reject-page-status"]')
+  async function openDrawer(supported = false) {
+    sessionStorage.clear()
+    api.read.mockResolvedValue(confirmed(typedText))
+    ecosystemApi.listRejects.mockResolvedValue({ artifactId, runId: run().id, records: [{ lineNumber: 1, reason: 'BAD_FIELD' }],
+      replaySupported: supported, replayUnavailableReason: supported ? null : 'ETL_REPLAY_UNSUPPORTED',
+      replayFields: supported ? [{ name: 'name', type: 'STRING', nullable: false }] : undefined,
+      total: 1, hasMore: false, nextAfterLine: 1 })
+    ecosystemApi.listReplayReceipts.mockResolvedValue({ receipts: [{ replayId: 'previous', state: 'FAILED_KNOWN' }] })
+    wrapper = mount(RunRejectArtifact, {
+      attachTo: document.body, props: { run: run(), flowId, active: true }, global: {
+        plugins: [createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zh } })],
+        components: { ElDrawer }, stubs: { ElButton: Button, transition: false }
+      }
+    })
+    expect(wrapper.find('[data-testid="open-reject-replay-drawer"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="load-reject-artifact"]').trigger('click')
+    await flushPromises()
+    const opener = wrapper.get('[data-testid="open-reject-replay-drawer"]')
+    // Keep the real keyboard opener case. Pointer activation may not focus a button;
+    // in that case Element Plus has no previous button to restore on our behalf.
+    if (!supported) opener.element.focus()
+    await opener.trigger('click')
+    await vi.waitFor(() => expect(status()?.textContent).toContain('1'), { timeout: 3500 })
+    await vi.waitFor(() => expect(document.activeElement).toBe(status()))
+    return opener
+  }
+  it('binds the file and returns keyboard focus to the opener after Escape', async () => {
+    const opener = await openDrawer()
+    expect(ecosystemApi.listRejects).toHaveBeenCalledWith(run().id, { limit: 200, afterLine: 0, artifactId }, expect.any(AbortSignal))
+    expect(document.body.textContent).toContain('previous')
+    expect(document.body.textContent).toContain('BAD_FIELD')
+    expect(document.querySelector('[data-testid="reject-replay-btn"]')).toBeNull()
+    expect(opener.attributes('aria-expanded')).toBe('true')
+    await vi.waitFor(() => expect(document.activeElement).toBe(status()))
+    status().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+    await vi.waitFor(() => expect(status()).toBeNull())
+    expect(document.activeElement).toBe(opener.element)
+    expect(opener.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('[data-testid="download-reject-artifact"]').element.disabled).toBe(false)
+  })
+
+  it.each(['same artifact', 'user moved', 'user moved then left', 'another run', 'another artifact'])('escapes during a post-replay refresh: %s', async mode => {
+    const pending = deferred()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm')
+    vi.spyOn(ElMessage, 'success').mockImplementation(() => {})
+    ecosystemApi.replayRejects.mockReset().mockResolvedValue({ replayReceiptId: 'write-1', status: 'SUCCEEDED',
+      parentRunId: run().id, writtenToTarget: 1, replayed: 1 })
+    const opener = await openDrawer(true)
+    api.read.mockReturnValueOnce(pending.promise)
+    const field = testId => new DOMWrapper(document.querySelector(`[data-testid="${testId}"]`))
+    await field('reject-select-1').setValue(true)
+    await field('reject-field-1').setValue('name')
+    await field('reject-value-1').setValue('fixed')
+    await field('reject-replay-btn').trigger('click')
+    await vi.waitFor(() => expect(api.read).toHaveBeenCalledTimes(2))
+    expect(ecosystemApi.replayRejects).toHaveBeenCalledOnce()
+    expect(opener.element.disabled).toBe(true)
+    status().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true }))
+    await vi.waitFor(() => expect(status()).toBeNull())
+    expect(opener.attributes('aria-expanded')).toBe('false')
+    const outside = document.body.appendChild(document.createElement('button'))
+    if (mode.startsWith('user moved')) outside.focus()
+    if (mode === 'user moved then left') outside.blur()
+    if (mode === 'another run') await wrapper.setProps({ run: run({ executionGeneration: 2 }) })
+    const fresh = mode === 'another artifact' ? descriptor(typedText, { artifactId: 'c'.repeat(64) }) : descriptor(typedText)
+    pending.resolve(confirmed(typedText, { artifact: fresh }))
+    await flushPromises()
+    if (mode === 'same artifact') {
+      expect(opener.element.disabled).toBe(false)
+      expect(document.activeElement).toBe(opener.element)
+    } else if (mode === 'user moved') expect(document.activeElement).toBe(outside)
+    else expect(document.activeElement).not.toBe(opener.element)
   })
 })
 

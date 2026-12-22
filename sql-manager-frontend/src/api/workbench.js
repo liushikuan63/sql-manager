@@ -6,6 +6,7 @@ import request from '@/utils/request'
 export function executeWorkbenchSql(data) {
   return request({
     url: '/workbench/execute',
+    silent: true,
     method: 'post',
     data
   })
@@ -14,6 +15,7 @@ export function executeWorkbenchSql(data) {
 export function exportWorkbenchSql(data) {
   return request({
     url: '/workbench/export',
+    silent: true,
     method: 'post',
     data
   })
@@ -22,6 +24,7 @@ export function exportWorkbenchSql(data) {
 export function listWorkbenchHistory(params) {
   return request({
     url: '/workbench/history',
+    silent: true,
     method: 'get',
     params
   })
@@ -61,6 +64,7 @@ export function convertWorkbenchSqlToEtlDraft(data) {
 export function explainWorkbenchSql(data) {
   return request({
     url: '/workbench/explain',
+    silent: true,
     method: 'post',
     data
   })
@@ -98,8 +102,9 @@ export function runSchemaDiff(data) {
   })
 }
 
-export function getSchemaDictionary(params) {
+export function getSchemaDictionary(params, { silent = false } = {}) {
   return request({
+    silent,
     url: '/schema/dictionary',
     method: 'get',
     params

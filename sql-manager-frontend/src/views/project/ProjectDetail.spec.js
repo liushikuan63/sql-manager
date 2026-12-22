@@ -88,6 +88,21 @@ async function mountDetail(rows = [pendingRow]) {
 }
 
 describe('ProjectDetail refresh and role boundaries', () => {
+  it('only enables editing after the requested project has loaded', async () => {
+    const detail = deferred()
+    api.getProjectDetail.mockReturnValueOnce(detail.promise)
+    const vm = await mountDetail()
+    const edit = () => wrapper.get('.card-header').findAll('div').find(item => item.text() === 'common.edit')
+    expect(edit().attributes('disabled')).toBe('true')
+    expect(vm.editVisible).toBe(false)
+    detail.resolve({ id: 9, name: 'orders', createTableStrategy: 3, conflictStrategy: 2, description: 'keep' })
+    await flushPromises()
+    expect(edit().attributes('disabled')).toBe('false')
+    await edit().trigger('click')
+    expect(vm.editVisible).toBe(true)
+    expect(vm.project).toMatchObject({ id: 9, createTableStrategy: 3, conflictStrategy: 2, description: 'keep' })
+  })
+
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
     vi.setSystemTime(new Date('2026-10-31T04:00:00Z'))

@@ -7,7 +7,7 @@
   <el-dialog
     :model-value="modelValue"
     :title="t('project.edit')"
-    width="560px"
+    width="min(560px, 94vw)"
     :close-on-click-modal="false"
     @update:model-value="$emit('update:modelValue', $event)"
     @open="initForm"
@@ -72,6 +72,7 @@ const createTableStrategyOptions = computed(() => getCreateTableStrategyOptions(
 const conflictStrategyOptions = computed(() => getConflictStrategyOptions(t))
 
 const saving = ref(false)
+const editingId = ref(null)
 const form = reactive({
   name: '',
   createTableStrategy: 1,
@@ -81,7 +82,8 @@ const form = reactive({
 
 /** 打开弹窗时用当前项目数据回填（建表策略 NULL 时默认按自动建表展示） */
 function initForm() {
-  if (!props.project) return
+  editingId.value = props.project?.id ?? null
+  if (editingId.value == null) return
   form.name = props.project.name || ''
   form.createTableStrategy = props.project.createTableStrategy || 1
   form.conflictStrategy = props.project.conflictStrategy || 1
@@ -104,6 +106,7 @@ const createTableStrategyHint = computed(() => {
  * saving 防重复点击；错误提示由 request.js 统一弹出（此处仅提取文案补充上下文）
  */
 async function submit() {
+  if (saving.value || !props.modelValue || editingId.value == null || props.project?.id !== editingId.value) return
   if (!form.name.trim()) {
     ElMessage.warning(t('project.updateNameRequired'))
     return

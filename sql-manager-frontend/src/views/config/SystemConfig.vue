@@ -5,7 +5,13 @@
 <template>
   <div class="system-config">
     <el-card shadow="never">
-      <template #header><span style="font-size: 16px; font-weight: 600">{{ t('config.title') }}</span></template>
+      <template #header>
+        <div class="config-heading">
+          <span style="font-size: 16px; font-weight: 600">{{ t('config.title') }}</span>
+          <button type="button" aria-haspopup="dialog" data-testid="ai-config-model" @click="openAiAssistant('MODEL')">{{ t('dfAi.MODEL') }}</button>
+          <button v-if="userStore.isAdmin" type="button" aria-haspopup="dialog" data-testid="ai-config-policy" @click="openAiAssistant('POLICY')">{{ t('dfAi.POLICY') }}</button>
+        </div>
+      </template>
       <el-table :data="configList" v-loading="loading" stripe>
         <el-table-column prop="configKey" :label="t('config.key')" width="200" />
         <el-table-column :label="t('config.name')" width="180">
@@ -71,6 +77,7 @@
 import { ref, reactive, computed, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
+import { openAiAssistant } from '@/components/ai/aiBridge'
 import { ElMessage } from 'element-plus'
 import { getConfigList, updateConfig } from '@/api/config'
 import { configLabel, configDescription, configOptionLabel } from '@/utils/configDisplay'
@@ -158,4 +165,12 @@ onMounted(() => { loadData() })
 
 <style scoped>
 .system-config { padding: 0; }
+.config-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.config-heading span { margin-right: auto; }
+.config-heading button {
+  border: 1px solid var(--workbench-border); background: var(--workbench-panel); color: var(--workbench-text);
+  border-radius: 6px; font: inherit; cursor: pointer; min-height: 36px; padding: 4px 12px;
+}
+.config-heading button:hover { background: var(--workbench-accent-soft); }
+.config-heading button:focus-visible { outline: 2px solid var(--workbench-accent); outline-offset: 2px; }
 </style>

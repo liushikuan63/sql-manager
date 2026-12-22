@@ -23,6 +23,27 @@ export function readEvidenceObservation(payload) {
   return rows.length ? { state: 'available', rows } : { state: 'empty' }
 }
 
+// These are per-target transaction outcomes, not live observations of the table.
+// A batch count on a failed transaction is an attempt, never a committed row count.
+export function readSinkReceipts(rows) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 8) return []
+  const ids = new Set()
+  const receipts = []
+  for (const row of rows) {
+    if (typeof row?.nodeId !== 'string' || !row.nodeId.trim() || row.nodeId.length > 128
+        || ids.has(row.nodeId) || row.commitOrder !== receipts.length + 1) return []
+    ids.add(row.nodeId)
+    const committed = row.status === 'COMMITTED' && row.targetState === 'COMMITTED'
+    let label = 'dfFacts.unknown'
+    if (committed) label = 'dfFacts.committed'
+    else if (row.status === 'FAILED' && row.targetState === 'ROLLED_BACK') label = 'dfFacts.rolledBack'
+    else if (['NOT_STARTED', 'FAILED'].includes(row.status) && row.targetState === 'NOT_STARTED') label = 'dfFacts.notStarted'
+    receipts.push({ nodeId: row.nodeId, order: row.commitOrder, label, readRows: row.readRows,
+      committedRows: committed ? row.batchedRows : null })
+  }
+  return receipts
+}
+
 export function idempotentEvidenceKey(runId) {
   const crypto = globalThis.crypto
   if (!crypto?.getRandomValues) throw new Error('ETL_EVIDENCE_UNAVAILABLE')

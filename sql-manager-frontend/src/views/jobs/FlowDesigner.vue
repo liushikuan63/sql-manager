@@ -2,23 +2,27 @@
   <section class="flow-designer" aria-labelledby="designer-title" :aria-busy="loading || !!busy || !!fileBusy">
     <header class="designer-heading">
       <div class="designer-identity">
-        <h1 id="designer-title">{{ form.name || t('jobs.create') }}</h1>
+        <h1 id="designer-title" :title="form.name || t('jobs.create')">{{ form.name || t('jobs.create') }}</h1>
         <div class="draft-state" aria-live="polite">
-          <span class="environment-badge" data-testid="current-environment" role="status" :title="environment ? environment.resolution : environmentError">{{ environmentLabel }}</span>
+          <span class="environment-badge" data-testid="current-environment" role="status" :title="environment ? resolutionLabel(environment.resolution) : environmentError">{{ environmentLabel }}</span>
           <span v-if="environmentError" class="environment-error" role="alert" data-testid="environment-error">{{ environmentError }}</span>
           <span v-if="flow">{{ t('jobs.revisionValue', { revision: flow.revision }) }}</span>
           <el-tag v-if="loaded && (dirty || !flow)" size="small" type="warning">{{ t('jobs.unsaved') }}</el-tag>
           <span v-else-if="loaded">{{ t('jobs.workspace.saved') }}</span>
         </div>
       </div>
-      <div class="designer-actions">
+      <button type="button" class="action-toggle" aria-controls="designer-actions" :aria-expanded="actionsOpen" @click="actionsOpen = !actionsOpen">
+        {{ t('dfDagEntry.actions') }} <span aria-hidden="true">{{ actionsOpen ? '▴' : '▾' }}</span>
+      </button>
+      <div id="designer-actions" class="designer-actions" :class="{ expanded: actionsOpen }">
+        <el-button v-if="aiOriginal && userStore.canOperate" data-testid="ai-undo-workflow" :disabled="!canFillAi" @click="restoreBeforeAi">{{ t('dfAi.undoWorkflow') }}</el-button>
         <el-button @click="router.push('/jobs')">{{ t('jobs.backToList') }}</el-button>
         <el-dropdown
           v-if="!flow && userStore.canOperate && loaded && supported"
           trigger="click"
           @command="applyFlowTemplate"
         >
-          <el-button data-testid="template-menu">
+          <el-button data-testid="template-menu" :disabled="startLocked">
             {{ t('jobs.templates.button') }}
           </el-button>
           <template #dropdown>
@@ -37,11 +41,11 @@
           </template>
         </el-dropdown>
         <template v-if="userStore.canOperate && loaded && supported">
-          <el-button data-testid="open-asset-catalog-btn" @click="openAssetCatalog">{{ t('assets.importToFlow') }}</el-button>
-          <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" :title="t('jobs.saveShortcutHint')" data-testid="save-flow" @click="saveDraft">{{ t(flow ? 'common.save' : 'jobs.create') }}</el-button>
+          <el-button data-testid="open-asset-catalog-btn" :disabled="editorLocked" @click="openAssetCatalog">{{ t('assets.importToFlow') }}</el-button>
+          <el-button type="primary" :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'save' || busy === 'create'" :title="t('jobs.saveShortcutHint')" data-testid="save-flow" @click="saveDraft">{{ t('jobs.saveDraft') }}</el-button>
           <el-button :disabled="editorLocked || fileDraftBlocked || !!chainDraftError" :loading="busy === 'draftCheck'" data-testid="check-draft" @click="checkDraftContract">{{ t('jobs.draftDiagnostics.button') }}</el-button>
-          <el-button :disabled="!canValidate" :loading="busy === 'validate'" data-testid="validate-flow" @click="preflight">{{ t('jobs.validate') }}</el-button>
-          <el-button :disabled="!canPublish" :loading="busy === 'publish'" data-testid="publish-flow" @click="publish">{{ t('jobs.publish') }}</el-button>
+          <el-button :disabled="!canValidate" :title="preflightHint" :loading="busy === 'validate'" data-testid="validate-flow" @click="preflight">{{ t('jobs.validate') }}</el-button>
+          <el-button :disabled="!canPublish" :title="!canPublish ? (preflightHint || t('jobs.publishRequiresCheck')) : undefined" :loading="busy === 'publish'" data-testid="publish-flow" @click="publish">{{ t('jobs.publish') }}</el-button>
         </template>
       </div>
     </header>
@@ -53,7 +57,7 @@
     <div v-if="operationError" role="alert" class="message-block">
       <el-alert :title="operationError" type="error" :closable="false" show-icon />
     </div>
-    <el-alert v-if="notice" :title="notice" type="info" :closable="false" show-icon role="status" />
+    <el-alert v-if="notice && !assetCatalogVisible" :title="notice" :type="failedAssetId ? 'error' : 'info'" :closable="false" show-icon :role="failedAssetId ? 'alert' : 'status'" />
     <div v-if="pendingOperation && !busy" class="message-block" role="alert">
       <el-alert :title="t(pendingOperation.blocked ? 'jobs.runConflict' : 'jobs.uncertainOperation')" type="warning" :closable="false" show-icon />
       <el-button v-if="userStore.canOperate && !pendingOperation.blocked" data-testid="retry-operation" @click="retryPending">{{ t('jobs.retrySameOperation') }}</el-button>
@@ -67,7 +71,8 @@
         <button v-for="tab in workspaceTabs" :id="`job-tab-${tab}`" :key="tab" type="button" role="tab" :data-testid="`job-tab-${tab}`" :aria-selected="activeTab === tab" :aria-controls="`job-panel-${tab}`" :tabindex="activeTab === tab ? 0 : -1" :disabled="(!flow && historyKinds.includes(tab)) || (!supported && ['design', 'settings'].includes(tab))" @click="selectTab(tab)">{{ t(`jobs.workspace.${tab}`) }}</button>
       </div>
       <el-alert v-if="!supported" :title="t('jobs.unsupportedDefinition')" type="warning" :closable="false" show-icon />
-      <el-form v-if="supported" label-position="top" :disabled="editorLocked" @submit.prevent="saveDraft">
+      <!-- Native Enter may submit any field, including node dialogs. Save only by button or shortcut. -->
+      <el-form v-if="supported" label-position="top" :disabled="editorLocked" @submit.prevent>
         <section v-show="activeTab === 'settings'" id="job-panel-settings" role="tabpanel" aria-labelledby="job-tab-settings" tabindex="0">
         <el-card shadow="never">
           <template #header><h2>{{ t('jobs.workspace.settings') }}</h2></template>
@@ -82,12 +87,31 @@
         </el-card>
         <details class="capability-help">
           <summary>{{ t('jobs.workspace.capabilities') }}</summary>
-          <p class="field-hint">{{ t('jobs.scopeLimits') }}</p>
+          <p class="field-hint">{{ t(dagEnabled ? 'dfDagEntry.capabilities' : 'jobs.scopeLimits') }}</p>
         </details>
         </section>
         <section v-show="activeTab === 'design'" id="job-panel-design" role="tabpanel" aria-labelledby="job-tab-design" tabindex="0" class="design-panel">
+        <div v-if="!flow && userStore.canOperate" class="workflow-start">
+          <label class="workflow-name" for="flow-quick-name">
+            {{ t('common.name') }}
+            <el-input id="flow-quick-name" :model-value="form.name" maxlength="120" :placeholder="t('dfDagEntry.nameHint')" :aria-label="t('common.name')" aria-required="true" @update:model-value="setField('name', $event)" />
+          </label>
+          <div class="workflow-options" role="group" :aria-label="t('dfDagEntry.start')">
+            <span>{{ t('dfDagEntry.start') }}</span>
+            <button v-for="id in workflowStarts" :key="id" type="button" :data-testid="`workflow-start-${id}`" :disabled="startLocked" :aria-pressed="activeStart === id" @click="chooseStart(id)">{{ t(`dfDagEntry.${id}`) }}</button>
+          </div>
+          <details v-if="startHint && !missingStartField" class="workflow-help">
+            <summary>{{ t('dfDagEntry.startHelp') }}</summary>
+            <p class="workflow-hint">{{ startHint }}</p>
+          </details>
+          <p v-else-if="missingStartField" class="workflow-hint" role="status">{{ startHint }}</p>
+        </div>
         <template v-if="dagEnabled">
-          <FileDagEditor :key="dagEditorKey" :definition="form.dag.definition" :sources="sources" :sources-loading="sourcesLoading" :sources-error="sourcesError" :sources-total="sourcesTotal" :secrets="availableSecrets" :disabled="fileControlsLocked || !!selectedFile" @search-sources="loadSources" @update:definition="updateDagDefinition" @validity="dagInputValid = $event">
+          <FileDagEditor :key="dagEditorKey" :active="activeTab === 'design'" :initial-selected-id="initialDagSelection" :definition="form.dag.definition"
+            :sources="sources" :sources-loading="sourcesLoading" :sources-error="sourcesError" :sources-total="sourcesTotal" :secrets="availableSecrets" :table-actions="tableActions"
+            :disabled="fileControlsLocked || !!selectedFile" @search-sources="loadSources" @update:definition="updateDagDefinition"
+            @validity="dagInputValid = $event" @publish-validity="dagPublishValid = $event" @pending-input="dagPendingInput = $event"
+            @dialog-deactivated="focusActiveTab">
             <template #source-upload="{ nodeId }">
               <label class="dag-file-picker">{{ t('jobs.file.select') }} · {{ nodeId }}<input type="file" :disabled="fileControlsLocked || !!selectedFile" :data-testid="`dag-file-${nodeId}`" :aria-label="`${t('jobs.file.select')} ${nodeId}`" aria-describedby="dag-upload-error" @change="selectFile($event, nodeId)" /></label>
             </template>
@@ -113,30 +137,36 @@
         </template>
         <div v-else class="pipeline-workspace">
           <section class="pipeline-canvas" :aria-label="t('jobs.pipeline')">
-            <header class="canvas-toolbar"><h2>{{ t('jobs.pipeline') }}</h2><el-button v-if="chainEnabled && userStore.canOperate" size="small" :disabled="editorLocked || form.chain.steps.length >= 16" @click="addChainStep()">{{ t('jobs.chain.addStep') }}</el-button></header>
+            <header class="canvas-toolbar">
+              <h2 aria-live="polite">{{ stageLabel(selectedStage) }} <code>{{ stageKinds[selectedStage] }}</code></h2>
+              <span class="canvas-tip">{{ t('dfDagEntry.configureHint') }}</span>
+              <el-button v-if="chainEnabled && userStore.canOperate" data-testid="linear-add-step" :disabled="editorLocked || form.chain.steps.length >= 16" @click="addChainStep('MAP', true)">{{ t('jobs.chain.addStep') }}</el-button>
+              <button type="button" class="configure-node" data-testid="configure-linear-node" aria-haspopup="dialog" :aria-controls="stagePanelId(selectedStage)" @click="openById(selectedStage)">{{ t('dfDagEntry.configure') }}</button>
+            </header>
+            <div v-if="linearIssue" class="linear-issue" role="status">
+              <span>{{ linearIssue.message }}</span>
+              <button type="button" data-testid="linear-fix-issue" aria-haspopup="dialog" @click="openById(linearIssue.stage)">{{ t('dfDagEntry.locate', { stage: stageLabel(linearIssue.stage) }) }}</button>
+            </div>
             <VisualFlowCanvas
-              :nodes="pipelineCanvasNodes"
-              :edges="pipelineCanvasEdges"
-              :selected-id="selectedStage"
-              :interactive="false"
-              :readonly="true"
-              height="200px"
-              @select="selectedStage = $event"
+              :nodes="linearNodes" :edges="linearEdges" :selected-id="selectedStage"
+              :readonly="editorLocked" :interactive="false" height="max(420px, calc(100dvh - 290px))"
+              @select="selectStage" @configure="openById"
             />
-            <ol class="pipeline-nodes">
-              <li v-for="stage in visibleStages" :key="stage">
-                <button type="button" class="pipeline-node" :class="{ 'is-selected': selectedStage === stage }" :data-stage="stage" :aria-pressed="selectedStage === stage" :aria-controls="stagePanelId(stage)" @click="selectedStage = stage">
-                  <span class="pipeline-node-kind">{{ stageKinds[stage] }}</span>
-                  <strong>{{ stageLabel(stage) }}</strong>
-                  <span class="pipeline-node-summary">{{ stageSummary(stage) }}</span>
-                </button>
-              </li>
-            </ol>
+            <details class="pipeline-index">
+              <summary>{{ t('dfDagEntry.index') }}</summary>
+              <ol>
+                <li v-for="stage in visibleStages" :key="stage">
+                  <button type="button" :data-stage="stage" :aria-pressed="selectedStage === stage" :aria-controls="stagePanelId(stage)" @click="selectStage(stage)" @dblclick="openById(stage)" @keydown.enter.prevent="openById(stage)">
+                    {{ stageLabel(stage) }} · {{ stageSummary(stage) }}
+                  </button>
+                </li>
+              </ol>
+            </details>
           </section>
+        <FlowNodeDialog v-model="linearDialogOpen" :title="`${stageLabel(selectedStage)} · ${stageKinds[selectedStage]}`">
         <ol class="pipeline-stages" :aria-label="t('jobs.workspace.nodeProperties')">
           <li v-for="stage in visibleStages" :id="stagePanelId(stage)" v-show="selectedStage === stage" :key="stage" class="pipeline-stage">
             <el-card shadow="never">
-              <template #header><h2>{{ stageLabel(stage) }} <code>{{ stageKinds[stage] }}</code></h2></template>
               <el-form-item v-if="stage === 'sink' && chainEnabled" :label="t('jobs.outputKind')" for="sink-kind">
                 <el-select id="sink-kind" :model-value="form.sinkKind" :disabled="editorLocked" :aria-label="t('jobs.outputKind')" @update:model-value="changeSinkKind">
                   <el-option :label="t('jobs.jdbcSink')" value="JDBC_SINK" />
@@ -154,7 +184,8 @@
                 <el-switch id="chain-enabled" :model-value="form.chain.enabled" :disabled="editorLocked || !userStore.canOperate || form.sinkKind === 'FILE_SINK' || hasRestrictedTransform" :active-text="t('jobs.chain.enabled')" @update:model-value="toggleChain" />
                 <details class="node-help"><summary>{{ t('jobs.workspace.chainHelp') }}</summary><p class="field-hint">{{ t('jobs.chain.hint') }}</p></details>
                 <el-button v-if="!flow && isFileSource && !form.chain.enabled && !form.mappings.length" :disabled="fileControlsLocked || !!selectedFile" data-testid="create-file-dag" @click="createFileDag">{{ t('jobs.dag.create') }}</el-button>
-                <el-button v-if="userStore.canOperate && !dagEnabled" :disabled="editorLocked || !!fileBusy || !!pendingUpload || !!selectedFile" data-testid="convert-workflow-dag" @click="convertToWorkflowDag">{{ t('jobs.dag.convertToWorkflow') }}</el-button>
+                <el-button v-if="userStore.canOperate && !dagEnabled" :disabled="editorLocked || !!workflowConversion.error || !!fileBusy || !!pendingUpload || !!selectedFile" :title="workflowConversion.error || undefined" data-testid="convert-workflow-dag" @click="convertToWorkflowDag">{{ t('jobs.dag.convertToWorkflow') }}</el-button>
+                <p v-if="userStore.canOperate && workflowConversion.error" class="field-hint" data-testid="workflow-conversion-hint">{{ workflowConversion.error }}</p>
               </template>
               <template v-if="stage === 'source' && isExplicitSource">
                 <template v-if="isFileSource">
@@ -295,7 +326,7 @@
                           <el-input :id="`${stage}-quality-ratio`" :model-value="qualityLimitText(chainStepIndex(stage), 'maxFailureRatioBps')" :disabled="editorLocked" inputmode="decimal" :placeholder="t('jobs.chain.qualityUnlimited')" :aria-invalid="!!chainQualityErrors[chainStepIndex(stage)]" :aria-describedby="`${stage}-quality-help`" :data-testid="`chain-quality-ratio-${chainStepIndex(stage)}`" @update:model-value="updateQualityLimit(chainStepIndex(stage), 'maxFailureRatioBps', $event)" />
                         </el-form-item>
                       </div>
-                      <p :id="`${stage}-quality-help`" :class="chainQualityErrors[chainStepIndex(stage)] ? 'inline-error' : 'field-hint'" :role="chainQualityErrors[chainStepIndex(stage)] ? 'alert' : undefined">{{ chainQualityErrors[chainStepIndex(stage)] || t(chainStepForStage(stage).config.quality?.action === 'REJECT' ? 'jobs.chain.rejectHint' : 'jobs.chain.qualityHint') }}</p>
+                      <p :id="`${stage}-quality-help`" :class="chainQualityErrors[chainStepIndex(stage)] ? 'inline-error' : 'field-hint'" :role="chainQualityErrors[chainStepIndex(stage)] ? 'alert' : undefined">{{ chainQualityErrors[chainStepIndex(stage)] || qualityHint(chainStepForStage(stage)) }}</p>
                     </template>
                     <template v-if="predicateJsonVisible(chainStepIndex(stage))">
                       <el-form-item :label="t('jobs.chain.predicateExpression')" :for="`${stage}-expression`">
@@ -649,13 +680,23 @@
                     </el-select>
                   </el-form-item>
                   <el-form-item :label="t('jobs.namespace')" :for="`${stage}-schema`">
-                    <el-select :id="`${stage}-schema`" :model-value="form[stage].schema" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || metadata[stage].loading" :loading="metadata[stage].loading" :aria-label="t('jobs.namespaceFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeSchema(stage, $event)">
+                    <template v-if="stage === 'sink' && form.sink.tableCreation">
+                      <el-input id="sink-schema" :model-value="form.sink.schema" list="sink-namespaces" :disabled="editorLocked"
+                        :aria-label="t('jobs.namespaceFor', { stage: t('jobs.stage.sink') })" @update:model-value="typeTargetName('schema', $event)" />
+                      <datalist id="sink-namespaces"><option v-for="name in metadata.sink.schemas" :key="name" :value="name" /></datalist>
+                    </template>
+                    <el-select v-else :id="`${stage}-schema`" :model-value="form[stage].schema" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || metadata[stage].loading" :loading="metadata[stage].loading" :aria-label="t('jobs.namespaceFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeSchema(stage, $event)">
                       <el-option v-if="form[stage].schema && !metadata[stage].schemas.includes(form[stage].schema)" :label="form[stage].schema" :value="form[stage].schema" />
                       <el-option v-for="schema in metadata[stage].schemas" :key="schema" :label="schema" :value="schema" />
                     </el-select>
                   </el-form-item>
                   <el-form-item :label="t('jobs.table')" :for="`${stage}-table`">
-                    <el-select :id="`${stage}-table`" :model-value="form[stage].table" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || !form[stage].schema || metadata[stage].loading" :aria-label="t('jobs.tableFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeTable(stage, $event)">
+                    <template v-if="stage === 'sink' && form.sink.tableCreation">
+                      <el-input id="sink-table" :model-value="form.sink.table" list="sink-table-names" :disabled="editorLocked"
+                        :aria-label="t('jobs.tableFor', { stage: t('jobs.stage.sink') })" @update:model-value="typeTargetName('table', $event)" />
+                      <datalist id="sink-table-names"><option v-for="item in metadata.sink.tables" :key="item.tableName" :value="item.tableName" /></datalist>
+                    </template>
+                    <el-select v-else :id="`${stage}-table`" :model-value="form[stage].table" filterable clearable :disabled="editorLocked || !bindingConnectionId(stage) || !form[stage].schema || metadata[stage].loading" :aria-label="t('jobs.tableFor', { stage: t(`jobs.stage.${stage}`) })" @update:model-value="changeTable(stage, $event)">
                       <el-option v-if="form[stage].table && !metadata[stage].tables.some(item => item.tableName === form[stage].table)" :label="form[stage].table" :value="form[stage].table" />
                       <el-option v-for="table in metadata[stage].tables" :key="table.tableName" :label="table.tableName" :value="table.tableName" />
                     </el-select>
@@ -697,13 +738,17 @@
                   </details>
                 </template>
                 <template v-else>
+                  <TargetTableCreation :config="form.sink" :node-id="linearSinkId" :fields="targetFieldNames"
+                    :active="linearDialogOpen && selectedStage === 'sink'" :disabled="editorLocked" :dialect="linearSinkDialect"
+                    :actions="tableActions" @change="changeTableCreation" />
                   <el-form-item :label="t('jobs.writeMode')" for="sink-write-mode" class="write-mode-field">
                     <el-select id="sink-write-mode" :model-value="form.sink.writeMode || 'INSERT'" :disabled="editorLocked" data-testid="sink-write-mode" :aria-label="t('jobs.writeMode')" @update:model-value="setConfig('sink', 'writeMode', $event || 'INSERT')">
                       <el-option :label="t('jobs.writeModes.INSERT')" value="INSERT" />
-                      <el-option :label="t('jobs.writeModes.UPSERT')" value="UPSERT" />
-                      <el-option :label="t('jobs.writeModes.DELETE_MARKED')" value="DELETE_MARKED" />
+                      <el-option :label="t('jobs.writeModes.UPSERT')" value="UPSERT" :disabled="hasRejectPolicy" />
+                      <el-option :label="t('jobs.writeModes.DELETE_MARKED')" value="DELETE_MARKED" :disabled="hasRejectPolicy" />
                     </el-select>
-                    <p class="field-hint">{{ t(`jobs.writeModes.hint_${form.sink.writeMode || 'INSERT'}`) }}</p>
+                    <p v-if="hasRejectPolicy" :class="rejectTopologyAllowed(form) ? 'field-hint' : 'inline-error'">{{ t(rejectTopologyAllowed(form) ? 'dfDesign.jdbcRejectTarget' : 'dfDesign.jdbcRejectTopology') }}</p>
+                    <p v-else class="field-hint">{{ t(`jobs.writeModes.hint_${form.sink.writeMode || 'INSERT'}`) }}</p>
                   </el-form-item>
                   <details class="execution-limits"><summary>{{ t('jobs.workspace.limits') }}</summary><div class="budget-grid">
                     <el-form-item v-for="key in budgetKeys" :key="key" :label="t(`jobs.budget.${key}`)" :for="`sink-${key}`">
@@ -719,7 +764,7 @@
                 </template>
               </template>
               <template v-else>
-                <p class="field-hint">{{ t('jobs.mappingHint') }}</p>
+                <p class="field-hint">{{ t(form.sink.tableCreation ? 'dfTableCreation.mappingHint' : 'jobs.mappingHint') }}</p>
                 <div v-for="(mapping, index) in form.mappings" :key="index" class="mapping-row">
                   <el-form-item :label="t('jobs.sourceColumnNumber', { number: index + 1 })" :for="`mapping-source-${index}`">
                     <el-select :id="`mapping-source-${index}`" :model-value="mapping.source" :disabled="mappingLocked" filterable :allow-create="isQuerySource" :default-first-option="isQuerySource" :aria-label="t('jobs.sourceColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'source', $event)">
@@ -728,7 +773,9 @@
                     </el-select>
                   </el-form-item>
                   <el-form-item :label="t('jobs.targetColumnNumber', { number: index + 1 })" :for="`mapping-target-${index}`">
-                    <el-select :id="`mapping-target-${index}`" :model-value="mapping.target" :disabled="mappingLocked" filterable :aria-label="t('jobs.targetColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'target', $event)">
+                    <el-input v-if="form.sink.tableCreation" :id="`mapping-target-${index}`" :model-value="mapping.target" :disabled="mappingLocked"
+                      :aria-label="t('jobs.targetColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'target', $event)" />
+                    <el-select v-else :id="`mapping-target-${index}`" :model-value="mapping.target" :disabled="mappingLocked" filterable :aria-label="t('jobs.targetColumnNumber', { number: index + 1 })" @update:model-value="updateMapping(index, 'target', $event)">
                       <el-option v-if="mapping.target && !metadata.sink.columns.some(column => column.columnName === mapping.target)" :label="mapping.target" :value="mapping.target" />
                       <el-option v-for="column in metadata.sink.columns" :key="column.columnName" :label="columnLabel(column)" :value="column.columnName" :disabled="columnUsed(index, 'target', column.columnName)" />
                     </el-select>
@@ -752,6 +799,7 @@
             </el-card>
           </li>
         </ol>
+        </FlowNodeDialog>
         </div>
         </section>
       </el-form>
@@ -761,7 +809,7 @@
         <el-alert v-if="validationEnvironmentMismatch" :title="t('jobs.binding.environmentMismatch')" type="warning" :closable="false" show-icon data-testid="preflight-environment-mismatch" />
         <dl v-if="validation.result.environment" class="binding-environment" data-testid="preflight-environment">
           <div><dt>{{ t('jobs.binding.environment') }}</dt><dd>{{ validation.result.environment.name }} ({{ validation.result.environment.code }})</dd></div>
-          <div v-if="validation.result.environment.resolution"><dt>{{ t('jobs.binding.resolution') }}</dt><dd><code>{{ validation.result.environment.resolution }}</code></dd></div>
+          <div v-if="validation.result.environment.resolution"><dt>{{ t('jobs.binding.resolution') }}</dt><dd>{{ resolutionLabel(validation.result.environment.resolution) }}</dd></div>
         </dl>
         <div v-if="validation.result.binding" class="jobs-table-scroll" role="region" :aria-label="t('jobs.binding.preflight')" tabindex="0" data-testid="preflight-binding">
           <table class="binding-table">
@@ -997,12 +1045,29 @@
               <div><dt>{{ t('jobs.workspace.endTime') }}</dt><dd>{{ formatTime(details.runs.endTime) }}</dd></div>
               <div><dt>{{ t('jobs.workspace.duration') }}</dt><dd>{{ runDuration(details.runs) }}</dd></div>
               <template v-if="details.runs.resultSummary">
-                <div><dt>{{ t('jobs.workspace.readRows') }}</dt><dd>{{ details.runs.resultSummary.readRows ?? '—' }}</dd></div>
+                <div><dt>{{ t(details.runs.sinkReceipts !== undefined ? 'dfFacts.sinkTotal' : 'jobs.workspace.readRows') }}</dt><dd>{{ details.runs.resultSummary.readRows ?? '—' }}</dd></div>
                 <div><dt>{{ t('jobs.workspace.batchedRows') }}</dt><dd>{{ details.runs.resultSummary.batchedRows ?? '—' }}</dd></div>
                 <div><dt>{{ t('jobs.workspace.targetState') }}</dt><dd>{{ details.runs.resultSummary.targetState ?? '—' }}</dd></div>
                 <div><dt>{{ t('jobs.workspace.resultCode') }}</dt><dd>{{ details.runs.resultSummary.code ?? '—' }}</dd></div>
               </template>
             </dl>
+            <p v-if="kind === 'runs' && details.runs.checkpointPending === true" role="alert" data-testid="pending-checkpoint">
+              {{ t('dfTableCreation.pendingCheckpoint') }}
+            </p>
+            <section v-if="kind === 'runs' && Array.isArray(details.runs.tablePreparation) && details.runs.tablePreparation.length"
+              data-testid="table-preparation" class="table-preparation">
+              <h3>{{ t('dfTableCreation.receiptTitle') }}</h3>
+              <p>{{ t('dfTableCreation.receiptHint') }}</p>
+              <ul>
+                <li v-for="item in details.runs.tablePreparation" :key="item.nodeId">
+                  <code>{{ item.nodeId }}</code>
+                  <span v-if="item.status === 'CREATED'">{{ t('dfTableCreation.verifiedCreated') }}</span>
+                  <span v-else-if="item.status === 'EXISTING'">{{ t('dfTableCreation.verifiedExisting') }}</span>
+                  <strong v-else-if="item.status === 'WATERMARK_BLOCKED'" role="alert">{{ t('dfTableCreation.watermarkBlocked') }}</strong>
+                  <strong v-else role="alert">{{ t('dfTableCreation.ETL_TABLE_CREATION_UNCERTAIN') }}</strong>
+                </li>
+              </ul>
+            </section>
             <RunNodeDiagnostics v-if="kind === 'runs'" :diagnostics="details.runs.nodeDiagnostics" />
             <RunCheckpointPanel v-if="kind === 'runs'" :run="details.runs" :active="activeTab === 'runs'" />
             <RunEvidencePanel v-if="kind === 'runs'" :run="details.runs" :active="activeTab === 'runs'" />
@@ -1088,17 +1153,26 @@
       </template>
     </el-dialog>
 
-    <el-drawer v-model="assetCatalogVisible" :title="t('assets.importToFlow')" size="520px">
+    <el-drawer v-model="assetCatalogVisible" :title="t('assets.importToFlow')" size="min(100%, 540px)">
       <div data-testid="flow-asset-catalog-drawer">
-        <p class="field-hint">{{ t('assets.importHint') }}</p>
-        <el-table v-loading="assetCatalogLoading" :data="assetCatalogItems" size="small" stripe>
+        <p v-if="assetCatalogLoading" role="status">{{ t('dfDesign.catalogLoading') }}</p>
+        <div v-else-if="catalogError">
+          <p role="alert" class="inline-error">{{ t(catalogError) }}</p>
+          <el-button data-testid="retry-asset-catalog" @click="openAssetCatalog">{{ t('dfDesign.retry') }}</el-button>
+        </div>
+        <p v-else-if="!assetCatalogItems.length" role="status">{{ t('dfDesign.catalogEmpty') }}</p>
+        <p v-else class="field-hint">{{ assetTarget ? t('dfDesign.bindHint', { version: assetTarget }) : t('dfDesign.draftHint') }}</p>
+        <p v-if="bindingId" role="status">{{ t('dfDesign.binding') }}</p>
+        <p v-if="failedAssetId && notice" role="alert" class="inline-error">{{ notice }}</p>
+        <el-table v-if="assetCatalogItems.length" :data="assetCatalogItems" size="small" stripe>
           <el-table-column prop="name" :label="t('assets.name')" min-width="150" />
           <el-table-column prop="kind" :label="t('assets.kind')" width="110" />
           <el-table-column prop="currentVersionNo" :label="t('secrets.version')" width="75" />
-          <el-table-column :label="t('common.actions')" width="110">
+          <el-table-column :label="t('common.actions')" width="110" fixed="right">
             <template #default="{ row }">
-              <el-button link type="primary" data-testid="bind-asset-btn" @click="applyAssetToFlow(row)">
-                {{ t('assets.applyToFlow') }}
+              <el-button link type="primary" data-testid="bind-asset-btn" :aria-disabled="editorLocked"
+                :aria-label="`${assetAction(row)}: ${row.name} (v${row.currentVersionNo})`" @click="applyAssetToFlow(row)">
+                {{ assetAction(row) }}
               </el-button>
             </template>
           </el-table-column>
@@ -1109,7 +1183,8 @@
 </template>
 
 <script setup>
-import { computed, nextTick, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { registerAiPage } from '@/components/ai/aiBridge'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessageBox } from 'element-plus'
@@ -1119,6 +1194,10 @@ import { getFlow, createFlow, saveFlowDraft, validateFlow, validateDraftDefiniti
 import { getSourceList, getSourceSchemas, getSourceTables, getSourceColumns } from '@/api/datasource'
 import FileDagEditor from './FileDagEditor.vue'
 import VisualFlowCanvas from './VisualFlowCanvas.vue'
+import FlowNodeDialog from './FlowNodeDialog.vue'
+import TargetTableCreation from './TargetTableCreation.vue'
+import { setTableCreation, tableCreationError } from './tableCreation'
+import { useTargetTable } from './useTargetTable'
 import RunNodeDiagnostics from './RunNodeDiagnostics.vue'
 import RunCheckpointPanel from './RunCheckpointPanel.vue'
 import RunEvidencePanel from './RunEvidencePanel.vue'
@@ -1127,9 +1206,10 @@ import RunRejectArtifact from './RunRejectArtifact.vue'
 import NodeSamplePreview from './NodeSamplePreview.vue'
 import { runDetailsForDisplay } from './runNodeDiagnostics'
 import { compareFlowDefinitions } from './flowLifecycle'
-import { buildFlowTemplate, listFlowTemplates } from './flowTemplates'
+import { buildFlowStart, buildFlowTemplate, listFlowTemplates } from './flowTemplates'
+import { useFlowAssetBinding } from './useFlowAssetBinding'
 import { etlNumericValue, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
-import { canEditDefinition, createFileDagDefinition, createWorkflowDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, importWorkbenchQuery, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, httpSourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, validDataSourceRefText } from './flowDefinition'
+import { canEditDefinition, createFileDagDefinition, createWorkflowDagDefinition, cloneJson, draftPayload, emptyDraft, readDraft, importWorkbenchQuery, immutableBody, idempotencyKey, errorStatus, uncertainFailure, errorText, sourceFormats, httpSourceFormats, fileOutputFormat, fieldTypeDefaults, fieldTypes, fieldConstraintKeys, jdbcChainFields, availableChainStepKinds, chainFieldsAfter, stringActions, textActions, dateActions, dateFieldUnits, validTextConfig, validDateConfig, numberActions, numberRoundingModes, binaryNumberAction, validNumberConfig, validFileDagConfig, validPredicate, filterOperators, emptyChainStep, httpRetryPolicyId, validHttpRetry, validQualityPolicy, rejectTopologyAllowed, statefulChainStepKinds, sortDirections, sortNullOrders, aggregateFunctions, validSortConfig, validDedupConfig, validGroupByConfig, validateRunParameters, unboundAiRef, validDataSourceRefText } from './flowDefinition'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -1141,67 +1221,16 @@ function routeTab(editable = true) {
   const creating = route.name === 'FlowCreate'
   const requested = route.query?.tab
   const tab = workspaceTabs.includes(requested) && !(creating && historyKinds.includes(requested))
-    ? requested : creating ? 'settings' : 'design'
+    ? requested : creating && historyKinds.includes(requested) ? 'settings' : 'design'
   return !editable && ['design', 'settings'].includes(tab) ? 'definition' : tab
 }
+const actionsOpen = ref(false)
 const activeTab = ref(routeTab())
 const flowTemplates = computed(() => listFlowTemplates(t))
 const availableSecrets = ref([])
-const assetCatalogVisible = ref(false)
-const assetCatalogLoading = ref(false)
-const assetCatalogItems = ref([])
-const boundAssetIds = ref([])
-
-async function openAssetCatalog() {
-  assetCatalogVisible.value = true
-  assetCatalogLoading.value = true
-  try {
-    const { etlAssetApi } = await import('@/api/etlAsset')
-    const res = await etlAssetApi.catalog({ scopeType: 'GLOBAL' })
-    const raw = res?.data || res || {}
-    assetCatalogItems.value = Array.isArray(raw) ? raw : (Array.isArray(raw.items) ? raw.items : (Array.isArray(raw.records) ? raw.records : []))
-  } catch {
-    assetCatalogItems.value = []
-  } finally {
-    assetCatalogLoading.value = false
-  }
-}
-
-async function applyAssetToFlow(asset) {
-  if (!asset?.assetId) return
-  if (!boundAssetIds.value.includes(asset.assetId)) {
-    boundAssetIds.value.push(asset.assetId)
-  }
-  if (!form.description || !form.description.includes(asset.assetId)) {
-    const tag = `[asset:${asset.name}@v${asset.currentVersionNo || 1}]`
-    setField('description', form.description ? `${form.description} ${tag}` : tag)
-  }
-  if (flow.value?.id && flow.value?.latestVersionNo) {
-    try {
-      const { etlAssetApi } = await import('@/api/etlAsset')
-      await etlAssetApi.setFlowVersionRefs(flow.value.id, flow.value.latestVersionNo, boundAssetIds.value)
-    } catch {
-      // draft description already records the asset reference until published
-    }
-  }
-  notice.value = t('assets.appliedToFlow', { name: asset.name })
-  assetCatalogVisible.value = false
-}
-let secretsLoaded = false
-async function ensureDagSecretsLoaded() {
-  if (secretsLoaded || !userStore.isAdmin) return
-  try {
-    const loader = Object.prototype.hasOwnProperty.call(etlApi, 'listEtlSecrets') ? etlApi.listEtlSecrets : null
-    if (typeof loader !== 'function') return
-    const res = await loader({ scopeType: 'GLOBAL' })
-    availableSecrets.value = Array.isArray(res?.items) ? res.items : (Array.isArray(res?.records) ? res.records : (Array.isArray(res?.list) ? res.list : (Array.isArray(res) ? res : [])))
-    secretsLoaded = true
-  } catch {
-    availableSecrets.value = []
-  }
-}
 const tabList = ref(null)
 const selectedStage = ref('source')
+const linearDialogOpen = ref(false)
 
 async function selectTab(tab) {
   if (!workspaceTabs.includes(tab) || (!flow.value && historyKinds.includes(tab))
@@ -1210,6 +1239,11 @@ async function selectTab(tab) {
   const query = { ...route.query, tab }
   if (tab !== 'runs') delete query.run
   try { await router.replace({ query }) } catch { /* Keep the mounted editor available if navigation fails. */ }
+}
+async function focusActiveTab() {
+  // Wait for the dialog's post-render release of inert and its original focus.
+  await nextTick()
+  tabList.value?.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true })
 }
 async function navigateTab(event) {
   const directions = { ArrowRight: 1, ArrowLeft: -1, Home: 0, End: 0 }
@@ -1258,7 +1292,8 @@ function formatTime(value) {
 }
 function shortId(value) { return typeof value === 'string' ? `${value.slice(0, 8)}…` : '—' }
 function runDuration(run) {
-  const elapsed = run.resultSummary?.elapsedMillis ?? (run.startTime && run.endTime ? new Date(run.endTime) - new Date(run.startTime) : null)
+  // List and detail use the same clock; worker time excludes startup and finalization.
+  const elapsed = run.startTime && run.endTime ? new Date(run.endTime) - new Date(run.startTime) : run.resultSummary?.elapsedMillis
   return Number.isFinite(elapsed) && elapsed >= 0 ? t('jobs.workspace.durationValue', { seconds: (elapsed / 1000).toFixed(1) }) : '—'
 }
 function loadLinkedRun() {
@@ -1280,6 +1315,7 @@ const stages = ['source', 'mapping', 'sink']
 const chainKindKeys = { MAP: 'map', FILTER: 'filter', TYPE_CAST: 'typeCast', NULL_POLICY: 'nullPolicy', STRING: 'string', NUMBER: 'number', TEXT: 'text', DATE: 'date', ASSERT: 'assert', SORT: 'sort', DEDUP: 'dedup', GROUP_BY: 'groupBy' }
 const allowedChainStepKinds = computed(() => availableChainStepKinds(form.sourceKind, form.sinkKind))
 const hasRestrictedTransform = computed(() => form.chain.steps.some(step => ['STRING', 'NUMBER', 'TEXT', 'DATE', 'ASSERT'].includes(step.kind)))
+const hasRejectPolicy = computed(() => form.chain.enabled && form.chain.steps.some(step => step.kind === 'ASSERT' && step.config?.quality?.action === 'REJECT'))
 const stageKinds = computed(() => {
   const result = { source: form.sourceKind, mapping: 'MAP', sink: chainEnabled.value ? form.sinkKind : 'JDBC_SINK' }
   for (const step of form.chain.steps) result[`chain:${step.id}`] = step.kind
@@ -1409,7 +1445,11 @@ const versionComparison = computed(() => {
 // The endpoint caps the list, so the rendered row count is the number of reported changes.
 const schemaDiffChanges = computed(() => Array.isArray(schemaDiffPanel.result?.changes) ? schemaDiffPanel.result.changes : [])
 const schemaDiffIncompatible = computed(() => schemaDiffPanel.result?.verdict === 'INCOMPATIBLE')
-const editorLocked = computed(() => !userStore.canOperate || !loaded.value || !supported.value || loading.value || !!busy.value || !!pendingOperation.value || conflict.value || saveUnknown.value)
+const editorLocked = computed(() => !userStore.canOperate || !loaded.value || !supported.value || loading.value || !!busy.value || !!pendingOperation.value || conflict.value || saveUnknown.value || !!bindingId.value)
+const { assetCatalogVisible, assetCatalogLoading, assetCatalogItems, catalogError, bindingId, failedAssetId,
+  assetTarget, openAssetCatalog, applyAssetToFlow, resetAssetCatalog } = useFlowAssetBinding({ flow, form, editorLocked, currentScope, noticeMessage })
+const assetAction = row => failedAssetId.value === row.assetId ? t('dfDesign.retry')
+  : assetTarget.value ? t('dfDesign.bind') : t('dfDesign.addDraft')
 const isFileSource = computed(() => form.sourceKind === 'FILE_SOURCE')
 const isHttpSource = computed(() => form.sourceKind === 'HTTP_SOURCE')
 const isQuerySource = computed(() => form.sourceKind === 'JDBC_SOURCE' && form.source?.sourceMode === 'QUERY')
@@ -1423,6 +1463,7 @@ function bindingConnectionId(side) {
 }
 const bindingEntries = binding => Array.isArray(binding?.entries) ? binding.entries : []
 const shortHash = value => typeof value === 'string' ? value.slice(0, 12) : '—'
+function resolutionLabel(value) { return value === 'DATA_SOURCE_NAME' ? t('jobs.resolveByName') : value }
 const environmentLabel = computed(() => environment.value
   ? `${environment.value.name} (${environment.value.code})` : t('jobs.environment.unknown'))
 const validationEnvironmentMismatch = computed(() => {
@@ -1439,11 +1480,46 @@ const fileSinkError = computed(() => {
     ? t('jobs.fileOutput.invalid') : ''
 })
 const dagEnabled = computed(() => form.dag.enabled)
-watch(dagEnabled, enabled => {
-  if (enabled) void ensureDagSecretsLoaded()
-}, { immediate: true })
+watch([dagEnabled, loaded, () => userStore.isAdmin, () => userStore.sessionRevision, () => route.name, () => route.params.id],
+  async ([enabled, ready, admin], _previous, onCleanup) => {
+    availableSecrets.value = []
+    if (!enabled || !ready || !admin || !sessionReady()) return
+    const current = currentScope()
+    let stale = false
+    onCleanup(() => { stale = true })
+    try {
+      const res = await etlApi.listEtlSecrets({ scopeType: 'GLOBAL' })
+      if (stale || !current() || !userStore.isAdmin) return
+      availableSecrets.value = [res?.items, res?.records, res?.list, res].find(Array.isArray) || []
+    } catch { /* The optional selection list must not block editing the draft. */ }
+  })
 const dagInputValid = ref(true)
+const dagPendingInput = ref(false)
+// A route with a disconnected case is still a savable draft.
+const dagPublishValid = ref(true)
 const dagEditorKey = ref(0)
+const initialDagSelection = ref('')
+const workflowStarts = ['union', 'join', 'route', 'fanout', 'linear']
+const activeStart = ref('')
+const aiOriginal = shallowRef(null)
+const startLocked = computed(() => editorLocked.value || !!flow.value || !!fileBusy.value || !!pendingUpload.value || !!selectedFile.value)
+const missingStartField = computed(() => {
+  if (!dagEnabled.value || flow.value) return ''
+  const { nodes } = form.dag.definition
+  if (nodes.some(node => node.kind === 'JOIN' && node.config.keys?.some(pair => !pair.left?.trim() || !pair.right?.trim()))) return 'dfDagEntry.needKeys'
+  if (nodes.some(node => node.kind === 'ROUTE' && node.config.cases?.some(row => row.predicate?.field?.trim() === ''))) return 'dfDagEntry.needCondition'
+  return ''
+})
+const startHint = computed(() => {
+  if (!dagEnabled.value) return t('dfDagEntry.linearHint')
+  if (missingStartField.value) return t(missingStartField.value)
+  if (activeStart.value === 'union') return t('dfDagEntry.unionHint')
+  if (activeStart.value === 'fanout') return t('dfDagEntry.fanoutHint')
+  return ''
+})
+// Exclude title/notes: changing the starting layout keeps both. Other edits need confirmation.
+const startShape = () => stringifyEtlJson({ ...form, name: '', description: '' })
+let initialShape = ''
 const visibleStages = computed(() => chainEnabled.value
   ? ['source', ...form.chain.steps.map(step => `chain:${step.id}`), 'sink']
   : stages)
@@ -1458,6 +1534,21 @@ const stageLabel = stage => {
   if (!stage.startsWith('chain:')) return t(`jobs.stage.${stage}`)
   const index = chainStepIndex(stage)
   return t('jobs.chain.node', { number: index + 1, kind: chainKindLabel(form.chain.steps[index]?.kind) })
+}
+// Project the existing stage order, without changing saved node identities or topology.
+const linearNodes = computed(() => visibleStages.value.map(id => ({
+  id, kind: stageKinds.value[id], label: stageLabel(id), summary: stageSummary(id)
+})))
+const linearEdges = computed(() => visibleStages.value.slice(1).map((target, index) => ({
+  id: `linear-${target}`, source: visibleStages.value[index], sourcePort: 'out', target, targetPort: 'in'
+})))
+function selectStage(id) {
+  if (activeTab.value !== 'design' || dagEnabled.value || !visibleStages.value.includes(id)) return false
+  selectedStage.value = id
+  return true
+}
+function openById(id) {
+  if (selectStage(id)) linearDialogOpen.value = true
 }
 const chainInputFields = index => {
   let fields = chainSourceFields.value.map(cloneJson)
@@ -1579,15 +1670,26 @@ function assertionActions(stepIndex) {
   if (rejectTopologyAllowed(form) || form.chain.steps[stepIndex]?.config?.quality?.action === 'REJECT') actions.push('REJECT')
   return actions
 }
+function qualityHint(step) {
+  if (step.config.quality?.action !== 'REJECT') return t('jobs.chain.qualityHint')
+  return t(form.sinkKind === 'JDBC_SINK' ? 'dfDesign.jdbcRejectHint' : 'jobs.chain.rejectHint')
+}
 const chainQualityErrors = computed(() => form.chain.steps.map(step => {
   if (step.kind !== 'ASSERT' || !('quality' in step.config)) return ''
   if (!validQualityPolicy(step.config.quality)) return t('jobs.chain.qualityInvalid')
-  return step.config.quality.action === 'REJECT' && !rejectTopologyAllowed(form) ? t('jobs.chain.rejectTopology') : ''
+  if (step.config.quality.action !== 'REJECT' || rejectTopologyAllowed(form)) return ''
+  return t(form.sinkKind === 'JDBC_SINK' ? 'dfDesign.jdbcRejectTopology' : 'jobs.chain.rejectTopology')
 }))
-const chainDraftError = computed(() => chainStringErrors.value.find(Boolean) || chainNumberErrors.value.find(Boolean)
-  || chainDateErrors.value.find(Boolean) || chainQualityErrors.value.find(Boolean)
-  || chainStatefulErrors.value.find(Boolean)
-  || form.chain.steps.map((_step, index) => predicateJsonError(index)).find(Boolean) || queryParameterError.value || '')
+const chainIssue = computed(() => {
+  for (const errors of [chainStringErrors, chainNumberErrors, chainDateErrors, chainQualityErrors, chainStatefulErrors]) {
+    const index = errors.value.findIndex(Boolean)
+    if (index >= 0) return { stage: `chain:${form.chain.steps[index].id}`, message: errors.value[index] }
+  }
+  const index = form.chain.steps.findIndex((_step, i) => predicateJsonError(i))
+  if (index >= 0) return { stage: `chain:${form.chain.steps[index].id}`, message: predicateJsonError(index) }
+  return queryParameterError.value ? { stage: 'source', message: queryParameterError.value } : null
+})
+const chainDraftError = computed(() => chainIssue.value?.message || '')
 // This Element Plus version forwards these ARIA attributes to its wrapper, not its combobox.
 function syncChainRuleAria(element, { value }) {
   const input = element.querySelector('input')
@@ -1601,22 +1703,17 @@ const vHttpRetryAria = vStringRuleAria
 const vQualityAria = vStringRuleAria
 const qualityVisibilityCleanup = new WeakMap()
 function revealQualityLabel(element, input) {
-  const main = element.closest('.app-main')
-  const heading = element.closest('.flow-designer')?.querySelector('.designer-heading')
+  const content = element.closest('.node-config-content')
   const label = input.closest('.el-form-item')?.querySelector('label')
-  if (!main || !heading || !label) return
-  const bounds = main.getBoundingClientRect()
+  if (!content || !label) return
+  const { top, bottom } = content.getBoundingClientRect()
   const field = input.getBoundingClientRect()
-  const top = Math.max(bounds.top, heading.getBoundingClientRect().bottom)
-  // Reflow may move a visible input's label behind the sticky toolbar. Restore
-  // that label only; offscreen or toolbar-covered, unfocused fields must not
-  // pull the user's scroll position away from the control they are using.
-  if (field.width <= 0 || field.top < bounds.top || field.bottom > bounds.bottom) return
+  // Only scroll the dialog. A hidden or unfocused offscreen field should never
+  // pull the canvas or a different part of the form into view during reflow.
+  if (field.width <= 0 || field.bottom > bottom) return
   if (input !== input.ownerDocument.activeElement && field.top < top) return
   const labelTop = label.getBoundingClientRect().top
-  // Scroll offsets round to CSS pixels; keep the entire fractional label above
-  // the toolbar edge instead of leaving its first half pixel covered.
-  if (labelTop < top) main.scrollBy({ top: Math.floor(labelTop - top) - 1, behavior: 'instant' })
+  if (labelTop < top) content.scrollBy({ top: Math.floor(labelTop - top) - 1, behavior: 'instant' })
 }
 const vQualityVisibility = {
   mounted(element) {
@@ -1626,8 +1723,8 @@ const vQualityVisibility = {
       for (const input of element.querySelectorAll('input')) revealQualityLabel(element, input)
     })
     observer?.observe(element)
-    const heading = element.closest('.flow-designer')?.querySelector('.designer-heading')
-    if (heading) observer?.observe(heading)
+    const content = element.closest('.node-config-content')
+    if (content) observer?.observe(content)
     qualityVisibilityCleanup.set(element, () => {
       observer?.disconnect()
       element.removeEventListener('focusin', focus)
@@ -1685,7 +1782,7 @@ function schemaError(fields, http = false) {
 const fileSchemaError = computed(() => isFileSource.value && !dagEnabled.value && supported.value ? schemaError(form.fileSource.fields) : '')
 const sourceSchemaError = computed(() => !supported.value || dagEnabled.value || !isExplicitSource.value ? '' : schemaError(explicitSource.value.fields, isHttpSource.value))
 const httpDraftError = computed(() => {
-  if (!isHttpSource.value || !supported.value) return ''
+  if (!isHttpSource.value || dagEnabled.value || !supported.value) return ''
   if (httpRetryEnabled.value && !validHttpRetry(form.httpSource.retry)) return t('jobs.http.retryInvalid')
   if (!draftBody.value) return t('jobs.http.schemaShapeInvalid')
   if (form.httpSource.url.length > 4096) return t('jobs.http.urlInvalid')
@@ -1693,16 +1790,56 @@ const httpDraftError = computed(() => {
   if ('maxPages' in form.httpSource && (!Number.isSafeInteger(form.httpSource.maxPages) || form.httpSource.maxPages < 1 || form.httpSource.maxPages > 100)) return t('jobs.http.maxPagesInvalid')
   return ''
 })
-const httpPreflightError = computed(() => !isHttpSource.value ? '' : httpDraftError.value
+const httpPreflightError = computed(() => !isHttpSource.value || dagEnabled.value ? '' : httpDraftError.value
   || (!form.httpSource.url.trim() ? t('jobs.http.urlRequired') : '') || sourceSchemaError.value)
+const linearSinkId = computed(() => flow.value?.definition.nodes.find(n => n.kind === 'JDBC_SINK')?.id || 'sink')
+const linearSinkDialect = computed(() => (resolvedDataSources.sink ?? sources.value.find(source => source.id === form.sink.dataSourceId))?.dbType?.toUpperCase())
+const targetFieldNames = computed(() => chainEnabled.value ? chainOutputFields.value.map(field => field.name) : form.mappings.map(row => row.target))
+const creationIssue = computed(() => {
+  if (dagEnabled.value) {
+    for (const node of form.dag.definition.nodes) {
+      if (node.kind !== 'JDBC_SINK' || !node.config?.tableCreation) continue
+      const dialect = sources.value.find(source => source.id === node.config.dataSourceId)?.dbType?.toUpperCase()
+      const issue = tableCreationError(node.config, dialect)
+      if (issue) return issue
+    }
+    return ''
+  }
+  return isFileSink.value ? '' : tableCreationError(form.sink, linearSinkDialect.value)
+})
+const linearIssue = computed(() => {
+  if (creationIssue.value) return { stage: 'sink', message: t(creationIssue.value) }
+  if (chainIssue.value) return visibleStages.value.includes(chainIssue.value.stage) ? chainIssue.value : { stage: 'source', message: chainDraftError.value }
+  if (fileSinkError.value) return { stage: 'sink', message: fileSinkError.value }
+  const message = fileError.value || httpPreflightError.value || sourceSchemaError.value
+    || (pendingUpload.value && t(pendingUpload.value.blocked ? 'jobs.file.conflict' : 'jobs.file.unknown'))
+    || (selectedFile.value && t('dfDagEntry.pendingFile'))
+  return message ? { stage: 'source', message } : null
+})
 const sourceColumns = computed(() => isExplicitSource.value
   ? explicitSource.value.fields.filter(field => field.name?.trim() && fileFieldTypes.includes(field.type)).map(field => ({ columnName: field.name, typeName: field.type, nullable: field.nullable }))
   : isQuerySource.value ? queryProjectionFields.value.map(field => ({ columnName: field.name, typeName: field.type, nullable: field.nullable }))
     : metadata.source.columns)
 // Unknown upload results block every source kind until the original file/key is reconciled.
-const fileDraftBlocked = computed(() => !!fileBusy.value || !!pendingUpload.value || !!fileSinkError.value || (dagEnabled.value && (!dagInputValid.value || !!selectedFile.value)) || (isFileSource.value && (!!selectedFile.value || !!fileSchemaError.value)))
-const mappingLocked = computed(() => editorLocked.value || (isQuerySource.value ? !sourceColumns.value.length : (isExplicitSource.value ? !!sourceSchemaError.value : metadata.source.loading) || metadata.sink.loading || !sourceColumns.value.length || !metadata.sink.columns.length))
-const canValidate = computed(() => !editorLocked.value && !fileDraftBlocked.value && !chainDraftError.value && !!draftBody.value && !!flow.value && !dirty.value)
+const fileDraftBlocked = computed(() => !!creationIssue.value || !!fileBusy.value || !!pendingUpload.value || !!fileSinkError.value || (dagEnabled.value && (!dagInputValid.value || !!selectedFile.value || !!missingStartField.value)) || (isFileSource.value && (!!selectedFile.value || !!fileSchemaError.value)))
+const mappingLocked = computed(() => editorLocked.value || !sourceColumns.value.length || (!isQuerySource.value && (
+  (isExplicitSource.value ? !!sourceSchemaError.value : metadata.source.loading)
+  || (!form.sink.tableCreation && (metadata.sink.loading || !metadata.sink.columns.length)))))
+const canValidate = computed(() => !editorLocked.value && !fileDraftBlocked.value && !chainDraftError.value
+  && (!dagEnabled.value || dagPublishValid.value) && !!draftBody.value && !!flow.value && !dirty.value)
+const preflightHint = computed(() => {
+  if (canValidate.value || editorLocked.value) return undefined
+  if (fileDraftBlocked.value || chainDraftError.value || (dagEnabled.value && !dagPublishValid.value)) return t('jobs.preflightCheckFirst')
+  return t('jobs.preflightSaveFirst')
+})
+const tableActions = useTargetTable({ flow, environment, userStore, currentScope, busy, operationError, noticeMessage,
+  ready: computed(() => activeTab.value === 'design' && canValidate.value && !dagPendingInput.value),
+  invalidateChecks() {
+    validation.value = null
+    clearVersionRevalidation()
+    clearSchemaDiff()
+  }
+})
 const canPublish = computed(() => canValidate.value && !httpPreflightError.value && validation.value?.valid === true
   && validation.value.draftRevision === flow.value.revision && validation.value.fingerprint === fingerprint.value
   && !!environment.value?.code && !validationEnvironmentMismatch.value)
@@ -1726,7 +1863,13 @@ const redactUrlText = value => {
 }
 const pretty = value => stringifyEtlJson(value, (key, item) => key === 'url' && typeof item === 'string'
   ? t('jobs.http.urlRedacted') : typeof item === 'string' ? redactUrlText(item) : item, 2)
-const diagnosticText = (error, fallback) => redactUrlText(errorText(error, fallback))
+function diagnosticText(error, fallback) {
+  const detail = redactUrlText(errorText(error, fallback))
+  const key = error?.response?.data?.messageKey || error?.payload?.messageKey || error?.messageKey
+  const code = typeof key === 'string' && key.startsWith('etl.error.') ? key.slice(10) : detail.split('\n')[0]
+  return /^ETL_TABLE_[A-Z_]+$/.test(code) && te(`dfTableCreation.${code}`)
+    ? `${t(`dfTableCreation.${code}`)} (${code})${detail.includes('\n') ? detail.slice(detail.indexOf('\n')) : ''}` : detail
+}
 
 /** A→B→A session changes are distinguished by sessionRevision, not just the token. */
 function currentScope() {
@@ -1854,6 +1997,7 @@ function assertFlow(result, expectedId) {
     || !Number.isInteger(result.revision) || !result.definition) throw new Error(t('jobs.invalidResponse'))
 }
 function applyFlow(result) {
+  aiOriginal.value = null
   hydrating = true
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
   Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
@@ -1880,6 +2024,7 @@ function hydrateWorkbenchDraft() {
     const imported = importWorkbenchQuery(JSON.parse(raw))
     hydrating = true
     Object.assign(form, imported)
+    activeStart.value = ''
     activeTab.value = 'design'
     selectedStage.value = 'source'
     hydrating = false
@@ -1889,6 +2034,8 @@ function hydrateWorkbenchDraft() {
 }
 async function initialize() {
   ++epoch
+  aiOriginal.value = null
+  resetAssetCatalog()
   activeTab.value = routeTab()
   selectedStage.value = 'source'
   invalidateFileWork(true)
@@ -1898,7 +2045,15 @@ async function initialize() {
   rawDefinition.value = null
   Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
   Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
-  Object.assign(form, emptyDraft())
+  const creating = route.name === 'FlowCreate' && !route.params.id
+  Object.assign(form, creating ? buildFlowStart() : emptyDraft())
+  activeStart.value = creating ? 'union' : ''
+  initialDagSelection.value = ''
+  initialShape = creating ? startShape() : ''
+  dagInputValid.value = true
+  dagPendingInput.value = false
+  dagEditorKey.value++
+  queryParameterError.value = ''
   baseline.value = fingerprint.value
   supported.value = true
   loadError.value = operationError.value = ''
@@ -2028,10 +2183,15 @@ async function loadMetadata(side) {
   if (!connectionId) return
   metadata[side].loading = true
   try {
+    const tableList = selected.schema ? getSourceTables(connectionId, selected.schema) : Promise.resolve([])
+    const columnsForTable = () => getSourceColumns(connectionId, selected.schema, selected.table)
+    // A manually typed target may not exist yet. Catalogue results are hints,
+    // never authorization to create. Existing-only metadata stays concurrent.
     const [schemas, tables, columns] = await Promise.all([
-      getSourceSchemas(connectionId),
-      selected.schema ? getSourceTables(connectionId, selected.schema) : Promise.resolve([]),
-      selected.schema && selected.table ? getSourceColumns(connectionId, selected.schema, selected.table) : Promise.resolve([])
+      getSourceSchemas(connectionId), tableList,
+      !selected.schema || !selected.table ? [] : !selected.tableCreation ? columnsForTable()
+        : tableList.then(items => active() && items.some(item => item.tableName === selected.table
+          && (item.schema == null || item.schema === selected.schema)) ? columnsForTable() : [])
     ])
     if (!active()) return
     if (!Array.isArray(schemas) || !Array.isArray(tables) || !Array.isArray(columns)
@@ -2138,6 +2298,7 @@ function changeSinkKind(kind) {
   if (editorLocked.value || !chainEnabled.value || !['JDBC_SINK', 'FILE_SINK'].includes(kind)
     || kind === form.sinkKind) return
   form.sinkKind = kind
+  if (kind === 'FILE_SINK') delete form.sink.tableCreation
   validation.value = null
   metadataRequest.sink++
   Object.assign(metadata.sink, newMetadata())
@@ -2146,19 +2307,42 @@ function changeSinkKind(kind) {
 function createFileDag() {
   if (editorLocked.value || !sessionReady() || flow.value || !isFileSource.value || chainEnabled.value
     || form.mappings.length || fileBusy.value || pendingUpload.value || selectedFile.value) return
+  activeStart.value = ''
+  initialDagSelection.value = ''
   form.dag = { enabled: true, definition: createFileDagDefinition(form.fileSource, form.sink) }
   dagInputValid.value = true
+  dagPendingInput.value = false
   dagEditorKey.value++
 }
+const workflowConversion = computed(() => {
+  if (dagEnabled.value || !userStore.canOperate) return {}
+  if (hasRejectPolicy.value) return { error: t('dfDesign.rejectLinearOnly') }
+  if (chainDraftError.value) return { error: chainDraftError.value }
+  try {
+    return { definition: createWorkflowDagDefinition(form) }
+  } catch (error) {
+    const key = error instanceof TypeError && error.message.startsWith('dfDagLogic.')
+      ? error.message : 'dfDagEntry.cannotConvert'
+    return { error: t(key) }
+  }
+})
 function convertToWorkflowDag() {
   if (editorLocked.value || !sessionReady() || dagEnabled.value || fileBusy.value || pendingUpload.value || selectedFile.value) return
-  form.dag = { enabled: true, definition: createWorkflowDagDefinition(form) }
+  const { definition, error } = workflowConversion.value
+  if (error || !definition) return
+  operationError.value = ''
+  form.dag = { enabled: true, definition }
+  activeStart.value = ''
+  initialDagSelection.value = definition.nodes.at(-1)?.id || ''
+  noticeMessage.value = { key: 'dfDagEntry.branchAdded' }
   dagInputValid.value = true
+  dagPendingInput.value = false
   dagEditorKey.value++
   if (!sources.value.length && userStore.canOperate) void loadSources()
 }
 function updateDagDefinition(definition) {
   if (editorLocked.value || fileBusy.value || pendingUpload.value || selectedFile.value || !sessionReady() || !dagEnabled.value) return
+  if (activeStart.value && stringifyEtlJson(form.dag.definition.edges) !== stringifyEtlJson(definition.edges)) activeStart.value = ''
   form.dag.definition = cloneJson(definition)
 }
 function toggleChain(enabled) {
@@ -2194,7 +2378,7 @@ function defaultStatefulStep(step, index) {
   }
   return step
 }
-function addChainStep(kind = 'MAP') {
+function addChainStep(kind = 'MAP', configure = false) {
   if (!chainEditable() || form.chain.steps.length >= 16 || !allowedChainStepKinds.value.includes(kind)) return
   const index = form.chain.steps.length
   const step = emptyChainStep(kind, index + 1)
@@ -2202,7 +2386,8 @@ function addChainStep(kind = 'MAP') {
   if (kind === 'TYPE_CAST') step.config.fields = defaultTypeCastFields(index)
   defaultStatefulStep(step, index)
   form.chain.steps.push(step)
-  selectedStage.value = `chain:${step.id}`
+  if (configure) openById(`chain:${step.id}`)
+  else if (!linearDialogOpen.value) selectedStage.value = `chain:${step.id}`
 }
 function removeChainStep(index) {
   if (!chainEditable() || form.chain.steps.length <= 1 || !Number.isInteger(index)
@@ -2789,7 +2974,13 @@ async function submitFileUpload(pending, current, signal, retry = false) {
     if (retry && [401, 403].includes(errorStatus(error))) return
     if (uncertainFailure(error) || errorStatus(error) === 409 || retry) {
       if (errorStatus(error) === 409) pendingUpload.value = Object.freeze({ ...pending, blocked: true })
-      await inspectPendingUpload(pendingUpload.value, current, signal)
+      const diagnostic = fileError.value
+      const outcome = await inspectPendingUpload(pendingUpload.value, current, signal)
+      // A failed status lookup neither explains nor disproves the original timeout.
+      if (outcome === 'unknown' && current() && diagnostic !== fileError.value
+        && ([408, 504].includes(errorStatus(error)) || ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code))) {
+        fileError.value = `${diagnostic}\n${fileError.value}`
+      }
     } else pendingUpload.value = null
   }
 }
@@ -2927,6 +3118,24 @@ function changeDataSource(side, value) {
   metadata[side].schemas = metadata[side].tables = []
   void loadMetadata(side)
 }
+function changeTableCreation(policy) {
+  if (editorLocked.value || isFileSink.value || dagEnabled.value) return
+  const hadPolicy = !!form.sink.tableCreation
+  setTableCreation(form.sink, policy)
+  if (hadPolicy !== !!policy) void loadMetadata('sink')
+}
+// A new table has no column catalogue. Preserve aliases and avoid issuing a
+// request (or clearing a mapping) on each keystroke of the target name.
+function typeTargetName(key, value) {
+  if (editorLocked.value || !form.sink.tableCreation || value === form.sink[key]) return
+  metadataRequest.sink++
+  Object.assign(metadata.sink, { columns: [], loading: false, error: '' })
+  if (key === 'schema') {
+    form.sink.table = ''
+    metadata.sink.tables = []
+  }
+  form.sink[key] = value
+}
 function changeSchema(side, value) {
   if (editorLocked.value || (side === 'source' && isExplicitSource.value) || value === form[side].schema) return
   clearSelection(side)
@@ -2948,7 +3157,12 @@ function columnUsed(index, key, name) { return key === 'target' && form.mappings
 function addMapping() { if (!mappingLocked.value) form.mappings.push({ source: '', target: '' }) }
 function removeMapping(index) { if (!editorLocked.value) form.mappings.splice(index, 1) }
 function updateMapping(index, key, value) {
-  if (mappingLocked.value || !form.mappings[index] || columnUsed(index, key, value)) return
+  if (mappingLocked.value || !form.mappings[index]) return
+  if (key === 'target' && form.sink.tableCreation && typeof value === 'string') {
+    form.mappings[index].target = value
+    return
+  }
+  if (columnUsed(index, key, value)) return
   const candidates = key === 'source' ? sourceColumns.value : metadata.sink.columns
   if (isQuerySource.value && key === 'source' && typeof value === 'string' && value.trim()) {
     form.mappings[index][key] = value
@@ -3585,28 +3799,129 @@ function handleKeydown(event) {
   if (!(event.ctrlKey || event.metaKey) || String(event.key || '').toLowerCase() !== 's') return
   event.preventDefault()
   if (!userStore.canOperate || !loaded.value || !supported.value) return
-  if (editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
+  if (assetCatalogVisible.value || editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
   void saveDraft()
 }
-function applyFlowTemplate(templateId) {
-  if (flow.value || editorLocked.value) return
-  const draft = buildFlowTemplate(templateId, t)
-  if (!draft) return
-  Object.assign(form, draft)
-  activeTab.value = 'design'
-  noticeMessage.value = { key: 'jobs.templates.applied', params: { name: draft.name } }
+function chooseStart(id) {
+  if (activeStart.value === id || !workflowStarts.includes(id)) return
+  return replaceNewDraft(buildFlowStart(id), id)
 }
-const pipelineCanvasNodes = computed(() => visibleStages.value.map(stage => ({
-  id: stage,
-  kind: stageKinds.value[stage] || stage.toUpperCase(),
-  label: stageLabel(stage),
-  summary: stageSummary(stage)
-})))
-const pipelineCanvasEdges = computed(() => visibleStages.value.slice(0, -1).map((stage, index) => ({
-  id: `pipe_${index}`,
-  source: stage,
-  target: visibleStages.value[index + 1]
-})))
+function applyFlowTemplate(templateId) {
+  return replaceNewDraft(buildFlowTemplate(templateId, t))
+}
+async function replaceNewDraft(draft, start = '') {
+  if (!draft || startLocked.value || !sessionReady()) return
+  const current = currentScope()
+  const revision = editRevision
+  // Invalid text in the child may never reach the model. A missing key in an untouched
+  // JOIN starter is not such an edit: the initial definition itself is already incomplete.
+  if (startShape() !== initialShape || dagPendingInput.value || chainDraftError.value || (!start && (form.name || form.description))) {
+    try {
+      await ElMessageBox.confirm(t(start ? 'dfDagEntry.replaceGraph' : 'dfDagEntry.replaceTemplate'), t('dfDagEntry.replaceTitle'), {
+        type: 'warning', confirmButtonText: t('dfDagEntry.replace'), cancelButtonText: t('common.cancel')
+      })
+    } catch { return }
+    if (!current() || editRevision !== revision || startLocked.value) return
+  }
+  if (start) {
+    draft.name = form.name
+    draft.description = form.description
+  }
+  aiOriginal.value = null
+  installGraphDraft(draft, start)
+  if (!start) noticeMessage.value = { key: 'jobs.templates.applied', params: { name: draft.name } }
+}
+function installGraphDraft(draft, start) {
+  invalidateFileWork(true)
+  for (const side of ['source', 'sink']) {
+    metadataRequest[side]++
+    Object.assign(metadata[side], newMetadata())
+    resetResolvedDataSource(side)
+  }
+  Object.keys(predicateJsonDrafts).forEach(key => { delete predicateJsonDrafts[key] })
+  Object.keys(qualityLimitDrafts).forEach(key => { delete qualityLimitDrafts[key] })
+  queryParameterError.value = ''
+  operationError.value = ''
+  linearDialogOpen.value = false
+  selectedStage.value = 'source'
+  dagInputValid.value = true
+  dagPendingInput.value = false
+  dagEditorKey.value++
+  Object.assign(form, draft)
+  activeStart.value = start
+  initialDagSelection.value = draft.dag.definition?.nodes.find(node =>
+    (start === 'join' && node.kind === 'JOIN') || (start === 'route' && node.kind === 'ROUTE'))?.id || ''
+  initialShape = start ? startShape() : ''
+  if (activeTab.value !== 'design') void selectTab('design')
+}
+
+// Keep the original editor model in this component only, never on the bridge or on disk.
+// An invalid child input has no lossless model equivalent, so it cannot be replaced.
+const canFillAi = computed(() => !editorLocked.value && !fileBusy.value && !pendingUpload.value
+  && !selectedFile.value && !dagPendingInput.value && !queryParameterError.value && !chainDraftError.value
+  && !linearDialogOpen.value && !assetCatalogVisible.value && !runParameterDialog.open && !runtimeRefreshing.value)
+function aiPageSnapshot() {
+  const current = flow.value
+  const run = activeTab.value === 'runs' && userStore.canOperate && details.runs?.flowId === current?.id ? details.runs : null
+  const stamp = JSON.stringify([epoch, editRevision, userStore.sessionRevision, userStore.userInfo?.id, userStore.userRole,
+    route.name, route.params.id, activeTab.value, current?.revision, environment.value?.code, canFillAi.value,
+    run?.id, run?.executionGeneration, run?.status, dagEditorKey.value])
+  return {
+    stamp, canApply: canFillAi.value && sessionReady() && (aiOriginal.value?.depth ?? 0) < 10,
+    ...(current ? { flowId: current.id, revision: current.revision } : {}),
+    ...(run?.id && run.executionGeneration > 0 ? { runId: run.id, generation: run.executionGeneration } : {})
+  }
+}
+function applyAiWorkflow(proposal, stamp) {
+  if (disposed || !sessionReady() || !canFillAi.value || proposal?.type !== 'WORKFLOW' || aiPageSnapshot().stamp !== stamp) return false
+  const graph = proposal.definition
+  if (!canEditDefinition(graph) || graph.protocolVersion !== 2 || graph.parameters?.length) return false
+  const allowed = ['JDBC_SOURCE', 'JDBC_SINK', 'JOIN', 'UNION_ALL', 'MAP', 'ROUTE']
+  // EtlChainContract.sinkDefaults normalizes each target before the proposal crosses the wire.
+  const defaults = { batchSize: 200, maxRows: 10000, timeoutSeconds: 300, maxValueBytes: 65536, writeMode: 'INSERT' }
+  for (const { kind, config } of graph.nodes) {
+    if (!allowed.includes(kind) || !config || 'tableCreation' in config || 'dataSourceId' in config) return false
+    if (!kind.startsWith('JDBC_')) continue
+    if (!unboundAiRef(config.dataSourceRef)) return false
+    for (const [key, value] of Object.entries(config)) {
+      if (['dataSourceRef', 'schema', 'table'].includes(key)) continue
+      if (kind !== 'JDBC_SINK' || !Object.hasOwn(defaults, key) || value !== defaults[key]) return false
+    }
+  }
+  const draft = readDraft({ name: form.name, description: form.description, definition: graph })
+  if (!draft.dag.enabled || aiPageSnapshot().stamp !== stamp) return false
+  // Keep every unsaved predecessor. Refuse further fills instead of silently evicting a draft.
+  const previous = aiOriginal.value
+  if ((previous?.depth ?? 0) >= 10) return false
+  const original = { draft: cloneJson(form), start: activeStart.value, initialShape, current: currentScope(),
+    previous, depth: (previous?.depth ?? 0) + 1 }
+  installGraphDraft(draft, '')
+  aiOriginal.value = { ...original, installedShape: stringifyEtlJson(form) }
+  noticeMessage.value = { key: 'dfAi.workflowApplied' }
+  return true
+}
+async function restoreBeforeAi() {
+  const original = aiOriginal.value
+  if (!original?.current() || !canFillAi.value) return
+  const stamp = aiPageSnapshot().stamp
+  if (original.installedShape !== stringifyEtlJson(form)) {
+    try { await ElMessageBox.confirm(t('dfAi.undoConfirm'), t('dfAi.undoWorkflow'), { type: 'warning' }) } catch { return }
+    if (original !== aiOriginal.value || !original.current() || stamp !== aiPageSnapshot().stamp || !canFillAi.value) return
+  }
+  aiOriginal.value = original.previous
+  installGraphDraft(original.draft, original.start)
+  initialShape = original.initialShape
+  if (!dagEnabled.value && !isQuerySource.value) {
+    if (!isExplicitSource.value) void loadMetadata('source')
+    if (!isFileSink.value) void loadMetadata('sink')
+  }
+}
+let unregisterAi
+onMounted(() => {
+  unregisterAi = registerAiPage({ snapshot: aiPageSnapshot, apply: applyAiWorkflow })
+})
+onBeforeUnmount(() => { unregisterAi?.(); aiOriginal.value = null })
+
 async function checkDraftContract() {
   if (busy.value || editorLocked.value || fileDraftBlocked.value || !!chainDraftError.value) return
   busy.value = 'draftCheck'
@@ -3643,7 +3958,13 @@ watch(form, () => {
 watch(() => artifactRunKey(details.runs), clearArtifactState, { flush: 'sync' })
 // Selection belongs to the workspace. Reordering or switching tabs must not mutate the definition.
 watch(visibleStages, values => {
-  if (!values.includes(selectedStage.value)) selectedStage.value = values[0] || 'source'
+  if (!values.includes(selectedStage.value)) {
+    linearDialogOpen.value = false
+    selectedStage.value = values[0] || 'source'
+  }
+}, { flush: 'sync' })
+watch([activeTab, dagEnabled, loaded], ([tab, dag, ready]) => {
+  if (tab !== 'design' || dag || !ready) linearDialogOpen.value = false
 }, { flush: 'sync' })
 watch(() => [route.query?.tab, route.query?.run], () => {
   activeTab.value = routeTab(supported.value)
@@ -3667,15 +3988,16 @@ onBeforeUnmount(() => { disposed = true; epoch++; clearArtifactState(); invalida
 
 <style scoped>
 /* The editor keeps one mounted form so tab and node changes retain pending input. */
-.flow-designer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.flow-designer { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; width: 100%; }
 .designer-heading, .history-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-.designer-heading { position: sticky; top: -16px; z-index: 10; min-height: 68px; padding: 12px 0; background: var(--workbench-page); border-bottom: 1px solid var(--workbench-border); }
+.designer-heading { position: sticky; top: -16px; z-index: 10; min-height: 54px; padding: 6px 0; gap: 6px 12px; background: var(--workbench-page); border-bottom: 1px solid var(--workbench-border); }
 .designer-identity { min-width: 0; flex: 1 1 200px; }
-h1 { margin: 0; font-size: 20px; line-height: 1.35; overflow-wrap: anywhere; }
+h1 { margin: 0; font-size: 18px; line-height: 1.35; overflow-wrap: anywhere; }
 h2 { font-size: var(--workbench-font-section); display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); font-weight: 400; }
 .field-hint { color: var(--workbench-text-muted); margin-top: 8px; overflow-wrap: anywhere; line-height: 1.6; font-size: 12px; }
-.designer-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.designer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.designer-actions :deep(.el-button) { padding-inline: 12px; }
 .designer-actions :deep(.el-button + .el-button) { margin-left: 0; }
 .template-option { display: flex; flex-direction: column; gap: 2px; line-height: 1.35; padding: 2px 0; }
 .template-desc { font-size: 12px; color: var(--workbench-text-muted); }
@@ -3683,11 +4005,24 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .environment-badge { padding: 1px 8px; border: 1px solid var(--workbench-border); border-radius: 999px; background: var(--workbench-panel-muted); color: var(--workbench-text-regular); overflow-wrap: anywhere; }
 .environment-error { color: var(--el-color-danger); overflow-wrap: anywhere; }
 .workspace-tabs { display: flex; gap: 24px; min-width: 0; overflow-x: auto; border-bottom: 1px solid var(--workbench-border); }
-.workspace-tabs button { flex-shrink: 0; padding: 10px 2px; background: transparent; color: var(--workbench-text-muted); border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
+.workspace-tabs button { flex-shrink: 0; padding: 7px 2px; background: transparent; color: var(--workbench-text-muted); border: 0; border-bottom: 2px solid transparent; cursor: pointer; }
 .workspace-tabs button[aria-selected="true"] { border-bottom-color: var(--workbench-accent); color: var(--workbench-accent); font-weight: 600; }
 .workspace-tabs button:disabled { opacity: .5; cursor: default; }
 .workspace-tabs button:focus-visible { outline-offset: -3px; }
-.flow-designer > .el-form { display: grid; gap: 12px; min-width: 0; }
+.flow-designer > .el-form { display: block; width: 100%; min-width: 0; }
+.workflow-start { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin-bottom: 6px; padding: 6px 10px; border: 1px solid var(--workbench-border); background: var(--workbench-panel); border-radius: 6px; }
+.workflow-name { display: flex; align-items: center; gap: 8px; flex: 1 1 246px; min-width: 0; white-space: nowrap; }
+.workflow-name :deep(.el-input) { min-width: 0; }
+.workflow-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.workflow-options > span { color: var(--workbench-text-muted); font-size: 13px; }
+.workflow-options button { cursor: pointer; border: 1px solid var(--workbench-control-border); border-radius: 5px; padding: 6px 10px; font: inherit; font-size: 13px; color: var(--workbench-text); background: var(--workbench-panel); }
+.workflow-options button:hover:not(:disabled), .workflow-options button[aria-pressed="true"] { border-color: var(--workbench-accent); background: var(--workbench-accent-soft); color: var(--workbench-accent); }
+.workflow-options button[aria-pressed="true"] { font-weight: 600; }
+.workflow-options button:focus-visible { outline: 2px solid var(--workbench-accent); outline-offset: 2px; }
+.workflow-options button:disabled { opacity: .6; cursor: not-allowed; }
+.workflow-help[open] { flex-basis: 100%; }
+.workflow-help summary, .pipeline-index summary { cursor: pointer; color: var(--workbench-text-muted); font-size: 13px; padding-block: 5px; }
+.workflow-hint { flex-basis: 100%; margin: 0; color: var(--workbench-text-regular); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .flow-designer :deep(.el-card) { border-radius: 6px; }
 .flow-designer :deep(.el-card__header) { padding: 12px 16px; background: var(--workbench-panel); }
 .capability-help { margin-top: 16px; padding: 12px 16px; border: 1px solid var(--workbench-border); border-radius: 6px; }
@@ -3700,25 +4035,30 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .run-steps { margin-block: 20px; }
 .draft-basics { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; max-width: 760px; }
 .draft-basics :deep(.el-form-item) { margin-bottom: 0; }
-.design-panel, .pipeline-workspace { min-width: 0; }
-.pipeline-workspace { display: grid; grid-template-columns: minmax(250px, .85fr) minmax(400px, 1.4fr); align-items: start; gap: 12px; }
-.pipeline-canvas { position: sticky; top: 76px; min-width: 0; min-height: min(530px, calc(100dvh - 180px)); max-height: calc(100dvh - 180px); overflow: auto; border: 1px solid var(--workbench-border); border-radius: 6px; background-color: var(--workbench-panel-muted); background-image: radial-gradient(var(--workbench-border) 1px, transparent 1px); background-size: 18px 18px; }
-.canvas-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px; border-bottom: 1px solid var(--workbench-border); background: var(--workbench-panel); }
-.canvas-toolbar h2 { font-size: 13px; }
-.pipeline-nodes { display: flex; flex-direction: column; align-items: center; list-style: none; padding: 26px 20px; margin: 0; }
-.pipeline-nodes li { width: min(100%, 260px); position: relative; }
-.pipeline-nodes li + li { padding-top: 38px; }
-.pipeline-nodes li + li::before { content: ''; position: absolute; left: 50%; top: 0; height: 38px; border-left: 1px solid var(--workbench-control-border); }
-.pipeline-nodes li + li::after { content: ''; position: absolute; left: calc(50% - 3px); top: 27px; width: 6px; height: 6px; border-right: 1px solid var(--workbench-control-border); border-bottom: 1px solid var(--workbench-control-border); transform: rotate(45deg); }
-.pipeline-node { width: 100%; display: grid; gap: 5px; padding: 14px 16px; text-align: start; color: var(--workbench-text); background: var(--workbench-panel); border: 1px solid var(--workbench-control-border); border-left: 3px solid var(--workbench-accent); border-radius: 5px; cursor: pointer; }
-.pipeline-node.is-selected { border-color: var(--workbench-accent); box-shadow: 0 0 0 2px var(--workbench-accent-soft); background: var(--workbench-accent-soft); }
-.pipeline-node-kind, .pipeline-node-summary { font-size: 11px; color: var(--workbench-text-muted); overflow-wrap: anywhere; }
-.pipeline-node-kind { font-family: var(--workbench-font-mono, monospace); letter-spacing: .03em; }
-.pipeline-node strong { font-size: 14px; font-weight: 600; }
+.design-panel, .pipeline-workspace, .pipeline-canvas { min-width: 0; width: 100%; }
+.canvas-toolbar, .linear-issue { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding-block: 2px 8px; }
+.canvas-toolbar h2 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.canvas-tip { flex: 1 1 175px; color: var(--workbench-text-muted); font-size: 12px; }
+.configure-node, .linear-issue button, .pipeline-index button { cursor: pointer; border-radius: 5px; border: 1px solid var(--workbench-control-border); font: inherit; font-size: 14px; padding: 6px 12px; background: var(--workbench-panel); color: var(--workbench-text); }
+.configure-node { border-color: var(--workbench-accent); background: var(--workbench-accent); color: var(--workbench-on-accent); font-weight: 600; min-height: 32px; }
+.configure-node:hover { box-shadow: 0 0 0 2px var(--workbench-accent-soft); }
+.linear-issue { color: var(--workbench-text-regular); font-size: 13px; overflow-wrap: anywhere; }
+.linear-issue button, .pipeline-index button[aria-pressed="true"] { border-color: var(--workbench-accent); background: var(--workbench-accent-soft); color: var(--workbench-accent); }
+.pipeline-index { margin-top: 6px; }
+.pipeline-index ol { display: flex; flex-wrap: wrap; list-style: none; padding: 0; margin: 2px 0 8px; gap: 6px; }
+.pipeline-index button { text-align: start; overflow-wrap: anywhere; }
+.pipeline-canvas button:focus-visible, .pipeline-index summary:focus-visible, .workflow-help summary:focus-visible { outline: 2px solid var(--workbench-accent); outline-offset: 2px; }
 .pipeline-stages { list-style: none; padding: 0; margin: 0; min-width: 0; }
 .pipeline-stage { min-width: 0; list-style: none; }
+.pipeline-stage > :deep(.el-card) { border: 0; }
+.pipeline-stage > :deep(.el-card > .el-card__body) { padding: 0; }
 .run-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 16px; padding: 16px; margin-top: 12px; background: var(--workbench-panel-muted); border: 1px solid var(--workbench-border); border-radius: 5px; }
 .run-summary dt { color: var(--workbench-text-muted); font-size: 12px; }
+.table-preparation { margin-block: 14px; overflow-wrap: anywhere; }
+.table-preparation p { margin-block: 6px; color: var(--workbench-text-muted); }
+.table-preparation ul { padding-inline-start: 20px; line-height: 1.65; }
+.table-preparation code { margin-inline-end: 12px; }
+.table-preparation strong { color: var(--el-color-danger); }
 .run-summary dd { margin-top: 5px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .technical-details { margin-top: 16px; }
 .endpoint-grid, .budget-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--workbench-space-2); }
@@ -3796,24 +4136,31 @@ summary { cursor: pointer; color: var(--workbench-accent); }
 .file-schema-title { margin-top: var(--workbench-space-2); }
 .file-field { min-width: 0; margin: var(--workbench-space-2) 0; padding: var(--workbench-space-2); border: 1px solid var(--workbench-border); border-radius: 4px; }
 .file-field legend { padding: 0 var(--workbench-space-1); color: var(--workbench-text-muted); }
-@media (max-width: 1100px) {
-  .pipeline-workspace { grid-template-columns: minmax(210px, .65fr) minmax(0, 1.4fr); }
-}
+.action-toggle { display: none; }
 @media (max-width: 1024px) {
+  .designer-heading { position: static; align-items: center; gap: 6px; }
+  .designer-identity { flex: 1 1 0; }
+  .designer-identity h1 { font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .draft-state { gap: 4px 8px; }
+  .action-toggle { display: inline-flex; gap: 6px; align-items: center; justify-content: center; cursor: pointer; color: var(--workbench-accent); font: inherit; font-size: 13px; min-height: 38px; padding: 6px 10px; border: 1px solid var(--workbench-control-border); border-radius: 5px; background: var(--workbench-panel); }
+  .action-toggle:focus-visible { outline: 2px solid var(--workbench-accent); }
+  .designer-actions { flex-basis: 100%; }
+  .designer-actions:not(.expanded) { display: none; }
+  .workspace-tabs { gap: 14px; }
+  .workflow-options { min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; padding: 3px; }
+  .workflow-options > * { flex-shrink: 0; }
   .endpoint-grid, .budget-grid, .number-rule-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stateful-sort-fields, .aggregate-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 767px) {
   .designer-heading { align-items: flex-start; }
   .designer-actions { width: 100%; }
-  .designer-heading { top: -12px; }
-  .pipeline-workspace { grid-template-columns: minmax(0, 1fr); }
-  .pipeline-canvas { position: static; min-height: 0; max-height: 300px; }
-  .pipeline-nodes { flex-direction: row; align-items: stretch; width: max-content; min-width: 100%; gap: 28px; padding: 16px; }
-  .pipeline-nodes li { width: 200px; flex-shrink: 0; }
-  .pipeline-nodes li + li { padding-top: 0; }
-  .pipeline-nodes li + li::before { left: -28px; top: 50%; width: 28px; height: 0; border-left: 0; border-top: 1px solid var(--workbench-control-border); }
-  .pipeline-nodes li + li::after { display: none; }
+  .designer-heading { position: static; }
+  .workflow-start { padding: 8px; }
+  .workflow-options { gap: 6px; }
+  .canvas-toolbar h2 { flex-basis: 100%; }
+  .canvas-tip { display: none; }
+  .configure-node { margin-inline-start: auto; }
   .draft-state { justify-content: flex-start; }
   .draft-basics { grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-2); }
   .endpoint-grid, .budget-grid, .mapping-row { grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-1); }

@@ -67,6 +67,9 @@
           <el-table-column prop="eventType" :label="t('alerts.eventType')" width="160">
             <template #default="{ row }">{{ eventTypeLabel(row.eventType) }}</template>
           </el-table-column>
+          <el-table-column :label="t('dfEvents.threshold')" min-width="170">
+            <template #default="{ row }">{{ thresholdLabel(row) }}</template>
+          </el-table-column>
           <el-table-column prop="cooldownSeconds" :label="t('alerts.cooldown')" width="110" />
           <el-table-column v-if="userStore.canOperate" :label="t('alerts.actions')" width="110">
             <template #default="{ row }">
@@ -96,7 +99,12 @@
               </el-tag>
             </template>
           </el-table-column>
-          <el-table-column prop="httpStatus" :label="t('alerts.httpStatus')" width="90" />
+          <el-table-column prop="runId" :label="t('dfEvents.runId')" min-width="180" show-overflow-tooltip />
+          <el-table-column prop="executionGeneration" :label="t('dfEvents.generation')" width="105" />
+          <el-table-column prop="ruleId" :label="t('dfEvents.ruleId')" min-width="150" show-overflow-tooltip />
+          <el-table-column prop="attempt" :label="t('dfEvents.attempt')" width="90" />
+          <el-table-column prop="deliveryKey" :label="t('dfEvents.deliveryKey')" min-width="190" show-overflow-tooltip />
+          <el-table-column prop="httpStatus" :label="t('alerts.httpStatus')" width="115" />
           <el-table-column prop="errorMessage" :label="t('alerts.detail')" min-width="200" show-overflow-tooltip />
           <el-table-column prop="deliveredAt" :label="t('alerts.time')" width="180">
             <template #default="{ row }">{{ formatTime(row.deliveredAt) }}</template>
@@ -161,13 +169,20 @@
             <el-option :label="t('alerts.scopes.SCHEDULE')" value="SCHEDULE" />
           </el-select>
         </el-form-item>
-        <el-form-item v-if="ruleForm.scopeType !== 'GLOBAL'" :label="t('alerts.scopeId')">
-          <el-input v-model="ruleForm.scopeId" :placeholder="t('alerts.scopeIdPlaceholder')" />
+        <el-form-item v-if="ruleForm.scopeType !== 'GLOBAL'" :label="t('alerts.scopeId')" required>
+          <el-input v-model="ruleForm.scopeId" :maxlength="64" :placeholder="t('alerts.scopeIdPlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('alerts.eventType')">
           <el-select v-model="ruleForm.eventType" style="width: 100%">
             <el-option v-for="et in eventTypes" :key="et" :label="eventTypeLabel(et)" :value="et" />
           </el-select>
+        </el-form-item>
+        <el-form-item v-if="metric" :label="metricLabel" required>
+          <el-input v-model="thresholdText" inputmode="numeric" :aria-label="metricLabel"
+                    aria-describedby="alert-threshold-hint" />
+          <span id="alert-threshold-hint" class="threshold-hint">
+            {{ metric === 'durationMs' ? t('dfEvents.slaRequired') : '' }} {{ t('dfEvents.thresholdHint') }}
+          </span>
         </el-form-item>
         <el-form-item :label="t('alerts.channelsTab')">
           <el-select v-model="ruleForm.channelIds" multiple style="width: 100%">
@@ -187,7 +202,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { alertApi } from '@/api/observability'
@@ -228,6 +243,26 @@ const channelForm = reactive({
 const ruleDialogVisible = ref(false)
 const ruleForm = reactive({ name: '', scopeType: 'GLOBAL', scopeId: '', eventType: 'RUN_FAILED', channelIds: [], cooldownSeconds: 600 })
 
+const thresholdText = ref('')
+const metrics = { REJECT_THRESHOLD: 'rejectedRows', SLA_BREACH: 'durationMs' }
+const metric = computed(() => metrics[ruleForm.eventType])
+const metricLabel = computed(() => metric.value === 'rejectedRows' ? t('dfEvents.rejectedRows') : t('dfEvents.durationMs'))
+watch(metric, key => {
+  thresholdText.value = key === 'rejectedRows' ? '0' : ''
+})
+
+function thresholdLabel(rule) {
+  const key = metrics[rule.eventType]
+  if (key === 'durationMs' && rule.threshold == null) return t('dfEvents.missingSla')
+  if (rule.thresholdValid === false) return t('dfEvents.unsupported')
+  if (rule.threshold == null) return key === 'rejectedRows' ? t('dfEvents.rowsAbove', { value: 0 }) : '—'
+  const value = rule.threshold[key]
+  if (!key || Object.keys(rule.threshold).length !== 1 || !Number.isSafeInteger(value) || value < 0) {
+    return t('dfEvents.unsupported')
+  }
+  return key === 'rejectedRows' ? t('dfEvents.rowsAbove', { value }) : t('dfEvents.durationAbove', { value })
+}
+
 function channelTypeLabel(ct) {
   const key = `alerts.channelTypes.${ct}`
   return t(key) === key ? ct : t(key)
@@ -244,6 +279,7 @@ function eventTypeLabel(et) {
 }
 
 function deliveryStatusLabel(status) {
+  if (status === 'SKIPPED_DISABLED') return t('dfEvents.skippedDisabled')
   const key = `alerts.deliveryStatuses.${status}`
   return t(key) === key ? status : t(key)
 }
@@ -322,7 +358,7 @@ async function handleTestChannel(row) {
   try {
     const res = await alertApi.testChannel(row.id, undefined, { silent: true })
     const data = res?.data || res
-    ElMessage.info(deliveryStatusLabel(data?.status || 'SENT'))
+    ElMessage.info(data?.status ? deliveryStatusLabel(data.status) : t('common.operationFailed'))
     await reloadAll()
   } catch (e) {
     ElMessage.error(e?.response?.data?.message || e?.message || t('common.operationFailed'))
@@ -353,10 +389,24 @@ function openRuleDialog() {
 
 async function submitRule() {
   try {
-    const payload = {
-      ...ruleForm,
-      scopeId: ruleForm.scopeType === 'GLOBAL' ? null : (ruleForm.scopeId?.trim() || null),
-      enabled: true
+    const scopeId = ruleForm.scopeType === 'GLOBAL' ? null : ruleForm.scopeId?.trim()
+    if (ruleForm.scopeType !== 'GLOBAL' && !scopeId) {
+      ElMessage.error(t('dfEvents.scopeRequired'))
+      return
+    }
+    const payload = { ...ruleForm, scopeId, enabled: true }
+    if (metric.value) {
+      const text = thresholdText.value.trim()
+      if (metric.value === 'durationMs' && !text) {
+        ElMessage.error(t('dfEvents.slaRequired'))
+        return
+      }
+      const value = Number(text)
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(value)) {
+        ElMessage.error(t('dfEvents.invalidThreshold'))
+        return
+      }
+      payload.threshold = { [metric.value]: value }
     }
     await alertApi.saveRule(payload, { silent: true })
     ruleDialogVisible.value = false
@@ -399,6 +449,12 @@ onMounted(reloadAll)
 }
 .toolbar {
   margin-bottom: 12px;
+}
+.threshold-hint {
+  color: var(--el-text-color-regular);
+  font-size: 12px;
+  line-height: 1.5;
+  margin-top: 4px;
 }
 .scope-id-hint {
   margin-left: 4px;

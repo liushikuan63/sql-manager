@@ -43,6 +43,29 @@ describe('public sign-in appearance and accessible controls', () => {
       translate('auth.username'), translate('auth.password')
     ])
   })
+  it('exposes required inputs and attaches translated field errors to the matching control', async () => {
+    await renderLogin()
+    const fields = wrapper.findAll('.login-form input')
+    expect(fields).toHaveLength(2)
+    for (const input of fields) {
+      expect(input.attributes('aria-required')).toBe('true')
+      expect(input.attributes('aria-describedby')).toBeUndefined()
+    }
+    const form = wrapper.findComponent({ name: 'ElForm' })
+    form.vm.$emit('validate', 'username', false, translate('auth.usernameRequired'))
+    await flushPromises()
+    const errorId = fields[0].attributes('aria-describedby')
+    expect(fields[0].attributes('aria-invalid')).toBe('true')
+    expect(fields[1].attributes('aria-invalid')).toBe('false')
+    expect(wrapper.get(`#${errorId}`).text()).toBe(translate('auth.usernameRequired'))
+    setLocale('en-US')
+    await flushPromises()
+    expect(wrapper.get(`#${errorId}`).text()).toBe(translate('auth.usernameRequired'))
+    await fields[0].setValue('demo')
+    expect(fields[0].attributes('aria-invalid')).toBe('false')
+    expect(fields[0].attributes('aria-describedby')).toBeUndefined()
+    expect(api.login).not.toHaveBeenCalled()
+  })
   // Real form validation is exercised in the browser: Node's native ESM import of
   // async-validator 4.2.5 exposes { default: Schema } inside externalized Element Plus.
   // These jsdom checks intentionally cover only appearance and public theme behavior.

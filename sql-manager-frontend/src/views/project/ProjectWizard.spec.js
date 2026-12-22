@@ -140,6 +140,27 @@ describe('ProjectWizard selection identity', () => {
 
   afterEach(() => wrapper?.unmount())
 
+  it('does not present an incomplete list when pages overlap', async () => {
+    api.getSourceList.mockImplementation(async ({ page }) => ({ total: 101, records: page === 1
+      ? Array.from({ length: 100 }, (_, i) => ({ id: i + 1 })) : [{ id: 100 }] }))
+    const vm = await mountWizard()
+    expect(vm.sourceList).toEqual([])
+    expect(vm.sourcesError).toBe('wizard.sourcesUnavailable')
+    expect(api.getSourceList.mock.calls.length).toBeLessThanOrEqual(4)
+  })
+
+  it('lists sources after page one for selection and template import', async () => {
+    const first = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, name: `src-${i}` }))
+    const last = { id: 101, name: 'last destination', dbName: 'target', dbType: 'MYSQL' }
+    api.getSourceList.mockResolvedValueOnce({ records: first, total: 101 })
+      .mockResolvedValueOnce({ records: [last], total: 101 })
+    const vm = await mountWizard()
+    expect(api.getSourceList).toHaveBeenNthCalledWith(2, { page: 2, size: 100 })
+    expect(vm.sourceList).toEqual([...first, last])
+    expect(vm.getDbNameById(101)).toBe('target')
+    expect(vm.getDbNameById(102)).toBe('')
+  })
+
   it('switching source clears a same-named table time window and closes its editor', async () => {
     const vm = await readyWizard()
     vm.openTimeDialog(order)

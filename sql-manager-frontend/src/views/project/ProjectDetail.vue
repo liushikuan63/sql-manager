@@ -10,7 +10,7 @@
         <div class="card-header">
           <span>{{ t('project.detail') }}</span>
           <div>
-            <el-button v-if="canOperate" type="primary" @click="editVisible = true">{{ t('common.edit') }}</el-button>
+            <el-button v-if="canOperate" type="primary" :disabled="!projectReady" @click="editVisible = true">{{ t('common.edit') }}</el-button>
             <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
           </div>
         </div>
@@ -271,7 +271,7 @@
     </el-dialog>
 
     <!-- 项目修改弹窗 -->
-    <ProjectEditDialog v-if="canOperate" v-model="editVisible" :project="project" @saved="loadProject" />
+    <ProjectEditDialog v-if="canOperate && projectReady" v-model="editVisible" :project="project" @saved="loadProject" />
   </div>
 </template>
 
@@ -288,7 +288,7 @@ import { ArrowDown, WarningFilled } from '@element-plus/icons-vue'
 import { getProjectDetail } from '@/api/project'
 import { getTaskList, getTaskProgress, taskAction as apiTaskAction, batchTaskAction,
   getTaskPhases, getTaskDiagnostics, retryTaskConstraints } from '@/api/task'
-import { getSourceList } from '@/api/datasource'
+import { loadSourceOptions } from '@/utils/sourceOptions'
 import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, migrateModeLabel as constMigrateModeLabel, createTableStrategyLabel as constCreateTableStrategyLabel, classifyMigrationError, dbTypeLabel, TASK_STATUS } from '@/constants'
 import { confirmDanger } from '@/utils/confirm'
 import { usePolling } from '@/composables/usePolling'
@@ -309,6 +309,7 @@ let disposed = false
 let projectRequest = 0
 
 const project = ref(null)
+const projectReady = computed(() => project.value?.id != null && String(project.value.id) === String(projectId.value))
 const sourceList = ref([])
 // 项目修改弹窗显隐
 const editVisible = ref(false)
@@ -702,8 +703,9 @@ onMounted(async () => {
   // 数据源控制器仅允许 ADMIN/DBA；VIEWER 使用项目里已有的 ID，不发会返回403的请求。
   if (canOperate.value && !disposed) {
     try {
-      const res = await getSourceList({ page: 1, size: 100 })
-      if (!disposed && canOperate.value) sourceList.value = res.records || []
+      const current = () => !disposed && canOperate.value
+      const options = await loadSourceOptions({ current })
+      if (current()) sourceList.value = options
     } catch (err) {}
   }
 })

@@ -15,6 +15,7 @@
     </form>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
+    <p v-if="dependencyDecision" role="status" data-testid="deps-result">{{ t('dfSchedule.result', dependencyDecision) }}</p>
     <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" role="alert" />
 
     <div v-if="canOperate && selectedSchedules.length > 0" class="batch-action-bar" data-testid="schedule-batch-bar">
@@ -70,7 +71,7 @@
                      :pager-count="5" :disabled="loading" @current-change="changePage" />
     </footer>
 
-    <el-dialog v-model="dialogVisible" :title="t('schedules.createTitle')" width="640px">
+    <el-dialog v-model="dialogVisible" :title="t('schedules.createTitle')" width="min(640px, 94vw)">
       <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" style="margin-bottom: 12px" />
       <el-form label-position="top" @submit.prevent>
         <el-form-item :label="t('schedules.form.name')">
@@ -145,28 +146,9 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="depsDialogVisible" :title="t('schedules.dependencies.title')" width="560px">
-      <el-alert v-if="depsError" :title="depsError" type="error" :closable="false" style="margin-bottom: 12px" />
-      <p v-if="activeSchedule" class="dialog-hint">{{ activeSchedule.name }} ({{ activeSchedule.id }})</p>
-      <el-form label-position="top">
-        <el-form-item :label="t('schedules.dependencies.upstreamLabel')">
-          <el-select v-model="selectedUpstreamIds" multiple filterable style="width: 100%" :placeholder="t('schedules.dependencies.placeholder')">
-            <el-option
-              v-for="item in records.filter((r) => !activeSchedule || r.id !== activeSchedule.id)"
-              :key="item.id"
-              :label="`${item.name} (${item.flowName || item.flowId})`"
-              :value="item.id"
-            />
-          </el-select>
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="depsDialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" :loading="depsSaving" data-testid="save-deps-btn" @click="saveDependencies">{{ t('common.save') }}</el-button>
-      </template>
-    </el-dialog>
+    <ScheduleDependencyDialog v-if="canOperate" ref="dependencies" :schedules="records" @saved="dependenciesSaved" />
 
-    <el-dialog v-model="backfillDialogVisible" :title="t('schedules.backfill.title')" width="640px">
+    <el-dialog v-model="backfillDialogVisible" :title="t('schedules.backfill.title')" width="min(640px, 94vw)">
       <el-alert v-if="backfillError" :title="backfillError" type="error" :closable="false" style="margin-bottom: 12px" />
       <p v-if="activeSchedule" class="dialog-hint">{{ activeSchedule.name }} ({{ activeSchedule.cronExpr }} · {{ activeSchedule.timezone }})</p>
       <el-form label-position="top">
@@ -209,10 +191,9 @@ import {
   createSchedule,
   disableSchedule,
   enableSchedule,
-  getScheduleDependencies,
-  getSchedules,
-  replaceScheduleDependencies
+  getSchedules
 } from '@/api/schedule'
+import ScheduleDependencyDialog from './ScheduleDependencyDialog.vue'
 
 const { t } = useI18n()
 const userStore = useUserStore()
@@ -232,10 +213,8 @@ const saving = ref(false)
 const availableFlows = ref([])
 const availableVersions = ref([])
 const activeSchedule = ref(null)
-const depsDialogVisible = ref(false)
-const depsSaving = ref(false)
-const depsError = ref('')
-const selectedUpstreamIds = ref([])
+const dependencies = ref(null)
+const dependencyDecision = ref(null)
 const backfillDialogVisible = ref(false)
 const backfillRunning = ref(false)
 const backfillError = ref('')
@@ -250,24 +229,29 @@ function clearScheduleSelection() {
   scheduleTableRef.value?.clearSelection?.()
 }
 async function batchSetScheduleEnabled(targetEnabled) {
-  if (selectedSchedules.value.length === 0 || batchRunning.value) return
+  if (!canOperate.value || !selectedSchedules.value.length || batchRunning.value) return
+  const changes = selectedSchedules.value.filter(row => Boolean(row.enabled) !== targetEnabled)
+  const revision = userStore.sessionRevision
+  const active = () => !disposed && canOperate.value && revision === userStore.sessionRevision && userStore.token === localStorage.getItem('token')
   batchRunning.value = true
   actionError.value = ''
+  let completed = 0
   try {
-    for (const row of selectedSchedules.value) {
-      if (Boolean(row.enabled) !== Boolean(targetEnabled)) {
-        if (targetEnabled) {
-          await enableSchedule(row.id)
-        } else {
-          await disableSchedule(row.id)
-        }
-      }
+    for (const row of changes) {
+      if (!active()) return
+      await (targetEnabled ? enableSchedule : disableSchedule)(row.id)
+      completed++
     }
-    clearScheduleSelection()
-    await load()
   } catch (err) {
-    actionError.value = err?.message || t('common.operationFailed')
+    if (active()) actionError.value = t('schedules.partialBatch', {
+      completed, name: changes[completed].name || changes[completed].id,
+      remaining: changes.length - completed - 1, reason: failureText(err, t('common.operationFailed'))
+    })
   } finally {
+    if (active()) {
+      clearScheduleSelection()
+      await load()
+    }
     batchRunning.value = false
   }
 }
@@ -337,64 +321,65 @@ function changePage(value) {
   load()
 }
 
+let flowRequest = 0
 async function openCreate() {
+  if (!canOperate.value || saving.value) return
+  const seq = ++flowRequest
+  const current = () => !disposed && seq === flowRequest && dialogVisible.value && canOperate.value
   actionError.value = ''
   dialogVisible.value = true
+  if (form.flowId) void onFlowSelected()
   try {
     const { getFlows } = await import('@/api/etl')
+    if (!current()) return
     const res = await getFlows({ page: 1, pageSize: 100 })
+    if (!current()) return
     availableFlows.value = Array.isArray(res?.records) ? res.records : (Array.isArray(res?.data?.records) ? res.data.records : [])
   } catch {
-    availableFlows.value = []
+    if (current()) availableFlows.value = []
   }
 }
+
+let versionRequest = 0
+// Input changes before the datalist commits a selection. Never carry a version across flows.
+watch(() => form.flowId, () => {
+  versionRequest++
+  form.versionId = ''
+  availableVersions.value = []
+}, { flush: 'sync' })
+watch(dialogVisible, open => {
+  if (!open) {
+    flowRequest++
+    versionRequest++
+  }
+}, { flush: 'sync' })
 
 async function onFlowSelected() {
-  if (!form.flowId) {
-    availableVersions.value = []
-    return
-  }
+  const flowId = form.flowId
+  const seq = ++versionRequest
+  const current = () => !disposed && seq === versionRequest && dialogVisible.value && canOperate.value
+  if (!flowId || !current()) return
   try {
     const { getFlowVersions } = await import('@/api/etl')
-    const res = await getFlowVersions(form.flowId)
+    if (!current()) return
+    const res = await getFlowVersions(flowId)
+    if (!current()) return
     const list = Array.isArray(res?.records) ? res.records : (Array.isArray(res?.versions) ? res.versions : (Array.isArray(res) ? res : []))
     availableVersions.value = list
-    if (!form.versionId && list.length > 0) {
-      form.versionId = list[0].id
-    }
+    if (!form.versionId && list.length) form.versionId = list[0].id
   } catch {
-    availableVersions.value = []
+    if (current()) availableVersions.value = []
   }
 }
 
-async function openDependencies(row) {
-  activeSchedule.value = row
-  depsError.value = ''
-  selectedUpstreamIds.value = []
-  depsDialogVisible.value = true
-  try {
-    const res = await getScheduleDependencies(row.id)
-    const data = res?.data || res || {}
-    const up = Array.isArray(data.upstream) ? data.upstream : (Array.isArray(data.upstreamScheduleIds) ? data.upstreamScheduleIds : [])
-    selectedUpstreamIds.value = up.map((item) => (typeof item === 'string' ? item : item.id)).filter(Boolean)
-  } catch (failure) {
-    depsError.value = failureText(failure, t('common.loadingFailed'))
-  }
+function openDependencies(row) {
+  dependencyDecision.value = null
+  dependencies.value?.open(row)
 }
 
-async function saveDependencies() {
-  if (!activeSchedule.value) return
-  depsSaving.value = true
-  depsError.value = ''
-  try {
-    await replaceScheduleDependencies(activeSchedule.value.id, selectedUpstreamIds.value)
-    depsDialogVisible.value = false
-    await load()
-  } catch (failure) {
-    depsError.value = failureText(failure, t('schedules.dependencies.saveFailed'))
-  } finally {
-    depsSaving.value = false
-  }
+function dependenciesSaved(decision) {
+  dependencyDecision.value = decision
+  load()
 }
 
 function openBackfill(row) {
@@ -427,7 +412,12 @@ async function runBackfill(dryRun) {
 }
 
 async function submitCreate() {
+  if (saving.value || !canOperate.value) return
   actionError.value = ''
+  if (!form.flowId.trim() || !form.versionId.trim()) {
+    actionError.value = t('schedules.selectVersion')
+    return
+  }
   let parameters
   if (form.parametersText.trim()) {
     try {
@@ -493,6 +483,11 @@ function storageChanged(event) {
 window.addEventListener('storage', storageChanged)
 
 watch(() => [userStore.token, userStore.sessionRevision, userStore.isIdentityReady, userStore.userRole, userStore.userInfo.id], () => {
+  dependencyDecision.value = null
+  dialogVisible.value = false
+  form.flowId = ''
+  availableFlows.value = []
+  clearScheduleSelection()
   query.value = ''
   appliedQuery.value = ''
   page.value = 1

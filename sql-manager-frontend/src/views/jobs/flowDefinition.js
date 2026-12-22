@@ -1,3 +1,4 @@
+import { tableCreationError } from './tableCreation'
 import { isEtlExactNumber, parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
 
 /** The editor writes one JDBC, file, or HTTP source, mapping, and JDBC or file sink. */
@@ -80,8 +81,11 @@ const known = { source: ['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'], mapping: 
 const configKeys = {
   source: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'whereCondition', 'watermarkMode', 'watermarkColumns', 'deleteFlagColumn', 'sourceMode', 'querySql'],
   mapping: ['mappings'],
-  sink: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes']
+  sink: ['dataSourceId', 'dataSourceRef', 'schema', 'table', 'writeMode', 'batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes', 'tableCreation']
 }
+
+// Generated binding markers are placeholders, not deployment names to look up.
+export const unboundAiRef = name => typeof name === 'string' && /^AI_UNBOUND_[a-f0-9]{32}_[A-Za-z0-9_-]+$/.test(name)
 
 /** A name reference is a deployment name, not a credential: 1..128 readable characters. */
 export function validDataSourceRefText(value) {
@@ -99,7 +103,8 @@ const hasDataSourceRef = config => typeof config?.dataSourceRef === 'string' && 
 function bindingModeOf(config) {
   if (config?.bindingMode === 'REF') return 'REF'
   if (config?.bindingMode === 'ID') return 'ID'
-  return hasDataSourceRef(config) ? 'REF' : 'ID'
+  // A blank REF-only key still selects the reference editor in an unfinished draft.
+  return hasDataSourceRef(config) || (config?.dataSourceRef === '' && !('dataSourceId' in config)) ? 'REF' : 'ID'
 }
 /** A JDBC node carries exactly one of dataSourceId/dataSourceRef; a draft may carry neither. */
 function validJdbcBinding(config) {
@@ -230,12 +235,18 @@ export function validQualityPolicy(quality) {
     && quality.maxFailureRatioBps >= 0 && quality.maxFailureRatioBps <= 10000
 }
 
-/** REJECT is one dedicated file-to-file graph; changing endpoints never rewrites its policy. */
+/** The server selects file-jdbc-quality-reject-v1; never serialize capability or write-back metadata. */
+function rejectSinkAllowed(kind, config) {
+  if (kind === 'FILE_SINK') return config?.format === 'NDJSON'
+  return kind === 'JDBC_SINK' && (config?.writeMode === 'INSERT' || config?.writeMode === undefined)
+    && typeof config?.table === 'string' && config.table.trim().length > 0
+}
+
+/** Only two dedicated linear graphs; changing endpoints never rewrites the policy. */
 export function rejectTopologyAllowed(draft) {
   return draft?.dag?.enabled !== true && draft?.chain?.enabled === true
-    && draft.sourceKind === 'FILE_SOURCE' && draft.sinkKind === 'FILE_SINK'
-    && draft.fileSink?.format === 'NDJSON' && Array.isArray(draft.chain.steps)
-    && draft.chain.steps.length === 1 && draft.chain.steps[0]?.kind === 'ASSERT'
+    && draft.sourceKind === 'FILE_SOURCE' && rejectSinkAllowed(draft.sinkKind, draft.sinkKind === 'FILE_SINK' ? draft.fileSink : draft.sink)
+    && Array.isArray(draft.chain.steps) && draft.chain.steps.length === 1 && draft.chain.steps[0]?.kind === 'ASSERT'
 }
 
 // Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
@@ -290,6 +301,7 @@ function canEditLegacyDefinition(definition) {
       if (role === 'source' && !validJdbcSourceOptionals(config)) return false
       if (['batchSize', 'maxRows', 'timeoutSeconds', 'maxValueBytes'].some(key => config[key] != null && !Number.isSafeInteger(config[key]))) return false
     }
+    if (role === 'sink' && tableCreationError(node.config)) return false
     if (role === 'sink' && node.config?.writeMode && !writeModes.includes(node.config.writeMode)) return false
     ids.add(node.id)
   }
@@ -445,7 +457,7 @@ function validChainConfig(kind, config) {
     return ['schema', 'table', 'whereCondition'].every(key => config[key] == null || typeof config[key] === 'string')
   }
   if (kind === 'JDBC_SINK') {
-    if (Object.keys(config).some(key => !configKeys.sink.includes(key))) return false
+    if (Object.keys(config).some(key => !configKeys.sink.includes(key)) || tableCreationError(config)) return false
     if (!validJdbcBinding(config)) return false
     if (config.dataSourceId != null && !Number.isSafeInteger(config.dataSourceId)) return false
     if (['schema', 'table', 'writeMode'].some(key => config[key] != null && typeof config[key] !== 'string')) return false
@@ -510,8 +522,8 @@ function canEditChainDefinition(definition) {
   }
   const rejectNodes = definition.nodes.filter(node => node.config?.quality?.action === 'REJECT')
   if (rejectNodes.length && (rejectNodes.length !== 1 || definition.nodes.length !== 3
-    || rejectNodes[0].kind !== 'ASSERT' || nodes.get(source)?.kind !== 'FILE_SOURCE'
-    || nodes.get(sink)?.kind !== 'FILE_SINK' || nodes.get(sink)?.config?.format !== 'NDJSON')) return false
+    || rejectNodes[0].kind !== 'ASSERT' || !rejectNodes[0].config.predicate || nodes.get(source)?.kind !== 'FILE_SOURCE'
+    || !rejectSinkAllowed(nodes.get(sink)?.kind, nodes.get(sink)?.config))) return false
   const hasRestrictedTransform = definition.nodes.some(node => [...valueTransformKinds, 'ASSERT', ...statefulChainStepKinds].includes(node.kind))
   if (hasRestrictedTransform && (!source || !sink)) return false
   // Stateful operators are a JDBC-sink capability; a FILE_SINK graph containing them is not editable.
@@ -723,6 +735,7 @@ export function validOutboundSinkConfig(kind, config) {
 }
 
 export function emptyFileDagConfig(kind) {
+  if (kind === 'JDBC_SINK') return jdbcBindingConfig(emptyDraft().sink, configKeys.sink)
   if (kind === 'JDBC_SOURCE') {
     return { dataSourceId: null, schema: '', table: '', whereCondition: '' }
   }
@@ -808,6 +821,20 @@ export function emptyFileDagConfig(kind) {
 }
 
 export function validFileDagConfig(kind, config, allowExtended = false) {
+  // Do not introduce linear-only options through new v7 node edits. Historical
+  // drafts must still open and round-trip until repaired; publication is stricter.
+  if (allowExtended && object(config)) {
+    if (kind === 'JDBC_SOURCE' && ['watermarkMode', 'watermarkColumns', 'deleteFlagColumn'].some(key => key in config)) return false
+    if (kind === 'JDBC_SINK' && 'writeMode' in config && config.writeMode !== 'INSERT') return false
+  }
+  return validDagDraftConfig(kind, config, allowExtended)
+}
+
+function validDagDraftConfig(kind, config, allowExtended) {
+  // A raw JSON edit must not persist a QUERY that can only be reopened in a linear chain.
+  if (kind === 'JDBC_SOURCE' && object(config) && (config.sourceMode === 'QUERY' || 'querySql' in config)) return false
+  // A v7 DAG may contain ASSERT, but REJECT is reserved for the dedicated three-node chains.
+  if (kind === 'ASSERT' && config?.quality?.action === 'REJECT') return false
   if (!safeDagNumbers(config)) return false
   if (kind === 'UNION_ALL') return object(config) && Object.keys(config).length === 0
   if (kind === 'LOOKUP') return validLookupConfig(config)
@@ -866,9 +893,17 @@ function validDagTargetPort(kind, port) {
  * (binding, schema, table) triple the compiler will later resolve into a tableIdentity.
  */
 function validMultiSinkDistinctTables(sinks) {
-  const targets = new Set(sinks.map(node => JSON.stringify([
-    jdbcBindingKey(node.config) || '', node.config?.schema ?? '', node.config?.table ?? ''])))
-  return targets.size === sinks.length
+  const targets = new Set()
+  for (const { config } of sinks) {
+    const binding = jdbcBindingKey(config)
+    // Two unconfigured branches are not two writes to the same table. Publishing still
+    // requires a resolved physical target for each branch, including deployment refs.
+    if (!binding || !config.table?.trim()) continue
+    const target = JSON.stringify([binding, config.schema ?? '', config.table])
+    if (targets.has(target)) return false
+    targets.add(target)
+  }
+  return true
 }
 
 function validMultiSinkTargets(sinks) {
@@ -904,7 +939,7 @@ export function fileDagOrder(definition) {
   const nodes = new Map()
   for (const node of definition.nodes) {
     if (!object(node) || Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))
-      || !validChainId(node.id) || nodes.has(node.id) || !validFileDagConfig(node.kind, node.config, hasRouteOutbound)) return null
+      || !validChainId(node.id) || nodes.has(node.id) || !validDagDraftConfig(node.kind, node.config, hasRouteOutbound)) return null
     nodes.set(node.id, node)
   }
   const sources = [...nodes.values()].filter(node => isAnyDagSource(node.kind))
@@ -942,7 +977,8 @@ export function fileDagOrder(definition) {
       if (!validPorts.has(edge.sourcePort)) return null
     } else if (edge.sourcePort !== 'out') return null
     if (!validDagTargetPort(nodes.get(edge.target).kind, edge.targetPort)) return null
-    const path = JSON.stringify([edge.source, edge.sourcePort, edge.target])
+    // A single v7 output may feed multiple *different* named ports of the same merge.
+    const path = JSON.stringify([edge.source, edge.sourcePort, edge.target, hasRouteOutbound ? edge.targetPort : null])
     if (paths.has(path)) return null
     paths.add(path)
     edgeIds.add(edge.id)
@@ -957,11 +993,12 @@ export function fileDagOrder(definition) {
     } else if (sides) {
       // Exactly one incoming edge per named side, so both sides are always present.
       if (inputs.length !== sides.length || sides.some(side => inputs.filter(edge => edge.targetPort === side).length !== 1)) return null
-      // §2.2 state source: v7 accepts any dedicated source kind; legacy v1..v6 keeps FILE_SOURCE.
-      const state = inputs.find(edge => edge.targetPort === sides[1])
-      const stateKind = nodes.get(state.source).kind
-      const legalState = hasRouteOutbound ? isAnyDagSource(stateKind) : stateKind === 'FILE_SOURCE'
-      if (!legalState || outgoing.get(state.source).length !== 1) return null
+      // Only legacy plans load state directly from a dedicated file. In v7 both
+      // sides are dependencies, checked by the same topological pass below.
+      if (!hasRouteOutbound) {
+        const state = inputs.find(edge => edge.targetPort === sides[1])
+        if (nodes.get(state.source).kind !== 'FILE_SOURCE' || outgoing.get(state.source).length !== 1) return null
+      }
     } else if (node.kind === 'UNION_ALL') {
       if (inputs.length < 2 || inputs.length > 8) return null
       if (inputs.map(edge => edge.targetPort).sort().some((port, index) => port !== `in${index}`)) return null
@@ -999,70 +1036,81 @@ export function createFileDagDefinition(source, sink) {
   }
 }
 
-export function createWorkflowDagDefinition(draft) {
-  const sourceKind = draft?.sourceKind || 'JDBC_SOURCE'
-  let sourceConfig
-  if (sourceKind === 'FILE_SOURCE') {
-    sourceConfig = cloneJson(draft?.fileSource || emptyFileDagConfig('FILE_SOURCE'))
-  } else if (sourceKind === 'HTTP_SOURCE') {
-    sourceConfig = cloneJson(draft?.httpSource || emptyFileDagConfig('HTTP_SOURCE'))
+// Canonical linear serialization preserves user IDs, edge order, active bindings and parameters.
+// Check editor-only fields before serializing: the linear writer intentionally omits unknown keys.
+function workflowDagConversion(draft) {
+  const unsupported = { error: 'dfDagLogic.unsupported' }
+  if (draft?.dag?.enabled || !known.source.includes(draft?.sourceKind) || !chainSinkKinds.includes(draft.sinkKind)) return unsupported
+  const jdbcSource = draft.sourceKind === 'JDBC_SOURCE'
+  const jdbcSink = draft.sinkKind === 'JDBC_SINK'
+  const source = jdbcSource ? draft.source : draft.sourceKind === 'FILE_SOURCE' ? draft.fileSource : draft.httpSource
+  const sink = jdbcSink ? draft.sink : draft.fileSink
+  if (!object(source) || !object(sink)) return unsupported
+  if (jdbcSource && (source.sourceMode === 'QUERY' || source.querySql)) return { error: 'dfDagLogic.query' }
+  if (jdbcSource && (source.watermarkMode || source.watermarkColumns?.length || source.deleteFlagColumn)) {
+    return { error: 'dfDagLogic.incremental' }
+  }
+  if (jdbcSink && sink.writeMode != null && sink.writeMode !== 'INSERT') return { error: 'dfDagLogic.writeMode' }
+  if (draft.chain?.enabled) {
+    if (!Array.isArray(draft.chain.steps)) return unsupported
+    if (draft.chain.steps.some(step => step?.config?.quality?.action === 'REJECT')) return { error: 'dfDagLogic.reject' }
+    if (draft.chain.steps.some(step => !object(step) || Object.keys(step).some(key => !['id', 'kind', 'config'].includes(key)))) return unsupported
+  }
+  const sourceKeys = jdbcSource ? [...configKeys.source, 'bindingMode'] : explicitSourceKeys[draft.sourceKind]
+  const sinkKeys = jdbcSink ? [...configKeys.sink, 'bindingMode'] : fileSinkKeys
+  if (Object.keys(source).some(key => !sourceKeys.includes(key)) || Object.keys(sink).some(key => !sinkKeys.includes(key))
+    || (jdbcSource && !validJdbcSourceOptionals(source)) || (draft.parameters != null && runParameterSchemaError(draft))) return unsupported
+
+  let definition
+  try {
+    definition = draftPayload(draft).definition
+  } catch (error) {
+    if (error instanceof TypeError) return unsupported
+    throw error
+  }
+  definition.protocolVersion = 2
+  const { nodes, edges } = definition
+  const originalSink = nodes.find(node => chainSinkKinds.includes(node.kind))
+  const originalInput = edges.find(edge => edge.target === originalSink?.id)
+  if (!originalInput) return unsupported
+  const nextId = (items, base) => {
+    while (items.some(item => item.id === base)) base += '_'
+    return base
+  }
+  // Keep the original output directly connected. A pending second branch has no
+  // guessed predicate, no real destination and cannot pass publish validation.
+  let from = originalInput.source
+  const branch = (base, kind, config) => {
+    const id = nextId(nodes, base)
+    nodes.push({ id, kind, config })
+    edges.push({ id: nextId(edges, 'branch_2'), source: from, sourcePort: 'out', target: id, targetPort: 'in' })
+    from = id
+  }
+  if (draft.sourceKind === 'FILE_SOURCE' && jdbcSink) {
+    // Another JDBC sink would select v6. A file branch selects v7; its empty
+    // mapping prevents an accidental export until the user configures it.
+    branch('map_2', 'MAP', { mappings: [] })
+    branch('sink_2', 'FILE_SINK', emptyFileDagConfig('FILE_SINK'))
   } else {
-    sourceConfig = object(draft?.source)
-      ? jdbcBindingConfig(draft.source, configKeys.source)
-      : emptyFileDagConfig('JDBC_SOURCE')
+    branch('sink_2', 'JDBC_SINK', emptyFileDagConfig('JDBC_SINK'))
   }
-  const sinkKind = draft?.sinkKind === 'FILE_SINK' ? 'FILE_SINK' : 'JDBC_SINK'
-  const sinkConfig = sinkKind === 'FILE_SINK'
-    ? cloneJson(draft?.fileSink || emptyFileDagConfig('FILE_SINK'))
-    : (object(draft?.sink) ? jdbcBindingConfig(draft.sink, configKeys.sink) : emptyFileDagConfig('JDBC_SINK'))
+  return fileDagOrder(definition) ? { definition } : unsupported
+}
 
-  const nodes = [{ id: 'source_1', kind: sourceKind, config: sourceConfig }]
-  const edges = []
-  let previousId = 'source_1'
-  let edgeIndex = 1
+export function workflowDagConversionError(draft) {
+  return workflowDagConversion(draft).error || null
+}
 
-  const chainSteps = draft?.chain?.enabled && Array.isArray(draft.chain.steps) && draft.chain.steps.length
-    ? draft.chain.steps
-    : (Array.isArray(draft?.mappings) && draft.mappings.length
-      ? [{ id: 'map_1', kind: 'MAP', config: { mappings: cloneJson(draft.mappings) } }]
-      : [])
-
-  const usedIds = new Set(['source_1', 'route_1', 'sink_1'])
-  for (let i = 0; i < chainSteps.length; i++) {
-    const step = chainSteps[i]
-    let stepId = validChainId(step?.id) && !usedIds.has(step.id) ? step.id : `step_${i + 1}`
-    while (usedIds.has(stepId)) stepId = `${stepId}_x`
-    usedIds.add(stepId)
-    nodes.push({ id: stepId, kind: step.kind, config: cloneJson(step.config || {}) })
-    edges.push({ id: `e_${edgeIndex++}`, source: previousId, sourcePort: 'out', target: stepId, targetPort: 'in' })
-    previousId = stepId
-  }
-
-  const guessField = (sourceKind === 'FILE_SOURCE' ? draft?.fileSource?.fields?.[0]?.name : null)
-    || (sourceKind === 'HTTP_SOURCE' ? draft?.httpSource?.fields?.[0]?.name : null)
-    || draft?.mappings?.[0]?.target
-    || 'id'
-  nodes.push({
-    id: 'route_1',
-    kind: 'ROUTE',
-    config: {
-      matchMode: 'FIRST_MATCH',
-      defaultPort: 'default',
-      cases: [
-        { port: 'case_0', label: 'Branch A', predicate: { op: 'IS_NOT_NULL', field: guessField } }
-      ]
-    }
-  })
-  edges.push({ id: `e_${edgeIndex++}`, source: previousId, sourcePort: 'out', target: 'route_1', targetPort: 'in' })
-  nodes.push({ id: 'sink_1', kind: sinkKind, config: sinkConfig })
-  edges.push({ id: `e_${edgeIndex++}`, source: 'route_1', sourcePort: 'default', target: 'sink_1', targetPort: 'in' })
-
-  return { protocolVersion: 2, nodes, edges }
+export function createWorkflowDagDefinition(draft) {
+  const result = workflowDagConversion(draft)
+  if (result.error) throw new TypeError(result.error)
+  return result.definition
 }
 
 export function canEditDefinition(definition) {
-  const hasQuerySource = definition?.nodes?.some(node => node?.kind === 'JDBC_SOURCE'
-    && (node.config?.sourceMode === 'QUERY' || 'querySql' in (node.config || {})))
+  if (!Array.isArray(definition?.nodes)) return false
+  const hasQuerySource = definition.nodes.some(node => node?.kind === 'JDBC_SOURCE' && object(node.config)
+    && (node.config.sourceMode === 'QUERY' || 'querySql' in node.config))
   if (hasQuerySource && (definition.protocolVersion !== 2 || isFileDagDefinition(definition))) return false
   if (isFileDagDefinition(definition)) return fileDagOrder(definition) !== null
   if (definition?.protocolVersion === 2) {
@@ -1117,7 +1165,7 @@ function readChainDraft(flow, draft) {
       const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
       Object.assign(config, cloneJson(node.config || {}))
       if (node.kind === 'JDBC_SOURCE') {
-        config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
+        config.bindingMode = bindingModeOf(node.config)
         if (config.sourceMode !== 'QUERY') {
           delete config.sourceMode
           delete config.querySql
@@ -1129,7 +1177,7 @@ function readChainDraft(flow, draft) {
       draft.sinkKind = node.kind
       const config = node.kind === 'FILE_SINK' ? draft.fileSink : draft.sink
       Object.assign(config, cloneJson(node.config || {}))
-      if (node.kind === 'JDBC_SINK') config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
+      if (node.kind === 'JDBC_SINK') config.bindingMode = bindingModeOf(node.config)
     } else {
       const config = cloneJson(node.config || {})
       if (['FILTER', 'ASSERT'].includes(node.kind) && !config.predicate) config.predicate = emptyChainStep(node.kind).config.predicate
@@ -1379,7 +1427,7 @@ export function readDraft(flow) {
       const config = node.kind === 'HTTP_SOURCE' ? draft.httpSource : node.kind === 'FILE_SOURCE' ? draft.fileSource : draft.source
       Object.assign(config, cloneJson(node.config || {}))
       if (node.kind === 'JDBC_SOURCE') {
-        config.bindingMode = hasDataSourceRef(config) ? 'REF' : 'ID'
+        config.bindingMode = bindingModeOf(node.config)
         if (config.sourceMode !== 'QUERY') {
           delete config.sourceMode
           delete config.querySql
@@ -1390,7 +1438,7 @@ export function readDraft(flow) {
     }
     if (node.kind === 'JDBC_SINK') {
       Object.assign(draft.sink, cloneJson(node.config || {}))
-      draft.sink.bindingMode = hasDataSourceRef(draft.sink) ? 'REF' : 'ID'
+      draft.sink.bindingMode = bindingModeOf(node.config)
     }
     if (node.kind === 'MAP') draft.mappings = cloneJson(node.config?.mappings || [])
   }

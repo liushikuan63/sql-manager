@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { canEditDefinition, cloneJson, createFileDagDefinition, draftPayload, emptyChainStep, emptyDraft, emptyFileDagConfig, fileDagOrder, isFileDagDefinition, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
+import { canEditDefinition, cloneJson, createFileDagDefinition, createWorkflowDagDefinition, rejectTopologyAllowed, draftPayload, emptyChainStep, emptyDraft, emptyFileDagConfig, fileDagOrder, isFileDagDefinition, jdbcChainFields, readDraft, immutableBody, idempotencyKey, uncertainFailure, errorText, validTextConfig, validDateConfig, dateFieldUnits } from './flowDefinition'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 import { parseEtlJson, stringifyEtlJson } from '@/utils/etlJson'
@@ -930,7 +930,7 @@ describe('dedicated REJECT file topology', () => {
   it.each([
     ['HTTP source', draft => { draft.sourceKind = 'HTTP_SOURCE' }],
     ['JDBC source', draft => { draft.sourceKind = 'JDBC_SOURCE' }],
-    ['JDBC sink', draft => { draft.sinkKind = 'JDBC_SINK' }],
+    ['JDBC sink without a target table', draft => { draft.sinkKind = 'JDBC_SINK' }],
     ['CSV sink', draft => { draft.fileSink.format = 'CSV' }],
     ['JSON_ARRAY sink', draft => { draft.fileSink.format = 'JSON_ARRAY' }],
     ['extra MAP', draft => { draft.chain.steps.push(emptyChainStep('MAP', 2)) }],
@@ -942,6 +942,70 @@ describe('dedicated REJECT file topology', () => {
     mutate(draft)
     expect(() => draftPayload(draft)).toThrow(TypeError)
     expect(stringifyEtlJson(draft.chain.steps[0].config.quality)).toBe(original)
+  })
+  function jdbcRejectDraft() {
+    const draft = rejectDraft()
+    draft.sinkKind = 'JDBC_SINK'
+    Object.assign(draft.sink, { dataSourceId: 8, schema: 'public', table: 'accepted_rows', writeMode: 'INSERT' })
+    return draft
+  }
+  it('JDBC REJECT round-trips a single file assertion, custom IDs and exact limits without client capabilities', () => {
+    const draft = jdbcRejectDraft()
+    expect(rejectTopologyAllowed(draft)).toBe(true)
+    const payload = draftPayload(draft)
+    expect(payload.definition.protocolVersion).toBe(2)
+    expect(payload.definition.nodes.map(node => node.kind)).toEqual(['FILE_SOURCE', 'ASSERT', 'JDBC_SINK'])
+    const { nodes, edges } = payload.definition
+    nodes[2].id = edges[1].target = 'accepted'
+    edges[0].id = 'custom_edge'
+    expect(nodes[2].config).toMatchObject({ dataSourceId: 8, table: 'accepted_rows', writeMode: 'INSERT' })
+    expect(canEditDefinition(payload.definition)).toBe(true)
+    const reloaded = draftPayload(readDraft(payload))
+    expect(stringifyEtlJson(reloaded)).toBe(stringifyEtlJson(payload))
+    expect(stringifyEtlJson(reloaded)).toContain('"maxFailures":9223372036854775807')
+    expect(reloaded.definition.nodes[1].config.quality.maxFailureRatioBps).toBe(0)
+    expect(stringifyEtlJson(reloaded)).not.toContain('capability')
+  })
+  it.each([
+    ['JDBC QUERY', draft => { draft.sourceKind = 'JDBC_SOURCE'; draft.source.sourceMode = 'QUERY'; draft.source.querySql = 'SELECT id FROM orders'; draft.parameters = [] }],
+    ['HTTP', draft => { draft.sourceKind = 'HTTP_SOURCE' }],
+    ['UPSERT', draft => { draft.sink.writeMode = 'UPSERT' }],
+    ['DELETE_MARKED', draft => { draft.sink.writeMode = 'DELETE_MARKED' }],
+    ['missing table', draft => { draft.sink.table = '   ' }],
+    ['extra MAP', draft => { draft.chain.steps.push(emptyChainStep('MAP', 2)) }],
+    ['extra ASSERT', draft => { draft.chain.steps.push(emptyChainStep('ASSERT', 2)) }]
+  ])('JDBC REJECT refuses %s without silently downgrading its policy', (_label, mutate) => {
+    const draft = jdbcRejectDraft()
+    mutate(draft)
+    expect(rejectTopologyAllowed(draft)).toBe(false)
+    expect(() => draftPayload(draft)).toThrow(TypeError)
+    expect(draft.chain.steps[0].config.quality.action).toBe('REJECT')
+  })
+  it('JDBC REJECT cannot enter a route DAG by import or serialization; a WARN graph remains valid', () => {
+    const draft = jdbcRejectDraft()
+    draft.chain.steps[0].config.quality = { action: 'WARN' }
+    draft.dag = { enabled: true, definition: createWorkflowDagDefinition(draft) }
+    expect(canEditDefinition(draft.dag.definition)).toBe(true)
+    expect(draftPayload(draft).definition).toEqual(draft.dag.definition)
+    draft.dag.definition.nodes[1].config.quality.action = 'REJECT'
+    expect(canEditDefinition(draft.dag.definition)).toBe(false)
+    expect(() => readDraft({ definition: draft.dag.definition })).toThrow(TypeError)
+    expect(() => draftPayload(draft)).toThrow(TypeError)
+  })
+  it('JDBC REJECT refuses malformed history instead of inventing a target or a predicate', () => {
+    const payload = draftPayload(jdbcRejectDraft())
+    for (const mutate of [
+      nodes => { nodes[2].config.writeMode = 'UPSERT' },
+      nodes => { nodes[2].config.table = '' },
+      nodes => { delete nodes[1].config.predicate },
+      nodes => { nodes[1].config.quality.targetTable = 'custom_target' },
+      nodes => { nodes[0].config.sourceMode = 'QUERY' }
+    ]) {
+      const copy = cloneJson(payload)
+      mutate(copy.definition.nodes)
+      expect(canEditDefinition(copy.definition)).toBe(false)
+      expect(() => readDraft(copy)).toThrow(TypeError)
+    }
   })
   it('keeps malformed, null and future REJECT history read-only instead of repairing it', () => {
     const valid = draftPayload(rejectDraft())

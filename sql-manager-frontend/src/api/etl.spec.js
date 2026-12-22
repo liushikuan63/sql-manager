@@ -129,7 +129,7 @@ describe('ETL P1 HTTP contract', () => {
     const metadata = { assetId: 'asset-1', sizeBytes: bytes.size, sha256: sha256.toLowerCase() }
     request.mockResolvedValue(metadata)
     expect(await uploadEtlFile(bytes, 'upload-original-key', bytes.size, sha256)).toBe(metadata)
-    expect(request).toHaveBeenLastCalledWith({ url: '/etl/files', method: 'post', data: bytes,
+    expect(request).toHaveBeenLastCalledWith({ url: '/etl/files', method: 'post', data: bytes, timeout: 300000,
       headers: { 'Content-Type': 'application/octet-stream', 'Idempotency-Key': 'upload-original-key', 'X-File-Size': String(bytes.size), 'X-File-SHA256': sha256.toLowerCase() }, silent: true })
     expect(request.mock.calls.at(-1)[0].data).toBe(bytes)
     await uploadEtlFile(bytes, 'upload-original-key', bytes.size, sha256)

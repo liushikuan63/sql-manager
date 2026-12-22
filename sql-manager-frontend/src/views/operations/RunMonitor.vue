@@ -2,39 +2,68 @@
   <section class="run-monitor" aria-labelledby="run-monitor-title">
     <header class="monitor-heading">
       <h1 id="run-monitor-title">{{ t('operations.title') }}</h1>
-      <el-button native-type="button" :loading="loading" @click="loadRuns">{{ t('common.refresh') }}</el-button>
+      <el-button native-type="button" :loading="loading" :disabled="batchRunning" @click="refreshMonitor">{{ t('common.refresh') }}</el-button>
     </header>
 
     <form class="monitor-filters" role="search" :aria-label="t('operations.filters')" @submit.prevent="applyFilters">
       <div class="monitor-field monitor-search-field">
         <label for="monitor-query">{{ t('operations.query') }}</label>
-        <input id="monitor-query" v-model="query" type="search" maxlength="120" :placeholder="t('operations.queryPlaceholder')" />
+        <input id="monitor-query" v-model="query" :disabled="batchRunning" type="search" maxlength="120" :placeholder="t('operations.queryPlaceholder')" />
       </div>
       <div class="monitor-field monitor-status-field">
         <label for="monitor-status">{{ t('common.status') }}</label>
-        <select id="monitor-status" v-model="status" @change="applyFilters">
+        <select id="monitor-status" v-model="status" :disabled="batchRunning" @change="applyFilters">
           <option value="">{{ t('common.all') }}</option>
           <option v-for="value in runStatuses" :key="value" :value="value">{{ statusLabel(value) }}</option>
         </select>
       </div>
-      <el-button native-type="submit" type="primary" :loading="loading">{{ t('common.search') }}</el-button>
+      <el-button native-type="submit" type="primary" :loading="loading" :disabled="batchRunning">{{ t('common.search') }}</el-button>
     </form>
 
     <p v-if="error" class="monitor-error" role="alert">{{ error }}</p>
-    <div v-if="selectedRunIds.length > 0" class="batch-action-bar" data-testid="run-batch-bar">
-      <span>{{ t('batch.selectedCount', { count: selectedRunIds.length }) }}</span>
-      <el-button
-        v-if="userStore.canOperate"
-        size="small"
-        type="warning"
-        :loading="batchRunning"
-        data-testid="run-batch-cancel-btn"
-        @click="batchCancelSelectedRuns"
-      >
-        {{ t('batch.cancelActiveRuns') }}
-      </el-button>
-      <el-button size="small" text @click="selectedRunIds = []">{{ t('batch.clearSelection') }}</el-button>
+    <p v-if="userStore.isIdentityReady && !userStore.canOperate" class="monitor-note">{{ t('dfMonitor.readOnly') }}</p>
+    <div v-if="selectedRuns.length" class="batch-action-bar" data-testid="run-batch-bar" @keydown.esc.prevent="dismissConfirmation">
+      <span role="status">{{ t('dfMonitor.selected', { count: selectedRuns.length }) }}</span>
+      <template v-if="confirming">
+        <span id="monitor-confirm-message">{{ t('dfMonitor.confirm', { count: selectedRuns.length }) }}</span>
+        <el-button ref="confirmButton" type="danger" aria-describedby="monitor-confirm-message" data-testid="run-batch-confirm" @click="submitSelection">
+          {{ t('dfMonitor.send') }}
+        </el-button>
+        <el-button @click="dismissConfirmation">{{ t('dfMonitor.back') }}</el-button>
+      </template>
+      <template v-else>
+        <el-button ref="cancelButton" type="warning" data-testid="run-batch-cancel-btn" @click="askConfirmation">
+          {{ t('batch.cancelActiveRuns') }}
+        </el-button>
+        <el-button text @click="clearSelection">{{ t('batch.clearSelection') }}</el-button>
+      </template>
     </div>
+    <section v-if="results.length" class="monitor-results" aria-labelledby="monitor-results-title">
+      <h2 id="monitor-results-title" ref="resultsTitle" tabindex="-1">{{ t('dfMonitor.results') }}</h2>
+      <p class="monitor-note">{{ t('dfMonitor.checkHint') }}</p>
+      <ul aria-live="polite" aria-relevant="additions text">
+        <li v-for="item in results" :key="item.id" :data-run-result="item.id">
+          <router-link :to="runLocation(item)">{{ item.flowName || item.flowId }} · {{ item.id }}</router-link>
+          <span class="request-result">{{ t('dfMonitor.request') }} {{ requestLabel(item) }}</span>
+          <span class="run-outcome">
+            <template v-if="item.checking">{{ t('dfMonitor.checking') }}</template>
+            <template v-else-if="item.status">
+              {{ settled.has(item.status) ? t('dfMonitor.final') : t('dfMonitor.current') }}
+              <el-tag :type="statusType(item.status)">{{ statusLabel(item.status) }}</el-tag>
+            </template>
+            <template v-else-if="item.readFailed">
+              <span v-if="item.forbidden">{{ t('http.forbidden') }} </span>{{ t('dfMonitor.unverified') }}
+            </template>
+          </span>
+          <router-link v-if="needsReview(item.status)" class="monitor-review" :to="runLocation(item)">{{ t('dfMonitor.review') }}</router-link>
+          <span v-else-if="item.status && !settled.has(item.status) && !canRetry(item)">{{ guidance(item) }}</span>
+          <el-button
+            v-if="canRetry(item)" class="retry-cancel" type="warning" :disabled="batchRunning || loading || confirming"
+            :aria-label="t('dfMonitor.retryRun', { id: item.id })" @click="retryCancel(item)"
+          >{{ t('dfMonitor.retry') }}</el-button>
+        </li>
+      </ul>
+    </section>
     <div class="monitor-table-panel" :aria-busy="loading">
       <div class="monitor-table-scroll" role="region" :aria-label="t('operations.title')" tabindex="0">
         <table class="monitor-table">
@@ -57,13 +86,20 @@
                   type="checkbox"
                   class="monitor-row-check"
                   :checked="selectedRunIds.includes(row.id)"
-                  :aria-label="t('batch.selectItem')"
+                  :disabled="batchRunning || loading || !selectable(row)"
+                  :aria-label="t('dfMonitor.select', { name: row.flowName || row.flowId, id: row.id })"
                   @change="toggleRunSelection(row.id, $event.target.checked)"
                 />
                 <router-link :to="runLocation(row)" :aria-label="t('operations.openRun', { name: row.flowName || row.flowId })" :title="row.flowName || row.flowId">{{ row.flowName || row.flowId }}</router-link>
-                <code class="monitor-run-id" :title="row.id">{{ shortId(row.id) }}</code>
+                <code class="monitor-run-id">{{ row.id }}</code>
+                <button v-if="userStore.canOperate && Number.isSafeInteger(row.executionGeneration) && row.executionGeneration > 0"
+                  type="button" class="monitor-diagnose" data-testid="ai-diagnose-run" :disabled="loading || confirming || batchRunning"
+                  :aria-label="`${t('dfAi.tasks.DIAGNOSE')} · ${row.id}`" @click="diagnose(row)">{{ t('dfAi.tasks.DIAGNOSE') }}</button>
               </td>
-              <td><el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></td>
+              <td>
+                <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
+                <router-link v-if="needsReview(row.status)" class="monitor-review" :to="runLocation(row)">{{ t('dfMonitor.review') }}</router-link>
+              </td>
               <td class="monitor-number">{{ row.versionNo == null ? '—' : `v${row.versionNo}` }}</td>
               <td class="monitor-number">{{ row.createBy ?? '—' }}</td>
               <td><time v-if="validTime(row.createTime)" :datetime="row.createTime" :title="row.createTime">{{ timeLabel(row.createTime) }}</time><span v-else>—</span></td>
@@ -80,23 +116,27 @@
         </table>
       </div>
       <footer class="monitor-pagination">
-        <span>{{ t('operations.total', { total }) }}</span>
-        <el-pagination :current-page="page" :page-size="pageSize" :total="total" layout="prev, pager, next" :pager-count="5" :disabled="loading" @current-change="changePage" />
+        <span>{{ t('operations.total', { total }, total) }}</span>
+        <el-pagination :current-page="page" :page-size="pageSize" :total="total" layout="prev, pager, next" :pager-count="5" :disabled="loading || batchRunning" @current-change="changePage" />
       </footer>
     </div>
   </section>
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { registerAiPage, openAiAssistant } from '@/components/ai/aiBridge'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
-import { getEtlRuns } from '@/api/etl'
-import { errorText } from '@/views/jobs/flowDefinition'
+import { cancelEtlRun, getEtlRun, getEtlRuns } from '@/api/etl'
+import { errorStatus, errorText } from '@/views/jobs/flowDefinition'
 
 const { t, te, locale } = useI18n()
 const userStore = useUserStore()
-const runStatuses = ['QUEUED', 'STARTING', 'RUNNING', 'COMMITTING', 'CANCEL_REQUESTED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'COMMIT_OUTCOME_UNKNOWN']
+const runStatuses = ['QUEUED', 'STARTING', 'RUNNING', 'COMMITTING', 'CANCEL_REQUESTED', 'SUCCEEDED', 'FAILED', 'CANCELLED', 'COMMIT_OUTCOME_UNKNOWN', 'PARTIALLY_COMMITTED']
+const cancellable = new Set(['QUEUED', 'STARTING', 'RUNNING'])
+const settled = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'PARTIALLY_COMMITTED'])
+const needsReview = status => status === 'PARTIALLY_COMMITTED' || status === 'COMMIT_OUTCOME_UNKNOWN'
 const activeStatuses = new Set(['STARTING', 'RUNNING', 'COMMITTING', 'CANCEL_REQUESTED'])
 const records = ref([])
 const total = ref(0)
@@ -110,39 +150,188 @@ const appliedQuery = ref('')
 const appliedStatus = ref('')
 const now = ref(Date.now())
 const selectedRunIds = ref([])
+const confirming = ref(false)
+const confirmButton = ref(null)
+const cancelButton = ref(null)
+const resultsTitle = ref(null)
 const batchRunning = ref(false)
+const results = ref([])
+let identityEpoch = 0
+
+// A previously attempted run must not re-enter a batch, even if the list still shows RUNNING.
+function selectable(row) {
+  return userStore.canOperate && cancellable.has(row.status) && !results.value.some(item => item.id === row.id)
+}
+const selectedRuns = computed(() => records.value.filter(row => selectedRunIds.value.includes(row.id) && selectable(row)))
+
+function clearSelection() {
+  selectedRunIds.value = []
+  confirming.value = false
+}
 function toggleRunSelection(id, checked) {
+  confirming.value = false
   if (checked) {
     if (!selectedRunIds.value.includes(id)) selectedRunIds.value.push(id)
   } else {
     selectedRunIds.value = selectedRunIds.value.filter(x => x !== id)
   }
 }
-async function batchCancelSelectedRuns() {
-  if (selectedRunIds.value.length === 0 || batchRunning.value) return
-  const targets = records.value.filter(r => selectedRunIds.value.includes(r.id) && (activeStatuses.has(r.status) || r.status === 'QUEUED'))
-  if (targets.length === 0) {
-    selectedRunIds.value = []
+async function askConfirmation() {
+  confirming.value = true
+  await nextTick()
+  confirmButton.value?.$el.focus()
+}
+async function dismissConfirmation() {
+  confirming.value = false
+  await nextTick()
+  cancelButton.value?.$el.focus()
+}
+
+function requestLabel(item) {
+  if (item.reply) return t('dfMonitor.reply', { status: statusLabel(item.reply) })
+  if (item.code === 409) return t('dfMonitor.conflict')
+  if (item.code === 403 || item.code === 401) return t('http.forbidden')
+  if (item.code === 408 || item.code === 504) return `${t('dfMonitor.uncertain')} (${item.code})`
+  if (item.code) return t('dfMonitor.failed', { code: item.code })
+  return t(`dfMonitor.${item.phase}`)
+}
+function guidance(item) {
+  if (item.status === 'COMMITTING' || item.status === 'CANCEL_REQUESTED') return t('dfMonitor.wait')
+  return t('dfMonitor.inspect')
+}
+function canRetry(item) {
+  return userStore.canOperate && item.recoverable && cancellable.has(item.status)
+}
+function recoverableFailure(error, code) {
+  if (code === 503) {
+    // Snapshot corruption also returns 503. Prefer the stable key over any translated message;
+    // older responses without a key must carry the exact raw diagnostic to qualify.
+    const key = error?.response?.data?.messageKey ?? error?.payload?.messageKey ?? error?.messageKey
+    const raw = error?.response?.data?.message ?? error?.payload?.message ?? error?.message
+    return ['etl.error.ETL_RUNTIME_UNAVAILABLE', 'etl.error.ETL_STORE_UNAVAILABLE'].includes(key ?? `etl.error.${raw}`)
+  }
+  return [408, 429, 502, 504].includes(code)
+    || (!code && ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error?.code))
+}
+
+function matchesRun(item, run) {
+  if (run?.id !== item.id || run.flowId !== item.flowId || run.versionId !== item.versionId || !runStatuses.includes(run.status)) return false
+  // Claiming a queued run advances its generation once; all later transitions keep it.
+  return run.executionGeneration === item.executionGeneration || (item.initialStatus === 'QUEUED' && run.status !== 'QUEUED'
+    && run.executionGeneration === item.executionGeneration + 1)
+}
+
+function recordStatus(item, run) {
+  if (!matchesRun(item, run)) {
+    item.status = null
+    item.readFailed = true
     return
   }
-  batchRunning.value = true
+  item.status = run.status
+  item.executionGeneration = run.executionGeneration
+  item.initialStatus = run.status
+  item.readFailed = false
+  if (!cancellable.has(run.status)) item.recoverable = false
+}
+
+async function checkRun(item, current) {
+  item.checking = true
+  item.status = null
+  item.forbidden = false
   try {
-    const etlApi = await import('@/api/etl')
-    if (typeof etlApi.cancelEtlRun === 'function') {
-      for (const row of targets) {
-        try {
-          await etlApi.cancelEtlRun(row.id)
-        } catch {
-          // continue cancelling remaining selected active runs
-        }
-      }
+    const run = await getEtlRun(item.id)
+    if (current()) recordStatus(item, run)
+  } catch (failure) {
+    if (current()) {
+      item.readFailed = true
+      item.forbidden = [401, 403].includes(errorStatus(failure))
     }
-    selectedRunIds.value = []
-    await loadRuns()
   } finally {
-    batchRunning.value = false
+    if (current()) item.checking = false
   }
 }
+
+// A later list snapshot may show that the run finished while the batch was in flight.
+// A missing row (e.g. due to a status filter) is never evidence of cancellation.
+function updateResultsFromPage(rows) {
+  for (const item of results.value) {
+    if (settled.has(item.status)) continue
+    const row = rows.find(row => row.id === item.id)
+    if (row && (!cancellable.has(row.status) || !matchesRun(item, row))) recordStatus(item, row)
+  }
+}
+
+async function sendCancel(item, current) {
+  Object.assign(item, { phase: 'sending', code: null, reply: null, recoverable: false, readFailed: false, status: null })
+  try {
+    const reply = await cancelEtlRun(item.id)
+    if (!current()) return
+    if (matchesRun(item, reply)) item.reply = reply.status
+    else item.phase = 'uncertain'
+  } catch (failure) {
+    if (!current()) return
+    item.code = errorStatus(failure)
+    item.phase = 'uncertain'
+    item.recoverable = recoverableFailure(failure, item.code)
+  }
+  if (current()) await checkRun(item, current)
+}
+
+// Hold the page still during writes. On a session change discard all receipts and
+// stop before dispatching the next request, not just before rendering its result.
+async function runOperation(work) {
+  if (batchRunning.value || loading.value || !userStore.canOperate) return
+  const epoch = identityEpoch
+  const current = () => !disposed && epoch === identityEpoch && userStore.canOperate
+    && userStore.isIdentityReady && userStore.token === localStorage.getItem('token')
+  batchRunning.value = true
+  clearSelection()
+  try {
+    if (!current()) return
+    await work(current)
+    if (current()) await loadRuns()
+  } finally {
+    if (!disposed && epoch === identityEpoch) {
+      batchRunning.value = false
+      if (!current()) resetIdentity()
+    }
+  }
+}
+
+function submitSelection() {
+  if (!confirming.value || !selectedRuns.value.length) return
+  const targets = selectedRuns.value.map(({ id, flowName, flowId, versionId, executionGeneration, status }) =>
+    ({ id, flowName, flowId, versionId, executionGeneration, initialStatus: status, phase: 'queued' }))
+  runOperation(async current => {
+    results.value.unshift(...targets)
+    nextTick(() => resultsTitle.value?.focus())
+    for (const item of results.value.slice(0, targets.length)) {
+      if (!current()) return
+      await sendCancel(item, current)
+    }
+  })
+}
+function retryCancel(item) {
+  if (confirming.value || !results.value.includes(item) || !canRetry(item)) return
+  runOperation(async current => {
+    resultsTitle.value?.focus()
+    // The prior read may be stale. Only this explicit single-run action can issue a second POST.
+    await checkRun(item, current)
+    if (current() && canRetry(item)) await sendCancel(item, current)
+  })
+}
+function refreshMonitor() {
+  if (batchRunning.value) return
+  const pending = results.value.filter(item => !settled.has(item.status))
+  if (!pending.length) return loadRuns()
+  return runOperation(async current => {
+    for (const item of pending) {
+      if (!current()) return
+      await checkRun(item, current)
+    }
+  })
+}
+
 const dateFormatter = computed(() => new Intl.DateTimeFormat(locale.value, {
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
 }))
@@ -156,6 +345,8 @@ function stopClock() {
 }
 
 function applyFilters() {
+  if (batchRunning.value) return
+  results.value = []
   page.value = 1
   appliedQuery.value = query.value.trim()
   appliedStatus.value = status.value
@@ -163,12 +354,15 @@ function applyFilters() {
 }
 
 async function loadRuns() {
+  diagnosisId.value = ''
+  clearSelection()
   const sequence = ++request
   stopClock()
   records.value = []
   total.value = 0
   error.value = ''
   if (!userStore.isIdentityReady || userStore.token !== localStorage.getItem('token')) {
+    results.value = []
     loading.value = false
     return
   }
@@ -189,30 +383,40 @@ async function loadRuns() {
     })
     if (!current()) return
     if (!Array.isArray(result?.records) || !Number.isInteger(result.total) || result.total < 0
-      || result.page !== requestedPage || result.pageSize !== pageSize || result.records.length > pageSize) {
+      || result.page !== requestedPage || result.pageSize !== pageSize || result.records.length > pageSize
+      || result.records.some(row => typeof row?.id !== 'string' || !row.id.trim() || !row.flowId)
+      || new Set(result.records.map(row => row.id)).size !== result.records.length) {
       throw new Error(t('jobs.invalidResponse'))
     }
     const lastPage = Math.max(1, Math.ceil(result.total / pageSize))
     if (requestedPage > lastPage) {
       page.value = lastPage
-      loadRuns()
-      return
+      return loadRuns()
     }
     records.value = result.records
+    updateResultsFromPage(result.records)
     total.value = result.total
     now.value = Date.now()
     if (records.value.some(row => activeStatuses.has(row.status) && validTime(row.startTime) && !validTime(row.endTime))) {
       clock = setInterval(() => { now.value = Date.now() }, 1000)
     }
   } catch (failure) {
-    if (current()) error.value = errorText(failure, t('common.loadingFailed'))
+    if (current()) {
+      const forbidden = [401, 403].includes(errorStatus(failure))
+      if (forbidden) results.value = []
+      error.value = forbidden ? t('http.forbidden') : errorText(failure, t('common.loadingFailed'))
+    }
   } finally {
-    if (!disposed && sequence === request) loading.value = false
+    if (!disposed && sequence === request) {
+      if (!current()) results.value = []
+      loading.value = false
+    }
   }
 }
 
 function changePage(value) {
-  if (loading.value || value === page.value) return
+  if (batchRunning.value || loading.value || value === page.value) return
+  results.value = []
   page.value = value
   loadRuns()
 }
@@ -224,13 +428,8 @@ function statusLabel(value) {
 function statusType(value) {
   if (value === 'SUCCEEDED') return 'success'
   if (value === 'FAILED') return 'danger'
-  if (value === 'COMMITTING' || value === 'COMMIT_OUTCOME_UNKNOWN' || value === 'CANCEL_REQUESTED') return 'warning'
+  if (value === 'COMMITTING' || needsReview(value) || value === 'CANCEL_REQUESTED') return 'warning'
   return 'info'
-}
-
-function shortId(value) {
-  const id = String(value || '')
-  return id.length > 16 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id
 }
 
 function runLocation(row) {
@@ -265,20 +464,42 @@ function durationLabel(row) {
 }
 
 function storageChanged(event) {
-  if (event.key === 'token' || event.key === null) loadRuns()
+  if (event.key === 'token' || event.key === null) resetIdentity()
 }
 window.addEventListener('storage', storageChanged)
 
-watch(() => [userStore.token, userStore.sessionRevision, userStore.isIdentityReady, userStore.userRole, userStore.userInfo.id], () => {
+const diagnosisId = ref('')
+let unregisterAi
+function diagnose(row) {
+  if (!userStore.canOperate || loading.value || confirming.value || batchRunning.value) return
+  diagnosisId.value = row.id
+  if (!openAiAssistant('DIAGNOSE')) diagnosisId.value = ''
+}
+onMounted(() => {
+  unregisterAi = registerAiPage({
+    snapshot() {
+      const row = userStore.canOperate && records.value.find(record => record.id === diagnosisId.value)
+      const stamp = JSON.stringify([identityEpoch, request, page.value, row?.id, row?.status, row?.executionGeneration])
+      return row ? { stamp, runId: row.id, flowId: row.flowId, generation: row.executionGeneration } : { stamp }
+    }
+  })
+})
+function resetIdentity() {
+  identityEpoch++
+  results.value = []
+  batchRunning.value = false
   query.value = ''
   status.value = ''
   appliedQuery.value = ''
   appliedStatus.value = ''
   page.value = 1
   loadRuns()
-}, { immediate: true, flush: 'sync' })
+}
+watch(() => [userStore.token, userStore.sessionRevision, userStore.isIdentityReady, userStore.userRole, userStore.userInfo.id, userStore.canOperate],
+  resetIdentity, { immediate: true, flush: 'sync' })
 
 onBeforeUnmount(() => {
+  unregisterAi?.()
   disposed = true
   request++
   stopClock()
@@ -287,6 +508,9 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.monitor-diagnose { padding: 2px 0; border: 0; background: transparent; font: inherit; color: var(--el-color-primary); cursor: pointer; }
+.monitor-diagnose:disabled { opacity: .55; cursor: default; }
+.monitor-diagnose:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 .run-monitor { display: grid; gap: 16px; min-width: 0; color: var(--workbench-text); }
 .monitor-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .monitor-heading h1 { margin: 0; font-size: var(--workbench-font-title); line-height: 1.4; }
@@ -299,6 +523,16 @@ onBeforeUnmount(() => {
 .monitor-field input::placeholder { color: var(--workbench-text-muted); }
 .monitor-field input:focus-visible, .monitor-field select:focus-visible, .monitor-table-scroll:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
 .monitor-error { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--el-color-danger); border-radius: 4px; color: var(--el-color-danger); background: var(--workbench-panel); }
+.monitor-note { margin: 0; font-size: var(--workbench-font-meta); color: var(--workbench-text-regular); }
+.monitor-results { min-width: 0; padding: 12px 14px; border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); background: var(--workbench-panel); }
+.monitor-results h2 { margin: 0 0 6px; font-size: var(--workbench-font-body); }
+.monitor-results ul { padding: 0; margin: 8px 0 0; list-style: none; }
+.monitor-results li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 0; border-top: 1px solid var(--workbench-border); font-size: var(--workbench-font-body); overflow-wrap: anywhere; }
+.monitor-results li > a:first-child { flex: 1 1 240px; }
+.monitor-results a, .monitor-review { color: var(--workbench-accent); text-underline-offset: 3px; }
+.monitor-table .monitor-review { display: block; margin-top: 6px; }
+.monitor-results :deep(.el-tag), .monitor-table :deep(.el-tag) { white-space: normal; height: auto; line-height: 1.5; padding-block: 2px; }
+.monitor-row-check:focus-visible, .monitor-results :focus-visible, .monitor-review:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
 .monitor-table-panel { min-width: 0; overflow: hidden; border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); background: var(--workbench-panel); }
 .monitor-table-scroll { max-height: min(65vh, 720px); overflow: auto; }
 .monitor-table-scroll:focus-visible { outline-offset: -2px; }
@@ -308,9 +542,9 @@ onBeforeUnmount(() => {
 .monitor-table tbody tr:last-child td { border-bottom: 0; }
 .monitor-table tbody tr:hover { background: var(--workbench-panel-hover); }
 .monitor-job-cell { max-width: 300px; min-width: 220px; }
-.monitor-job-cell a { display: block; overflow: hidden; color: var(--workbench-accent); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; text-underline-offset: 3px; }
+.monitor-job-cell a { display: block; overflow-wrap: anywhere; color: var(--workbench-accent); font-weight: 600; text-underline-offset: 3px; }
 .monitor-job-cell a:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
-.monitor-run-id { display: block; margin-top: 4px; color: var(--workbench-text-muted); font-family: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace; font-size: var(--workbench-font-meta); }
+.monitor-run-id { display: block; margin-top: 4px; overflow-wrap: anywhere; user-select: all; color: var(--workbench-text-muted); font-family: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace; font-size: var(--workbench-font-meta); }
 .monitor-number, .monitor-table time { font-variant-numeric: tabular-nums; white-space: nowrap; }
 .monitor-run-times > div { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
 .monitor-run-times > div + div { margin-top: 4px; }

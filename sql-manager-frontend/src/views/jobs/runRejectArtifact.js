@@ -40,3 +40,59 @@ export function readRejectObservation(value, run, flowId) {
   return Object.freeze({ state: 'available', status: value.status,
     artifact: value.artifact === null ? null : Object.freeze({ ...value.artifact }) })
 }
+
+const replayTypes = ['STRING', 'INT64', 'DECIMAL', 'BOOLEAN', 'BINARY', 'DATE', 'TIME', 'LOCAL_DATETIME', 'INSTANT']
+
+/** A legacy list can still be read, but cannot authorize navigation or target writes. */
+export function readRejectPage(data, { runId, artifactId, afterLine, limit, total }) {
+  if (!object(data) || (data.runId != null && data.runId !== runId)
+    || !Array.isArray(data.records) || data.records.length > limit) return null
+  let last = afterLine
+  for (const row of data.records) {
+    if (!object(row) || !integer(row.lineNumber, last + 1, 100000)) return null
+    last = row.lineNumber
+  }
+  const legacy = data.artifactId == null && data.nextAfterLine == null && data.hasMore == null
+  if (legacy && afterLine === 0) return { records: data.records, total, hasMore: false, fields: [] }
+  if (!hash(artifactId) || data.artifactId !== artifactId || data.nextAfterLine !== last
+    || typeof data.hasMore !== 'boolean' || (data.hasMore && last === afterLine)
+    || !integer(data.total, last, 100000) || (total != null && data.total !== total)
+    || data.hasMore !== (last < data.total)) return null
+  const fields = data.replayFields
+  const supported = data.replaySupported === true && !data.replayUnavailableReason
+    && Array.isArray(fields) && fields.length > 0 && fields.length <= 256
+    && fields.every(field => object(field) && typeof field.name === 'string' && field.name.trim()
+      && replayTypes.includes(field.type) && typeof field.nullable === 'boolean')
+    && new Set(fields.map(field => field.name)).size === fields.length
+  return {
+    records: data.records, total: data.total, hasMore: data.hasMore, nextAfterLine: last,
+    fields: supported ? fields : [],
+    reason: typeof data.replayUnavailableReason === 'string' && /^[A-Z0-9_]{1,96}$/.test(data.replayUnavailableReason)
+      ? data.replayUnavailableReason : ''
+  }
+}
+
+/** Never round the user's INT64 or DECIMAL through a JavaScript Number. */
+export function replayPatchValue(field, value, setNull, setEmpty = false) {
+  if (!field || !replayTypes.includes(field.type)) return undefined
+  if (setEmpty) return field.type === 'STRING' && !setNull ? '' : undefined
+  if (setNull) return field.nullable === true ? null : undefined
+  if (typeof value !== 'string' || value === '') return undefined
+  switch (field.type) {
+    case 'BOOLEAN': return value === 'true' ? true : value === 'false' ? false : undefined
+    case 'INT64': {
+      if (!/^(?:0|-?[1-9]\d{0,18})$/.test(value)) return undefined
+      const n = BigInt(value)
+      return n >= BigInt('-9223372036854775808') && n <= BigInt('9223372036854775807') ? value : undefined
+    }
+    case 'DECIMAL': {
+      if (!/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(value)) return undefined
+      const [whole, fraction = ''] = value.replace(/^-/, '').split('.')
+      if (field.scale != null && fraction.length > field.scale) return undefined
+      if (field.precision != null && whole !== '0' && whole.length > field.precision - (field.scale ?? 0)) return undefined
+      return value
+    }
+    case 'STRING': return field.maxLength != null && Array.from(value).length > field.maxLength ? undefined : value
+    default: return value
+  }
+}

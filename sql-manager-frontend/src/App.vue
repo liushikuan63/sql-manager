@@ -113,6 +113,13 @@
         </div>
 
         <div class="header-right">
+          <button
+            v-if="assistantAllowed" class="ai-launcher" type="button" aria-haspopup="dialog"
+            :aria-label="t('dfAi.title')" :title="t('dfAi.title')" data-testid="ai-trigger"
+            @click="openAiAssistant()"
+          >
+            AI<span>{{ t('dfAi.short') }}</span>
+          </button>
           <el-button
             class="cmd-trigger-btn"
             text
@@ -189,15 +196,15 @@
       </el-header>
 
       <!-- 主内容区 -->
+      <p v-if="realtimeDelayed && userStore.isIdentityReady" class="realtime-delay" role="status">{{ t('app.realtimeDelayed') }}</p>
       <el-main class="app-main">
         <router-view v-slot="{ Component }">
-          <transition name="page-reveal" mode="out-in">
-            <component :is="Component" :key="route.path" />
-          </transition>
+          <component :is="Component" :key="route.path" />
         </router-view>
       </el-main>
     </el-container>
     </el-container>
+    <AiAssistant v-if="assistantAllowed" />
     <CommandPalette
       v-if="!isPublicPage && userStore.isIdentityReady"
       v-model="commandPaletteOpen"
@@ -220,11 +227,13 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserStore } from '@/stores/user'
 import { subscribeRealtime, closeRealtime } from '@/utils/realtime'
 import { ElMessage, ElNotification } from 'element-plus'
-import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer, Collection, Key, Upload, Share, DataAnalysis, Bell } from '@element-plus/icons-vue'
+import { Brush, Check, Connection, FolderOpened, Position, Switch, Setting, Document, Monitor, Timer, Collection, Key, Upload, Share, DataAnalysis, Bell, User } from '@element-plus/icons-vue'
 import { activeLocale, setLocale } from '@/i18n'
 import { getElementPlusLocale } from '@/i18n/element-plus'
 import IdentityRecovery from '@/views/IdentityRecovery.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
+import AiAssistant from '@/components/ai/AiAssistant.vue'
+import { aiTasks, openAiAssistant } from '@/components/ai/aiBridge'
 import { currentIdentityRedirect } from '@/utils/identityRedirect'
 import { useTheme } from '@/composables/useTheme'
 
@@ -254,7 +263,7 @@ const navigationGroups = computed(() => [
   { key: 'administration', items: [
     ...(userStore.isAdmin ? [{ path: '/config/drivers', key: 'driverManagement', icon: Upload }] : []),
     { path: '/config', key: 'config', icon: Setting },
-    ...(userStore.isAdmin ? [{ path: '/secrets', key: 'secrets', icon: Key }, { path: '/audit', key: 'audit', icon: Document }] : [])
+    ...(userStore.isAdmin ? [{ path: '/config/users', key: 'userManagement', icon: User }, { path: '/secrets', key: 'secrets', icon: Key }, { path: '/audit', key: 'audit', icon: Document }] : [])
   ] }
 ])
 const localizedRole = computed(() => {
@@ -303,6 +312,7 @@ const elementLocale = computed(() => getElementPlusLocale(activeLocale.value))
 
 /** 是否为公开页面（登录页等，不显示布局框架） */
 const isPublicPage = computed(() => route.meta?.public === true)
+const assistantAllowed = computed(() => userStore.isIdentityReady && aiTasks(route, userStore.userRole).length > 0)
 
 /** 是否为移动端布局 */
 const isMobile = ref(window.matchMedia('(max-width: 767px)').matches)
@@ -367,6 +377,7 @@ function handleLogout() {
  * - 仅业务页面（已登录）订阅，登录页自动跳过（realtime 内部无 token 不连接）。
  */
 let unsubscribeRealtime = null
+const realtimeDelayed = ref(false)
 
 function handleRealtimeEvent(event) {
   if (event.type === 'TASK_STATUS' && event.status === 4) {
@@ -408,8 +419,9 @@ watch([isPublicPage, () => userStore.isIdentityReady, () => userStore.token], ([
     unsubscribeRealtime = null
   }
   closeRealtime()
+  realtimeDelayed.value = false
   if (!pub && ready) {
-    unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent)
+    unsubscribeRealtime = subscribeRealtime(handleRealtimeEvent, value => { realtimeDelayed.value = value })
   }
 }, { immediate: true })
 
@@ -580,6 +592,19 @@ onUnmounted(() => {
 }
 .collapse-btn:hover, .theme-btn:hover, .style-btn:hover { color: var(--workbench-accent); background: var(--workbench-accent-soft); }
 .header-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.ai-launcher {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  min-height: 34px; padding: 3px 10px; font: inherit; font-weight: 600; font-size: 13px;
+  background: var(--workbench-accent-soft); color: var(--workbench-accent);
+  border: 1px solid var(--workbench-border); border-radius: 6px; cursor: pointer;
+}
+.ai-launcher:hover { border-color: currentColor; }
+.ai-launcher:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+@media (max-width: 1100px) {
+  .ai-launcher { padding-inline: 6px; min-width: 34px; }
+  .ai-launcher span { display: none; }
+  .header-right .username { max-width: 68px; }
+}
 .appearance-dropdown { display: flex; }
 .style-btn .el-icon, .theme-btn .el-icon { font-size: 18px; }
 .locale-select { width: 132px; }
@@ -599,6 +624,7 @@ onUnmounted(() => {
 }
 .user-info:hover { color: var(--workbench-accent); background: var(--workbench-accent-soft); box-shadow: 0 0 0 1px var(--workbench-border) inset; }
 .username { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.realtime-delay { margin: 0; padding: 6px 16px; font-size: 13px; line-height: 1.5; background: var(--el-color-warning-light-9); color: var(--workbench-text); }
 .main-container { min-width: 0; min-height: 0; background: transparent; }
 .app-main {
   min-width: 0;
@@ -607,9 +633,6 @@ onUnmounted(() => {
   overflow: auto;
   scrollbar-gutter: stable;
 }
-.page-reveal-enter-active, .page-reveal-leave-active { transition: opacity 180ms ease, transform 180ms ease; }
-.page-reveal-enter-from { opacity: 0; transform: translateY(8px); }
-.page-reveal-leave-to { opacity: 0; transform: translateY(-4px); }
 
 @media (max-width: 1024px) {
   .app-main { padding: 14px; }
@@ -629,6 +652,7 @@ onUnmounted(() => {
 @media (max-width: 480px) {
   .header-left .el-breadcrumb { display: none; }
   .header-right { gap: 1px; }
+  .app-header { padding-inline: 6px; gap: 3px; }
   .collapse-btn, .theme-btn, .style-btn { width: 34px; height: 36px; }
   .locale-select { width: 82px; }
   .user-info { min-width: 34px; min-height: 36px; justify-content: center; padding-inline: 8px; }
@@ -650,6 +674,11 @@ onUnmounted(() => {
   border: 1px solid var(--el-border-color, #cbd5e1);
   color: var(--el-text-color-secondary, #64748b);
 }
+@media (min-width: 768px) and (max-width: 940px) {
+  .cmd-trigger-btn .header-kbd, .header-right .username { display: none; }
+  .header-right { gap: 2px; }
+  .header-right .locale-select { width: 100px; }
+}
 .batch-action-bar {
   display: flex;
   align-items: center;
@@ -668,8 +697,5 @@ onUnmounted(() => {
 }
 @media (max-width: 767px) {
   .cmd-trigger-btn { display: none; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .page-reveal-enter-active, .page-reveal-leave-active { transition: none; }
 }
 </style>

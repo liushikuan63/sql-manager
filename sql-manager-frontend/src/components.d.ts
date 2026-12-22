@@ -7,6 +7,9 @@ export {}
 
 declare module 'vue' {
   export interface GlobalComponents {
+    AiAssistant: typeof import('./components/ai/AiAssistant.vue')['default']
+    AiConversation: typeof import('./components/ai/AiConversation.vue')['default']
+    AiSettings: typeof import('./components/ai/AiSettings.vue')['default']
     CommandPalette: typeof import('./components/CommandPalette.vue')['default']
     ElAlert: typeof import('element-plus/es')['ElAlert']
     ElAside: typeof import('element-plus/es')['ElAside']

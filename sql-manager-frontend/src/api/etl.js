@@ -1,5 +1,6 @@
 /** ETL P1: request already unwraps Result.data; errors are rendered by the caller. */
 import request from '@/utils/request'
+import { translate } from '@/i18n'
 
 const segment = value => encodeURIComponent(value)
 const flows = '/etl/flows'
@@ -26,10 +27,18 @@ function artifactSegment(value) {
 }
 
 /** File bytes are sent unchanged; the caller owns the frozen upload and retry key. */
-export function uploadEtlFile(file, idempotencyKey, sizeBytes, sha256, { signal } = {}) {
-  return request({ url: files, method: 'post', data: file,
-    headers: { 'Content-Type': 'application/octet-stream', 'Idempotency-Key': idempotencyKey, 'X-File-Size': String(sizeBytes), 'X-File-SHA256': sha256.toLowerCase() },
-    ...(signal ? { signal } : {}), silent: true })
+export async function uploadEtlFile(file, idempotencyKey, sizeBytes, sha256, { signal } = {}) {
+  try {
+    return await request({ url: files, method: 'post', data: file, timeout: 300000,
+      headers: { 'Content-Type': 'application/octet-stream', 'Idempotency-Key': idempotencyKey, 'X-File-Size': String(sizeBytes), 'X-File-SHA256': sha256.toLowerCase() },
+      ...(signal ? { signal } : {}), silent: true })
+  } catch (error) {
+    // Keep the original status, payload and caller-owned key for read-only reconciliation.
+    if (!error.response && ['ECONNABORTED', 'ETIMEDOUT'].includes(error.code)) {
+      error.message = translate('dfDeploy.clientTimeout')
+    }
+    throw error
+  }
 }
 
 export function getEtlFileUpload(idempotencyKey, { signal } = {}) {
@@ -71,6 +80,25 @@ export function restoreFlowVersion(id, versionId, data, idempotencyKey) {
 
 export function saveFlowDraft(id, data) {
   return request({ url: `${flowPath(id)}/draft`, method: 'put', data, silent: true })
+}
+
+// Never echo the projection, SQL, or the editable draft into a DDL request.
+function targetTableScope({ expectedRevision, environmentCode, nodeId }) {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || typeof environmentCode !== 'string'
+    || !environmentCode.trim() || typeof nodeId !== 'string' || !nodeId.trim()) throw new TypeError('ETL_TABLE_CREATION_INVALID')
+  return { expectedRevision, environmentCode, nodeId }
+}
+
+export function previewTargetTable(id, scope) {
+  return request({ url: `${flowPath(id)}/target-table/preview`, method: 'post', data: targetTableScope(scope), silent: true })
+}
+
+export function createTargetTable(id, data, idempotencyKey) {
+  const { planHash, confirm } = data
+  if (confirm !== true || typeof planHash !== 'string' || !/^[a-f0-9]{64}$/.test(planHash)
+    || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) throw new TypeError('ETL_TABLE_CREATION_INVALID')
+  return request({ url: `${flowPath(id)}/target-table/create`, method: 'post', data: { ...targetTableScope(data), planHash, confirm },
+    headers: { 'Idempotency-Key': idempotencyKey }, silent: true })
 }
 
 export function validateFlow(id, expectedRevision, environmentCode) {

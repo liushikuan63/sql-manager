@@ -12,13 +12,15 @@
         <p class="dash-subtitle">{{ t('dashboard.greeting', { greeting, username: userStore.userInfo.username || t('common.administrator') }) }}</p>
       </div>
       <div class="dash-actions">
-        <el-button :icon="Refresh" :loading="loading" @click="loadAll">{{ t('common.refresh') }}</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="loadAll()">{{ t('common.refresh') }}</el-button>
         <el-button v-if="userStore.canOperate" type="primary" :icon="Plus" @click="router.push('/project/create')">{{ t('dashboard.createProject') }}</el-button>
       </div>
       <div class="hero-grid" aria-hidden="true"></div>
       <span class="hero-orbit hero-orbit--outer" aria-hidden="true"></span>
       <span class="hero-orbit hero-orbit--inner" aria-hidden="true"></span>
     </section>
+
+    <el-alert v-if="projectRefreshFailed" type="warning" :closable="false" :title="t('dashboard.refreshFailed')" data-testid="project-refresh-error" />
 
     <!-- 统计卡片 -->
     <el-row :gutter="16" class="stat-row">
@@ -105,16 +107,17 @@
     </el-row>
 
     <!-- B08: ETL 引擎运行态健康栏 -->
-    <el-card v-if="runtimeMetrics" shadow="never" class="runtime-health-card" data-testid="etl-runtime-metrics">
+    <el-card v-if="runtimeMetrics || runtimeUnavailable" shadow="never" class="runtime-health-card" data-testid="etl-runtime-metrics">
       <div class="runtime-health-bar">
         <div class="runtime-health-title">
           <span class="section-marker" aria-hidden="true"></span>
           <strong>{{ t('jobs.runtime.title') }}</strong>
-          <el-tag :type="runtimeMetrics.runtimeReady ? 'success' : 'danger'" size="small" effect="light">
+          <el-tag v-if="!runtimeMetrics" type="warning" size="small" role="status">{{ t('jobs.runtime.unavailable') }}</el-tag>
+          <el-tag v-else :type="runtimeMetrics.runtimeReady ? 'success' : 'danger'" size="small" effect="light">
             {{ runtimeMetrics.runtimeReady ? t('jobs.runtime.ready') : t('jobs.runtime.notReady') }}
           </el-tag>
         </div>
-        <div class="runtime-health-items">
+        <div v-if="runtimeMetrics" class="runtime-health-items">
           <span>{{ t('jobs.runtime.schema') }}: <strong>v{{ runtimeMetrics.schemaVersion ?? '-' }}</strong></span>
           <span>{{ t('jobs.runtime.workerPool') }}: <strong>{{ runtimeMetrics.worker?.workerActiveThreads ?? 0 }}/{{ runtimeMetrics.worker?.workerMaxConcurrency ?? '-' }} ({{ runtimeMetrics.worker?.workerQueuedTasks ?? 0 }}/{{ runtimeMetrics.worker?.workerQueueCapacity ?? '-' }})</strong></span>
           <span>{{ t('jobs.runtime.workerHeap') }}: <strong>{{ runtimeMetrics.worker?.workerXms ?? '-' }} ~ {{ runtimeMetrics.worker?.workerXmx ?? '-' }}</strong></span>
@@ -136,7 +139,7 @@
       </template>
       <el-table :data="recentProjects" v-loading="loading" stripe size="small">
         <el-table-column prop="name" :label="t('dashboard.projectName')" min-width="150" show-overflow-tooltip />
-        <el-table-column :label="t('dashboard.sourceToTarget')" min-width="180">
+        <el-table-column v-if="userStore.canOperate" :label="t('dashboard.sourceToTarget')" min-width="180">
           <template #default="{ row }">
             <span>{{ sourceName(row.srcSourceId) }}</span>
             <el-icon style="margin: 0 4px; color: var(--el-color-primary); vertical-align: -2px"><Right /></el-icon>
@@ -268,7 +271,7 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import { getProjectList } from '@/api/project'
-import { getSourceList } from '@/api/datasource'
+import { getSourceDetail, getSourceList } from '@/api/datasource'
 import { getEtlRuntimeMetrics } from '@/api/etl'
 import { taskStatusLabel as getTaskStatusLabel, taskStatusTagType, dbTypeLabel } from '@/constants'
 import { usePolling } from '@/composables/usePolling'
@@ -285,8 +288,10 @@ const { t } = useI18n()
 const loading = ref(false)
 const projects = ref([])
 const projectTotal = ref(0)
+const projectRefreshFailed = ref(false)
 const sourceMap = ref({})
 const runtimeMetrics = ref(null)
+const runtimeUnavailable = ref(false)
 
 const stats = reactive({
   projectCount: 0,
@@ -343,48 +348,86 @@ function sourceName(sourceId) {
   return ds ? `${ds.name} (${dbTypeLabel(ds.dbType, t)})` : t('dashboard.sourceFallback', { id: sourceId })
 }
 
-/** 拉取项目列表并聚合统计 */
-async function loadAll() {
+let refreshRevision = 0
+let refreshTimer = null
+let realtimeInFlight = false
+let realtimeQueued = false
+
+function cancelRealtimeRefresh() {
+  if (refreshTimer !== null) clearTimeout(refreshTimer)
+  refreshTimer = null
+  realtimeQueued = false
+}
+
+/** 实时刷新可以抢先于慢手动请求，但不能连续作废自己；在途事件只补一轮。 */
+async function loadAll(realtime = false) {
+  cancelRealtimeRefresh()
+  if (realtime && realtimeInFlight) {
+    realtimeQueued = true
+    return
+  }
+  realtimeInFlight = realtime
+  const revision = ++refreshRevision
   loading.value = true
   try {
-    const [projRes, srcRes, rtRes] = await Promise.all([
+    const [projectResult, sourceResult, metricsResult] = await Promise.allSettled([
       getProjectList({ page: 1, size: STAT_FETCH_SIZE }),
-      loadSourcesSilently(),
-      loadRuntimeMetricsSilently()
+      userStore.canOperate ? getSourceList({ page: 1, size: 100 }, { silent: true }) : null,
+      getEtlRuntimeMetrics()
     ])
-    projects.value = projRes.records || []
-    projectTotal.value = projRes.total || 0
-    if (srcRes) sourceMap.value = srcRes
-    if (rtRes) runtimeMetrics.value = rtRes
-    aggregate()
-  } catch (err) {
-    console.error('加载工作台数据失败：', err)
+    if (revision !== refreshRevision) return
+    const metrics = metricsResult.status === 'fulfilled' ? metricsResult.value : null
+    runtimeMetrics.value = metrics?.data ?? metrics ?? null
+    runtimeUnavailable.value = !runtimeMetrics.value
+    const page = projectResult.status === 'fulfilled' ? projectResult.value : null
+    projectRefreshFailed.value = !Array.isArray(page?.records)
+    if (!projectRefreshFailed.value) {
+      projects.value = page.records
+      projectTotal.value = page.total || 0
+      aggregate()
+    }
+    if (!userStore.canOperate) sourceMap.value = {}
+    else if (sourceResult.status === 'fulfilled' && sourceResult.value) {
+      void updateSourceNames(sourceResult.value, revision)
+    }
   } finally {
-    loading.value = false
+    if (revision === refreshRevision) {
+      realtimeInFlight = false
+      if (realtimeQueued) loadAll(true)
+      else loading.value = false
+    }
   }
 }
 
-/** 数据源单独加载且静默失败（不阻断项目统计主链路），返回 id→数据源映射 */
-async function loadSourcesSilently() {
-  if (!userStore.canOperate) return {}
-  try {
-    const res = await getSourceList({ page: 1, size: 100 })
-    if (!userStore.canOperate) return {}
-    const map = {}
-    for (const ds of res.records || []) map[ds.id] = ds
-    return map
-  } catch (err) {
-    console.error('加载数据源失败：', err)
-    return null
+// 只补查最近八个项目缺失的名称，不在每次轮询时加载整个数据源目录。
+const sourceNameCache = new Map()
+async function updateSourceNames(page, revision) {
+  const rows = page.records || []
+  const names = Object.fromEntries(rows.map(({ id, name, dbType }) => [id, { name, dbType }]))
+  const ids = new Set(recentProjects.value.flatMap(p => [p.srcSourceId, p.destSourceId]))
+  const pending = []
+  const now = Date.now()
+  for (const [id, entry] of sourceNameCache) {
+    if (!ids.has(id) || entry.expires <= now || names[id]) sourceNameCache.delete(id)
   }
-}
-
-async function loadRuntimeMetricsSilently() {
-  try {
-    const res = await getEtlRuntimeMetrics()
-    return res?.data ?? res ?? null
-  } catch {
-    return null
+  if (page.total > rows.length) {
+    for (const id of ids) {
+      if (!Number.isSafeInteger(id) || id < 1 || names[id]) continue
+      const cached = sourceNameCache.get(id)
+      if (cached) names[id] = cached.source
+      else pending.push(id)
+    }
+  }
+  sourceMap.value = names
+  const current = () => revision === refreshRevision && userStore.canOperate
+  for (let i = 0; current() && i < pending.length; i += 4) {
+    await Promise.allSettled(pending.slice(i, i + 4).map(async id => {
+      const source = await getSourceDetail(id, { silent: true })
+      if (!current() || source?.id !== id) return
+      const value = { name: source.name, dbType: source.dbType }
+      sourceNameCache.set(id, { source: value, expires: Date.now() + 60000 })
+      sourceMap.value[id] = value
+    }))
   }
 }
 
@@ -406,8 +449,10 @@ function aggregate() {
   stats.projectCount = projectTotal.value
 }
 
-// 自适应轮询：存在运行中任务 5s 高频，空闲 30s 低频（页面切后台自动暂停）
-const { setIntervalMs } = usePolling(loadAll, { interval: 30000 })
+// 首屏由轮询立即执行一次；定时刷新不与手动或实时刷新争用。
+const { setIntervalMs } = usePolling(() => {
+  if (!loading.value) return loadAll()
+}, { interval: 30000 })
 
 watch(() => stats.runningCount + stats.queuedCount, () => {
   setIntervalMs((stats.runningCount + stats.queuedCount) > 0 ? 5000 : 30000)
@@ -420,15 +465,11 @@ watch(() => stats.runningCount + stats.queuedCount, () => {
  * WS 故障时联动静默失效，退化为纯轮询，功能不受损。
  */
 let unsubscribeRealtime = null
-let refreshTimer = null
 
 function handleRealtimeEvent(event) {
-  if (event.type !== 'TASK_STATUS') return
-  if (refreshTimer) clearTimeout(refreshTimer)
-  refreshTimer = setTimeout(() => {
-    refreshTimer = null
-    loadAll()
-  }, 1000)
+  if (event.type !== 'TASK_STATUS' || realtimeQueued) return
+  cancelRealtimeRefresh()
+  refreshTimer = setTimeout(() => loadAll(true), 1000)
 }
 
 onMounted(() => {
@@ -436,17 +477,13 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  refreshRevision++
+  cancelRealtimeRefresh()
   if (unsubscribeRealtime) {
     unsubscribeRealtime()
     unsubscribeRealtime = null
   }
-  if (refreshTimer) {
-    clearTimeout(refreshTimer)
-    refreshTimer = null
-  }
 })
-
-onMounted(loadAll)
 </script>
 
 <style scoped>

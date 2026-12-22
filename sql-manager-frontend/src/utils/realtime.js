@@ -36,6 +36,16 @@ let connectionEpoch = 0
 
 /** 事件订阅者集合：Set<(event) => void> */
 const listeners = new Set()
+const connectionListeners = new Set()
+let delayed = false
+
+function setDelayed(value) {
+  if (delayed === value) return
+  delayed = value
+  for (const listener of connectionListeners) {
+    try { listener(value) } catch { /* UI observers must not affect retries. */ }
+  }
+}
 
 function buildUrl(ticket) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -86,6 +96,7 @@ function scheduleReconnect(expectedEpoch = connectionEpoch) {
   if (expectedEpoch !== connectionEpoch || !canConnect()) return
   const delay = Math.min(RECONNECT_BASE * Math.pow(2, reconnectAttempts), RECONNECT_MAX)
   reconnectAttempts++
+  if (reconnectAttempts >= 2) setDelayed(true)
   clearTimeout(reconnectTimer)
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null
@@ -130,6 +141,7 @@ async function connect() {
         return
       }
       reconnectAttempts = 0
+      setDelayed(false)
       startHeartbeat()
     }
 
@@ -194,12 +206,14 @@ if (typeof document !== 'undefined') {
  *
  * status 取值：1=待执行 2=运行中 3=已完成 4=失败 5=已暂停 6=已取消 7=排队中 8=取消中
  */
-export function subscribeRealtime(handler) {
+export function subscribeRealtime(handler, onDelayed) {
   listeners.add(handler)
+  if (typeof onDelayed === 'function') connectionListeners.add(onDelayed)
   manualClosed = false
   connect()
   return () => {
     listeners.delete(handler)
+    connectionListeners.delete(onDelayed)
   }
 }
 
@@ -208,6 +222,7 @@ export function closeRealtime() {
   manualClosed = true
   connectionEpoch++
   reconnectAttempts = 0
+  setDelayed(false)
   clearTimeout(reconnectTimer)
   reconnectTimer = null
   // Axios 请求无法可靠取消；清空引用并提升代次，晚到票据响应只能被安全丢弃。

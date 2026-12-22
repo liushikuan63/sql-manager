@@ -54,6 +54,35 @@ describe('realtime 通道', () => {
     localStorage.clear()
   })
 
+  it('连续失败才提示重连，恢复连接和主动退出均清除提示', async () => {
+    vi.useFakeTimers()
+    const state = vi.fn()
+    localStorage.setItem('token', 'session-test')
+    getWsTicket.mockRejectedValueOnce(new Error('offline')).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValue({ ticket: 'once' })
+    const unsubscribe = subscribeRealtime(vi.fn(), state)
+    try {
+      await vi.advanceTimersByTimeAsync(1)
+      expect(state).not.toHaveBeenCalledWith(true)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(state).toHaveBeenLastCalledWith(true)
+      await vi.advanceTimersByTimeAsync(4000)
+      const socket = FakeSocket.instances[0]
+      socket.readyState = FakeSocket.OPEN
+      socket.onopen()
+      expect(state).toHaveBeenLastCalledWith(false)
+      socket.onclose()
+      getWsTicket.mockRejectedValueOnce(new Error('offline'))
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(state).toHaveBeenLastCalledWith(true)
+      closeRealtime()
+      expect(state).toHaveBeenLastCalledWith(false)
+    } finally {
+      unsubscribe()
+      vi.useRealTimers()
+    }
+  })
+
   it('未登录时不申请票据也不建立连接', async () => {
     const handler = vi.fn()
     const unsubscribe = subscribeRealtime(handler)

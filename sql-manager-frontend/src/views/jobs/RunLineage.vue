@@ -125,7 +125,10 @@ async function load() {
   try {
     const result = await reader(runId, { direction: 'down', page: 1, pageSize: 100 })
     if (!active()) return
-    observation.value = readLineage(result)
+    const wrongRun = result?.runId != null && result.runId !== runId
+    const wrongGeneration = result?.executionGeneration != null && props.run?.executionGeneration != null
+      && result.executionGeneration !== props.run.executionGeneration
+    observation.value = wrongRun || wrongGeneration ? unavailableState(null) : readLineage(result)
   } catch {
     if (!active()) return
     observation.value = unavailableState(null)
@@ -135,7 +138,7 @@ async function load() {
   }
 }
 
-watch(() => props.run?.id, () => {
+watch([() => props.run?.id, () => props.run?.executionGeneration, () => props.run?.status], () => {
   if (disposed) return
   observation.value = unavailableState(null)
   error.value = ''

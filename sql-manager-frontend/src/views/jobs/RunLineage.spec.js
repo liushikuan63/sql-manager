@@ -171,6 +171,31 @@ describe('payload and identity robustness', () => {
     expect(api.lineage).not.toHaveBeenCalled()
   })
 
+  it('updates the same run on status and generation changes and ignores a late starting response', async () => {
+    let release
+    api.lineage.mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      .mockResolvedValueOnce(derived({ runStatus: 'RUNNING' }))
+      .mockResolvedValueOnce(derived({ executionGeneration: 2, runStatus: 'SUCCEEDED' }))
+    await render('en-US', { run: run({ status: 'STARTING' }) })
+    await wrapper.setProps({ run: run({ status: 'RUNNING' }) })
+    await flushPromises()
+    expect(panel().text()).toContain(en.jobs.status.RUNNING)
+    await wrapper.setProps({ run: run({ executionGeneration: 2 }) })
+    await wrapper.setProps({ run: run({ executionGeneration: 2, steps: [] }) })
+    release(derived({ runStatus: 'STARTING' }))
+    await flushPromises()
+    expect(api.lineage).toHaveBeenCalledTimes(3)
+    expect(panel().text()).toContain(en.jobs.status.SUCCEEDED)
+    expect(panel().text()).not.toContain(en.jobs.status.STARTING)
+  })
+
+  it.each([{ executionGeneration: 0 }, { runId: 'different-run' }])('does not attribute another attempt to the current run %j', async mismatch => {
+    api.lineage.mockResolvedValue(derived(mismatch))
+    await render('en-US')
+    expect(panel().find('table').exists()).toBe(false)
+    expect(panel().text()).toContain(en.jobs.lineage.unavailable)
+  })
+
   it('reloads once for a new run identity and keeps the panel read-only', async () => {
     api.lineage.mockResolvedValue(derived())
     await render('zh-CN')

@@ -18,11 +18,12 @@
       </template>
 
       <div class="template-actions">
-        <el-button :disabled="submitting || templateLoading" :loading="templateLoading" @click="templateInput?.click()">{{ t('wizard.m3.importTemplate') }}</el-button>
+        <el-button :disabled="submitting || templateLoading || sourcesLoading || !!sourcesError" :loading="templateLoading" @click="templateInput?.click()">{{ t('wizard.m3.importTemplate') }}</el-button>
         <el-button :disabled="submitting || templateLoading || !selectedTables.length" @click="exportTemplate">{{ t('wizard.m3.exportTemplate') }}</el-button>
         <input ref="templateInput" type="file" accept="application/json,.json" hidden :aria-label="t('wizard.m3.importTemplate')" @change="onTemplateFile" />
         <span class="strategy-hint">{{ t('wizard.m3.templateHint') }}</span>
       </div>
+      <el-alert v-if="sourcesError" :title="sourcesError" type="error" :closable="false" />
       <el-alert v-if="templateError" :title="templateError" type="error" show-icon :closable="true" @close="templateError = ''" />
 
       <!-- 步骤1: 选择数据源 -->
@@ -32,7 +33,7 @@
             <el-input v-model="form.name" :placeholder="t('project.namePlaceholder')" class="wizard-field" />
           </el-form-item>
           <el-form-item :label="t('project.sourceDatasource')" prop="srcSourceId">
-            <el-select v-model="form.srcSourceId" :placeholder="t('project.sourceRequired')" class="wizard-field" filterable @change="onSrcSourceChange">
+            <el-select v-model="form.srcSourceId" :placeholder="t('project.sourceRequired')" class="wizard-field" filterable :loading="sourcesLoading" @change="onSrcSourceChange">
               <el-option v-for="ds in sourceList" :key="ds.id" :label="sourceLabel(ds)" :value="ds.id" />
             </el-select>
           </el-form-item>
@@ -45,7 +46,7 @@
           </el-form-item>
           <el-form-item :label="t('project.targetDatasource')" prop="destSourceId">
             <el-select v-model="form.destSourceId" :placeholder="t('project.targetRequired')" class="wizard-field" filterable
-              :disabled="!form.srcSourceId" @change="onDestSourceChange">
+              :disabled="!form.srcSourceId" :loading="sourcesLoading" @change="onDestSourceChange">
               <el-option v-for="ds in sourceList" :key="ds.id" :label="sourceLabel(ds)" :value="ds.id" :disabled="ds.id === form.srcSourceId" />
             </el-select>
           </el-form-item>
@@ -391,7 +392,8 @@ import { ref, reactive, computed, onMounted, onBeforeUnmount, nextTick, watch } 
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { getSourceList, getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
+import { loadSourceOptions } from '@/utils/sourceOptions'
+import { getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
 import { previewDDL, preflightMigration, createCheckedProject } from '@/api/project'
 import { getMigrateModeOptions, getCreateTableStrategyOptions, migrateModeLabel as getMigrateModeLabel, createTableStrategyLabel as getCreateTableStrategyLabel, dbTypeLabel } from '@/constants'
 import { getErrorMessage } from '@/utils/error'
@@ -412,6 +414,9 @@ const currentStep = ref(0)
 const tableLoading = ref(false)
 const submitting = ref(false)
 const sourceList = ref([])
+const sourcesLoading = ref(true)
+const sourcesFailed = ref(false)
+const sourcesError = computed(() => sourcesFailed.value ? t('wizard.sourcesUnavailable') : '')
 const tableList = ref([])
 const selectedTables = ref([])
 const previewTable = ref('')
@@ -990,11 +995,12 @@ const createTableStrategyHint = computed(() => {
 
 onMounted(async () => {
   try {
-    const res = await getSourceList({ page: 1, size: 100 })
-    if (!disposed) sourceList.value = res.records || []
-  } catch (err) {
-    // 错误提示已由 request.js 统一弹出
-    console.error('加载数据源失败：', err)
+    const options = await loadSourceOptions({ current: () => !disposed })
+    if (!disposed) sourceList.value = options
+  } catch {
+    if (!disposed) sourcesFailed.value = true
+  } finally {
+    if (!disposed) sourcesLoading.value = false
   }
 })
 

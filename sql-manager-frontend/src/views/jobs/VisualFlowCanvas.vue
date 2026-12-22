@@ -1,5 +1,5 @@
 <template>
-  <div class="visual-flow-canvas" :style="{ height }" data-testid="visual-flow-canvas">
+  <div class="visual-flow-canvas" :style="{ height }" data-testid="visual-flow-canvas" @keydown.esc="pending = null">
     <div class="vfc-toolbar">
       <div class="vfc-legend" aria-hidden="true">
         <span class="vfc-dot is-source" /><span>{{ t('jobs.canvas.source') }}</span>
@@ -9,99 +9,101 @@
         <span class="vfc-dot is-subflow" /><span>{{ t('jobs.canvas.subflow') }}</span>
         <span class="vfc-dot is-sink" /><span>{{ t('jobs.canvas.sink') }}</span>
       </div>
-      <div class="vfc-actions">
-        <el-button size="small" data-testid="vfc-auto-layout" @click="resetLayout">
-          {{ t('jobs.canvas.autoLayout') }}
-        </el-button>
-        <el-button size="small" data-testid="vfc-fit-view" @click="fitCanvas">
-          {{ t('jobs.canvas.fitView') }}
-        </el-button>
+      <div class="vfc-guide">
+        <span role="status" :title="hint">{{ hint }}</span>
+        <button v-if="pending" type="button" @click="pending = null">{{ t('dfDagCanvas.cancel') }}</button>
+        <span v-else-if="canRenderVueFlow && editable" class="vfc-instruction">{{ t('dfDagCanvas.instruction') }}</span>
+      </div>
+      <div v-if="canRenderVueFlow" class="vfc-actions">
+        <button type="button" data-testid="vfc-zoom-out" :aria-label="t('dfDagCanvas.zoomOut')" :disabled="viewport.zoom <= minZoom" @click="zoomOut()">−</button>
+        <button type="button" :title="t('dfDagCanvas.actualSize')" @click="focusNode(selectedId, 1)">{{ Math.round(viewport.zoom * 100) }}%</button>
+        <button type="button" data-testid="vfc-zoom-in" :aria-label="t('dfDagCanvas.zoomIn')" :disabled="viewport.zoom >= maxZoom" @click="zoomIn()">+</button>
+        <button type="button" data-testid="vfc-fit-view" :aria-label="t('jobs.canvas.fitView')" :title="t('jobs.canvas.fitView')" @click="fitCanvas()">
+          <FullScreen aria-hidden="true" /><span>{{ t('jobs.canvas.fitView') }}</span>
+        </button>
+        <button v-if="editable" type="button" data-testid="vfc-auto-layout" :aria-label="t('jobs.canvas.autoLayout')" :title="t('jobs.canvas.autoLayout')" @click="resetLayout">
+          <Grid aria-hidden="true" /><span>{{ t('jobs.canvas.autoLayout') }}</span>
+        </button>
+        <button v-if="showMinimap && interactive" type="button" data-testid="vfc-minimap" :aria-pressed="mapOpen" :aria-label="t('dfDagCanvas.minimap')" :title="t('dfDagCanvas.minimap')" @click="mapOpen = !mapOpen">
+          <MapLocation aria-hidden="true" /><span>{{ t('dfDagCanvas.minimap') }}</span>
+        </button>
       </div>
     </div>
     <div class="vfc-stage">
       <VueFlow
         v-if="canRenderVueFlow"
         :id="canvasId"
-        v-model:nodes="flowNodes"
-        v-model:edges="flowEdges"
-        :nodes-draggable="!readonly"
-        :nodes-connectable="interactive && !readonly"
-        :elements-selectable="true"
-        :fit-view-on-init="true"
-        :min-zoom="0.35"
-        :max-zoom="1.8"
+        :nodes="flowNodes"
+        :edges="flowEdges"
+        :nodes-draggable="editable"
+        :nodes-connectable="editable"
+        :connect-on-click="false"
+        :connection-mode="ConnectionMode.Strict"
+        :nodes-focusable="false"
+        :edges-focusable="false"
+        :delete-key-code="null"
+        :pan-activation-key-code="null"
+        :min-zoom="minZoom"
+        :max-zoom="maxZoom"
+        :zoom-on-double-click="false"
+        :select-nodes-on-drag="false"
+        @init="fitCanvas(true)"
+        @pane-click="pending = null"
         @node-click="onNodeClick"
+        @node-double-click="onNodeDoubleClick"
         @node-drag-stop="onNodeDragStop"
         @connect="onConnect"
         @edge-double-click="onEdgeDoubleClick"
       >
         <Background :gap="18" :size="1" pattern-color="var(--workbench-border, #cbd5e1)" />
-        <Controls position="bottom-left" :show-interactive="false" />
-        <MiniMap v-if="showMinimap" position="bottom-right" pannable zoomable />
-
-        <template #node-etl="nodeProps">
-          <div
-            class="vfc-node"
-            :class="[`role-${nodeProps.data.role}`, { 'is-selected': nodeProps.id === selectedId, 'has-multi-ports': nodeProps.data.outputs.length > 1 || nodeProps.data.inputs.length > 1 }]"
-            :style="nodeMinHeightStyle(nodeProps.data)"
-            :data-node-id="nodeProps.id"
-          >
-            <Handle
-              v-if="nodeProps.data.inputs.length === 1"
-              :id="nodeProps.data.inputs[0]"
-              type="target"
-              :position="Position.Left"
-              class="vfc-handle"
-            />
-            <template v-else-if="nodeProps.data.inputs.length > 1">
-              <Handle
-                v-for="(port, idx) in nodeProps.data.inputs"
-                :key="port"
-                :id="port"
-                type="target"
-                :position="Position.Left"
-                :style="{ top: `${Math.round(((idx + 1) / (nodeProps.data.inputs.length + 1)) * 100)}%` }"
-                class="vfc-handle"
-                :title="port"
-              />
-            </template>
-
-            <div class="vfc-node-head">
-              <span class="vfc-node-kind">{{ nodeProps.data.kind }}</span>
-              <span v-if="nodeProps.data.badge" class="vfc-node-badge">{{ nodeProps.data.badge }}</span>
-            </div>
-            <div class="vfc-node-title" :title="nodeProps.data.label">{{ nodeProps.data.label }}</div>
-            <div v-if="nodeProps.data.summary" class="vfc-node-summary" :title="nodeProps.data.summary">
-              {{ nodeProps.data.summary }}
-            </div>
-            <div v-if="nodeProps.data.outputDetails.length > 1" class="vfc-route-ports">
-              <span
-                v-for="port in nodeProps.data.outputDetails"
-                :key="port.id"
-                class="vfc-route-port-chip"
-                :title="port.label"
-              >
-                {{ port.label }}
+        <template #edge-etl="edge">
+          <BaseEdge :id="edge.id" :path="edgePath(edge)" :marker-end="edge.markerEnd" :style="edge.style" />
+          <title>{{ edge.data.description }}</title>
+        </template>
+        <template #node-etl="{ id, data }">
+          <div class="vfc-node" :class="[`role-${data.role}`, { 'is-selected': id === selectedId }]" :data-node-id="id">
+            <button
+              type="button"
+              class="vfc-node-body"
+              :data-vfc-node-id="id"
+              :aria-pressed="id === selectedId"
+              aria-haspopup="dialog"
+              aria-keyshortcuts="Enter"
+              :aria-description="editable ? t('dfDagCanvas.move') : t('dfDagCanvas.configure')"
+              @focus="revealNode(id)"
+              @keydown.enter.stop.prevent="configureNode(id, $event)"
+              @keydown="moveNode($event, id)"
+            >
+              <span class="vfc-node-head">
+                <span class="vfc-node-kind" :title="data.kind">{{ data.kindLabel || data.kind }}</span>
+                <span v-if="data.badge" class="vfc-node-badge">{{ data.badge }}</span>
               </span>
-            </div>
-
-            <Handle
-              v-if="nodeProps.data.outputs.length === 1"
-              :id="nodeProps.data.outputs[0]"
-              type="source"
-              :position="Position.Right"
-              class="vfc-handle"
-            />
-            <template v-else-if="nodeProps.data.outputs.length > 1">
+              <strong class="vfc-node-title" :title="data.label">{{ data.label }}</strong>
+              <span v-if="data.summary" class="vfc-node-summary" :title="data.summary">{{ data.summary }}</span>
+            </button>
+            <template v-for="port in data.ports" :key="`${port.type}:${port.id}`">
+              <span
+                v-if="port.showLabel"
+                class="vfc-port-row"
+                :class="port.type"
+                :style="{ top: `${port.y}px` }"
+                :title="port.title"
+              >{{ port.label }}</span>
               <Handle
-                v-for="(port, idx) in nodeProps.data.outputDetails"
-                :key="port.id"
                 :id="port.id"
-                type="source"
-                :position="Position.Right"
-                :style="{ top: `${Math.round(((idx + 1) / (nodeProps.data.outputDetails.length + 1)) * 100)}%` }"
-                class="vfc-handle is-route-port"
-                :title="port.label"
+                :type="port.type"
+                :position="port.type === 'source' ? Position.Right : Position.Left"
+                :style="{ top: `${port.y}px` }"
+                class="vfc-handle"
+                :class="{ 'is-pending': pending?.source === id && pending.sourceHandle === port.id }"
+                :title="port.title"
+                :role="editable ? 'button' : undefined"
+                :aria-label="port.title"
+                :tabindex="editable ? 0 : -1"
+                @focus="revealNode(id)"
+                @click.stop="choosePort(id, port)"
+                @keydown.enter.stop.prevent="choosePort(id, port)"
+                @keydown.space.stop.prevent="choosePort(id, port)"
               />
             </template>
           </div>
@@ -116,11 +118,17 @@
             class="vfc-fallback-node"
             :class="[`role-${nodeRole(n.kind)}`, { 'is-selected': selectedId === n.id }]"
             :data-vfc-node-id="n.id"
+            :aria-pressed="n.id === selectedId"
+            aria-haspopup="dialog"
+            aria-keyshortcuts="Enter"
+            :aria-description="t('dfDagCanvas.configure')"
             @click="emit('select', n.id)"
+            @dblclick.stop="configureNode(n.id, $event)"
+            @keydown.enter.stop.prevent="configureNode(n.id, $event)"
           >
-            <span class="vfc-node-kind">{{ n.kind }}</span>
-            <strong class="vfc-node-title">{{ n.label || n.id }}</strong>
-            <span v-if="n.summary" class="vfc-node-summary">{{ n.summary }}</span>
+            <span class="vfc-node-kind" :title="n.kind">{{ n.kindLabel || n.kind }}</span>
+            <strong class="vfc-node-title" :title="n.label || n.id">{{ n.label || n.id }}</strong>
+            <span v-if="n.summary" class="vfc-node-summary" :title="n.summary">{{ n.summary }}</span>
           </button>
         </div>
         <div v-if="flowEdges.length" class="vfc-fallback-edges" data-testid="visual-flow-fallback-edges">
@@ -134,20 +142,22 @@
           </span>
         </div>
       </div>
+      <div v-if="canRenderVueFlow && interactive && showMinimap && mapOpen" class="vfc-map">
+        <MiniMap :width="138" :height="84" :aria-label="t('dfDagCanvas.minimap')" pannable zoomable />
+      </div>
     </div>
   </div>
 </template>
 
 <script setup>
-import { reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { Handle, MarkerType, Position, VueFlow, useVueFlow } from '@vue-flow/core'
+import { BaseEdge, ConnectionMode, Handle, MarkerType, Position, VueFlow, getBezierPath, useVueFlow } from '@vue-flow/core'
+import { FullScreen, Grid, MapLocation } from '@element-plus/icons-vue'
 import { Background } from '@vue-flow/background'
-import { Controls } from '@vue-flow/controls'
 import { MiniMap } from '@vue-flow/minimap'
 import '@vue-flow/core/dist/style.css'
 import '@vue-flow/core/dist/theme-default.css'
-import '@vue-flow/controls/dist/style.css'
 import '@vue-flow/minimap/dist/style.css'
 
 const props = defineProps({
@@ -160,10 +170,18 @@ const props = defineProps({
   showMinimap: { type: Boolean, default: true }
 })
 
-const emit = defineEmits(['select', 'connect', 'remove-edge'])
+const emit = defineEmits(['select', 'configure', 'connect', 'remove-edge'])
 const { t } = useI18n()
 const canvasId = `vfc-${Math.random().toString(36).slice(2, 10)}`
-const { fitView } = useVueFlow(canvasId)
+const { viewport, dimensions, setViewport, setCenter, zoomIn, zoomOut, findNode, updateNodeInternals } = useVueFlow(canvasId)
+const minZoom = 0.02
+const maxZoom = 2
+const editable = computed(() => props.interactive && !props.readonly)
+const mapOpen = ref(false)
+const pending = ref(null)
+const hint = computed(() => pending.value
+  ? t('dfDagCanvas.pending', { node: pending.value.source, port: pending.value.sourceHandle })
+  : t('dfDagCanvas.configure'))
 
 function detectVueFlowSupport() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false
@@ -183,9 +201,11 @@ function detectVueFlowSupport() {
 
 const canRenderVueFlow = detectVueFlowSupport()
 
-const manualPositions = reactive({})
-const flowNodes = ref([])
-const flowEdges = ref([])
+const manualPositions = reactive(new Map())
+const CARD_HEIGHT = 80
+const PORT_STEP = 30
+const ROW_GAP = 54
+const COLUMN_GAP = 78
 
 const SINK_KINDS = new Set(['JDBC_SINK', 'FILE_SINK', 'KAFKA_SINK', 'RABBITMQ_SINK', 'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK', 'OBJECT_STORAGE_SINK'])
 const SOURCE_KINDS = new Set(['JDBC_SOURCE', 'FILE_SOURCE', 'HTTP_SOURCE'])
@@ -247,28 +267,26 @@ function formatPredicate(predicate) {
 function outputPorts(node) {
   if (SINK_KINDS.has(node.kind)) return []
   if (node.kind === 'ROUTE') {
-    if (Array.isArray(node.outputs) && node.outputs.length) return node.outputs
-    const cases = Array.isArray(node.cases) ? node.cases : Array.isArray(node.config?.cases) ? node.config.cases : []
-    const defaultPort = node.defaultPort || node.config?.defaultPort || 'default'
-    const ports = cases.map(item => item?.port).filter(Boolean)
-    if (!ports.length) return ['case_0', defaultPort]
-    return ports.includes(defaultPort) ? ports : [...ports, defaultPort]
+    const cases = node.config?.cases ?? node.cases
+    const declared = Array.isArray(cases) ? cases.map(item => item?.port) : []
+    // Config is the source of truth: older callers may supply `outputs`
+    // with a synthetic default even when the saved branch has none.
+    if (!node.config && !node.cases && Array.isArray(node.outputs)) declared.push(...node.outputs)
+    const defaultPort = node.config ? node.config.defaultPort : node.defaultPort
+    return [...new Set([...declared, defaultPort].filter(port => typeof port === 'string' && port.trim()))]
   }
   if (Array.isArray(node.outputs) && node.outputs.length) return node.outputs
   return ['out']
 }
 
 function resolvePortLabel(sourceNode, sourcePort) {
-  if (!sourcePort || sourcePort === 'out') return ''
+  if (!sourcePort || (sourcePort === 'out' && sourceNode?.kind !== 'ROUTE')) return ''
   if (sourceNode?.portLabels && sourceNode.portLabels[sourcePort]) {
     return truncateText(sourceNode.portLabels[sourcePort])
   }
   if (sourceNode?.kind === 'ROUTE') {
-    const cases = Array.isArray(sourceNode.cases)
-      ? sourceNode.cases
-      : Array.isArray(sourceNode.config?.cases)
-        ? sourceNode.config.cases
-        : []
+    const declaredCases = sourceNode.config?.cases ?? sourceNode.cases
+    const cases = Array.isArray(declaredCases) ? declaredCases : []
     const matched = cases.find(item => item?.port === sourcePort)
     if (matched) {
       if (matched.label && String(matched.label).trim()) {
@@ -278,7 +296,7 @@ function resolvePortLabel(sourceNode, sourcePort) {
       if (pred) return truncateText(`${sourcePort}: ${pred}`)
       return sourcePort
     }
-    const defaultPort = sourceNode.defaultPort || sourceNode.config?.defaultPort || 'default'
+    const defaultPort = sourceNode.config ? sourceNode.config.defaultPort : sourceNode.defaultPort
     if (sourcePort === defaultPort) {
       return t('jobs.canvas.defaultBranch')
     }
@@ -306,44 +324,106 @@ function inputPorts(node, edges) {
   return ['in']
 }
 
-function nodeMinHeightStyle(data) {
-  const maxPorts = Math.max(data.inputs.length, data.outputs.length)
-  if (maxPorts <= 2) return undefined
-  return { minHeight: `${Math.max(84, maxPorts * 26 + 24)}px` }
+function inputLabel(port) {
+  if (['left', 'right', 'main', 'lookup'].includes(port)) return `${t(`dfDagCanvas.${port}`)} · ${port}`
+  if (/^in[0-7]$/.test(port)) return `${t('dfDagCanvas.append', { index: Number(port.slice(2)) + 1 })} · ${port}`
+  return port
+}
+
+function createCard(node) {
+  const inputs = inputPorts(node, props.edges)
+  const outputs = outputPorts(node)
+  const outputDetails = outputs.map(id => ({ id, label: resolvePortLabel(node, id) || id }))
+  const rows = Math.max(inputs.length > 1 ? inputs.length : 0, outputs.length > 1 || node.kind === 'ROUTE' ? outputs.length : 0)
+  const height = CARD_HEIGHT + (rows ? rows * PORT_STEP + 6 : 0)
+  const label = node.label || node.id
+  function portRow(type, id, text, index, count) {
+    const showLabel = count > 1 || (type === 'source' && node.kind === 'ROUTE')
+    const key = type === 'target' ? 'dfDagCanvas.input' : 'dfDagCanvas.output'
+    // Named branches can share a human label. Keep the port identifier
+    // visible on the card; predicate labels already start with that id.
+    const port = type === 'source' && text !== id && !text.startsWith(`${id}:`) ? `${id} · ${text}` : text
+    return {
+      id, type, showLabel, label: port,
+      title: t(key, { node: label, port }),
+      y: showLabel ? CARD_HEIGHT + (index + 0.5) * PORT_STEP : height / 2
+    }
+  }
+  return {
+    id: node.id, type: 'etl', width: rows ? 222 : 182, height,
+    // Selection is controlled by the parent. Keep Vue Flow's internal multi-select
+    // from moving other nodes when a single card is dragged.
+    selectable: false,
+    data: {
+      kind: node.kind, kindLabel: node.kindLabel, label, summary: node.summary || '', badge: node.badge || '', role: nodeRole(node.kind),
+      inputs, outputs, outputDetails,
+      ports: [
+        ...inputs.map((id, i) => portRow('target', id, inputLabel(id), i, inputs.length)),
+        ...outputDetails.map(({ id, label }, i) => portRow('source', id, label, i, outputs.length))
+      ]
+    }
+  }
 }
 
 function computeTopologicalPositions(nodes, edges) {
+  const byId = new Map(nodes.map(n => [n.id, n]))
   const incoming = new Map(nodes.map(n => [n.id, []]))
+  const outgoing = new Map(nodes.map(n => [n.id, []]))
   for (const edge of edges) {
-    if (incoming.has(edge.target)) incoming.get(edge.target).push(edge.source)
+    if (!byId.has(edge.source) || !byId.has(edge.target)) continue
+    incoming.get(edge.target).push(edge)
+    outgoing.get(edge.source).push(edge)
   }
   const layers = new Map()
-  const visit = (id, stack = new Set()) => {
+  function depth(id, stack = new Set()) {
     if (layers.has(id)) return layers.get(id)
-    if (stack.has(id)) return 0
+    if (stack.has(id)) return 0 // Invalid drafts must still be inspectable.
     stack.add(id)
-    const parents = incoming.get(id) || []
-    const depth = parents.length ? Math.max(...parents.map(p => visit(p, stack))) + 1 : 0
+    const level = Math.max(0, ...incoming.get(id).map(e => depth(e.source, stack) + 1))
     stack.delete(id)
-    layers.set(id, depth)
-    return depth
+    layers.set(id, level)
+    return level
   }
-  const grouped = new Map()
-  for (const node of nodes) {
-    const layer = visit(node.id)
-    if (!grouped.has(layer)) grouped.set(layer, [])
-    grouped.get(layer).push(node.id)
+  const columns = []
+  for (const node of nodes) (columns[depth(node.id)] ??= []).push(node)
+
+  // Order both ends of a fork/join by the *other* end's actual port, not
+  // by the order in which users added nodes or connected the edges.
+  const rank = new Map()
+  const indexColumn = column => column.forEach((card, i) => rank.set(card.id, (i + 0.5) / column.length))
+  columns.forEach(indexColumn)
+  function order(column, backwards) {
+    const score = node => {
+      const links = (backwards ? outgoing : incoming).get(node.id)
+      if (!links.length) return rank.get(node.id)
+      return links.reduce((sum, edge) => {
+        const id = backwards ? edge.target : edge.source
+        const data = byId.get(id).data
+        const ports = backwards ? data.inputs : data.outputs
+        const index = Math.max(0, ports.indexOf(backwards ? edge.targetPort : edge.sourcePort))
+        return sum + rank.get(id) + ((index + 0.5) / Math.max(ports.length, 1) - 0.5) / columns[layers.get(id)].length
+      }, 0) / links.length
+    }
+    column.sort((a, b) => score(a) - score(b))
+    indexColumn(column)
   }
-  const maxRows = Math.max(1, ...[...grouped.values()].map(items => items.length))
-  const layerGap = 276
-  const rowGap = 136
-  const positions = {}
-  for (const [layer, ids] of grouped.entries()) {
-    const offsetY = ((maxRows - ids.length) * rowGap) / 2
-    ids.forEach((id, row) => {
-      positions[id] = { x: 36 + layer * layerGap, y: Math.round(36 + offsetY + row * rowGap) }
+  columns.slice().reverse().forEach(column => order(column, true))
+  columns.forEach(column => order(column, false))
+
+  const positions = new Map()
+  let x = 0
+  columns.forEach(column => {
+    let y = -(column.reduce((sum, card) => sum + card.height, 0) + ROW_GAP * (column.length - 1)) / 2
+    const width = Math.max(...column.map(card => card.width))
+    column.forEach(card => {
+      // Keep the entire inter-column gutter clear, including beside a
+      // narrow card stacked over a wider merge or route.
+      card.width = width
+      positions.set(card.id, { x, y })
+      y += card.height + ROW_GAP
     })
-  }
+    x += width + COLUMN_GAP
+  })
   return positions
 }
 
@@ -357,35 +437,15 @@ function buildEdgeLabel(edge, nodeMap) {
   return [sourceLabel, targetLabel].filter(Boolean).join(' → ')
 }
 
-function syncGraph() {
-  const nodeIds = new Set(props.nodes.map(node => node.id))
-  for (const key of Object.keys(manualPositions)) {
-    if (!nodeIds.has(key)) delete manualPositions[key]
-  }
+const flowNodes = computed(() => {
+  const cards = props.nodes.map(createCard)
+  const positions = computeTopologicalPositions(cards, props.edges)
+  return cards.map(card => ({ ...card, position: { ...(manualPositions.get(card.id) || positions.get(card.id)) } }))
+})
+
+const flowEdges = computed(() => {
   const nodeMap = new Map(props.nodes.map(node => [node.id, node]))
-  const autoPos = computeTopologicalPositions(props.nodes, props.edges)
-  flowNodes.value = props.nodes.map(node => {
-    const outputs = outputPorts(node)
-    return {
-      id: node.id,
-      type: 'etl',
-      position: manualPositions[node.id] || autoPos[node.id] || { x: 36, y: 36 },
-      data: {
-        kind: node.kind,
-        label: node.label || node.id,
-        summary: node.summary || '',
-        badge: node.badge || '',
-        role: nodeRole(node.kind),
-        inputs: inputPorts(node, props.edges),
-        outputs,
-        outputDetails: outputs.map(port => ({
-          id: port,
-          label: resolvePortLabel(node, port) || port
-        }))
-      }
-    }
-  })
-  flowEdges.value = props.edges.map(edge => {
+  return props.edges.map(edge => {
     const sourceNode = nodeMap.get(edge.source)
     const isHighlighted = edge.source === props.selectedId || edge.target === props.selectedId
     const isRouteEdge = sourceNode?.kind === 'ROUTE'
@@ -394,36 +454,91 @@ function syncGraph() {
       : isRouteEdge
         ? '#ea580c'
         : 'var(--workbench-text-muted, #64748b)'
+    const label = buildEdgeLabel(edge, nodeMap)
+    const description = t('dfDagCanvas.edge', {
+      source: `${edge.source} · ${edge.sourcePort || 'out'}`,
+      target: `${edge.target} · ${edge.targetPort || 'in'}`
+    }) + (label ? ` (${label})` : '')
     return {
-      id: edge.id,
-      source: edge.source,
-      target: edge.target,
-      sourceHandle: edge.sourcePort || 'out',
-      targetHandle: edge.targetPort || 'in',
-      label: buildEdgeLabel(edge, nodeMap),
-      labelBgPadding: [6, 3],
-      labelBgBorderRadius: 4,
-      animated: isHighlighted,
-      markerEnd: MarkerType.ArrowClosed,
-      style: { stroke, strokeWidth: isHighlighted || isRouteEdge ? 2 : 1.8 }
+      id: edge.id, type: 'etl', source: edge.source, target: edge.target,
+      sourceHandle: edge.sourcePort || 'out', targetHandle: edge.targetPort || 'in',
+      label, data: { description }, ariaLabel: description,
+      domAttributes: { 'data-vfc-edge-id': edge.id },
+      markerEnd: { type: MarkerType.ArrowClosed, color: isRouteEdge ? '#ea580c' : '#64748b' },
+      style: { stroke, strokeWidth: isHighlighted ? 3 : 2 }
     }
   })
+})
+
+function nodeBox(card) {
+  const position = findNode(card.id)?.computedPosition || card.position
+  return { left: position.x, top: position.y, right: position.x + card.width, bottom: position.y + card.height }
 }
 
-watch([() => props.nodes, () => props.edges, () => props.selectedId], syncGraph, { deep: true, immediate: true })
+function edgePath(edge) {
+  const { sourceX: sx, sourceY: sy, targetX: tx, targetY: ty } = edge
+  const start = sx + 18
+  const end = tx - 18
+  // Adjacent columns have a free gutter. For skip edges (e.g. A → JOIN
+  // together with A → MAP → JOIN), reserve a clear horizontal lane and
+  // turn only in the two gutters. Re-evaluate obstacles during node drag.
+  const boxes = flowNodes.value.map(nodeBox).filter(b => b.left < Math.max(start, end) && b.right > Math.min(start, end))
+  if (end > start && !boxes.some(b => b.top - 12 <= Math.max(sy, ty) && b.bottom + 12 >= Math.min(sy, ty))) {
+    return getBezierPath(edge)[0]
+  }
+  const above = Math.min(sy, ty, ...boxes.map(b => b.top)) - 24
+  const below = Math.max(sy, ty, ...boxes.map(b => b.bottom)) + 24
+  const lane = sy + ty < above + below ? above : below
+  return `M${sx},${sy} L${start},${sy} L${start},${lane} L${end},${lane} L${end},${ty} L${tx},${ty}`
+}
 
 function onNodeClick({ node }) {
   if (node?.id) emit('select', node.id)
 }
 
+function onNodeDoubleClick({ node, event }) {
+  if (!node?.id || node.dragging || event?.target?.closest?.('.vue-flow__handle, .vfc-port-row')) return
+  configureNode(node.id, event)
+}
+
+function configureNode(id, event) {
+  if (event?.repeat || event?.isComposing) return
+  pending.value = null
+  // The parent opens the dialog and decides whether its fields are editable.
+  emit('configure', String(id))
+}
+
 function onNodeDragStop({ node }) {
-  if (node?.id && node.position) {
-    manualPositions[node.id] = { x: Math.round(node.position.x), y: Math.round(node.position.y) }
+  if (editable.value && node?.id && node.position) {
+    manualPositions.set(node.id, { x: Math.round(node.position.x), y: Math.round(node.position.y) })
+  }
+}
+
+function moveNode(event, id) {
+  if (!editable.value) return
+  const step = event.shiftKey ? 40 : 10
+  const offset = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[event.key]
+  if (!offset) return
+  event.preventDefault()
+  event.stopPropagation()
+  const { x, y } = flowNodes.value.find(n => n.id === id).position
+  manualPositions.set(id, { x: x + offset[0], y: y + offset[1] })
+  nextTick(() => revealNode(id, true))
+}
+
+function choosePort(id, port) {
+  if (!editable.value) return
+  if (port.type === 'source') {
+    pending.value = pending.value?.source === id && pending.value.sourceHandle === port.id
+      ? null : { source: id, sourceHandle: port.id }
+  } else if (pending.value) {
+    onConnect({ ...pending.value, target: id, targetHandle: port.id })
   }
 }
 
 function onConnect(params) {
-  if (!props.interactive || props.readonly) return
+  pending.value = null
+  if (!editable.value) return
   if (!params?.source || !params?.target || params.source === params.target) return
   emit('connect', {
     source: params.source,
@@ -439,22 +554,124 @@ function onEdgeDoubleClick({ edge }) {
 }
 
 function resetLayout() {
-  for (const key of Object.keys(manualPositions)) delete manualPositions[key]
-  syncGraph()
-  fitCanvas()
+  manualPositions.clear()
+  nextTick(() => fitCanvas())
 }
 
-function fitCanvas() {
-  try {
-    fitView({ padding: 0.2, duration: 200 })
-  } catch {
-    // JSDOM / headless unit tests without layout engine safely ignore fitView
+function focusNode(id, zoom) {
+  const node = flowNodes.value.find(n => n.id === id) || flowNodes.value[0]
+  if (node) setCenter(node.position.x + node.width / 2, node.position.y + node.height / 2, { zoom })
+}
+
+function revealNode(id, moving = false) {
+  const node = flowNodes.value.find(n => n.id === id)
+  if (!node || !canRenderVueFlow) return
+  const { width, height } = dimensions.value
+  const { x, y, zoom } = viewport.value
+  const left = node.position.x * zoom + x
+  const top = node.position.y * zoom + y
+  const right = left + node.width * zoom
+  const bottom = top + node.height * zoom
+  // A click or restored dialog focus on a partially visible node isn't a
+  // navigation request. Still bring off-screen Tab stops into view.
+  if (!moving && left < width && top < height && right > 0 && bottom > 0) return
+  if (left < 8 || top < 8 || right > width - 8 || bottom > height - 8) {
+    focusNode(id, Math.min(zoom, (width - 24) / node.width, (height - 24) / node.height))
   }
 }
+
+// Follow size changes only while the user is still looking at our fitted view.
+// Vue Flow also changes the viewport on wheel, touch, minimap and keyboard input.
+let lastFit = null
+function fitCanvas(initial = false) {
+  const cards = flowNodes.value
+  const { width, height } = dimensions.value
+  if (!canRenderVueFlow || !cards.length || !width || !height) return
+  const left = Math.min(...cards.map(n => n.position.x)) - 24
+  const right = Math.max(...cards.map(n => n.position.x + n.width)) + 24
+  const top = Math.min(...cards.map(n => n.position.y)) - 36
+  const bottom = Math.max(...cards.map(n => n.position.y + n.height)) + 36
+  const zoom = Math.max(minZoom, Math.min(1.15, width / (right - left), height / (bottom - top)))
+  // Honor a deliberate fit-all request. On first open, avoid rendering a
+  // large workflow as an illegible thumbnail on a narrow screen.
+  let view = { x: (width - (left + right) * zoom) / 2, y: (height - (top + bottom) * zoom) / 2, zoom }
+  if (initial && zoom < 0.65) {
+    const node = cards.find(card => card.id === props.selectedId) || cards[0]
+    const readableZoom = 0.85
+    view = {
+      x: width / 2 - (node.position.x + node.width / 2) * readableZoom,
+      y: height / 2 - (node.position.y + node.height / 2) * readableZoom,
+      zoom: readableZoom
+    }
+  }
+  lastFit = { ...view, initial }
+  setViewport(view)
+}
+
+const topology = computed(() => JSON.stringify([
+  flowNodes.value.map(n => [n.id, n.data.inputs, n.data.outputs]),
+  props.edges.map(e => [e.source, e.sourcePort, e.target, e.targetPort]), editable.value
+]))
+watch(topology, async () => {
+  pending.value = null
+  const ids = flowNodes.value.map(n => n.id)
+  for (const id of manualPositions.keys()) if (!ids.includes(id)) manualPositions.delete(id)
+  await nextTick()
+  if (canRenderVueFlow) updateNodeInternals(ids)
+}, { flush: 'post' })
+
+// After folding a sidebar or rotating a device, keep a clipped selection
+// reachable. A scrollbar change or opening a dialog must not reset the view.
+let widest = 0, tallest = 0
+// A new pan, zoom or recenter starts a new resize baseline. Do not compare a
+// later scrollbar change to the largest size the canvas ever had.
+watch([() => viewport.value.x, () => viewport.value.y, () => viewport.value.zoom], () => {
+  widest = dimensions.value.width
+  tallest = dimensions.value.height
+}, { flush: 'sync' })
+watch([() => dimensions.value.width, () => dimensions.value.height], ([w, h]) => {
+  if (!w || !h) return
+  const { x, y, zoom } = viewport.value
+  if (lastFit && x === lastFit.x && y === lastFit.y && zoom === lastFit.zoom) {
+    fitCanvas(lastFit.initial)
+    return
+  }
+  lastFit = null
+  if (mapOpen.value) return
+  widest = Math.max(widest, w)
+  tallest = Math.max(tallest, h)
+  // A continuous resize can arrive as many individually tiny steps. Rescue a
+  // selection only if the resize clipped it, not if the user panned away.
+  if (widest - w <= 32 && tallest - h <= 32) return
+  const node = flowNodes.value.find(card => card.id === props.selectedId)
+  if (!node) return
+  const left = node.position.x * zoom + x
+  const top = node.position.y * zoom + y
+  const right = left + node.width * zoom
+  const bottom = top + node.height * zoom
+  if (left >= 0 && top >= 0 && right <= widest && bottom <= tallest && (right > w || bottom > h)) {
+    revealNode(node.id, true)
+  }
+}, { flush: 'post', immediate: true })
+
+// Re-measuring handles (including read-only UNION ports) and resize events
+// from dialog scroll locks must not overwrite the user's pan and zoom.
+watch(() => JSON.stringify([
+  props.nodes.map(n => n.id),
+  props.edges.map(e => [e.source, e.target])
+]), () => fitCanvas(true), { flush: 'post' })
+watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => {
+  if (ready) fitCanvas(true)
+}, { flush: 'post' })
 </script>
 
 <style scoped>
 .visual-flow-canvas {
+  container-type: inline-size;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--workbench-border, var(--el-border-color, #dcdfe6));
@@ -467,8 +684,8 @@ function fitCanvas() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
+  gap: 4px 12px;
+  padding: 6px 10px;
   background: var(--workbench-panel, #ffffff);
   border-bottom: 1px solid var(--workbench-border, var(--el-border-color-lighter, #ebeef5));
   flex-wrap: wrap;
@@ -493,87 +710,157 @@ function fitCanvas() {
 .vfc-dot.is-merge { background: #7c3aed; }
 .vfc-dot.is-subflow { background: #d97706; }
 .vfc-dot.is-sink { background: #059669; }
-.vfc-actions {
+.vfc-actions, .vfc-guide {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 5px;
+  min-width: 0;
+}
+.vfc-actions {
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+.vfc-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.vfc-actions svg { width: 15px; height: 15px; }
+.vfc-guide {
+  flex: 1;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--workbench-text-muted, #475569);
+}
+.vfc-guide button { flex-shrink: 0; }
+.vfc-guide span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vfc-actions button, .vfc-guide button {
+  cursor: pointer;
+  min-width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  padding: 0 8px;
+  font: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: inherit;
+  background: var(--workbench-panel, #fff);
+  border: 1px solid var(--workbench-border, #cbd5e1);
+}
+.vfc-actions button[aria-pressed='true'], .vfc-actions button:hover, .vfc-guide button:hover {
+  background: var(--workbench-accent-soft, #eef2ff);
+  color: var(--workbench-accent, #4338ca);
+}
+.vfc-actions button:disabled { cursor: default; opacity: 0.5; }
+.visual-flow-canvas button:focus-visible, .visual-flow-canvas .vfc-handle:focus-visible {
+  outline: 2px solid var(--workbench-accent, #4f46e5);
+  outline-offset: 3px;
 }
 .vfc-stage {
+  display: flex;
   flex: 1;
+  min-width: 0;
   min-height: 0;
   position: relative;
 }
 .vfc-stage :deep(.vue-flow) {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   height: 100%;
   background: var(--workbench-page, #f8fafc);
 }
-.vfc-stage :deep(.vue-flow__edge-textbg) {
-  fill: var(--workbench-panel, #ffffff);
-  stroke: var(--workbench-border, #cbd5e1);
-  stroke-width: 1;
+.vfc-map {
+  position: relative;
+  flex-shrink: 0;
+  width: 144px;
+  display: grid;
+  place-items: center;
+  background: var(--workbench-panel, #fff);
+  border-left: 1px solid var(--workbench-border, #cbd5e1);
 }
-.vfc-stage :deep(.vue-flow__edge-text) {
-  fill: var(--workbench-text-regular, #334155);
-  font-size: 11px;
-  font-weight: 500;
+.vfc-map :deep(.vue-flow__minimap) {
+  position: static;
+  margin: 0;
+  transform: none;
+  background: var(--workbench-panel, #fff);
 }
-.vfc-stage :deep(.vue-flow__controls) {
-  background: var(--workbench-panel, #ffffff);
-  border: 1px solid var(--workbench-border, #cbd5e1);
-  border-radius: 6px;
-  box-shadow: var(--workbench-shadow, 0 2px 6px rgba(15, 23, 42, 0.08));
-  overflow: hidden;
+@container (max-width: 1230px) {
+  .vfc-legend { display: none; }
 }
-.vfc-stage :deep(.vue-flow__controls-button) {
-  background: var(--workbench-panel, #ffffff);
-  color: var(--workbench-text, #0f172a);
-  border-bottom: 1px solid var(--workbench-border, #e2e8f0);
-  fill: currentColor;
+@container (max-width: 920px) {
+  .vfc-instruction { display: none; }
 }
-.vfc-stage :deep(.vue-flow__controls-button:hover) {
-  background: var(--workbench-panel-hover, #f1f5f9);
+@container (max-width: 670px) {
+  .vfc-actions button span { display: none; }
+  .vfc-actions button { padding: 0 5px; }
 }
-.vfc-stage :deep(.vue-flow__minimap) {
-  background: var(--workbench-panel, #ffffff);
-  border: 1px solid var(--workbench-border, #cbd5e1);
-  border-radius: 6px;
+@container (max-width: 530px) {
+  .vfc-toolbar { padding-inline: 7px; }
+  .vfc-guide { flex-basis: 100%; }
+  .vfc-actions { margin-inline-start: 0; }
+  .vfc-stage { flex-direction: column; }
+  .vfc-map { width: 100%; border-left: 0; border-top: 1px solid var(--workbench-border, #cbd5e1); }
 }
 .vfc-node {
-  min-width: 196px;
-  max-width: 240px;
-  padding: 10px 12px;
-  border-radius: 8px;
+  position: relative;
+  box-sizing: border-box;
+  height: 100%;
+  border-radius: 9px;
   background: var(--workbench-panel, #ffffff);
-  border: 1.5px solid var(--workbench-border, #cbd5e1);
-  border-left-width: 4px;
-  box-shadow: var(--workbench-shadow, 0 2px 6px rgba(15, 23, 42, 0.06));
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
-  cursor: pointer;
+  box-shadow: inset 0 0 0 1px var(--workbench-border, #cbd5e1), inset 0 4px var(--role-color), 0 2px 5px rgb(15 23 42 / 7%);
 }
-.vfc-node.role-source { border-left-color: #2563eb; }
-.vfc-node.role-transform { border-left-color: #4f46e5; }
-.vfc-node.role-merge { border-left-color: #7c3aed; }
-.vfc-node.role-subflow { border-left-color: #d97706; }
-.vfc-node.role-route { border-left-color: #ea580c; }
-.vfc-node.role-sink { border-left-color: #059669; }
+.vfc-node.role-source { --role-color: #2563eb; }
+.vfc-node.role-transform { --role-color: #4f46e5; }
+.vfc-node.role-merge { --role-color: #7c3aed; }
+.vfc-node.role-subflow { --role-color: #d97706; }
+.vfc-node.role-route { --role-color: #ea580c; }
+.vfc-node.role-sink { --role-color: #059669; }
 .vfc-node.is-selected {
-  border-color: var(--workbench-accent, #4f46e5);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--workbench-accent, #4f46e5) 22%, transparent);
+  outline: 2px solid var(--workbench-accent, #4f46e5);
+  box-shadow: inset 0 4px var(--role-color), 0 0 0 5px color-mix(in srgb, var(--workbench-accent, #4f46e5) 18%, transparent);
 }
+.vfc-node-body {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  width: 100%;
+  height: 80px;
+  padding: 8px 17px 5px;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+  text-align: left;
+  cursor: inherit;
+  font: inherit;
+  line-height: 1.35;
+}
+.vfc-node-body:focus-visible { outline-offset: -4px; }
 .vfc-node-head {
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   margin-bottom: 4px;
 }
+.vfc-node-kind, .vfc-node-badge {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .vfc-node-kind {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.04em;
   color: var(--workbench-text-muted, #64748b);
-  text-transform: uppercase;
 }
 .vfc-node-badge {
   font-size: 10px;
@@ -584,7 +871,8 @@ function fitCanvas() {
   font-weight: 600;
 }
 .vfc-node-title {
-  font-size: 13px;
+  max-width: 100%;
+  font-size: 14px;
   font-weight: 600;
   color: var(--workbench-text, #0f172a);
   white-space: nowrap;
@@ -592,43 +880,50 @@ function fitCanvas() {
   text-overflow: ellipsis;
 }
 .vfc-node-summary {
+  max-width: 100%;
   margin-top: 3px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--workbench-text-muted, #64748b);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.vfc-route-ports {
-  margin-top: 6px;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 3px;
-}
-.vfc-route-port-chip {
-  max-width: 100%;
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-size: 10px;
-  line-height: 1.4;
+.vfc-port-row {
+  position: absolute;
+  inset-inline: 17px;
+  transform: translateY(-50%);
+  padding-inline: 6px;
+  border-radius: 5px;
   background: var(--workbench-panel-muted, #f1f5f9);
   color: var(--workbench-text-regular, #334155);
-  border: 1px solid var(--workbench-border, #e2e8f0);
+  font-size: 12px;
+  line-height: 24px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.vfc-handle {
-  width: 9px;
-  height: 9px;
-  background: var(--workbench-accent, #4f46e5);
-  border: 2px solid var(--workbench-panel, #ffffff);
+.vfc-port-row.source { text-align: right; }
+.vfc-port-row.target { text-align: left; }
+.vfc-node .vfc-handle {
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  background: var(--role-color);
+  border: 4px solid var(--workbench-panel, #fff);
+  box-shadow: 0 0 0 1px var(--role-color);
 }
-.vfc-handle.is-route-port {
-  background: #ea580c;
+/* Vue Flow also derives a positional class from the handle id. In
+   particular JOIN's target named 'right' must still be on the left. */
+.vfc-node .vfc-handle.target { left: 0; right: auto; bottom: auto; transform: translate(-50%, -50%); }
+.vfc-node .vfc-handle.source { right: 0; left: auto; bottom: auto; transform: translate(50%, -50%); }
+.vfc-node .vfc-handle.connectable:hover, .vfc-node .vfc-handle.is-pending {
+  border-width: 2px;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--role-color) 32%, transparent);
 }
 .vfc-fallback {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
   height: 100%;
   padding: 14px;
   overflow: auto;
@@ -644,8 +939,9 @@ function fitCanvas() {
   align-items: stretch;
 }
 .vfc-fallback-node {
-  min-width: 168px;
-  max-width: 220px;
+  min-width: min(168px, 100%);
+  max-width: min(220px, 100%);
+  box-sizing: border-box;
   padding: 8px 12px;
   border-radius: 8px;
   border: 1.5px solid var(--workbench-border, #cbd5e1);

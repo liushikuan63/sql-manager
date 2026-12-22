@@ -61,7 +61,7 @@
     <div class="login-layout">
       <section class="login-story" aria-labelledby="story-title">
         <p class="login-eyebrow">DATAFORGE / {{ t('auth.landing.workspace') }}</p>
-        <h2 id="story-title" class="login-story-title">
+        <h2 id="story-title" class="login-story-title" :aria-label="`${t('auth.landing.headline')} ${t('auth.landing.headlineAccent')}`">
           <span>{{ t('auth.landing.headline') }}</span>
           <span class="login-story-accent">{{ t('auth.landing.headlineAccent') }}</span>
         </h2>
@@ -122,12 +122,14 @@
           <h2 id="sign-in-title" class="login-form-title">{{ t('auth.landing.welcome') }}</h2>
           <p>{{ t('auth.landing.signInHint') }}</p>
         </div>
-      <el-form class="login-form" ref="formRef" :model="form" :rules="rules" :validate-on-rule-change="false" label-position="top" hide-required-asterisk @submit.prevent="handleLogin">
+      <el-form class="login-form" ref="formRef" :model="form" :rules="rules" :validate-on-rule-change="false" label-position="top" hide-required-asterisk :show-message="false" @validate="onValidate" @submit.prevent="handleLogin">
         <el-form-item prop="username" :label="t('auth.username')">
-          <el-input v-model="form.username" :placeholder="t('auth.username')" :prefix-icon="User" :aria-label="t('auth.username')" autocomplete="username" size="large" />
+          <el-input v-model="form.username" v-bind="fieldAria('username')" @input="clearError('username')" :placeholder="t('auth.username')" :prefix-icon="User" :aria-label="t('auth.username')" autocomplete="username" size="large" />
+          <span v-if="invalid.username" id="login-username-error" role="alert" class="login-error">{{ t('auth.usernameRequired') }}</span>
         </el-form-item>
         <el-form-item prop="password" :label="t('auth.password')">
-          <el-input v-model="form.password" type="password" :placeholder="t('auth.password')" :prefix-icon="Lock" :aria-label="t('auth.password')" autocomplete="current-password" size="large" show-password @keyup.enter="handleLogin" />
+          <el-input v-model="form.password" v-bind="fieldAria('password')" @input="clearError('password')" type="password" :placeholder="t('auth.password')" :prefix-icon="Lock" :aria-label="t('auth.password')" autocomplete="current-password" size="large" show-password @keyup.enter="handleLogin" />
+          <span v-if="invalid.password" id="login-password-error" role="alert" class="login-error">{{ t('auth.passwordRequired') }}</span>
         </el-form-item>
         <el-form-item class="login-submit-row">
           <el-button type="primary" size="large" class="login-submit" :loading="loading" @click="handleLogin">
@@ -176,11 +178,24 @@ const formRef = ref(null)
 const loading = ref(false)
 const selectedLocale = computed({
   get: () => activeLocale.value,
-  set: (value) => {
-    setLocale(value)
-    formRef.value?.clearValidate()
-  }
+  set: setLocale
 })
+const invalid = reactive({ username: false, password: false })
+function onValidate(field, valid) {
+  if (Object.hasOwn(invalid, field)) invalid[field] = !valid
+}
+function fieldAria(field) {
+  return {
+    'aria-required': 'true',
+    'aria-invalid': String(invalid[field]),
+    'aria-describedby': invalid[field] ? `login-${field}-error` : undefined
+  }
+}
+function clearError(field) {
+  if (!invalid[field]) return
+  invalid[field] = false
+  formRef.value?.clearValidate(field)
+}
 let disposed = false
 onBeforeUnmount(() => { disposed = true })
 
@@ -384,6 +399,7 @@ const handleLogin = async () => {
 .login-form-icon { display: grid; width: 39px; height: 39px; margin-bottom: 20px; place-items: center; color: var(--workbench-accent); border: 1px solid var(--workbench-border); border-radius: 11px; background: var(--workbench-accent-soft); font-size: 18px; }
 .login-form-title { color: var(--workbench-text); font-size: 24px; font-weight: 680; letter-spacing: -0.035em; }
 .login-form-heading > p { margin-top: 6px; color: var(--workbench-text-muted); font-size: 13px; line-height: 1.65; }
+.login-error { flex-basis: 100%; margin-top: 4px; color: var(--el-color-danger); font-size: 12px; line-height: 1.45; }
 .login-card :deep(.el-form-item) { margin-bottom: 20px; }
 .login-card :deep(.el-form-item__label) { padding-bottom: 8px; line-height: 1.5; font-weight: 550; }
 .login-card :deep(.el-input__wrapper) { min-height: 48px; border-radius: 9px; box-shadow: 0 0 0 1px var(--workbench-border) inset; }
@@ -412,6 +428,10 @@ const handleLogin = async () => {
   .pipeline-stages { grid-template-columns: minmax(0, 1fr) 21px minmax(80px, 0.88fr) 21px minmax(0, 1fr); }
   .pipeline-node { gap: 6px; padding-inline: 7px; }
 }
+@media (min-width: 761px) and (max-height: 800px) {
+  .login-header { margin-bottom: 22px; }
+  .login-footer { margin-top: 22px; }
+}
 @media (max-width: 760px) {
   .login-container { padding: 16px 16px 14px; }
   .login-header { min-height: 48px; margin-bottom: 20px; }
@@ -435,7 +455,8 @@ const handleLogin = async () => {
   .pipeline-engine { padding-inline: 4px; }
   .login-capabilities { gap: 8px 15px; margin-top: 15px; }
   .login-capabilities li { font-size: 10px; }
-  .login-card { padding: 28px 26px 23px; border-top: 1px solid var(--workbench-border); }
+  .login-card { grid-row: 1; padding: 28px 26px 23px; }
+  .login-story { grid-row: 2; }
   .login-form-heading { margin-bottom: 20px; }
   .login-form-icon { width: 33px; height: 33px; margin-bottom: 12px; }
   .login-form-title { font-size: 21px; }
@@ -463,6 +484,13 @@ const handleLogin = async () => {
   .login-capabilities { gap: 8px 11px; }
   .login-capabilities li { gap: 5px; font-size: 9px; }
   .login-card { padding-inline: 18px; }
+}
+@media (max-width: 360px) {
+  .login-header { gap: 8px; margin-bottom: 12px; }
+  .login-brand-caption, .login-form-icon { display: none; }
+  .login-brand { gap: 6px; }
+  .login-card { padding-block: 20px; }
+  .login-footer { flex-wrap: wrap; gap: 6px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .login-layout, .pipeline-connector i::after, .login-submit .el-icon { animation: none; transition: none; }

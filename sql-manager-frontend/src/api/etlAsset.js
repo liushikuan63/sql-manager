@@ -7,6 +7,10 @@ function nextIdempotencyKey(prefix) {
   return `${prefix}-${suffix}`
 }
 
+function flowRefsPath(flowId, flowVersionNo) {
+  return `/etl/assets/flows/${encodeURIComponent(flowId)}/versions/${encodeURIComponent(flowVersionNo)}/refs`
+}
+
 export const etlAssetApi = {
   list(params) {
     return request.get('/etl/assets', { params })
@@ -72,10 +76,17 @@ export const etlAssetApi = {
     return request.get(`/etl/assets/${encodeURIComponent(assetId)}/consumers`)
   },
 
-  setFlowVersionRefs(flowId, flowVersionNo, assetIds) {
-    return request.put(
-      `/etl/assets/flows/${encodeURIComponent(flowId)}/versions/${encodeURIComponent(flowVersionNo)}/refs`,
-      { assetIds }
-    )
+  getFlowScope(flowId) {
+    return request.get(`/etl/assets/flows/${encodeURIComponent(flowId)}/scope`, { silent: true })
+  },
+
+  getFlowVersionRefs(flowId, flowVersionNo) {
+    return request.get(flowRefsPath(flowId, flowVersionNo), { silent: true })
+  },
+
+  setFlowVersionRefs(flowId, flowVersionNo, body, key) {
+    return request.put(flowRefsPath(flowId, flowVersionNo), body, {
+      silent: true, headers: { 'Idempotency-Key': key }
+    })
   }
 }

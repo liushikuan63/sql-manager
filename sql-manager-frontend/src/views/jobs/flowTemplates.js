@@ -1,4 +1,55 @@
-import { emptyDraft } from './flowDefinition'
+import { emptyDraft, emptyFileDagConfig } from './flowDefinition'
+
+// Unlike the example templates below, starters have no connection, relation or field guesses.
+// Every call owns its graph so edits to a branch (or an earlier job) cannot leak to another.
+export function buildFlowStart(id = 'union') {
+  const draft = emptyDraft()
+  if (id === 'linear') return draft
+  if (!['union', 'join', 'route', 'fanout'].includes(id)) return null
+
+  const source = n => ({ id: `source_${n}`, kind: 'JDBC_SOURCE', config: emptyFileDagConfig('JDBC_SOURCE') })
+  const map = n => ({ id: `map_${n}`, kind: 'MAP', config: { mappings: [] } })
+  const sink = n => ({ id: `sink_${n}`, kind: 'JDBC_SINK',
+    config: { dataSourceId: null, schema: '', table: '', writeMode: 'INSERT', batchSize: draft.sink.batchSize } })
+  const nodes = [source(1)]
+  const edges = []
+  const link = (source, target, targetPort = 'in', sourcePort = 'out') => {
+    edges.push({ id: `edge_${edges.length + 1}`, source, sourcePort, target, targetPort })
+  }
+  if (id === 'union' || id === 'join') {
+    const join = id === 'join'
+    const merge = join
+      ? { id: 'join_1', kind: 'JOIN', config: { ...emptyFileDagConfig('JOIN'), keys: [{ left: '', right: '' }] } }
+      : { id: 'union_1', kind: 'UNION_ALL', config: {} }
+    nodes.push(source(2), map(1), map(2), merge, sink(1))
+    link('source_1', 'map_1')
+    link('source_2', 'map_2')
+    link('map_1', merge.id, join ? 'left' : 'in0')
+    link('map_2', merge.id, join ? 'right' : 'in1')
+    link(merge.id, 'sink_1')
+  } else {
+    const conditional = id === 'route'
+    if (conditional) {
+      nodes.push({ id: 'route_1', kind: 'ROUTE', config: {
+        matchMode: 'FIRST_MATCH', defaultPort: 'default',
+        cases: [{ port: 'case_0', predicate: { op: 'IS_NOT_NULL', field: '' } }]
+      } })
+      link('source_1', 'route_1')
+    }
+    nodes.push(map(1), map(2), sink(1), sink(2))
+    if (conditional) {
+      link('route_1', 'map_1', 'in', 'case_0')
+      link('route_1', 'map_2', 'in', 'default')
+    } else {
+      link('source_1', 'map_1')
+      link('source_1', 'map_2')
+    }
+    link('map_1', 'sink_1')
+    link('map_2', 'sink_2')
+  }
+  draft.dag = { enabled: true, definition: { protocolVersion: 2, nodes, edges } }
+  return draft
+}
 
 const TEMPLATES = [
   {
@@ -94,6 +145,28 @@ const TEMPLATES = [
         writeMode: 'INSERT',
         batchSize: 200
       }
+      return draft
+    }
+  },
+  {
+    id: 'file-jdbc-quality-reject',
+    titleKey: 'dfDesign.jdbcRejectTitle',
+    descKey: 'dfDesign.jdbcRejectDesc',
+    build(t) {
+      const draft = emptyDraft()
+      draft.name = t('dfDesign.jdbcRejectName')
+      draft.description = t('dfDesign.jdbcRejectDesc')
+      draft.sourceKind = 'FILE_SOURCE'
+      draft.fileSource = { assetId: '', format: 'CSV', fields: [{ name: 'id', type: 'INT64', nullable: true }] }
+      draft.chain = {
+        enabled: true,
+        steps: [{
+          id: 'quality_guard', kind: 'ASSERT',
+          config: { predicate: { op: 'IS_NOT_NULL', field: 'id' }, quality: { action: 'REJECT' } }
+        }]
+      }
+      draft.sinkKind = 'JDBC_SINK'
+      draft.sink = { ...draft.sink, table: 'accepted_rows', writeMode: 'INSERT' }
       return draft
     }
   },

@@ -1,11 +1,34 @@
 <template>
-  <section class="run-evidence" data-testid="run-evidence" :aria-label="t('jobs.evidence.title')" :aria-busy="loading || checking">
-    <h3>{{ t('jobs.evidence.title') }}</h3>
-    <p v-if="observation.state === 'unavailable'" role="status" class="field-hint">{{ t('jobs.evidence.unavailable') }}</p>
+  <section class="run-evidence" data-testid="run-evidence" :aria-label="t('jobs.evidence.title')" :aria-busy="loading || checking || reconciling">
+    <h3>{{ t(hasSinks ? 'dfFacts.sinkReceipts' : 'jobs.evidence.title') }}</h3>
+    <template v-if="hasSinks">
+      <p class="field-hint">{{ t('dfFacts.receiptHint') }}</p>
+      <div v-if="receipts.length" class="evidence-scroll sink-receipts" data-testid="sink-receipts"
+           role="region" :aria-label="t('dfFacts.sinkReceipts')" tabindex="0">
+        <table>
+          <thead><tr>
+            <th scope="col">{{ t('dfFacts.sinkOrder') }}</th>
+            <th scope="col">{{ t('jobs.workspace.node') }}</th>
+            <th scope="col">{{ t('jobs.workspace.targetState') }}</th>
+            <th scope="col" class="numeric">{{ t('dfFacts.sinkInput') }}</th>
+            <th scope="col" class="numeric">{{ t('dfFacts.committedRows') }}</th>
+          </tr></thead>
+          <tbody><tr v-for="row in receipts" :key="row.nodeId">
+            <td>{{ row.order }}</td>
+            <th scope="row"><code>{{ row.nodeId }}</code></th>
+            <td>{{ t(row.label) }}</td>
+            <td class="numeric">{{ count(row.readRows) }}</td>
+            <td class="numeric">{{ count(row.committedRows) }}</td>
+          </tr></tbody>
+        </table>
+      </div>
+      <p v-else role="alert" class="inline-error">{{ t('dfFacts.invalidReceipts') }}</p>
+    </template>
+    <p v-else-if="observation.state === 'unavailable'" role="status" class="field-hint">{{ t('jobs.evidence.unavailable') }}</p>
     <p v-else-if="observation.state === 'empty'" class="field-hint" data-testid="evidence-empty">{{ t('jobs.evidence.empty') }}</p>
     <p v-else class="field-hint">{{ t('jobs.evidence.hint') }}</p>
     <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="recheck-evidence"
-            :disabled="loading || checking" @click="recheck">{{ t('jobs.evidence.recheck') }}</button>
+            :disabled="loading || checking || reconciling" @click="recheck">{{ t('jobs.evidence.recheck') }}</button>
     <p v-if="recheckMessage" role="status" class="field-hint" data-testid="evidence-recheck-message">{{ t('jobs.evidence.recheckDone') }}</p>
     <p v-if="actionError" role="alert" class="inline-error" data-testid="evidence-action-error">{{ actionError }}</p>
     <div v-if="observation.state === 'available' && observation.rows.length" class="evidence-scroll"
@@ -32,18 +55,38 @@
     <div class="reconcile-block" data-testid="run-reconciliation-panel">
       <div class="reconcile-header">
         <h4>{{ t('jobs.evidence.reconciliationTitle') }}</h4>
-        <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="trigger-reconciliation"
-                :disabled="reconciling" @click="triggerReconcile">{{ t('jobs.evidence.reconcileNow') }}</button>
+        <button v-if="canReconcile" type="button" class="evidence-recheck-btn" data-testid="trigger-reconciliation"
+                :disabled="checking || reconciling" @click="triggerReconcile">{{ t('jobs.evidence.reconcileNow') }}</button>
       </div>
-      <p v-if="reconcileError" role="alert" class="inline-error">{{ reconcileError }}</p>
+      <p v-if="reconciling" role="status" class="field-hint">{{ t('dfFacts.loading') }}</p>
+      <p v-else-if="reconcileError" role="alert" class="inline-error">{{ reconcileError }}</p>
       <p v-else-if="!reconciliation" class="field-hint">{{ t('jobs.evidence.reconciliationEmpty') }}</p>
+      <div v-else-if="legacyMultiEndpoint" class="reconcile-summary" role="status">
+        {{ t('dfFacts.legacyMultiEndpoint') }}
+      </div>
+      <div v-else-if="multiEndpoint" class="reconcile-summary">
+        <span>{{ t('dfFacts.multiEndpoint') }}</span>
+        <span>{{ t('dfFacts.committedRows') }}: {{ count(report.target) }}</span>
+      </div>
       <div v-else class="reconcile-summary">
         <span>{{ t('common.status') }}: <strong>{{ reconciliation.status }}</strong></span>
         <span data-testid="reconciliation-coverage">{{ t('jobs.evidence.coverageMode') }}: {{ reconciliation.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</span>
-        <span>{{ t('jobs.evidence.sourceRows') }}: {{ reconciliation.sourceCount }}</span>
-        <span>{{ t('jobs.evidence.targetRows') }}: {{ reconciliation.targetCount }}</span>
-        <span>{{ t('jobs.evidence.rejectRows') }}: {{ reconciliation.rejectCount }}</span>
-        <span>{{ t('jobs.evidence.diffRows') }}: {{ reconciliation.diffCount }}</span>
+        <span>{{ t('jobs.evidence.sourceRows') }}: {{ count(report.source) }}</span>
+        <span>{{ t('jobs.evidence.targetRows') }}: {{ count(report.target) }}</span>
+        <span>{{ t('jobs.evidence.rejectRows') }}: {{ count(report.rejected) }}</span>
+        <template v-if="report.counters">
+          <span>{{ t('dfFacts.counterGap') }}: {{ count(report.gap) }}</span>
+          <span v-if="reconciliation.detail?.counterApplicable === false">{{ t('dfFacts.counterNotApplicable') }}</span>
+          <span v-else-if="reconciliation.detail?.metricsPresent !== true">{{ t('dfFacts.incompleteCounters') }}</span>
+          <span v-if="report.rejected > 0" class="field-hint">{{ t('dfFacts.runOnly') }}</span>
+        </template>
+        <template v-else>
+          <span>{{ t('dfFacts.rowCountDelta') }}: {{ count(report.delta) }}</span>
+          <span v-if="reconciliation.detail?.schemaCompatible === false">{{ t('dfFacts.schemaMismatch') }}</span>
+          <span>{{ t('dfFacts.checksum') }}: {{ t(report.checksumLabel) }}</span>
+          <span>{{ t('dfFacts.exactDiffCount') }}: {{ count(report.exact) }}</span>
+          <span v-if="report.sample != null">{{ t('dfFacts.sampleDiffCount') }}: {{ count(report.sample) }}</span>
+        </template>
       </div>
     </div>
   </section>
@@ -53,7 +96,7 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getEtlRunEvidence, observeEtlRunEvidence, getEtlRunReconciliation, triggerEtlRunReconciliation } from '@/api/etl'
-import { evidenceErrorMessage, idempotentEvidenceKey, readEvidenceObservation } from './runEvidence'
+import { evidenceErrorMessage, idempotentEvidenceKey, readEvidenceObservation, readSinkReceipts } from './runEvidence'
 
 const props = defineProps({ run: { type: Object, required: true }, active: { type: Boolean, default: false } })
 const { t } = useI18n()
@@ -65,7 +108,42 @@ const actionError = ref('')
 const reconciliation = ref(null)
 const reconciling = ref(false)
 const reconcileError = ref('')
-const canRecheck = computed(() => ['RUNNING', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
+const hasSinks = computed(() => props.run?.sinkReceipts !== undefined)
+const receipts = computed(() => readSinkReceipts(props.run?.sinkReceipts))
+const legacyMultiEndpoint = computed(() => hasSinks.value && reconciliation.value?.status === 'ERROR'
+  && reconciliation.value.detail?.error === 'RECONCILE_SNAPSHOT_ERROR: ETL_RECONCILE_MULTI_ENDPOINT_UNSUPPORTED')
+const multiEndpoint = computed(() => reconciliation.value?.status === 'INCOMPLETE'
+  && reconciliation.value.detail?.inconclusiveReason === 'MULTI_ENDPOINT'
+  && reconciliation.value.detail.counterApplicable === false)
+const measured = value => Number.isSafeInteger(value) && value >= 0
+const count = value => measured(value) ? value : t('dfFacts.unknown')
+// A legacy diffCount can be just a mismatch flag. Only typed row-by-row results are counts.
+const report = computed(() => {
+  const result = reconciliation.value || {}
+  const detail = result.detail || {}
+  const counters = detail.mode === 'COUNTER_BASED'
+  const legacy = !result.diffCountKind && detail.factsVersion !== 2
+  const oldFallback = legacy && counters && detail.metricsPresent !== true
+  const source = oldFallback && result.sourceCount === 0 ? null : result.sourceCount
+  const target = oldFallback && result.targetCount === 0 ? null : result.targetCount
+  const rejected = legacy && (!counters || oldFallback) && result.rejectCount === 0 ? null : result.rejectCount
+  const full = detail.coverageMode === 'FULL' && detail.scanComplete === true
+  const sampled = detail.coverageMode === 'BOUNDED_SAMPLE' && detail.scanComplete === false
+  const checked = full || (sampled && detail.mode === 'STANDALONE_DUAL_TABLE')
+  const checksum = checked ? result.checksumMatched ?? detail.checksumMatched : null
+  const delta = result.rowCountDelta ?? (legacy && detail.mode === 'JDBC_TABLE_CHECKSUM' && measured(source) && measured(target)
+    ? Math.abs(source - target) : null)
+  return {
+    counters, source, target, rejected, delta,
+    gap: detail.counterApplicable === true && detail.metricsPresent === true ? result.counterGap : null,
+    exact: full && result.diffCountKind === 'EXACT_ROWS' ? result.exactDiffCount : null,
+    sample: sampled && result.diffCountKind === 'SAMPLED_ROWS' ? result.sampleDiffCount : null,
+    checksumLabel: checksum === true ? 'dfFacts.checksumMatch' : checksum === false ? 'dfFacts.checksumMismatch' : 'dfFacts.unknown'
+  }
+})
+const canRecheck = computed(() => !hasSinks.value && ['RUNNING', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
+// An observation is safe during an unresolved commit; a new reconciliation scan is not.
+const canReconcile = computed(() => ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
 let disposed = false
 let seq = 0
 let controller = null
@@ -84,30 +162,46 @@ function reset() {
   observation.value = { state: 'empty' }
 }
 
+function acceptReport(result, runId) {
+  if (result?.runId != null && result.runId !== runId) return null
+  // Legacy reports can omit identity fields. Never accept conflicting known values.
+  for (const field of ['executionGeneration', 'snapshotHash']) {
+    const known = [props.run?.[field], result?.[field], result?.detail?.[field]].filter(value => value != null)
+    if (new Set(known).size > 1) return null
+  }
+  return result || null
+}
+
 async function loadReconciliation(runId, current) {
+  reconciling.value = true
+  reconcileError.value = ''
   try {
     const res = await getEtlRunReconciliation(runId, { signal: controller?.signal })
     if (disposed || current !== seq || props.run?.id !== runId) return
-    reconciliation.value = res || null
+    reconciliation.value = acceptReport(res, runId)
   } catch (error) {
     if (disposed || current !== seq) return
     if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
     reconciliation.value = null
+    if ((error?.response?.status ?? error?.code) !== 404) reconcileError.value = evidenceErrorMessage(error, t)
+  } finally {
+    if (!disposed && current === seq) reconciling.value = false
   }
 }
 
 async function triggerReconcile() {
-  if (disposed || !props.active || reconciling.value || !props.run?.id) return
+  if (disposed || !props.active || !canReconcile.value || checking.value || reconciling.value || !props.run?.id) return
+  const current = seq
   const runId = props.run.id
   reconciling.value = true
   reconcileError.value = ''
   try {
     const res = await triggerEtlRunReconciliation(runId)
-    if (!disposed && props.run?.id === runId) reconciliation.value = res || null
+    if (!disposed && current === seq && props.run?.id === runId) reconciliation.value = acceptReport(res, runId)
   } catch (error) {
-    if (!disposed) reconcileError.value = evidenceErrorMessage(error, t)
+    if (!disposed && current === seq) reconcileError.value = evidenceErrorMessage(error, t)
   } finally {
-    if (!disposed) reconciling.value = false
+    if (!disposed && current === seq) reconciling.value = false
   }
 }
 
@@ -118,15 +212,19 @@ async function load() {
   controller?.abort()
   controller = new AbortController()
   loading.value = true
+  // Report retrieval is independent of optional target observations (often 404 on file runs).
+  loadReconciliation(runId, current)
   try {
+    // BASELINE and RECHECK observe a single table, not the graph's independent transactions.
+    if (hasSinks.value) return
     const result = await getEtlRunEvidence(runId, { signal: controller.signal })
     if (disposed || current !== seq || props.run?.id !== runId) return
-    observation.value = readEvidenceObservation(result)
-    loadReconciliation(runId, current)
+    // request() unwraps Result.data; older consumers of the evidence parser pass the envelope.
+    observation.value = readEvidenceObservation(Array.isArray(result?.rows) ? { data: result } : result)
   } catch (error) {
     if (disposed || current !== seq) return
     if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
-    const status = error?.response?.status
+    const status = error?.response?.status ?? error?.code
     observation.value = { state: status === 404 ? 'empty' : 'unavailable' }
     actionError.value = status === 404 ? '' : evidenceErrorMessage(error, t)
   } finally {
@@ -145,6 +243,7 @@ async function recheck() {
     await observeEtlRunEvidence(runId, idempotentEvidenceKey(runId))
     if (disposed || current !== seq || props.run?.id !== runId) return
     recheckMessage.value = true
+    checking.value = false
     await load()
   } catch (error) {
     if (disposed || current !== seq) return
@@ -154,7 +253,7 @@ async function recheck() {
   }
 }
 
-watch(() => [props.active, props.run?.id, props.run?.status], () => {
+watch(() => [props.active, props.run?.id, props.run?.status, props.run?.executionGeneration, props.run?.snapshotHash, hasSinks.value], () => {
   reset()
   if (props.active) load()
 }, { immediate: true })
@@ -166,7 +265,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.run-evidence { display: grid; justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
+.run-evidence { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
 h3 { margin: 0 0 8px; font-size: var(--workbench-font-section); }
 p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .field-hint { color: var(--workbench-text-muted); }
@@ -175,13 +274,17 @@ p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
 .evidence-recheck-btn:hover:not(:disabled) { border-color: var(--el-color-primary); color: var(--el-color-primary); }
 .evidence-recheck-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .evidence-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--workbench-border); border-radius: 4px; }
+.sink-receipts { width: 100%; }
+.sink-receipts table { min-width: 480px; }
+.sink-receipts tbody th { font-weight: 500; }
+.evidence-scroll:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: -2px; }
 table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px; }
 th, td { padding: 10px 12px; text-align: start; border-bottom: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
 thead th { font-weight: 500; color: var(--workbench-text-muted); background: var(--workbench-panel-muted); }
 tbody tr:last-child td { border-bottom: 0; }
 .numeric { text-align: end; font-variant-numeric: tabular-nums; }
 .reconcile-block { width: 100%; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--workbench-border); }
-.reconcile-header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
+.reconcile-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
 .reconcile-header h4 { margin: 0; font-size: 13px; }
 .reconcile-summary { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; font-variant-numeric: tabular-nums; }
 </style>

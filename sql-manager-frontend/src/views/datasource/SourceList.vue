@@ -103,7 +103,7 @@
     </el-card>
 
     <!-- 新增/编辑对话框 -->
-    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="520px" destroy-on-close>
+    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="min(520px, 94vw)" destroy-on-close>
       <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
         <el-form-item v-if="!isEdit" :label="t('datasource.quickParse')">
           <div class="quick-parse-row">
@@ -207,7 +207,7 @@ const formRules = computed(() => ({
   dbType: [{ required: true, message: t('datasource.typeRequired'), trigger: 'change' }],
   host: [{ required: true, message: t('datasource.hostRequired'), trigger: 'blur' }],
   port: [{ required: true, message: t('datasource.portRequired'), trigger: 'blur' }],
-  dbName: [{ required: true, message: t('datasource.databaseRequired'), trigger: 'blur' }],
+  dbName: [{ required: true, whitespace: true, message: t('datasource.databaseRequired'), trigger: 'blur' }],
   username: [{ required: true, message: t('datasource.usernameRequired'), trigger: 'blur' }],
   password: [{ required: !isEdit.value, message: t('datasource.passwordRequired'), trigger: 'blur' }]
 }))
@@ -275,17 +275,27 @@ function handleParseUrl() {
   editForm.dbType = parsed.dbType
   editForm.host = parsed.host
   editForm.port = parsed.port
-  if (parsed.dbName) {
-    editForm.dbName = parsed.dbName
+  editForm.dbName = parsed.dbName
+  if (!parsed.dbName) {
+    ElMessage.warning(t('datasource.parseUrlMissingDatabase'))
+    return
   }
   ElMessage.success(t('datasource.parseUrlSuccess'))
 }
 
-async function handleSubmit() {
-  if (!userStore.canOperate) return
+async function validateConnectionForm() {
   const valid = await formRef.value.validate().catch(() => false)
-  if (!valid) return
-  if (!userStore.canOperate) return
+  if (!valid || !userStore.canOperate) return false
+  // A second URL can change the binding while asynchronous fields are validating.
+  if (!editForm.dbName?.trim()) {
+    ElMessage.warning(t('datasource.databaseRequired'))
+    return false
+  }
+  return true
+}
+
+async function handleSubmit() {
+  if (!userStore.canOperate || !await validateConnectionForm()) return
 
   submitting.value = true
   try {
@@ -325,13 +335,12 @@ async function handleDelete(row) {
 
 /** 对话框内测试连接：先校验表单，再调用接口 */
 async function handleTestConnection() {
-  if (!userStore.canOperate) return
-  const valid = await formRef.value.validate().catch(() => false)
-  if (!valid || !userStore.canOperate) return
+  if (!userStore.canOperate || !await validateConnectionForm()) return
 
   dialogTesting.value = true
   try {
     const params = {
+      name: editForm.name,
       dbType: editForm.dbType,
       host: editForm.host,
       port: editForm.port,

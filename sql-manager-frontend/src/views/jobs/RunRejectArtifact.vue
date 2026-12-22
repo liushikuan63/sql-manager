@@ -14,18 +14,22 @@
         <p data-testid="reject-count">{{ t('jobs.rejectArtifact.size', { rows: observation.artifact.rowCount, size: observation.artifact.sizeBytes }) }}</p>
         <p v-if="observation.artifact.rowCount === 0" class="field-hint">{{ t('jobs.rejectArtifact.empty') }}</p>
         <el-button native-type="button" :disabled="!scopeKey || loading" :loading="downloading" data-testid="download-reject-artifact" @click="downloadArtifact">{{ t('jobs.rejectArtifact.download') }}</el-button>
-        <el-button native-type="button" type="primary" plain :disabled="!scopeKey" data-testid="open-reject-replay-drawer" @click="replayDrawerVisible = true">{{ t('ecosystem.replaySelected') }}</el-button>
+        <el-button ref="drawerOpener" native-type="button" type="primary" plain :disabled="!scopeKey || loading"
+          aria-haspopup="dialog" :aria-expanded="replayDrawerVisible" data-testid="open-reject-replay-drawer"
+          @click="replayDrawerVisible = true">{{ t('dfDrawer.open') }}</el-button>
       </template>
       <p v-else class="field-hint">{{ t(observation.status === 'UNKNOWN' ? 'jobs.rejectArtifact.unknownHint' : 'jobs.rejectArtifact.notPublishedHint') }}</p>
     </template>
     <p v-if="downloading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.downloading') }}</p>
     <p v-if="downloadError" role="alert" class="inline-error">{{ downloadError }}</p>
-      <RejectReplayDrawer v-if="replayDrawerVisible" v-model:visible="replayDrawerVisible" :run-id="props.run?.id || ''" @replayed="loadObservation" />
+    <RejectReplayDrawer v-if="replayDrawerVisible && scopeKey && observation.status === 'CONFIRMED'"
+      :visible="replayDrawerVisible" :run-id="props.run.id" :artifact-id="observation.artifact.artifactId"
+      :row-count="observation.artifact.rowCount" @update:visible="closeDrawer" @replayed="loadObservation" />
   </section>
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { getEtlRunRejectArtifact, downloadEtlRejectArtifact } from '@/api/etl'
@@ -42,6 +46,30 @@ const downloading = ref(false)
 const readError = ref('')
 const downloadError = ref('')
 const replayDrawerVisible = ref(false)
+const drawerOpener = ref(null)
+let pendingFocus = null
+function cancelFocus() {
+  pendingFocus = null
+  document.removeEventListener('focusin', cancelFocus, true)
+}
+function restoreFocus() {
+  if (!pendingFocus || loading.value) return
+  const { opener, key, artifactId } = pendingFocus
+  cancelFocus()
+  if (activeScope(key) && !replayDrawerVisible.value && opener?.isConnected && opener === drawerOpener.value?.$el
+    && artifactId === observation.value.artifact?.artifactId && document.activeElement === document.body) opener.focus()
+}
+async function closeDrawer() {
+  const target = { opener: drawerOpener.value?.$el, key: scopeKey.value, artifactId: observation.value.artifact?.artifactId }
+  replayDrawerVisible.value = false
+  await nextTick()
+  if (!activeScope(target.key) || replayDrawerVisible.value || document.activeElement !== document.body) return
+  // A write refreshes the descriptor, temporarily disabling the opener. Any new focus cancels restoration.
+  pendingFocus = target
+  if (loading.value) document.addEventListener('focusin', cancelFocus, true)
+  else restoreFocus()
+}
+watch(loading, restoreFocus, { flush: 'post' })
 const storageRevision = ref(0)
 let disposed = false
 let readSeq = 0
@@ -75,6 +103,8 @@ function invalidateDownload() {
   for (const url of objectUrls.keys()) releaseUrl(url)
 }
 function reset() {
+  cancelFocus()
+  replayDrawerVisible.value = false
   ++readSeq
   readController?.abort()
   readController = null
@@ -110,7 +140,11 @@ async function loadObservation() {
   try {
     const result = await getEtlRunRejectArtifact(run.id, { signal: readController.signal })
     if (!active()) return
-    observation.value = readRejectObservation(result, run, flowId)
+    const fresh = readRejectObservation(result, run, flowId)
+    if (fresh.status !== 'CONFIRMED' || fresh.artifact.artifactId !== observation.value.artifact?.artifactId) {
+      replayDrawerVisible.value = false
+    }
+    observation.value = fresh
     loaded.value = true
   } catch (error) {
     if (active()) readError.value = failureText(error)
