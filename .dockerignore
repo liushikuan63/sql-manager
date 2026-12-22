@@ -1,25 +1,29 @@
-# 镜像构建上下文排除项：只保留构建后端所需的源码与 POM
-.git
-.github
-.gitignore
-.gitattributes
-.eslintrc-auto-import.json
+# 两个 Dockerfile 共享仓库根目录。默认不发送运行目录、配置、凭据和构建产物。
+**
 
-# 前端与文档不参与后端镜像构建
-sql-manager-frontend/node_modules
-sql-manager-frontend/dist
-docs
-scripts
-需求.md
+# Maven package -DskipTests 仍编译测试。新增资源类型时同步更新此清单。
+!sql-manager-backend/pom.xml
+!sql-manager-backend/src/**/*.java
+!sql-manager-backend/src/main/resources/application.yml
+!sql-manager-backend/src/main/resources/i18n/*.properties
+!sql-manager-backend/src/main/resources/sql/**/*.sql
+!sql-manager-etl-worker/pom.xml
+!sql-manager-etl-worker/src/**/*.java
+!sql-manager-etl-worker/src/test/resources/dag-sort-route-v7.json
 
-# 本地配置与产物
+# Vite 构建与 Nginx；不能将前端目录里的临时配置一并 COPY 进构建层。
+!sql-manager-frontend/package.json
+!sql-manager-frontend/package-lock.json
+!sql-manager-frontend/index.html
+!sql-manager-frontend/vite.config.js
+!sql-manager-frontend/nginx.conf
+!sql-manager-frontend/public/favicon.svg
+!sql-manager-frontend/src/**/*.js
+!sql-manager-frontend/src/**/*.vue
+!sql-manager-frontend/src/**/*.ts
+!sql-manager-frontend/src/**/*.css
+**/node_modules
 **/target
+**/dist
 **/.env
 **/.env.*
-**/application-local.*
-**/application-dev.*
-**/application-prod.*
-**/*.log
-**/logs
-deploy-package
-config

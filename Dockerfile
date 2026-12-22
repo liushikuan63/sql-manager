@@ -58,4 +58,5 @@ EXPOSE 9080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD /bin/bash -c 'exec 3<>/dev/tcp/127.0.0.1/9080 && printf "GET /sql-manager/api/health/ready HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n" >&3 && head -n 1 <&3 | grep -q "200"' || exit 1
 
-ENTRYPOINT ["/bin/sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
+# Keep maintenance flags as distinct argv entries. The shell consumes the label as $0.
+ENTRYPOINT ["/bin/sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar \"$@\"", "dataforge"]

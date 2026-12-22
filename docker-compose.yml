@@ -1,11 +1,9 @@
 services:
   mysql:
     image: ${MYSQL_IMAGE:-mysql:8.0}
-    environment:
-      MYSQL_DATABASE: sql_manager
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
-    ports:
-      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    # Existing, sealed MySQL volume only. Empty volumes fail without the install credentials.
+    command: ["--require-secure-transport=ON"]
+    stop_grace_period: 90s
     volumes:
       - mysql_data:/var/lib/mysql
     healthcheck:
@@ -15,6 +13,9 @@ services:
       retries: 10
 
   backend:
+    image: ${BACKEND_IMAGE:-dataforge/backend:local}
+    pull_policy: never
+    stop_grace_period: 90s
     build:
       context: .
       dockerfile: Dockerfile
@@ -28,19 +29,28 @@ services:
         condition: service_healthy
     environment:
       APP_MANAGEMENT_DATABASE_PLATFORM: MYSQL
-      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&useSSL=false&allowPublicKeyRetrieval=true
-      APP_DB_USERNAME: root
-      APP_DB_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD}
-      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (>=32 bytes)}
-      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:?Set Base64 32-byte AES key}
+      APP_MANAGEMENT_GUARD_MODE: GUARDED
+      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&sslMode=REQUIRED&serverTimezone=UTC
+      APP_DB_USERNAME: etl_rt
+      APP_DB_PASSWORD: ${RUNTIME_DB_PASSWORD:?Supply the runtime account credential}
+      JWT_SECRET: ${JWT_SECRET:?Supply an independent JWT signing secret}
+      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:?Supply the data source key}
+      APP_SECRET_ENCRYPTION_KEYS_JSON: ${APP_SECRET_ENCRYPTION_KEYS_JSON:-}
+      APP_SECURITY_ACTIVE_SECRET_KEY_ID: ${APP_SECURITY_ACTIVE_SECRET_KEY_ID:-}
       APP_ALLOWED_ORIGINS: ${APP_ALLOWED_ORIGINS:-http://localhost:3010}
-      SQL_INIT_MODE: always
-      APP_SCHEMA_MIGRATION_ENABLED: "true"
-      APP_SCHEMA_MIGRATION_V12_ENABLED: "true"
-      APP_SCHEMA_MIGRATION_V13_ENABLED: "true"
-      APP_BOOTSTRAP_ENABLED: "${APP_BOOTSTRAP_ENABLED:-true}"
-      INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:-admin}"
-      INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:?Set INITIAL_ADMIN_PASSWORD}"
+      # Optional. The provider list contains no personal credentials.
+      APP_AI_STORAGE_DIR: ${APP_AI_STORAGE_DIR:-}
+      APP_AI_PROVIDERS_JSON: ${APP_AI_PROVIDERS_JSON:-}
+      SQL_INIT_MODE: never
+      APP_SCHEMA8_COMPATIBLE_READ: "true"
+      APP_SCHEMA_MIGRATION_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V8_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V9_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V10_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V11_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V12_ENABLED: "false"
+      APP_SCHEMA_MIGRATION_V13_ENABLED: "false"
+      APP_BOOTSTRAP_ENABLED: "false"
       APP_ETL_JAVA_EXECUTABLE: /opt/java21/bin/java
       APP_ETL_WORKER_JAR: /app/worker/sql-manager-etl-worker.jar
       SQL_MANAGER_ETL_FILES_ROOT: /app/data/etl-files
@@ -51,17 +61,25 @@ services:
       - "127.0.0.1:${BACKEND_PORT:-9080}:9080"
 
   frontend:
+    image: ${FRONTEND_IMAGE:-dataforge/frontend:local}
+    pull_policy: never
     build:
       context: .
       dockerfile: sql-manager-frontend/Dockerfile
       args:
-        NODE_BUILD_IMAGE: ${NODE_BUILD_IMAGE:-node:20-alpine}
+        NODE_BUILD_IMAGE: ${NODE_BUILD_IMAGE:-node:24-alpine}
+        NODE_COMPAT_22: "${NODE_COMPAT_22:-false}"
         NGINX_IMAGE: ${NGINX_IMAGE:-nginx:1.27-alpine}
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${FRONTEND_PORT:-3010}:80"
 
 volumes:
   mysql_data:
+    external: true
+    name: ${MYSQL_VOLUME:?Supply a sealed management volume}
   etl_data:
+    external: true
+    name: ${ETL_VOLUME:?Supply the paired ETL volume}

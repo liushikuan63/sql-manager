@@ -1,0 +1,19 @@
+# Overlay only for an explicitly acknowledged, offline owner reconciliation.
+# docker compose ... -f docker-compose.yml -f docker-compose.maintenance.yml run --rm --no-deps guard ...
+services:
+  guard:
+    image: ${BACKEND_IMAGE:-dataforge/backend:local}
+    pull_policy: never
+    profiles: ["maintenance"]
+    command: ["--management-guard-maintenance=help"]
+    healthcheck:
+      disable: true
+    environment:
+      APP_MANAGEMENT_DATABASE_PLATFORM: MYSQL
+      APP_MANAGEMENT_GUARD_MODE: GUARDED
+      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&sslMode=REQUIRED&serverTimezone=UTC
+      APP_DB_USERNAME: etl_guard
+      APP_DB_PASSWORD: ${GUARD_DB_PASSWORD:?Supply the offline maintenance credential}
+      APP_MANAGEMENT_GUARD_EXPECTED_OWNER_TOKEN: ${APP_MANAGEMENT_GUARD_EXPECTED_OWNER_TOKEN:?Reconcile this exact owner first}
+      SQL_INIT_MODE: never
+      APP_BOOTSTRAP_ENABLED: "false"

@@ -1,0 +1,70 @@
+# New, isolated, empty pair of external volumes only. Use a separate project and
+# docker-compose.yml's prebuilt backend image. No published ports or auto-restarts.
+services:
+  mysql:
+    image: ${MYSQL_IMAGE:-mysql:8.0}
+    # Only for the empty install: permit the database-scoped migrator to create
+    # triggers without SUPER. Normal operation uses the server's standard binlog.
+    command: ["--skip-log-bin", "--require-secure-transport=ON"]
+    stop_grace_period: 90s
+    environment:
+      MYSQL_DATABASE: sql_manager
+      MYSQL_ROOT_HOST: localhost
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Supply installation credentials}
+      MIGRATION_DB_PASSWORD: ${MIGRATION_DB_PASSWORD:?Supply a distinct migration credential}
+      GUARD_DB_PASSWORD: ${GUARD_DB_PASSWORD:?Supply a distinct offline maintenance credential}
+      RUNTIME_DB_PASSWORD: ${RUNTIME_DB_PASSWORD:?Supply a distinct runtime credential}
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./deploy/mysql:/opt/deploy:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  bootstrap:
+    image: ${BACKEND_IMAGE:-dataforge/backend:local}
+    pull_policy: never
+    stop_grace_period: 90s
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SERVER_ADDRESS: 127.0.0.1
+      APP_MANAGEMENT_DATABASE_PLATFORM: MYSQL
+      APP_MANAGEMENT_GUARD_MODE: GUARDED
+      APP_DB_URL: jdbc:mysql://mysql:3306/sql_manager?useUnicode=true&characterEncoding=utf8&sslMode=REQUIRED&serverTimezone=UTC
+      APP_DB_USERNAME: etl_mig
+      APP_DB_PASSWORD: ${MIGRATION_DB_PASSWORD:?Supply the migration credential}
+      JWT_SECRET: ${JWT_SECRET:?Supply an independent JWT signing secret}
+      DATA_SOURCE_ENCRYPTION_KEY: ${DATA_SOURCE_ENCRYPTION_KEY:?Supply the data source key}
+      APP_SECRET_ENCRYPTION_KEYS_JSON: ${APP_SECRET_ENCRYPTION_KEYS_JSON:-}
+      APP_SECURITY_ACTIVE_SECRET_KEY_ID: ${APP_SECURITY_ACTIVE_SECRET_KEY_ID:-}
+      SQL_INIT_MODE: always
+      APP_SCHEMA8_COMPATIBLE_READ: "true"
+      APP_SCHEMA_MIGRATION_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V8_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V9_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V10_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V11_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V12_ENABLED: "true"
+      APP_SCHEMA_MIGRATION_V13_ENABLED: "true"
+      APP_BOOTSTRAP_ENABLED: "true"
+      INITIAL_ADMIN_USERNAME: ${INITIAL_ADMIN_USERNAME:-admin}
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:?Supply a one-time administrator credential}
+      SQL_MANAGER_ETL_FILES_ROOT: /app/data/etl-files
+      SQL_MANAGER_ETL_ARTIFACTS_ROOT: /app/data/etl-artifacts
+    volumes:
+      - etl_data:/app/data
+
+networks:
+  default:
+    internal: true
+volumes:
+  mysql_data:
+    external: true
+    name: ${MYSQL_VOLUME:?Supply an empty management volume}
+  etl_data:
+    external: true
+    name: ${ETL_VOLUME:?Supply an empty ETL volume}

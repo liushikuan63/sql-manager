@@ -7,6 +7,10 @@
 **/coverage/
 **/*.class
 **/*.jar
+# 仅忽略本仓 CI 生成的三份清单，其他 artifacts 文件仍纳入工作区检查。
+/artifacts/backend-manifest.json
+/artifacts/etl-worker-manifest.json
+/artifacts/frontend-manifest.json
 
 # ===== IDE / 工具 =====
 /.claude/
