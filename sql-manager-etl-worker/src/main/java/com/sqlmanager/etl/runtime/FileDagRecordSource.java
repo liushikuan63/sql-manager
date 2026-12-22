@@ -16,9 +16,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Two-phase DAG read: phase 1 drains every state source in node-id order and builds LOOKUP /
- * JOIN state without delivering anything; phase 2 drains every other source in node-id order
- * and routes rows through the graph to the single JDBC sink.
+ * Read exclusive build sources first, then the remaining streams exactly once. Only merges
+ * with a shared or transformed build need to defer probes until topological completion.
  */
 final class FileDagRecordSource implements RecordSource {
     private record Delivery(String node, FileDagProgram.Port port, TypedRecord row, long bytes) { }
@@ -28,11 +27,18 @@ final class FileDagRecordSource implements RecordSource {
     private final long started;
     private final NodeMetrics metrics;
     private final Map<String, ChainRecordSource> inputs = new LinkedHashMap<>();
-    private final Map<String, TransformChain.Execution> executions = new LinkedHashMap<>();
+    private final Map<String, TransformChain.Execution> executions = new HashMap<>();
+    private final Map<String, JoinOperator.Execution> joins = new HashMap<>();
+    private final Map<String, LookupOperator.Execution> lookups = new HashMap<>();
+    private final Map<String, ArrayDeque<Delivery>> deferred = new HashMap<>();
     private final Map<String, Long> arrivals = new HashMap<>();
+    private final Map<String, Long> buildArrivals = new HashMap<>();
     private static final int MAX_QUEUE_ITEMS = 65536;
     private final ArrayDeque<Delivery> queue = new ArrayDeque<>(1024);
+    // One hard budget across the ready queue and every waiting probe, not one per branch.
     private long queuedBytes;
+    private int queuedItems;
+    private int deferredRows;
     private long rawRows;
     private boolean closeAttempted;
     private boolean closeFailed;
@@ -61,6 +67,13 @@ final class FileDagRecordSource implements RecordSource {
                     hooks, started, budgets.timeoutSeconds()));
         }
         for (FileDagProgram.Node node : program.nodes.values()) {
+            if (node.join() != null) joins.put(node.id(), node.join().new Execution());
+            if (node.lookup() != null) lookups.put(node.id(), node.lookup().new Execution());
+            if (!program.stateSources.contains(node.id())) {
+                for (FileDagProgram.Edge edge : node.next()) {
+                    if (isBuild(edge.port())) deferred.put(edge.target(), new ArrayDeque<>());
+                }
+            }
             if (node.transform() != null && (node.transform().isStateful() || node.transform().hasAssertion())) {
                 executions.put(node.id(), node.transform().execution(metrics));
             }
@@ -70,67 +83,69 @@ final class FileDagRecordSource implements RecordSource {
     @Override
     public void read(RowConsumer consumer) throws Exception {
         if (consumer == null || closeAttempted) throw new IllegalStateException("DAG_SOURCE_STATE");
-        // Phase 1 (build): state sources only; every delivery is a state-node insert.
-        for (String id : program.stateSources) {
-            inputs.get(id).read(row -> {
-                throw new IllegalStateException("DAG_STATE_PHASE_DELIVERY");
-            });
-        }
-        // Phase 2 (stream): all remaining sources, in node-id order.
-        for (String id : program.streamSources) inputs.get(id).read(consumer);
-        // Phase 3 (flush stateful/quality nodes in topological order).
-        if (!executions.isEmpty()) {
-            for (Map.Entry<String, TransformChain.Execution> entry : executions.entrySet()) {
-                FileDagProgram.Node node = program.nodes.get(entry.getKey());
-                entry.getValue().finish(outRow -> {
-                    checkpoint();
-                    dispatch(node, outRow, consumer);
-                    drainQueue(consumer);
-                });
+        try {
+            for (String id : program.stateSources) {
+                inputs.get(id).read(row -> { throw new IllegalStateException("DAG_STATE_PHASE_DELIVERY"); });
             }
+            for (String id : program.streamSources) inputs.get(id).read(consumer);
+            // Both parents (including earlier merges and buffered transforms) are now complete
+            // by the time their child is visited. Feed each output through the normal queue.
+            for (FileDagProgram.Node node : program.nodes.sequencedValues()) {
+                ArrayDeque<Delivery> probes = deferred.remove(node.id());
+                if (probes != null) {
+                    checkpoint();
+                    while (!probes.isEmpty()) {
+                        deferredRows--;
+                        deliver(probes.removeFirst(), consumer);
+                        drainQueue(consumer);
+                    }
+                }
+                TransformChain.Execution execution = executions.get(node.id());
+                if (execution != null) {
+                    execution.finish(outRow -> {
+                        checkpoint();
+                        dispatch(node, outRow, consumer);
+                        drainQueue(consumer);
+                    });
+                }
+                // A completed merge cannot receive more rows. Drop its table before the next one.
+                joins.remove(node.id());
+                lookups.remove(node.id());
+            }
+        } finally {
+            discard();
         }
     }
 
     private void drainQueue(RowConsumer consumer) throws Exception {
-        try {
-            Delivery delivery;
-            while ((delivery = queue.poll()) != null) {
-                queuedBytes -= delivery.bytes();
-                checkpoint();
-                process(delivery, consumer);
-            }
-        } finally {
-            queue.clear();
-            queuedBytes = 0;
-        }
+        while (!queue.isEmpty()) deliver(queue.removeFirst(), consumer);
+    }
+
+    private void deliver(Delivery delivery, RowConsumer consumer) throws Exception {
+        queuedBytes -= delivery.bytes();
+        queuedItems--;
+        checkpoint();
+        process(delivery, consumer);
     }
 
     private void route(String source, TypedRecord row, RowConsumer consumer) throws Exception {
         if (++rawRows > budgets.maxRows()) throw new RecordSource.LimitExceeded(FailureCode.ROW_LIMIT_EXCEEDED);
-        if (!queue.isEmpty() || queuedBytes != 0) throw new IllegalStateException("DAG_SOURCE_STATE");
+        if (!queue.isEmpty()) throw new IllegalStateException("DAG_SOURCE_STATE");
         enqueue(source, FileDagProgram.Port.NONE, row);
-        try {
-            Delivery delivery;
-            while ((delivery = queue.poll()) != null) {
-                queuedBytes -= delivery.bytes();
-                checkpoint();
-                process(delivery, consumer);
-            }
-        } finally {
-            queue.clear();
-            queuedBytes = 0;
-        }
+        drainQueue(consumer);
     }
 
     private void process(Delivery delivery, RowConsumer consumer) throws Exception {
         FileDagProgram.Node node = program.nodes.get(delivery.node());
-        long count = arrivals.merge(node.id(), 1L, Long::sum);
+        // A single raw row may legitimately reach both ports of the same v7 merge.
+        Map<String, Long> counts = isBuild(delivery.port()) && deferred.containsKey(node.id()) ? buildArrivals : arrivals;
+        long count = counts.merge(node.id(), 1L, Long::sum);
         if (count > budgets.maxRows()) throw new RecordSource.LimitExceeded(FailureCode.ROW_LIMIT_EXCEEDED);
         switch (node.kind()) {
             case "LOOKUP" -> {
                 if (delivery.port() == FileDagProgram.Port.LOOKUP) {
                     try {
-                        node.lookup().build(delivery.row());
+                        lookups.get(node.id()).build(delivery.row());
                     } catch (DagOperatorFailure failure) {
                         log(failure, node.id());
                         throw failure;
@@ -138,7 +153,7 @@ final class FileDagRecordSource implements RecordSource {
                 } else if (delivery.port() == FileDagProgram.Port.MAIN) {
                     checkpoint();
                     if (metrics != null) metrics.input(node.id(), 1);
-                    TypedRecord output = node.lookup().apply(delivery.row());
+                    TypedRecord output = lookups.get(node.id()).apply(delivery.row());
                     if (output == null) {
                         if (metrics != null) {
                             metrics.complete(node.id(), NodeMetrics.Outcome.REJECTED, 1,
@@ -153,7 +168,7 @@ final class FileDagRecordSource implements RecordSource {
             case "JOIN" -> {
                 if (delivery.port() == FileDagProgram.Port.RIGHT) {
                     try {
-                        node.join().build(delivery.row());
+                        joins.get(node.id()).build(delivery.row());
                     } catch (DagOperatorFailure failure) {
                         log(failure, node.id());
                         throw failure;
@@ -163,7 +178,7 @@ final class FileDagRecordSource implements RecordSource {
                     if (metrics != null) metrics.input(node.id(), 1);
                     List<TypedRecord> outputs;
                     try {
-                        outputs = node.join().apply(delivery.row());
+                        outputs = joins.get(node.id()).apply(delivery.row());
                     } catch (DagOperatorFailure failure) {
                         log(failure, node.id());
                         throw failure;
@@ -227,11 +242,31 @@ final class FileDagRecordSource implements RecordSource {
     private void enqueue(String id, FileDagProgram.Port port, TypedRecord row) throws Exception {
         FileDagProgram.Node node = program.nodes.get(id);
         long bytes = TransformChain.check(node.schemaFor(port), node.fieldsFor(port), row, budgets.maxValueBytes());
-        if (queuedBytes + bytes > budgets.maxBatchBytes() || queue.size() >= MAX_QUEUE_ITEMS) {
+        if (queuedBytes + bytes > budgets.maxBatchBytes() || queuedItems >= MAX_QUEUE_ITEMS) {
             throw new RecordSource.LimitExceeded(FailureCode.BATCH_LIMIT_EXCEEDED);
         }
-        queue.addLast(new Delivery(id, port, row, bytes));
+        ArrayDeque<Delivery> probes = port == FileDagProgram.Port.LEFT || port == FileDagProgram.Port.MAIN
+                ? deferred.get(id) : null;
+        if (probes != null && ++deferredRows > budgets.maxRows()) {
+            throw new RecordSource.LimitExceeded(FailureCode.ROW_LIMIT_EXCEEDED);
+        }
+        (probes == null ? queue : probes).addLast(new Delivery(id, port, row, bytes));
+        queuedItems++;
         queuedBytes += bytes;
+    }
+
+    private static boolean isBuild(FileDagProgram.Port port) {
+        return port == FileDagProgram.Port.RIGHT || port == FileDagProgram.Port.LOOKUP;
+    }
+
+    private void discard() {
+        queue.clear();
+        deferred.clear();
+        queuedBytes = queuedItems = deferredRows = 0;
+        joins.clear();
+        lookups.clear();
+        for (TransformChain.Execution execution : executions.values()) execution.discard();
+        executions.clear();
     }
 
     private void log(DagOperatorFailure failure, String nodeId) {
@@ -255,10 +290,7 @@ final class FileDagRecordSource implements RecordSource {
                 try { input.close(); }
                 catch (Throwable failure) { closeFailed = true; }
             }
-            for (FileDagProgram.Node node : program.nodes.values()) {
-                if (node.lookup() != null) node.lookup().release();
-                if (node.join() != null) node.join().release();
-            }
+            discard();
         }
         if (closeFailed) throw new IOException("DAG_SOURCE_CLOSE_FAILED");
     }

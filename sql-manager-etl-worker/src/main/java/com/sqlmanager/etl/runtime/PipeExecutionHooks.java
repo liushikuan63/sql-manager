@@ -320,11 +320,13 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
             // Only a stateful snapshot may widen cardinality (batchedRows > readRows, or 0 -> 1).
             if (cardinalityVersion != 0) frame.put("cardinalityVersion", cardinalityVersion);
         }
-        if ("RESULT".equals(type) && resultWatermark != null) {
+        if ("RESULT".equals(type) && resultWatermark != null && result.status() == ExecutionResult.Status.SUCCEEDED) {
             ObjectNode cursor = frame.putObject("watermark");
             cursor.set("cols", WorkerJson.JSON.valueToTree(resultWatermark.columns()));
             cursor.set("typeTags", WorkerJson.JSON.valueToTree(resultWatermark.typeTags()));
-            cursor.set("values", WorkerJson.JSON.valueToTree(resultWatermark.values()));
+            // The wire format permits only JSON scalars. Use ISO text for JDBC time values.
+            cursor.set("values", WorkerJson.JSON.valueToTree(resultWatermark.values().stream()
+                    .map(v -> v instanceof java.time.temporal.TemporalAccessor ? v.toString() : v).toList()));
         }
         if (multiSink() && ("BEFORE_COMMIT".equals(type) || "AFTER_COMMIT".equals(type))) {
             // EXP-11D: the commit boundary is always bound to exactly one frozen sink.
@@ -364,7 +366,7 @@ final class PipeExecutionHooks implements ExecutionHooks, MultiSinkExecutor.Sink
 
     private boolean fileOutputEnabled() {
         return start != null && (start.fileOutputPlan != null || start.jdbcFileOutputPlan != null
-                || start.rejectExecutionPlan != null
+                || (start.rejectExecutionPlan != null && start.rejectExecutionPlan.output() != null)
                 || (start.fileDagPlan != null && start.fileDagOutputs != null && !start.fileDagOutputs.isEmpty()));
     }
 

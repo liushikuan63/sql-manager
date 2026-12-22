@@ -3,14 +3,21 @@ package com.sqlmanager.engine.migration;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.sql.Types;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -20,6 +27,12 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 
 class CheckpointCursorTest {
 
@@ -123,6 +136,115 @@ class CheckpointCursorTest {
         assertFalse(BatchReader.isValidTimeCursorFormat("TS|not-a-timestamp|rowid"));
         assertFalse(BatchReader.isValidTimeCursorFormat("TS|1710000000123|"));
         assertFalse(BatchReader.isValidTimeCursorFormat("customer|west"));
+    }
+
+    @Test
+    void mysqlDateTimeRoundTripsFromReadBatchThroughPersistedCursorToJdbc() throws Exception {
+        MigrationContext context = mysqlDateTimeContext("DATETIME(6)");
+        Connection connection = mock(Connection.class);
+        PreparedStatement query = mock(PreparedStatement.class);
+        ResultSet rows = mock(ResultSet.class);
+        when(connection.prepareStatement(anyString())).thenReturn(query);
+        when(query.executeQuery()).thenReturn(rows);
+        when(rows.next()).thenReturn(true, false, false);
+        LocalDateTime key = LocalDateTime.of(2026, 12, 19, 15, 30, 45, 123456000);
+        when(rows.getObject(1)).thenReturn(key);
+
+        BatchReader.BatchResult first = new BatchReader().readBatch(connection, context, null);
+        String checkpoint = serialize(first.getLastPkValue());
+        assertEquals("2026-12-19T15:30:45.123456", checkpoint);
+        new BatchReader().readBatch(connection, context, checkpoint);
+
+        ArgumentCaptor<Object> bound = ArgumentCaptor.forClass(Object.class);
+        verify(query).setObject(eq(1), bound.capture());
+        assertEquals(key, bound.getValue());
+    }
+
+    @Test
+    void mysqlDateTimeAcceptsLegacyTimestampAndShortLocalDateTime() throws Exception {
+        MigrationContext context = mysqlDateTimeContext("DATETIME");
+        Timestamp old = Timestamp.valueOf("2026-12-19 15:30:45.123456");
+        assertEquals(Arrays.asList(old.toLocalDateTime()), bind(serialize(old), context));
+        assertEquals(Arrays.asList(LocalDateTime.of(2026, 12, 19, 15, 30)),
+                bind("2026-12-19 15:30:00", context));
+        for (String text : Arrays.asList("2026-12-19T15:30", "2026-12-19T15:30:01",
+                "2024-02-29T00:00:00.001", "2026-03-08T02:30:00.000001")) {
+            LocalDateTime value = LocalDateTime.parse(text);
+            assertEquals(Arrays.asList(value), bind(serialize(value), context));
+        }
+    }
+
+    @Test
+    void mysqlCompositeCursorRestoresEscapedTextAndAdjacentMicrosecondsInOrder() throws Exception {
+        MigrationContext context = contextForTypes(new String[] {"tenant", "event_time", "seq"},
+                new int[] {Types.VARCHAR, Types.TIMESTAMP, Types.INTEGER});
+        context.setSrcDbType("MYSQL");
+        context.getSourceTableMeta().getColumns().get(1).setOriginalTypeName("datetime(6)");
+        LocalDateTime first = LocalDateTime.parse("2026-12-19T15:30:45.123456");
+        for (LocalDateTime value : Arrays.asList(first, first.plusNanos(1000))) {
+            Object[] key = {"tenant|west\\archive", value, 42L};
+            assertEquals(Arrays.asList(key), bind(serialize(key), context));
+        }
+        InvocationTargetException invalid = assertThrows(InvocationTargetException.class,
+                () -> bind("tenant|2026-12-19T15:30:45.123456Z|42", context));
+        assertTrue(invalid.getCause() instanceof SQLException);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "bogus", "2026-12-19", "2026-12-19 garbage", "2026-12-19T",
+            "2026-02-29T15:30:45", "2026-02-29 15:30:45", "2026-12-19T24:00:00",
+            "2026-12-19 15:60:00", "2026-12-19T15:30:45.", "2026-12-19T15:30:45.1234567",
+            "2026-12-19T15:30:45.123456Z", "2026-12-19 15:30:45+08:00",
+            "2026-12-19T15:30:45.123456junk", "2026-12-19 15:30:45.123456 ", "0000-01-01T00:00"})
+    void mysqlDateTimeRejectsInvalidCheckpointsBeforeExecutingQuery(String checkpoint) throws Exception {
+        Connection connection = mock(Connection.class);
+        PreparedStatement query = mock(PreparedStatement.class);
+        when(connection.prepareStatement(anyString())).thenReturn(query);
+        when(query.executeQuery()).thenReturn(mock(ResultSet.class));
+        assertThrows(SQLException.class, () -> new BatchReader().readBatch(connection,
+                mysqlDateTimeContext("DATETIME(6)"), checkpoint));
+        verify(query, never()).executeQuery();
+    }
+
+    @Test
+    void otherDatetimeDialectsKeepTimestampPrecisionAndMysqlDateStillAcceptsDateOnly() throws Exception {
+        MigrationContext context = mysqlDateTimeContext("DATETIME");
+        context.setSrcDbType("SQLSERVER");
+        String timestamp = "2026-12-19 15:30:45.1234567";
+        assertEquals(Arrays.asList(Timestamp.valueOf(timestamp)), bind(timestamp, context));
+        MigrationContext date = contextForType("id", Types.DATE);
+        date.setSrcDbType("MYSQL");
+        date.getSourceTableMeta().getColumns().get(0).setOriginalTypeName("DATE");
+        assertEquals(Arrays.asList(Timestamp.valueOf("2026-12-19 00:00:00")), bind("2026-12-19", date));
+    }
+
+    @Test
+    void mysqlDateTimeITRequiresTheExactRunningContainerAndLoopbackMapping() throws Exception {
+        String name = "df28-mysql-test";
+        String port = "55128";
+        String inspect = "/df28-mysql-test true host42 {\"3306/tcp\":[{\"HostIp\":\"127.0.0.1\","
+                + "\"HostPort\":\"55128\"}],\"33060/tcp\":null}";
+        MySqlDateTimeCheckpointIT.validateTarget(name, port);
+        assertEquals("host42", MySqlDateTimeCheckpointIT.checkedHostname(name, port, inspect));
+        assertThrows(AssertionError.class, () -> MySqlDateTimeCheckpointIT.validateTarget("mysql", port));
+        assertThrows(AssertionError.class, () -> MySqlDateTimeCheckpointIT.validateTarget(name, "3306"));
+        assertThrows(AssertionError.class, () -> MySqlDateTimeCheckpointIT.validateTarget(name, "55128/db"));
+        for (String bad : Arrays.asList(inspect.replace(name, "df28-other"), inspect.replace("true", "false"),
+                inspect.replace(port, "55129"), inspect.replace("127.0.0.1", "0.0.0.0"),
+                inspect.replace("null", "[{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"55129\"}]"))) {
+            assertThrows(AssertionError.class, () -> MySqlDateTimeCheckpointIT.checkedHostname(name, port, bad));
+        }
+    }
+
+    private MigrationContext mysqlDateTimeContext(String type) {
+        MigrationContext context = contextForType("event_time", Types.TIMESTAMP);
+        context.setSrcDbType("MYSQL");
+        context.setSrcTable("events");
+        context.setReadBatchSize(1);
+        context.setColumnMappings(Arrays.asList(MigrationContext.ColumnMapping.builder()
+                .srcColumnName("event_time").srcTypeName(type).srcJdbcType(Types.TIMESTAMP).build()));
+        context.getSourceTableMeta().getColumns().get(0).setOriginalTypeName(type);
+        return context;
     }
 
     private String serialize(Object value) throws Exception {

@@ -117,8 +117,21 @@ public class EtlScheduleController {
         gate.assertReady();
         long actor = actor(request);
         ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
-        EtlGraphContract.fields(body, "upstreamScheduleIds");
-        return Result.success(store.replaceDependencies(actor, id, upstream(body)));
+        EtlGraphContract.fields(body, "upstreamScheduleIds", "existingSlotAction", "expectedVersion");
+        if (!body.has("existingSlotAction") && !body.has("expectedVersion")) {
+            return Result.success(store.replaceDependencies(actor, id, upstream(body)));
+        }
+        if (!body.path("upstreamScheduleIds").isArray() || !body.path("expectedVersion").isTextual()
+                || !body.path("expectedVersion").asText().matches("[A-Za-z0-9_-]{43}")) {
+            throw new EtlFlowException("ETL_SCHEDULE_INVALID", 422);
+        }
+        String action = body.has("existingSlotAction")
+                ? EtlGraphContract.text(body, "existingSlotAction", 8, false) : "PAUSE";
+        if (!"PAUSE".equals(action) && !"CANCEL".equals(action) && !"RELEASE".equals(action)) {
+            throw new EtlFlowException("ETL_SCHEDULE_INVALID", 422);
+        }
+        return Result.success(store.replaceDependencies(actor, id, upstream(body), action,
+                body.get("expectedVersion").textValue()));
     }
 
     @PostMapping("/{id}/backfill")

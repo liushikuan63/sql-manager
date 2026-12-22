@@ -18,9 +18,17 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 class ManagementSchemaManagerTest {
+    private static JdbcDataSource schema8Runtime() {
+        JdbcDataSource ds = Schema8CompatFixture.create();
+        // The credential-only fixture needs an installed audit chain before a runtime restart.
+        new ResourceDatabasePopulator(new ClassPathResource("sql/migration/v8-h2.sql")).execute(ds);
+        assertTrue(new ManagementSchemaV8Backfill(ds).initializeAuditChain().complete);
+        return ds;
+    }
+
     @Test
     void initializerStartsCompatibleRuntimeForSchemaEightWithoutRunningDdlOrDataScripts() throws Exception {
-        JdbcDataSource ds = Schema8CompatFixture.create();
+        JdbcDataSource ds = schema8Runtime();
         // Claim the independent single-process fixture guard before opening the initializer.
         RuntimeExecutionGate gate = new RuntimeExecutionGate(60000);
         ManagementInstanceGuard guard;
@@ -51,7 +59,7 @@ class ManagementSchemaManagerTest {
 
     @Test
     void schemaEightWithCompatReadDisabledFailsBeforeCompletingSqlInitialization() throws Exception {
-        JdbcDataSource ds = Schema8CompatFixture.create();
+        JdbcDataSource ds = schema8Runtime();
         RuntimeExecutionGate gate = new RuntimeExecutionGate(60000);
         ManagementInstanceGuard guard;
         try (ManagementLockSession maintenance = ManagementLockSession.open(ManagementDatabasePlatform.H2,

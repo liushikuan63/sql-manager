@@ -440,41 +440,52 @@ public class ManagementSchemaV8Backfill {
                 markCorrupt("audit head is not a singleton");
                 return new Result(events, 0, events, false);
             }
-            // Verify links, sequence continuity and head agreement.
-            long expected = 1;
-            String prev = ZERO_HASH;
-            boolean broken = false;
-            try (Statement st = connection.createStatement();
-                 ResultSet rows = st.executeQuery(
-                         "SELECT sequence_no,prev_hash,event_hash FROM t_operation_event ORDER BY sequence_no")) {
-                while (rows.next()) {
-                    long seq = rows.getLong(1);
-                    if (seq != expected || !prev.equals(rows.getString(2))) {
-                        broken = true;
-                        break;
-                    }
-                    prev = rows.getString(3);
-                    expected++;
-                }
-            }
-            long headSeq;
-            String headHash;
-            try (Statement st = connection.createStatement();
-                 ResultSet rows = st.executeQuery(
-                         "SELECT last_sequence,last_hash FROM t_operation_event_head WHERE id=1")) {
-                rows.next();
-                headSeq = rows.getLong(1);
-                headHash = rows.getString(2);
-            }
-            if (broken || headSeq != expected - 1 || !prev.equals(headHash)) {
+            if (!auditChainMatches(connection)) {
                 markCorrupt("audit chain does not verify");
                 return new Result(events, 0, events, false);
             }
-            log.info("audit chain verified: {} events, head {}", events, headSeq);
+            log.info("audit chain verified: {} events", events);
             return new Result(events, 0, 0, true);
         } catch (SQLException failure) {
             throw new IllegalStateException("audit chain initialization failed", failure);
         }
+    }
+
+    /** Runtime startup cannot create genesis or persist migration state, even on failure. */
+    void verifyAuditChainReadOnly() {
+        try (Connection connection = dataSource.getConnection()) {
+            if (!auditChainMatches(connection)) {
+                throw new IllegalStateException("audit chain did not verify at startup; inspect offline before restart");
+            }
+        } catch (SQLException failure) {
+            throw new IllegalStateException("audit chain verification failed at startup", failure);
+        }
+    }
+
+    private static boolean auditChainMatches(Connection connection) throws SQLException {
+        long headSeq;
+        String headHash;
+        try (Statement st = connection.createStatement();
+             ResultSet rows = st.executeQuery("SELECT id,last_sequence,last_hash FROM t_operation_event_head")) {
+            if (!rows.next() || rows.getLong(1) != 1) return false;
+            headSeq = rows.getLong(2);
+            if (rows.wasNull()) return false;
+            headHash = rows.getString(3);
+            if (rows.next()) return false;
+        }
+        long expected = 1;
+        String prev = ZERO_HASH;
+        try (Statement st = connection.createStatement();
+             ResultSet rows = st.executeQuery(
+                     "SELECT sequence_no,prev_hash,event_hash FROM t_operation_event ORDER BY sequence_no")) {
+            while (rows.next()) {
+                if (rows.getLong(1) != expected || !prev.equals(rows.getString(2))) return false;
+                prev = rows.getString(3);
+                if (prev == null) return false;
+                expected++;
+            }
+        }
+        return headSeq == expected - 1 && prev.equals(headHash);
     }
 
     static final String ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";

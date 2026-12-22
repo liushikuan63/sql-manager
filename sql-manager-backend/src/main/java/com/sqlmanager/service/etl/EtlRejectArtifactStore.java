@@ -18,6 +18,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -33,6 +34,7 @@ import java.util.UUID;
 final class EtlRejectArtifactStore {
     static final int METADATA_BYTES = EtlRejectArtifactContract.MAX_BYTES + 1024;
     private final String configuredRoot;
+    private final EtlRejectPageCache pages = new EtlRejectPageCache();
 
     EtlRejectArtifactStore(@Value("${sql-manager.etl.artifacts.root:}") String configuredRoot) {
         this.configuredRoot = configuredRoot;
@@ -43,6 +45,12 @@ final class EtlRejectArtifactStore {
         EtlRejectSnapshotContract.validateSnapshot(snapshot);
         EtlFileRoot root = boundRoot(snapshot.path("plan").path("reject").path("storageIdentity").asText());
         try {
+            if (EtlRejectSnapshotContract.jdbc(snapshot.path("capabilityVersion").asText())) {
+                // A JDBC primary has no staged file. Only the reject set and its sidecar use this root.
+                long bytes = snapshot.at("/plan/reject/budget/maxBytes").longValue();
+                EtlArtifactStore.capacity(root, Math.max(2L * bytes, bytes + 2L * METADATA_BYTES), 3);
+                return;
+            }
             EtlArtifactStore.capacity(root, jointPeakBytes(snapshot.at("/plan/budgets/maxBytes").longValue(),
                     snapshot.at("/plan/reject/budget/maxBytes").longValue(),
                     EtlArtifactStore.METADATA_BYTES, METADATA_BYTES), 5);
@@ -133,6 +141,31 @@ final class EtlRejectArtifactStore {
         EtlFileRoot root = boundRoot(plan.identity().path("storageIdentity").asText());
         try { return Channels.newInputStream(verifiedData(root, plan, found)); }
         catch (IOException | RuntimeException failure) { throw unavailable(); }
+    }
+
+    /** A cache hit never substitutes for the independent confirmation, private-root checks or page integrity. */
+    InputStream openPage(EtlRejectArtifactContract.Plan plan, ObjectNode descriptor, int afterLine, int limit) {
+        EtlFileRoot root = boundRoot(plan.identity().path("storageIdentity").asText());
+        try {
+            ObjectNode expected = metadata(plan, descriptor);
+            if (!same(expected, readMetadata(root, sidecarPath(root, descriptor)))) throw unavailable();
+            Path path = dataPath(root, descriptor);
+            root.verifyFile(path);
+            BasicFileAttributes before = EtlArtifactStore.attributes(path);
+            if (before.size() != descriptor.path("sizeBytes").longValue()) throw unavailable();
+            EtlRejectPageCache.Version version = version(path, before);
+            try (FileChannel input = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+                byte[] page = pages.read(input, plan, descriptor, version, afterLine, limit);
+                EtlArtifactStore.unchanged(root, path, before);
+                if (!version.same(version(path, EtlArtifactStore.attributes(path)))) throw unavailable();
+                return new ByteArrayInputStream(page);
+            }
+        } catch (IOException | RuntimeException failure) { throw unavailable(); }
+    }
+
+    private static EtlRejectPageCache.Version version(Path path, BasicFileAttributes attributes) throws IOException {
+        return new EtlRejectPageCache.Version(attributes.fileKey(), attributes.lastModifiedTime(),
+                (FileTime) Files.getAttribute(path, "unix:ctime", LinkOption.NOFOLLOW_LINKS));
     }
 
     private EtlFileRoot authorized(Authority authority, EtlRejectArtifactContract.Plan plan, JsonNode descriptor) {

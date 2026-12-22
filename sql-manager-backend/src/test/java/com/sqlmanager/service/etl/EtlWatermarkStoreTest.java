@@ -97,6 +97,37 @@ class EtlWatermarkStoreTest {
     }
 
     @Test
+    void decimalRoundTripAndTypedTemporalAndByteOrder() {
+        java.math.BigDecimal exact = new java.math.BigDecimal("9007199254740993.10");
+        store.advance("flow-1", "version-1", "source", null, 0, "run-1", 2,
+                Arrays.asList("id"), Arrays.asList("DECIMAL"), Arrays.asList(exact));
+        com.fasterxml.jackson.databind.JsonNode cursor = (com.fasterxml.jackson.databind.JsonNode)
+                store.load("flow-1", "version-1", "source").get("cursor");
+        assertEquals(exact, cursor.at("/values/0").decimalValue());
+        for (String[] pair : new String[][] {
+                {"INSTANT", "2026-01-02T00:00:00Z", "2026-01-02T00:00:00.100Z"},
+                {"BINARY", "AA==", "/w=="}, {"BINARY", "AA==", "AAE="},
+                {"DECIMAL", "9007199254740993.10", "9007199254740993.11"}}) {
+            assertTrue(EtlWatermarkStore.compare(Arrays.asList(pair[2]), Arrays.asList(pair[1]), Arrays.asList(pair[0])) > 0, pair[0]);
+            assertTrue(EtlWatermarkStore.compare(Arrays.asList(pair[1]), Arrays.asList(pair[2]), Arrays.asList(pair[0])) < 0, pair[0]);
+        }
+        assertEquals(0, EtlWatermarkStore.compare(Arrays.asList("2026-01-02T00:00:00Z"),
+                Arrays.asList("2026-01-02T00:00:00.000Z"), Arrays.asList("INSTANT")));
+    }
+
+    @Test
+    void missingExpectedRowOrMismatchedHashCannotResetTheCursor() {
+        assertCode("ETL_WATERMARK_CONFLICT", 409, () -> store.advance("f", "v", "n", EtlWatermarkStore.hash("prior"),
+                2L, "run-2", 2L, Arrays.asList("id"), Arrays.asList("INT64"), Arrays.asList(2L)));
+        assertNull(store.load("f", "v", "n"));
+        store.advance("f", "v", "n", null, 0L, "run-1", 2L, Arrays.asList("id"), Arrays.asList("INT64"), Arrays.asList(1L));
+        String id = EtlWatermarkStore.identity("f", "v", "n");
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_watermark WHERE id=?", Integer.class, id));
+        assertEquals(1, jdbc.update("UPDATE t_etl_watermark SET cursor_hash=? WHERE id=?", EtlWatermarkStore.hash("other"), id));
+        assertCode("ETL_WATERMARK_STALE", 503, () -> store.load("f", "v", "n"));
+    }
+
+    @Test
     void identityIsStableAndVersionScoped() {
         assertEquals(EtlWatermarkStore.identity("f", "v", "s"), EtlWatermarkStore.identity("f", "v", "s"));
         assertNotEquals(EtlWatermarkStore.identity("f", "v1", "s"), EtlWatermarkStore.identity("f", "v2", "s"));

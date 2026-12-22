@@ -1,16 +1,30 @@
 package com.sqlmanager.service.schema;
 
+import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
+import com.sqlmanager.engine.metadata.PostgreSQLMetadataExtractor;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
+import com.sqlmanager.entity.DataSource;
+import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class SchemaGovernanceServiceTest {
 
@@ -58,7 +72,226 @@ class SchemaGovernanceServiceTest {
         assertTrue(combined.contains("CREATE TABLE \"orders\""));
         assertTrue(combined.contains("ADD COLUMN \"phone\" VARCHAR(32)"));
         assertTrue(combined.contains("ALTER COLUMN \"email\" TYPE VARCHAR(255)"));
+        assertTrue(combined.contains("ALTER COLUMN \"email\" SET NOT NULL"));
         assertTrue(combined.contains("-- REVIEW BEFORE EXECUTE: DROP TABLE \"old_archive\""));
+    }
+
+    @Test
+    void postgresChangesOnlyTheRequestedAttributes() {
+        String alter = "ALTER TABLE \"orders\" ALTER COLUMN \"qty\" ";
+        assertEquals(alter + "SET NOT NULL;", ddl("INTEGER", false, "INTEGER", true, "POSTGRESQL"));
+        assertEquals(alter + "DROP NOT NULL;", ddl("INTEGER", true, "INTEGER", false, "POSTGRESQL"));
+        assertEquals(alter + "TYPE BIGINT;", ddl("BIGINT", true, "INTEGER", true, "POSTGRESQL"));
+        assertEquals(alter + "TYPE BIGINT, ALTER COLUMN \"qty\" SET NOT NULL;",
+                ddl("BIGINT", false, "INTEGER", true, "POSTGRESQL"));
+        assertEquals(alter + "TYPE INTEGER, ALTER COLUMN \"qty\" DROP NOT NULL;",
+                ddl("INTEGER", true, "BIGINT", false, "POSTGRESQL"));
+        assertEquals("", ddl("INTEGER", true, "INTEGER", true, "POSTGRESQL"));
+        assertEquals("ALTER TABLE \"orders\" MODIFY COLUMN \"qty\" BIGINT NOT NULL;",
+                ddl("BIGINT", false, "INTEGER", true, "MYSQL"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"timestamp,timestamp(3)", "timestamptz,timestamp(3) with time zone",
+            "time,time(3)", "timetz,time(3) with time zone"})
+    void postgresTemporalPrecisionIsIndependentOfNullability(String type, String expected) {
+        String widened = expected.replace("(3)", "(6)");
+        String alter = "ALTER TABLE \"orders\" ALTER COLUMN \"qty\" TYPE ";
+        TableMeta high = temporal(type, 6, false);
+        TableMeta low = temporal(type, 3, true);
+        Map<String, Object> narrow = temporalDiff(low, high, "POSTGRESQL");
+        assertEquals(alter + expected + ", ALTER COLUMN \"qty\" DROP NOT NULL;", narrow.get("combinedDdl"));
+        assertEquals(widened + " NOT NULL", firstChange(narrow).get("beforeType"));
+        assertEquals(expected + " NULL", firstChange(narrow).get("afterType"));
+        assertEquals(alter + widened + ", ALTER COLUMN \"qty\" SET NOT NULL;",
+                temporalDiff(high, low, "POSTGRESQL").get("combinedDdl"));
+        assertEquals(alter + expected + ";", temporalDiff(low, temporal(type, 6, true), "POSTGRESQL").get("combinedDdl"));
+        assertEquals(alter + expected.replace("(3)", "(0)") + ";",
+                temporalDiff(temporal(type, 0, true), low, "POSTGRESQL").get("combinedDdl"));
+        assertEquals("", temporalDiff(temporal(type, null, false), high, "POSTGRESQL").get("combinedDdl"));
+        assertEquals("", temporalDiff(temporal(expected, null, true), low, "POSTGRESQL").get("combinedDdl"));
+    }
+
+    @Test
+    void postgresDefaultPrecisionAndTypeAliasesHaveNoPhantomDiff() {
+        assertEquals("", ddl("timestamp(6) without time zone", true, "TIMESTAMP", true, "POSTGRESQL"));
+        assertEquals("", ddl("timestamp with time zone", true, "timestamptz(6)", true, "POSTGRESQL"));
+        assertEquals("", ddl("time(0) with time zone", true, "timetz(0)", true, "POSTGRESQL"));
+        assertEquals("ALTER TABLE \"orders\" ALTER COLUMN \"qty\" TYPE time(6) with time zone;",
+                ddl("timetz", true, "time", true, "POSTGRESQL"));
+        assertEquals("ALTER TABLE \"orders\" ALTER COLUMN \"qty\" DROP NOT NULL;",
+                ddl("TIMESTAMP", true, "timestamp(6)", false, "POSTGRESQL"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"timestamp(3)", "time(0) with time zone", "timestamptz(5)", "timetz(1)"})
+    void postgresPrecisionReviewIsEnforcedOnPreviewAndApply(String declaration) {
+        DataSource pg = new DataSource();
+        pg.setDbType("POSTGRESQL");
+        DataSource other = new DataSource();
+        other.setDbType("SQLSERVER");
+        DataSourceMapper mapper = mock(DataSourceMapper.class);
+        when(mapper.selectById(1L)).thenReturn(pg);
+        when(mapper.selectById(2L)).thenReturn(other);
+        SchemaGovernanceService service = new SchemaGovernanceService(mapper, null, null, null);
+        String sql = "ALTER TABLE orders ALTER COLUMN \"qty\"\" value\" TYPE " + declaration + ";";
+        List<String> statements = Collections.singletonList(sql);
+        Map<String, Object> dry = service.dryRunDdl(1L, "actual", statements);
+        assertEquals(true, dry.get("destructive"));
+        assertEquals(true, dry.get("temporalPrecisionReview"));
+        assertTrue(dry.get("warnings").toString().contains("PG_TEMPORAL_PRECISION_REVIEW"));
+        String token = (String) dry.get("confirmToken");
+        assertEquals("DESTRUCTIVE_DDL_CONFIRM_REQUIRED", assertThrows(IllegalArgumentException.class,
+                () -> service.applyDdl(1L, "actual", statements, false, token, 1L)).getMessage());
+        assertEquals("DDL_CONFIRM_TOKEN_REQUIRED", assertThrows(IllegalArgumentException.class,
+                () -> service.applyDdl(1L, "actual", statements, true, null, 1L)).getMessage());
+        assertEquals("DDL_CONFIRM_TOKEN_INVALID", assertThrows(IllegalArgumentException.class,
+                () -> service.applyDdl(1L, "other", statements, true, token, 1L)).getMessage());
+        assertEquals(false, service.dryRunDdl(2L, "actual", statements).get("destructive"));
+        assertEquals(false, service.dryRunDdl(1L, "actual", Arrays.asList(
+                "ALTER TABLE orders ALTER COLUMN qty TYPE timestamp(6)",
+                "ALTER TABLE orders ADD COLUMN eta time(2)",
+                "ALTER TABLE orders ALTER COLUMN qty TYPE numeric(10,3)")).get("destructive"));
+    }
+
+    @Test
+    void offlineDryRunRemainsAvailableAndMixedRisksAreNotMasked() {
+        SchemaGovernanceService service = new SchemaGovernanceService(null, null, null, null);
+        assertEquals(false, service.dryRunDdl(1L, "public", Collections.singletonList(
+                "ALTER TABLE orders ALTER COLUMN qty SET NOT NULL")).get("destructive"));
+        Map<String, Object> mixed = service.dryRunDdl(1L, "public", Arrays.asList(
+                "ALTER TABLE orders ALTER COLUMN placed_at TYPE timestamp(3)",
+                "-- REVIEW BEFORE EXECUTE: ALTER TABLE orders DROP COLUMN legacy"));
+        assertEquals(true, mixed.get("destructive"));
+        assertEquals(true, mixed.get("temporalPrecisionReview"));
+        assertEquals(true, mixed.get("otherDestructive"));
+    }
+
+    @Test
+    void otherDialectsIgnoreTemporalScaleAndPgDoesNotUseNumericScaleAsTemporal() {
+        assertEquals("", temporalDiff(temporal("timestamp", 3, true), temporal("timestamp", 6, true), "SQLSERVER")
+                .get("combinedDdl"));
+        assertEquals("ALTER TABLE \"orders\" MODIFY COLUMN \"qty\" time NULL;",
+                temporalDiff(temporal("time", 3, true), temporal("time", 6, false), "MYSQL").get("combinedDdl"));
+        assertEquals("", temporalDiff(temporal("date", 3, true), temporal("date", 6, true), "POSTGRESQL")
+                .get("combinedDdl"));
+    }
+
+    private TableMeta temporal(String type, Integer digits, boolean nullable) {
+        TableMeta table = orders(type, nullable);
+        table.getColumns().get(0).setScale(digits);
+        return table;
+    }
+
+    private Map<String, Object> temporalDiff(TableMeta desired, TableMeta actual, String dialect) {
+        return new SchemaGovernanceService(null, null, null, null).computeSchemaDiff(
+                Collections.singletonList(desired), Collections.singletonList(actual), dialect, null);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void postgresKeepsBothColumnIdentitiesRegardlessOfOrder(boolean sourceMixedFirst, boolean targetMixedFirst) {
+        TableMeta source = TableMeta.builder().tableName("orders")
+                .columns(inOrder(sourceMixedFirst, qty("Qty", false), qty("qty", true))).build();
+        TableMeta target = TableMeta.builder().tableName("orders")
+                .columns(inOrder(targetMixedFirst, qty("Qty", true), qty("qty", true))).build();
+        Map<String, Object> diff = new SchemaGovernanceService(null, null, null, null).computeSchemaDiff(
+                Collections.singletonList(source), Collections.singletonList(target), "POSTGRESQL", null);
+        assertEquals("ALTER TABLE \"orders\" ALTER COLUMN \"Qty\" SET NOT NULL;", diff.get("combinedDdl"));
+        assertEquals("Qty", firstChange(diff).get("columnName"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void postgresKeepsBothTableIdentitiesRegardlessOfOrder(boolean sourceMixedFirst, boolean targetMixedFirst) {
+        TableMeta source = TableMeta.builder().tableName("Orders").columns(Collections.singletonList(qty("qty", false))).build();
+        TableMeta target = TableMeta.builder().tableName("Orders").columns(Collections.singletonList(qty("qty", true))).build();
+        TableMeta sibling = orders("INTEGER", true);
+        Map<String, Object> diff = new SchemaGovernanceService(null, null, null, null).computeSchemaDiff(
+                inOrder(sourceMixedFirst, source, sibling), inOrder(targetMixedFirst, target, sibling), "postgresql", null);
+        assertEquals("ALTER TABLE \"Orders\" ALTER COLUMN \"qty\" SET NOT NULL;", diff.get("combinedDdl"));
+        assertEquals(1, diff.get("modifiedTableCount"));
+    }
+
+    @Test
+    void otherDialectsKeepCaseInsensitiveTableAndColumnMatching() {
+        TableMeta source = TableMeta.builder().tableName("Orders").columns(Collections.singletonList(qty("Qty", false))).build();
+        TableMeta target = orders("INTEGER", true);
+        Map<String, Object> diff = new SchemaGovernanceService(null, null, null, null).computeSchemaDiff(
+                Collections.singletonList(source), Collections.singletonList(target), "MYSQL", null);
+        assertEquals("ALTER TABLE \"Orders\" MODIFY COLUMN \"Qty\" INTEGER NOT NULL;", diff.get("combinedDdl"));
+    }
+
+    private static <T> List<T> inOrder(boolean mixedFirst, T mixed, T lower) {
+        return mixedFirst ? Arrays.asList(mixed, lower) : Arrays.asList(lower, mixed);
+    }
+
+    private static ColumnMeta qty(String name, boolean nullable) {
+        return ColumnMeta.builder().columnName(name).originalTypeName("INTEGER").nullable(nullable).build();
+    }
+
+    @Test
+    void nullabilityWarningsDescribeLockAndValidationWithoutChangingDestructiveConfirmation() {
+        String sql = "ALTER TABLE \"orders\" ALTER COLUMN \"qty\" SET NOT NULL;";
+        Map<String, Object> inspection = SchemaGovernanceService.inspectDdlStatements(Collections.singletonList(sql));
+        assertEquals(false, inspection.get("destructive"));
+        assertTrue(inspection.get("warnings").toString().contains("ACCESS EXCLUSIVE"));
+        assertTrue(inspection.get("warnings").toString().contains("NULL"));
+    }
+
+    @Test
+    void diffCountsOnlyTargetNullsAndWithholdsExecutableDdlUntilAnIndependentBackfill() throws Exception {
+        String url = "jdbc:h2:mem:;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE";
+        try (Connection db = DriverManager.getConnection(url); Statement sql = db.createStatement()) {
+            sql.execute("CREATE SCHEMA desired");
+            sql.execute("CREATE SCHEMA actual");
+            sql.execute("CREATE TABLE desired.orders (qty BIGINT NOT NULL)");
+            sql.execute("CREATE TABLE actual.orders (qty INTEGER)");
+            sql.execute("CREATE TABLE public.orders (qty INTEGER NOT NULL)");
+            DataSource source = new DataSource();
+            source.setDbType("POSTGRESQL");
+            DataSourceMapper mapper = mock(DataSourceMapper.class);
+            when(mapper.selectById(1L)).thenReturn(source);
+            JdbcConnectionFactory connections = mock(JdbcConnectionFactory.class);
+            when(connections.getConnection(source)).thenReturn(new SingleConnectionDataSource(db, true).getConnection());
+            MetadataExtractorFactory metadata = mock(MetadataExtractorFactory.class);
+            when(metadata.getExtractor("POSTGRESQL")).thenReturn(new PostgreSQLMetadataExtractor());
+            SchemaGovernanceService service = new SchemaGovernanceService(mapper, connections, metadata, null);
+            SchemaGovernanceService.SchemaDiffRequest request = new SchemaGovernanceService.SchemaDiffRequest();
+            request.setSourceDatasourceId(1L); request.setSourceSchema("desired");
+            request.setTargetDatasourceId(1L); request.setTargetSchema("actual");
+
+            Map<String, Object> empty = service.diffSchemas(request);
+            assertEquals("ALTER TABLE \"actual\".\"orders\" ALTER COLUMN \"qty\" TYPE BIGINT, ALTER COLUMN \"qty\" SET NOT NULL;",
+                    empty.get("combinedDdl"));
+            assertEquals(0L, firstChange(empty).get("nullCount"));
+            assertEquals("ACCESS EXCLUSIVE", firstChange(empty).get("lockMode"));
+            assertEquals("SET NOT NULL", firstChange(empty).get("nullabilityAction"));
+            sql.execute("INSERT INTO actual.orders VALUES (NULL), (4), (NULL)");
+            Map<String, Object> blocked = service.diffSchemas(request);
+            assertEquals(1, blocked.get("modifiedTableCount"));
+            assertEquals(Collections.emptyList(), blocked.get("ddlStatements"));
+            assertEquals("", blocked.get("combinedDdl"));
+            assertEquals(2L, firstChange(blocked).get("nullCount"));
+            assertEquals("NULL_BACKFILL_REQUIRED", firstChange(blocked).get("blockedReason"));
+            assertEquals(true, blocked.get("blocked"));
+        }
+    }
+
+    private Map<?, ?> firstChange(Map<String, Object> diff) {
+        Map<?, ?> table = (Map<?, ?>) ((List<?>) diff.get("tables")).get(0);
+        return (Map<?, ?>) ((List<?>) table.get("columnChanges")).get(0);
+    }
+
+    private String ddl(String desired, boolean nullable, String actual, boolean wasNullable, String dialect) {
+        return new SchemaGovernanceService(null, null, null, null).computeSchemaDiff(
+                Collections.singletonList(orders(desired, nullable)), Collections.singletonList(orders(actual, wasNullable)),
+                dialect, null).get("combinedDdl").toString();
+    }
+
+    private TableMeta orders(String type, boolean nullable) {
+        return TableMeta.builder().tableName("orders").columns(Collections.singletonList(
+                ColumnMeta.builder().columnName("qty").originalTypeName(type).nullable(nullable).build())).build();
     }
 
     @Test

@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.node.DecimalNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.config.RuntimeExecutionGate;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -51,7 +52,7 @@ import java.util.function.Supplier;
  * Roles/authenticated actor IDs and graph/compiler authorization remain the HTTP layer's concern.
  */
 @Service
-public class EtlFlowStore {
+public class EtlFlowStore implements EtlAlertFacts {
     /** Evidence is supplied by the trusted supervisor, never inferred from a missing worker reply. */
     public enum OutcomeEvidence { NONE, COMMIT_CONFIRMED, PRE_COMMIT_ROLLBACK_CONFIRMED, NO_WRITE_ATTEMPT_CONFIRMED,
         TARGET_COMMIT_CONFIRMED, TARGET_NO_WRITE_CONFIRMED }
@@ -61,6 +62,7 @@ public class EtlFlowStore {
     private static final int MAX_BINDING_BYTES = 65536;
     private static final int MAX_NODES = 500;
     private static final int MAX_TARGETS = 128;
+    private static final String MANUAL_RUN_MARKER = "_manualRunV2";
     private static final Set<String> STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED",
             "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED")));
@@ -92,6 +94,12 @@ public class EtlFlowStore {
     }
 
     private volatile RunInsertListener runInsertListener;
+    private boolean alertsEnabled;
+
+    @Value("${sql-manager.alerts.terminal-enabled:true}")
+    public void setAlertsEnabled(boolean enabled) {
+        this.alertsEnabled = enabled;
+    }
 
     public void setRunInsertListener(RunInsertListener listener) {
         this.runInsertListener = listener;
@@ -195,6 +203,59 @@ public class EtlFlowStore {
         }));
     }
 
+    void authorizeTableConnections(String flowId, long actorId, JsonNode references) {
+        actor(actorId);
+        if (references == null || !references.isArray() || references.size() == 0) throw error("ETL_CONNECTION_CHANGED", 409);
+        List<String> roles = jdbc.queryForList("SELECT role FROM t_sys_user WHERE id=? AND status=1 AND deleted=0", String.class, actorId);
+        if (roles.size() != 1) throw error("ETL_AUTH_REQUIRED", 403);
+        String role = roles.get(0);
+        Set<Long> ids = new TreeSet<>();
+        for (JsonNode reference : references) {
+            JsonNode id = reference.path("id");
+            if (!id.isIntegralNumber() || !id.canConvertToLong() || id.longValue() <= 0L) throw error("ETL_CONNECTION_CHANGED", 409);
+            ids.add(id.longValue());
+        }
+        // A schedule is not a permanent grant: re-read both global and project roles for its owner.
+        com.sqlmanager.service.ProjectAccessService access = new com.sqlmanager.service.ProjectAccessService(jdbc);
+        try {
+            access.requireOperator(role);
+            Long project = flowProjectId(flowId);
+            if (project != null) {
+                access.requireWrite(project, actorId, role);
+                access.requireDataSourcesInProject(project, ids, actorId, role);
+            } else if (!access.isAdmin(role)) {
+                for (Long id : ids) {
+                    Long owner = access.resolveReadableProjectForDataSources(Collections.singleton(id), actorId, role);
+                    if (owner != null) access.requireWrite(owner, actorId, role);
+                }
+            }
+        } catch (com.sqlmanager.common.security.ProjectAccessException denied) {
+            throw error(denied.getStatus() == 404 ? "ETL_NOT_FOUND" : "ETL_AUTH_REQUIRED", denied.getStatus());
+        }
+    }
+
+    /** Lock the saved revision, and reuse the existing request ledger on a duplicate confirmation. */
+    ObjectNode createTargetTable(long actorId, String flowId, long expectedRevision, String key,
+                                 String environment, String nodeId, String planHash,
+                                 Function<JsonNode, ObjectNode> create) {
+        actor(actorId);
+        String id = identifier(flowId);
+        positive(expectedRevision);
+        ObjectNode input = json.createObjectNode().put("revision", expectedRevision).put("environment", environment)
+                .put("nodeId", nodeId).put("planHash", planHash);
+        Map<String, Object> result = idempotent(actorId, "TABLE:" + id, key, contentHash(input),
+                "ETL_IDEMPOTENCY_CONFLICT", () -> {
+                    Map<String, Object> draft = flow(id, true);
+                    if (number(draft, "revision") != expectedRevision) throw error("ETL_REVISION_CONFLICT", 409);
+                    ObjectNode created = create.apply(((JsonNode) draft.get("definition")).deepCopy());
+                    return map("id", id, "target", created);
+                });
+        if (!id.equals(result.get("id")) || !(result.get("target") instanceof ObjectNode)) {
+            throw error("ETL_STORE_UNAVAILABLE", 503);
+        }
+        return (ObjectNode) result.get("target");
+    }
+
     public Map<String, Object> updateDraft(long actorId, String flowId, long expectedRevision, String name, String description, JsonNode definition) {
         actor(actorId);
         final String id = identifier(flowId);
@@ -229,7 +290,7 @@ public class EtlFlowStore {
     public Map<String, Object> getVersion(String flowId, String versionId) {
         final String flow = identifier(flowId);
         final String version = identifier(versionId);
-        return safely(() -> transaction(() -> version(flow, version, true)));
+        return safely(() -> transaction(() -> version(flow, version, true, EtlDagContract.Validation.HISTORY_READ)));
     }
 
     /** Latest immutable published version by version_no, never by wall-clock time. Null when none. */
@@ -239,7 +300,7 @@ public class EtlFlowStore {
             requireFlow(id);
             List<String> latest = jdbc.query("SELECT id FROM t_etl_flow_version WHERE flow_id=? ORDER BY version_no DESC,id DESC LIMIT 1",
                     (row, index) -> row.getString(1), id);
-            return latest.isEmpty() ? null : version(id, latest.get(0), true);
+            return latest.isEmpty() ? null : version(id, latest.get(0), true, EtlDagContract.Validation.HISTORY_READ);
         }));
     }
 
@@ -299,7 +360,7 @@ public class EtlFlowStore {
             catch (RuntimeException unsafeFailure) { throw error("ETL_INVALID_SNAPSHOT", 422); }
             String encoded = encode(supplied, MAX_SNAPSHOT_BYTES, JsonScope.SNAPSHOT);
             JsonNode frozen = parse(encoded);
-            inspectSnapshot(frozen, "ETL_INVALID_SNAPSHOT", 422);
+            inspectSnapshot(frozen, "ETL_INVALID_SNAPSHOT", 422, EtlDagContract.Validation.PUBLICATION);
             if (!contentHash((JsonNode) draft.get("definition"), JsonScope.DEFINITION).equals(contentHash(frozen.get("definition"), JsonScope.DEFINITION))) {
                 throw error("ETL_INVALID_SNAPSHOT", 422);
             }
@@ -674,19 +735,96 @@ public class EtlFlowStore {
         final String flow = identifier(flowId);
         final String version = identifier(versionId);
         if (beforeNewRun == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        return idempotent(actorId, EtlScheduleService.runOperation(flow, version, actorId, idempotencyKey),
+                idempotencyKey, runRequestHash(version, parameters), "ETL_TARGET_BUSY", () ->
+                insertRun(actorId, flow, version, parameters, beforeNewRun, null));
+    }
+
+    // AFTER_COMMIT releases target locks before RESULT supplies the cursor. Recheck after all
+    // target locks have been acquired, so a waiter cannot miss the previous owner's commit.
+    private static final String CHECKPOINT_OP = "WATERMARK_RESULT:";
+    private static final String SETTLED = "{\"settled\":true}";
+
+    private void requireCheckpointSettled(Map<String, Object> published) {
+        JsonNode source = ((JsonNode) published.get("snapshot")).at("/plan/source");
+        if (!source.has("watermarkMode")) return;
+        String operation = CHECKPOINT_OP + published.get("id");
+        List<String> previous = jdbc.queryForList("SELECT response_json FROM t_etl_request WHERE id=? AND operation=? FOR UPDATE",
+                String.class, sha256(operation), operation);
+        if (!previous.isEmpty() && !SETTLED.equals(previous.get(0))) throw error("ETL_WATERMARK_UNCONFIRMED", 409);
+    }
+
+    private String checkpointIntent(Map<String, Object> run) {
+        return json.createObjectNode().put("runId", (String) run.get("id"))
+                .put("generation", number(run, "executionGeneration")).toString();
+    }
+
+    /** One control row per version. Commit this intent with the terminal fact, not in a later callback. */
+    private void markCheckpointPending(Map<String, Object> run, JsonNode snapshot) {
+        if (!snapshot.at("/plan/source").has("watermarkMode")) return;
+        String operation = CHECKPOINT_OP + run.get("versionId");
+        String id = sha256(operation);
+        String body = checkpointIntent(run);
+        if (jdbc.update("UPDATE t_etl_request SET actor_id=?,response_json=?,create_time=?"
+                        + " WHERE id=? AND operation=? AND request_hash=? AND response_json=?",
+                number(run, "createBy"), body, now(), id, operation, run.get("snapshotHash"), SETTLED) == 0) {
+            jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time)"
+                            + " VALUES(?,?,?,?,?,?,?)", id, number(run, "createBy"), operation, id,
+                    run.get("snapshotHash"), body, now());
+        }
+    }
+
+    private boolean pendingCheckpoint(Map<String, Object> run) {
+        String operation = CHECKPOINT_OP + run.get("versionId");
+        return !jdbc.queryForList("SELECT 1 FROM t_etl_request WHERE id=? AND operation=? AND request_hash=? AND response_json=?",
+                Integer.class, sha256(operation), operation, run.get("snapshotHash"), checkpointIntent(run)).isEmpty();
+    }
+
+    /** Called only after a verified RESULT and successful ledger CAS, or a verified empty input. */
+    void confirmCheckpoint(Map<String, Object> run) {
+        String operation = CHECKPOINT_OP + run.get("versionId");
+        int changed = jdbc.update("UPDATE t_etl_request SET response_json=? WHERE id=? AND operation=? AND actor_id=?"
+                        + " AND request_hash=? AND response_json=?", SETTLED, sha256(operation), operation,
+                number(run, "createBy"), run.get("snapshotHash"), checkpointIntent(run));
+        if (changed != 1) throw error("ETL_WATERMARK_CONFLICT", 409);
+    }
+
+    private String runRequestHash(String version, ResolvedParameters parameters) {
         ObjectNode request = json.createObjectNode().put("versionId", version);
         if (parameters != null) {
             request.set("parameters", parameters.values.deepCopy());
             request.put("parametersHash", parameters.hash);
         }
-        String requestHash = contentHash(request);
-        final ResolvedParameters frozenParameters = parameters;
-        return idempotent(actorId, "CREATE_RUN:" + flow, idempotencyKey, requestHash, "ETL_TARGET_BUSY", () ->
-                insertRun(actorId, flow, version, frozenParameters, beforeNewRun));
+        return contentHash(request);
+    }
+
+    /** A rerun is scoped to its parent UUID, not to a flow or to a user-supplied key prefix. */
+    Map<String, Object> createRerun(long actorId, String flowId, String versionId, String idempotencyKey,
+                                     ResolvedParameters parameters, Runnable beforeNewRun, String rerunOf) {
+        actor(actorId);
+        String flow = identifier(flowId);
+        String version = identifier(versionId);
+        String original = identifier(rerunOf);
+        if (beforeNewRun == null) { throw error("ETL_INVALID_ARGUMENT", 400); }
+        String key = text(idempotencyKey, 128, true);
+        String requestHash = runRequestHash(version, parameters);
+        return idempotent(actorId, "RERUN:" + original, key, requestHash, "ETL_TARGET_BUSY", () -> {
+            Map<String, Object> parent = run(original, true);
+            Object status = parent.get("status");
+            if (!("SUCCEEDED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status))
+                    || !flow.equals(parent.get("flowId")) || !version.equals(parent.get("versionId"))
+                    || !Objects.equals(parameters == null ? null : parameters.hash, parent.get("parametersHash"))) {
+                throw error("ETL_RUN_RERUN_CONFLICT", 409);
+            }
+            Map<String, Object> legacy = legacyRerun(actorId, key, requestHash, parent);
+            if (legacy != null) return legacy;
+            return insertRun(actorId, flow, version, parameters, beforeNewRun, parent);
+        });
     }
 
     private Map<String, Object> insertRun(long actorId, String flow, String version,
-                                         ResolvedParameters frozenParameters, Runnable beforeNewRun) {
+                                         ResolvedParameters frozenParameters, Runnable beforeNewRun,
+                                         Map<String, Object> parent) {
         try { beforeNewRun.run(); }
         catch (EtlFlowException safeFailure) { throw safeFailure; }
         catch (RuntimeException unsafeFailure) { throw error("ETL_RUN_ADMISSION_FAILED", 503); }
@@ -702,9 +840,22 @@ public class EtlFlowStore {
             jdbc.update("INSERT INTO t_etl_target_lock (id,target_key,run_id,execution_generation,create_time) VALUES(?,?,?,?,?)",
                     target, target, runId, 1L, now);
         }
+        requireCheckpointSettled(published);
         for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
             jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
                     uuid(), runId, node.getKey(), node.getValue(), "QUEUED", 1L, now, now);
+        }
+        // Bind exactly one origin before listeners and before any terminal result can be observed.
+        if (parent == null) {
+            EtlScheduleService.bindScheduledRun(jdbc, runId, flow, version);
+        } else {
+            if (!Objects.equals(parent.get("snapshotHash"), published.get("snapshotHash"))) {
+                throw error("ETL_RUN_RERUN_CONFLICT", 409);
+            }
+            if (jdbc.update("INSERT INTO t_etl_run_rerun (run_id,rerun_of_run_id,original_version_id,"
+                            + "original_snapshot_hash,original_parameters_hash,create_by,create_time) VALUES(?,?,?,?,?,?,?)",
+                    runId, parent.get("id"), version, parent.get("snapshotHash"), parent.get("parametersHash"),
+                    actorId, now) != 1) throw error("ETL_STORE_UNAVAILABLE", 503);
         }
         if (runInsertListener != null) {
             runInsertListener.afterRunInserted(runId, flow, version, (JsonNode) published.get("snapshot"));
@@ -770,6 +921,87 @@ public class EtlFlowStore {
     public Map<String, Object> getRun(String runId) {
         final String id = identifier(runId);
         return safely(() -> transaction(() -> run(id, false)));
+    }
+
+    static boolean terminalForReconciliation(String status) {
+        // Notification states also include partial / unknown commits; neither is settled for a new report.
+        return "SUCCEEDED".equals(status) || "FAILED".equals(status) || "CANCELLED".equals(status);
+    }
+
+    /** Only the local report write belongs in this lock; endpoint scans have already finished. */
+    <T> T publishReconciliation(String runId, long generation, String hash, String status, Supplier<T> publish) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (!terminalForReconciliation(status) || !status.equals(current.get("status"))
+                    || generation != number(current, "executionGeneration")
+                    || hash == null || !hash.equals(current.get("snapshotHash"))) {
+                throw error("ETL_RECONCILE_CONFLICT", 409);
+            }
+            return publish.get();
+        }));
+    }
+
+    /** Internal projection only. Serialize with transitions and RESULT writes on the parent row. */
+    @Override
+    public Map<String, Object> getRunFacts(String runId) {
+        final String id = identifier(runId);
+        return safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            List<String> origins = jdbc.queryForList("SELECT rerun_of_run_id FROM t_etl_run_rerun WHERE run_id=?",
+                    String.class, id);
+            if (!origins.isEmpty()) current.put("rerunOfRunId", origins.get(0));
+            List<String> schedules = jdbc.queryForList("SELECT DISTINCT schedule_id FROM t_etl_schedule_slot"
+                    + " WHERE run_id=? AND status='TRIGGERED'", String.class, id);
+            if (schedules.size() == 1) current.put("scheduleId", schedules.get(0));
+            if (!NOTIFY_TERMINAL.contains(current.get("status"))) return Collections.unmodifiableMap(current);
+
+            long generation = number(current, "executionGeneration");
+            String hash = (String) current.get("snapshotHash");
+            JsonNode snapshot = owningSnapshot(current, hash);
+            List<ObjectNode> summaries = jdbc.query("SELECT id,execution_generation,snapshot_hash,summary_json"
+                            + " FROM t_etl_run_result WHERE id=? AND execution_generation=? AND snapshot_hash=?",
+                    (row, index) -> readResultSummary(current, row.getString("id"), row.getLong("execution_generation"),
+                            row.getString("snapshot_hash"), row.getString("summary_json")), id, generation, hash);
+            if (summaries.isEmpty() && ("FAILED".equals(current.get("status"))
+                    || "COMMIT_OUTCOME_UNKNOWN".equals(current.get("status")))) {
+                // Only the exact transition's durable supervisor observation can fill the missing code.
+                // It supplies neither a RESULT nor any counters, release proof or commit evidence.
+                String dedupe = EtlNotifyOutbox.dedupeKey(id, EtlNotifyOutbox.RUN_TERMINAL, generation, hash);
+                List<String> payloads = jdbc.queryForList("SELECT payload_json FROM t_etl_notify_outbox"
+                                + " WHERE dedupe_key=? AND run_id=? AND execution_generation=? AND snapshot_hash=? AND event_type=?",
+                        String.class, dedupe, id, generation, hash, EtlNotifyOutbox.RUN_TERMINAL);
+                if (payloads.size() == 1) {
+                    JsonNode payload = parse(payloads.get(0));
+                    String code = payload.path("supervisorStopCode").textValue();
+                    if (id.equals(payload.path("runId").textValue())
+                            && current.get("status").equals(payload.path("status").textValue())
+                            && EtlNotifyOutbox.validSupervisorStop(current.get("status"), code)) {
+                        current.put("errorCode", code);
+                    }
+                }
+            }
+            Long rejected = null;
+            if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
+                EtlRejectArtifactContract.Plan plan = deriveRejectPlan(snapshot, id, generation, hash);
+                List<ObjectNode> observations = rejectObservations(current, plan, true);
+                if (!observations.isEmpty() && "CONFIRMED".equals(observations.get(0).path("status").asText())) {
+                    rejected = observations.get(0).at("/artifact/rowCount").longValue();
+                }
+            } else if (!summaries.isEmpty() && EtlRunFacts.linearPlan(snapshot)) {
+                // Non-artifact pipelines can still have measured zero rejects. Never use diagnostics
+                // as a substitute for an absent, UNKNOWN or NOT_PUBLISHED rejection artifact.
+                List<ObjectNode> diagnostics = jdbc.query("SELECT id,execution_generation,snapshot_hash,diagnostics_json"
+                                + " FROM t_etl_run_diagnostics WHERE id=? AND execution_generation=? AND snapshot_hash=?",
+                        (row, index) -> readNodeDiagnostics(current, row.getString("id"), row.getLong("execution_generation"),
+                                row.getString("snapshot_hash"), row.getString("diagnostics_json"), snapshot), id, generation, hash);
+                if (!diagnostics.isEmpty()) rejected = EtlRunFacts.diagnosticRejects(diagnostics.get(0));
+            }
+            ObjectNode summary = summaries.isEmpty() ? null : summaries.get(0);
+            boolean verifiedCounters = summary != null && (!EtlSinkReceipts.supported(snapshot)
+                    || new EtlSinkReceipts(current, snapshot, summary, sinkRows(id)).complete);
+            return EtlRunFacts.project(current, summary, rejected, verifiedCounters);
+        }));
     }
 
     /**
@@ -868,6 +1100,7 @@ public class EtlFlowStore {
                     throw error("ETL_TARGET_BUSY", 409);
                 }
             }
+            requireCheckpointSettled(published);
             for (Map.Entry<String, String> node : snapshot.nodes.entrySet()) {
                 jdbc.update("INSERT INTO t_etl_step_run (id,run_id,node_id,node_kind,status,execution_generation,create_time,update_time) VALUES(?,?,?,?,?,?,?,?)",
                         uuid(), newRunId, node.getKey(), node.getValue(), "QUEUED", 1L, created, created);
@@ -1062,13 +1295,19 @@ public class EtlFlowStore {
     /** Public detail only. A damaged observation must not break internal run coordination. */
     public Map<String, Object> getRunDetails(String runId) {
         final String id = identifier(runId);
-        return safely(() -> transaction(() -> {
-            // One statement observes the run, both optional observations and their frozen context together.
+        // A concurrent RESULT completes the summary and all sink counters atomically. At REPEATABLE_READ
+        // H2 pins each table on first access, so count this run's sinks in the header statement as well.
+        // A scalar subquery avoids duplicating the large snapshot and diagnostics once per sink.
+        TransactionTemplate reads = new TransactionTemplate(transactions.getTransactionManager(), transactions);
+        reads.setReadOnly(true);
+        reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        return safely(() -> reads.execute(transaction -> {
             List<Map<String, Object>> rows = jdbc.query("SELECT r." + RUN_COLUMNS.replace(",", ",r.")
                     + ",s.id AS result_id,s.execution_generation AS result_generation,s.snapshot_hash AS result_hash,s.summary_json AS result_json"
                     + ",d.id AS diagnostics_id,d.execution_generation AS diagnostics_generation,d.snapshot_hash AS diagnostics_hash,d.diagnostics_json"
                     + ",v.snapshot_json AS diagnostics_snapshot,v.snapshot_hash AS diagnostics_snapshot_hash"
                     + ",v.version_no AS diagnostics_version_no,v.protocol_version AS diagnostics_protocol_version"
+                    + ",(SELECT COUNT(*) FROM t_etl_run_sink_result sr WHERE sr.run_id=r.id) AS receipt_count"
                     + " FROM t_etl_run r LEFT JOIN t_etl_run_result s ON s.id=r.id"
                     + " LEFT JOIN t_etl_run_diagnostics d ON d.id=r.id"
                     + " LEFT JOIN t_etl_flow_version v ON v.id=r.version_id AND v.flow_id=r.flow_id WHERE r.id=?", (row, index) -> {
@@ -1078,17 +1317,29 @@ public class EtlFlowStore {
                         : readResultSummary(result, resultId, row.getLong("result_generation"),
                                 row.getString("result_hash"), row.getString("result_json")));
                 String diagnosticsId = row.getString("diagnostics_id");
+                JsonNode snapshot = detailSnapshot(result, row.getString("diagnostics_snapshot"),
+                        row.getString("diagnostics_snapshot_hash"), row.getLong("diagnostics_version_no"),
+                        row.getInt("diagnostics_protocol_version"), diagnosticsId != null);
                 result.put("nodeDiagnostics", diagnosticsId == null ? JsonNodeFactory.instance.nullNode()
                         : readNodeDiagnostics(result, diagnosticsId, row.getLong("diagnostics_generation"),
-                                row.getString("diagnostics_hash"), row.getString("diagnostics_json"),
-                                diagnosticsSnapshot(result, row.getString("diagnostics_snapshot"),
-                                        row.getString("diagnostics_snapshot_hash"), row.getLong("diagnostics_version_no"),
-                                        row.getInt("diagnostics_protocol_version"))));
+                                row.getString("diagnostics_hash"), row.getString("diagnostics_json"), snapshot));
+                if (snapshot != null && EtlSinkReceipts.supported(snapshot)) {
+                    long count = row.getLong("receipt_count");
+                    List<Map<String, Object>> sinks = count > 0 && count <= EtlRouteOutboundContract.MAX_V7_SINKS
+                            ? sinkRows(id) : Collections.emptyList();
+                    result.put("sinkReceipts", new EtlSinkReceipts(result, snapshot,
+                            (JsonNode) result.get("resultSummary"), count == sinks.size() ? sinks : Collections.emptyList()).receipts);
+                }
                 return result;
             }, id);
             if (rows.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
             Map<String, Object> result = rows.get(0);
             result.put("steps", jdbc.query("SELECT " + STEP_COLUMNS + " FROM t_etl_step_run WHERE run_id=? ORDER BY node_id,id", STEP_ROW, id));
+            List<Map<String, Object>> preparation = tablePreparation(result);
+            if (!preparation.isEmpty()) result.put("tablePreparation", preparation);
+            if ("SUCCEEDED".equals(result.get("status")) && pendingCheckpoint(result)) {
+                result.put("checkpointPending", true);
+            }
             return result;
         }));
     }
@@ -1228,7 +1479,7 @@ public class EtlFlowStore {
                 payload.put("runId", id);
                 payload.put("status", normalized.get("status").textValue());
                 EtlNotifyOutbox.enqueue(jdbc, json, id, expectedGeneration, hash,
-                        EtlNotifyOutbox.RUN_RESULT_RECORDED, payload, now());
+                        EtlNotifyOutbox.RUN_RESULT_RECORDED, payload, now(), alertsEnabled);
             }
             if (normalizedDiagnostics != null) {
                 List<ObjectNode> previous = jdbc.query("SELECT id,execution_generation,snapshot_hash,diagnostics_json FROM t_etl_run_diagnostics WHERE id=?",
@@ -1373,7 +1624,18 @@ public class EtlFlowStore {
     }
 
     private List<ObjectNode> rejectObservations(Map<String, Object> current, EtlRejectArtifactContract.Plan plan) {
-        return jdbc.query("SELECT id,execution_generation,snapshot_hash,plan_hash,observation_json FROM t_etl_run_reject WHERE id=?",
+        return rejectObservations(current, plan, false);
+    }
+
+    private List<ObjectNode> rejectObservations(Map<String, Object> current, EtlRejectArtifactContract.Plan plan,
+                                                 boolean currentGenerationOnly) {
+        String sql = "SELECT id,execution_generation,snapshot_hash,plan_hash,observation_json FROM t_etl_run_reject WHERE id=?";
+        Object[] args = {current.get("id")};
+        if (currentGenerationOnly) {
+            sql += " AND execution_generation=? AND snapshot_hash=?";
+            args = new Object[]{current.get("id"), current.get("executionGeneration"), current.get("snapshotHash")};
+        }
+        return jdbc.query(sql,
                 (row, index) -> {
                     String planHash = row.getString("plan_hash");
                     if (!Objects.equals(current.get("id"), row.getString("id"))
@@ -1389,7 +1651,7 @@ public class EtlFlowStore {
                     }
                     try { return EtlRejectArtifactContract.read(encoded.getBytes(StandardCharsets.UTF_8), plan); }
                     catch (EtlGraphContract.ContractException unsafe) { throw error("ETL_REJECT_ARTIFACT_CORRUPT", 503); }
-                }, current.get("id"));
+                }, args);
     }
 
     private static ObjectNode normalizeReject(JsonNode observation, EtlRejectArtifactContract.Plan plan) {
@@ -1418,15 +1680,19 @@ public class EtlFlowStore {
         return EtlResultSummary.read(encoded);
     }
 
-    private JsonNode diagnosticsSnapshot(Map<String, Object> run, String encoded, String hash, long versionNo, int protocolVersion) {
+    private JsonNode detailSnapshot(Map<String, Object> run, String encoded, String hash, long versionNo,
+                                    int protocolVersion, boolean diagnostics) {
+        if (!diagnostics && number(run, "protocolVersion") != EtlChainContract.PROTOCOL_VERSION) return null;
+        String code = diagnostics ? "ETL_NODE_DIAGNOSTICS_CORRUPT" : "ETL_SNAPSHOT_CORRUPT";
         if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES
                 || !Objects.equals(run.get("snapshotHash"), hash) || !Objects.equals(hash, sha256(encoded))
                 || number(run, "versionNo") != versionNo || number(run, "protocolVersion") != protocolVersion) {
-            throw error("ETL_NODE_DIAGNOSTICS_CORRUPT", 503);
+            throw error(code, 503);
         }
         JsonNode snapshot = parse(encoded);
-        inspectSnapshot(snapshot, "ETL_NODE_DIAGNOSTICS_CORRUPT", 503);
-        if (snapshot.path("protocolVersion").intValue() != protocolVersion) { throw error("ETL_NODE_DIAGNOSTICS_CORRUPT", 503); }
+        if (!diagnostics && !EtlSinkReceipts.supported(snapshot)) return null;
+        inspectSnapshot(snapshot, code, 503, EtlDagContract.Validation.HISTORY_READ);
+        if (snapshot.path("protocolVersion").intValue() != protocolVersion) { throw error(code, 503); }
         return snapshot;
     }
 
@@ -1454,6 +1720,88 @@ public class EtlFlowStore {
 
     /** A read-only ownership check, not a claim or a permission to bypass caller-side cancellation. */
     public Map<String, Object> checkExecutionLease(String runId, long expectedGeneration, String expectedSnapshotHash) {
+        return checkLease(runId, expectedGeneration, expectedSnapshotHash, false);
+    }
+
+    /** DDL requests are independent of Worker data commits. A durable intent without a verified
+     * completion is always displayed as UNCERTAIN, including after process recovery. */
+    void recordTablePreparation(String runId, long generation, String hash, String nodeId, String state) {
+        final String id = identifier(runId);
+        if (!Arrays.asList("UNCERTAIN", "EXISTING", "CREATED", "WATERMARK_BLOCKED").contains(state)) {
+            throw error("ETL_STATE_CONFLICT", 409);
+        }
+        safely(() -> transaction(() -> {
+            Map<String, Object> current = run(id, true);
+            if (!"STARTING".equals(current.get("status")) || generation != number(current, "executionGeneration")
+                    || !Objects.equals(hash, current.get("snapshotHash"))) throw error("ETL_STATE_CONFLICT", 409);
+            JsonNode snapshot = owningSnapshot(current, hash);
+            validateStepsAndLocks(id, current, inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503), "STARTING", generation);
+            boolean declared = false;
+            for (JsonNode node : snapshot.at("/definition/nodes")) {
+                if ("JDBC_SINK".equals(node.path("kind").textValue()) && node.path("id").asText().equals(nodeId)
+                        && "ON_RUN".equals(node.at("/config/tableCreation/mode").textValue())) declared = true;
+            }
+            if (!declared) throw error("ETL_STATE_CONFLICT", 409);
+            long actorId = number(current, "createBy");
+            String operation = "DDL_RUN:" + id + ":" + generation;
+            String key = sha256(nodeId);
+            String requestId = sha256(operation + ":" + key);
+            String response = tableReceipt(nodeId, state).toString();
+            if ("CREATED".equals(state)) {
+                int changed = jdbc.update("UPDATE t_etl_request SET response_json=? WHERE id=? AND operation=? AND actor_id=?"
+                                + " AND request_hash=? AND idempotency_key_hash=? AND response_json=?",
+                        response, requestId, operation, actorId, hash, key, tableReceipt(nodeId, "UNCERTAIN").toString());
+                if (changed != 1) throw error("ETL_STATE_CONFLICT", 409);
+            } else {
+                jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time)"
+                        + " VALUES(?,?,?,?,?,?,?)", requestId, actorId, operation, key, hash, response, now());
+            }
+            return null;
+        }));
+    }
+
+    private ObjectNode tableReceipt(String nodeId, String state) {
+        ObjectNode row = json.createObjectNode().put("nodeId", nodeId).put("status", state);
+        if ("UNCERTAIN".equals(state)) row.put("code", "ETL_TABLE_CREATION_UNCERTAIN");
+        if ("WATERMARK_BLOCKED".equals(state)) row.put("code", "ETL_WATERMARK_TARGET_MISSING");
+        return row;
+    }
+
+    private List<Map<String, Object>> tablePreparation(Map<String, Object> run) {
+        String operation = "DDL_RUN:" + run.get("id") + ":" + number(run, "executionGeneration");
+        List<Map<String, Object>> records = jdbc.query("SELECT id,idempotency_key_hash,response_json FROM t_etl_request"
+                        + " WHERE operation=? AND actor_id=? AND request_hash=? LIMIT 9",
+                (row, index) -> map("id", row.getString(1), "key", row.getString(2), "body", row.getString(3)),
+                operation, number(run, "createBy"), run.get("snapshotHash"));
+        if (records.isEmpty()) return Collections.emptyList();
+        JsonNode snapshot = owningSnapshot(run, (String) run.get("snapshotHash"));
+        Map<String, String> targets = new TreeMap<>();
+        for (JsonNode node : snapshot.at("/definition/nodes")) {
+            if ("JDBC_SINK".equals(node.path("kind").textValue()) && "ON_RUN".equals(node.at("/config/tableCreation/mode").textValue())) {
+                String key = node.get("id").textValue();
+                targets.put(sha256(key), key);
+            }
+        }
+        Map<String, Map<String, Object>> result = new TreeMap<>();
+        for (Map<String, Object> record : records) {
+            String key = (String) record.get("key");
+            String node = targets.get(key);
+            if (node == null || !sha256(operation + ":" + key).equals(record.get("id"))) throw error("ETL_SNAPSHOT_CORRUPT", 503);
+            // Project only the exact known response shapes; never expose untrusted stored JSON.
+            String state = "UNCERTAIN";
+            for (String known : Arrays.asList("EXISTING", "CREATED", "WATERMARK_BLOCKED")) {
+                if (tableReceipt(node, known).toString().equals(record.get("body"))) state = known;
+            }
+            result.put(node, objectMap(tableReceipt(node, state)));
+        }
+        return new ArrayList<>(result.values());
+    }
+
+    void checkTablePreparationLease(String runId, long generation, String hash) {
+        checkLease(runId, generation, hash, true);
+    }
+
+    private Map<String, Object> checkLease(String runId, long expectedGeneration, String expectedSnapshotHash, boolean starting) {
         final String id;
         try { id = identifier(runId); }
         catch (EtlFlowException invalidIdentity) { throw error("ETL_STATE_CONFLICT", 409); }
@@ -1466,8 +1814,8 @@ public class EtlFlowStore {
                 return readOnlyTransaction(() -> {
                     Map<String, Object> current = run(id, false);
                     String phase = (String) current.get("status");
-                    if (!("RUNNING".equals(phase) || "COMMITTING".equals(phase))
-                            || number(current, "executionGeneration") != expectedGeneration
+                    boolean eligible = starting ? "STARTING".equals(phase) : "RUNNING".equals(phase) || "COMMITTING".equals(phase);
+                    if (!eligible || number(current, "executionGeneration") != expectedGeneration
                             || !hash.equals(current.get("snapshotHash"))) { throw error("ETL_STATE_CONFLICT", 409); }
                     Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
                     if (!hash.equals(published.get("snapshotHash"))
@@ -1632,6 +1980,7 @@ public class EtlFlowStore {
                     }
                 }
                 String next = "TARGET_COMMIT_CONFIRMED".equals(decision) ? "SUCCEEDED" : "FAILED";
+                if ("SUCCEEDED".equals(next)) markCheckpointPending(current, snapshotJson);
                 Timestamp ended = now();
                 if (jdbc.update("UPDATE t_etl_run SET status=?,update_time=?,end_time=? WHERE id=? AND status=? AND execution_generation=?",
                         next, ended, ended, id, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration) != 1) throw error("ETL_RECONCILE_CONFLICT", 409);
@@ -1651,13 +2000,24 @@ public class EtlFlowStore {
     }
 
     public Map<String, Object> transitionRun(String runId, long expectedGeneration, String expectedStatus, String nextStatus, OutcomeEvidence evidence) {
+        return transitionRun(runId, expectedGeneration, expectedStatus, nextStatus, evidence, null, null);
+    }
+
+    Map<String, Object> transitionRun(String runId, long expectedGeneration, String expectedStatus, String nextStatus,
+                                      OutcomeEvidence evidence, String expectedHash, EtlRunSession.SupervisorStop stop) {
+        if (stop != null && (expectedGeneration < 2L || expectedHash == null
+                || !("STARTING".equals(expectedStatus) || "RUNNING".equals(expectedStatus) || "COMMITTING".equals(expectedStatus))
+                || !EtlNotifyOutbox.validSupervisorStop(nextStatus, stop.name()))) {
+            throw error("ETL_ILLEGAL_TRANSITION", 409);
+        }
         final String id = identifier(runId);
         positive(expectedGeneration);
         if (!STATES.contains(expectedStatus) || !STATES.contains(nextStatus) || evidence == null
                 || !legal(expectedStatus, nextStatus, evidence)) { throw error("ETL_ILLEGAL_TRANSITION", 409); }
         return safely(() -> transaction(() -> {
             Map<String, Object> current = run(id, true);
-            if (!expectedStatus.equals(current.get("status")) || number(current, "executionGeneration") != expectedGeneration) {
+            if (!expectedStatus.equals(current.get("status")) || number(current, "executionGeneration") != expectedGeneration
+                    || (stop != null && !expectedHash.equals(current.get("snapshotHash")))) {
                 throw error("ETL_STATE_CONFLICT", 409);
             }
             Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
@@ -1678,6 +2038,7 @@ public class EtlFlowStore {
             boolean terminal = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus)
                     || "PARTIALLY_COMMITTED".equals(nextStatus);
             boolean settled = "SUCCEEDED".equals(nextStatus) || "FAILED".equals(nextStatus) || "CANCELLED".equals(nextStatus);
+            if ("SUCCEEDED".equals(nextStatus)) markCheckpointPending(current, ownedSnapshot);
             if ("PARTIALLY_COMMITTED".equals(nextStatus)) {
                 validatePartialCommitPrefix(id, snapshot, expectedGeneration, (String) current.get("snapshotHash"));
             }
@@ -1708,10 +2069,11 @@ public class EtlFlowStore {
                 Map<String, Object> payload = new LinkedHashMap<>();
                 payload.put("runId", id);
                 payload.put("status", nextStatus);
+                if (stop != null) payload.put("supervisorStopCode", stop.name());
                 // COMMIT_OUTCOME_UNKNOWN deliberately leaves end_time null, so the payload mirrors the row.
                 payload.put("endTime", "COMMIT_OUTCOME_UNKNOWN".equals(nextStatus) ? null : now.toInstant().toString());
                 EtlNotifyOutbox.enqueue(jdbc, json, id, nextGeneration, (String) current.get("snapshotHash"),
-                        EtlNotifyOutbox.RUN_TERMINAL, payload, now);
+                        EtlNotifyOutbox.RUN_TERMINAL, payload, now, alertsEnabled);
             }
             return run(id, false);
         }));
@@ -1826,7 +2188,10 @@ public class EtlFlowStore {
                 jdbc.update("INSERT INTO t_etl_request (id,actor_id,operation,idempotency_key_hash,request_hash,response_json,create_time) VALUES(?,?,?,?,?,?,?)",
                         requestId, actorId, operation, keyHash, requestHash, "{}", now());
                 Map<String, Object> result = write.get();
-                String response = encode(json.valueToTree(result), MAX_SNAPSHOT_BYTES, JsonScope.FLOW);
+                // Only the stored copy can prove this was a manual create, not a pre-upgrade rerun.
+                ObjectNode persisted = json.valueToTree(result);
+                if (operation.startsWith("CREATE_RUN:")) persisted.put(MANUAL_RUN_MARKER, true);
+                String response = encode(persisted, MAX_SNAPSHOT_BYTES, JsonScope.FLOW);
                 if (jdbc.update("UPDATE t_etl_request SET response_json=? WHERE id=? AND request_hash=?", response, requestId, requestHash) != 1) {
                     throw error("ETL_STORE_UNAVAILABLE", 503);
                 }
@@ -1854,6 +2219,7 @@ public class EtlFlowStore {
         JsonNode result = parse((String) rows.get(0).get("response"));
         if (!result.isObject() || !result.hasNonNull("id")) { throw error("ETL_STORE_UNAVAILABLE", 503); }
         Map<String, Object> replayed = objectMap(result);
+        replayed.remove(MANUAL_RUN_MARKER);
         // EXP-14A: the persisted schema summary comes back as a JSON node with exact-big-integer
         // numerics. Normalizing it keeps a replay structurally identical to the first response.
         Object summary = replayed.get("schemaDiff");
@@ -1919,6 +2285,11 @@ public class EtlFlowStore {
     }
 
     private Map<String, Object> version(String flow, String id, boolean withSnapshot) {
+        // Admission, release, retry and recovery must never inherit historical display permissions.
+        return version(flow, id, withSnapshot, EtlDagContract.Validation.REPLAY);
+    }
+
+    private Map<String, Object> version(String flow, String id, boolean withSnapshot, EtlDagContract.Validation validation) {
         List<Map<String, Object>> rows = jdbc.query("SELECT " + VERSION_DETAIL_COLUMNS + (withSnapshot ? ",snapshot_json" : "") + " FROM t_etl_flow_version WHERE flow_id=? AND id=?",
                 (row, index) -> {
                     Map<String, Object> result = exposeBinding(VERSION_DETAIL_ROW.mapRow(row, index), true);
@@ -1927,7 +2298,7 @@ public class EtlFlowStore {
                         if (encoded == null || encoded.getBytes(StandardCharsets.UTF_8).length > MAX_SNAPSHOT_BYTES
                                 || !Objects.equals(result.get("snapshotHash"), sha256(encoded))) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
                         JsonNode snapshot = parse(encoded);
-                        inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+                        inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503, validation);
                         if (number(result, "protocolVersion") != snapshot.get("protocolVersion").longValue()) {
                             throw error("ETL_SNAPSHOT_CORRUPT", 503);
                         }
@@ -1988,51 +2359,38 @@ public class EtlFlowStore {
     }
 
     /**
-     * EXP-12B: the rerun identity row is written after the new run's own transaction committed. A
-     * duplicate key is a replay of the same Idempotency-Key, so the persisted link is returned; a
-     * link that points at a different original run is a real conflict.
+     * Old releases persisted rerun responses in CREATE_RUN. Only a matching, already linked child
+     * can be replayed. A manual run, even with the same actor, key and body, is never adopted.
      */
-    public Map<String, Object> writeRerunLink(String runId, String rerunOfRunId, String originalVersionId,
-                                              String originalSnapshotHash, String originalParametersHash,
-                                              long actorId) {
-        final String id = identifier(runId);
-        final String original = identifier(rerunOfRunId);
-        final String version = identifier(originalVersionId);
-        if (originalSnapshotHash == null || !originalSnapshotHash.matches("[0-9a-f]{64}")
-                || (originalParametersHash != null && !originalParametersHash.matches("[0-9a-f]{64}"))) {
-            throw error("ETL_INVALID_ARGUMENT", 400);
+    private Map<String, Object> legacyRerun(long actorId, String key, String requestHash, Map<String, Object> parent) {
+        List<String> responses = jdbc.queryForList("SELECT response_json FROM t_etl_request WHERE actor_id=?"
+                        + " AND operation=? AND idempotency_key_hash=? AND request_hash=?", String.class,
+                actorId, "CREATE_RUN:" + parent.get("flowId"), sha256(key), requestHash);
+        if (responses.isEmpty()) return null;
+        JsonNode response = parse(responses.get(0));
+        String child = response.path("id").textValue();
+        if (child == null) throw error("ETL_RUN_RERUN_CONFLICT", 409);
+        if (child.equals(parent.get("id"))) return null;
+        List<Map<String, Object>> links = jdbc.query("SELECT original_version_id,original_snapshot_hash,"
+                        + "original_parameters_hash,create_by,rerun_of_run_id FROM t_etl_run_rerun WHERE run_id=?",
+                (row, index) -> map("versionId", row.getString(1), "snapshotHash", row.getString(2),
+                        "parametersHash", row.getString(3), "createBy", row.getLong(4), "parent", row.getString(5)), child);
+        if (links.isEmpty()) {
+            // A legacy process could have dispatched the run and stopped before writing its link.
+            if (response.path(MANUAL_RUN_MARKER).booleanValue()) return null;
+            throw error("ETL_RUN_RERUN_CONFLICT", 409);
         }
-        actor(actorId);
-        try {
-            transaction(() -> {
-                jdbc.update("INSERT INTO t_etl_run_rerun (run_id,rerun_of_run_id,original_version_id,"
-                                + "original_snapshot_hash,original_parameters_hash,create_by,create_time)"
-                                + " VALUES(?,?,?,?,?,?,?)",
-                        id, original, version, originalSnapshotHash, originalParametersHash, actorId, now());
-                return null;
-            });
-        } catch (DuplicateKeyException replay) {
-            return safely(() -> transaction(() -> {
-                Map<String, Object> existing = rerunLink(id);
-                if (!original.equals(existing.get("rerunOfRunId"))) { throw error("ETL_RUN_RERUN_CONFLICT", 409); }
-                return existing;
-            }));
-        } catch (EtlFlowException safeFailure) {
-            throw safeFailure;
-        } catch (DataAccessException | TransactionException unavailable) {
-            throw error("ETL_STORE_UNAVAILABLE", 503);
+        Map<String, Object> link = links.get(0);
+        if (!parent.get("id").equals(link.get("parent"))) return null;
+        if (number(link, "createBy") != actorId || !Objects.equals(link.get("versionId"), parent.get("versionId"))
+                || !Objects.equals(link.get("snapshotHash"), parent.get("snapshotHash"))
+                || !Objects.equals(link.get("parametersHash"), parent.get("parametersHash"))) {
+            throw error("ETL_RUN_RERUN_CONFLICT", 409);
         }
-        return safely(() -> transaction(() -> rerunLink(id)));
-    }
-
-    private Map<String, Object> rerunLink(String runId) {
-        List<Map<String, Object>> rows = jdbc.query("SELECT run_id,rerun_of_run_id,original_version_id,"
-                        + "original_snapshot_hash,original_parameters_hash,create_by FROM t_etl_run_rerun WHERE run_id=?",
-                (row, index) -> map("runId", row.getString(1), "rerunOfRunId", row.getString(2),
-                        "originalVersionId", row.getString(3), "originalSnapshotHash", row.getString(4),
-                        "originalParametersHash", row.getString(5), "createBy", row.getLong(6)), runId);
-        if (rows.isEmpty()) { throw error("ETL_STORE_UNAVAILABLE", 503); }
-        return rows.get(0);
+        Map<String, Object> replay = objectMap(response);
+        replay.remove(MANUAL_RUN_MARKER);
+        replay.put("rerunOfRunId", parent.get("id"));
+        return replay;
     }
 
     /**
@@ -2197,6 +2555,10 @@ public class EtlFlowStore {
     }
 
     private Snapshot inspectSnapshot(JsonNode node, String code, int status) {
+        return inspectSnapshot(node, code, status, EtlDagContract.Validation.REPLAY);
+    }
+
+    private Snapshot inspectSnapshot(JsonNode node, String code, int status, EtlDagContract.Validation validation) {
         if (node == null || !node.isObject() || !supportedProtocol(node.get("protocolVersion"))
                 || !node.path("definition").isObject()
                 || !supportedProtocol(node.path("definition").get("protocolVersion"))
@@ -2208,7 +2570,7 @@ public class EtlFlowStore {
             try {
                 if (EtlRejectSnapshotContract.supports(node.path("capabilityVersion").asText())) EtlRejectSnapshotContract.validateSnapshot(node);
                 else if (EtlDagPlanner.supports(node.path("capabilityVersion").asText())) {
-                    EtlDagPlanner.validateSnapshot(node, this::resolveSubflow);
+                    EtlDagPlanner.validateSnapshot(node, this::resolveSubflow, validation);
                 }
                 else if (EtlFileOutputContract.supports(node.path("capabilityVersion").asText())) EtlFileOutputContract.validateSnapshot(node);
                 else EtlChainPlanner.validateSnapshot(node);

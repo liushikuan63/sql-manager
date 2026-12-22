@@ -4,6 +4,7 @@ import com.sqlmanager.config.RuntimeExecutionGate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.scheduling.support.CronExpression;
 import org.springframework.stereotype.Service;
@@ -42,9 +43,8 @@ public class EtlScheduleService {
     private static final String TRIGGERED = "TRIGGERED";
     private static final String WAITING = "WAITING_DEPENDENCY";
     private static final String BLOCKED = "BLOCKED";
-    private static final String UNRESOLVED = "ETL_DEPENDENCY_UNRESOLVED";
-    private static final Set<String> ACTIVE_RUN_STATES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
-            "QUEUED", "STARTING", "RUNNING", "COMMITTING", "CANCEL_REQUESTED")));
+    private static final String UNRESOLVED = EtlScheduleStore.UNRESOLVED;
+    private static final ThreadLocal<Admission> ADMISSION = new ThreadLocal<>();
     private static final Set<String> RETRYABLE = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
             "ETL_TARGET_BUSY", "ETL_WORKER_CAPACITY", "ETL_RUNTIME_UNAVAILABLE",
             "ETL_LEGACY_TARGET_UNRESOLVED", "ETL_REJECT_RUNTIME_UNAVAILABLE")));
@@ -164,36 +164,29 @@ public class EtlScheduleService {
     // ------------------------------------------------------------ dependency evaluation
 
     /**
-     * EXP-12B: reads only upstream slot/run facts and CASes only the downstream slot. Only
-     * ETL_DEPENDENCY_UNRESOLVED freezes a slot; every other code is re-evaluated each scan and can
-     * be rescued by an upstream rerun.
+     * Re-read both slot and graph under the same per-schedule lock as replacement and disable.
+     * A review is not a reservation: the trigger queue must obtain its own fresh verdict below.
      */
     public void evaluateDependencies(Instant now) {
-        for (EtlScheduleStore.SlotRecord slot : store.dependencySlots(MAX_PENDING_PER_SCAN)) {
-            final EtlScheduleStore.ScheduleRecord schedule;
-            try {
-                schedule = store.schedule(slot.scheduleId);
-            } catch (EtlFlowException missing) {
-                store.markStatus(slot.id, slot.status, "FAILED", "ETL_SCHEDULE_NOT_FOUND");
-                continue;
-            }
-            if (!schedule.enabled) {
-                if (PENDING.equals(slot.status) || WAITING.equals(slot.status)) {
-                    store.markStatus(slot.id, slot.status, "CANCELLED", null);
-                }
-                continue;
-            }
-            List<EtlScheduleStore.DependencyRecord> dependencies = store.upstreamDependencies(slot.scheduleId);
-            if (dependencies.isEmpty()) {
-                store.releaseDependency(slot.id, now);
-                continue;
-            }
-            apply(slot, dependencies, now);
+        List<EtlScheduleStore.SlotRecord> page = store.dependencySlots(MAX_PENDING_PER_SCAN);
+        if (page.isEmpty()) { return; }
+        Instant rank = store.nextReviewRank(now);
+        for (EtlScheduleStore.SlotRecord hint : page) {
+            store.withCurrentSlot(hint, (schedule, slot) -> review(schedule, slot, now, rank));
         }
     }
 
-    private void apply(EtlScheduleStore.SlotRecord slot, List<EtlScheduleStore.DependencyRecord> dependencies,
-                       Instant now) {
+    private boolean review(EtlScheduleStore.ScheduleRecord schedule, EtlScheduleStore.SlotRecord slot,
+                           Instant now, Instant rank) {
+        if (PENDING.equals(slot.status) && slot.nextAttemptAt != null && slot.nextAttemptAt.isAfter(now)) {
+            return false;
+        }
+        List<EtlScheduleStore.DependencyRecord> dependencies = store.upstreamDependencies(slot.scheduleId);
+        if (dependencies.isEmpty() && !PENDING.equals(slot.status)) {
+            // Old deployments could leave no-edge waiters. Surface them for a decision, never fire.
+            store.markStatus(slot.id, slot.status, BLOCKED, EtlScheduleStore.PAUSED);
+            return false;
+        }
         String blocked = null;
         String waiting = null;
         for (EtlScheduleStore.DependencyRecord dependency : dependencies) {
@@ -205,13 +198,16 @@ public class EtlScheduleService {
                 waiting = verdict.code;
             }
         }
-        if (blocked == null && waiting == null) {
-            store.releaseDependency(slot.id, now);
-        } else if (blocked != null) {
-            store.holdDependency(slot.id, BLOCKED, blocked, now);
+        if (!schedule.enabled && !UNRESOLVED.equals(blocked)) {
+            store.markStatus(slot.id, slot.status, "CANCELLED", null);
+        } else if (blocked != null || waiting != null) {
+            store.holdDependency(slot.id, blocked == null ? WAITING : BLOCKED,
+                    blocked == null ? waiting : blocked, now, rank);
         } else {
-            store.holdDependency(slot.id, WAITING, waiting, now);
+            if (!PENDING.equals(slot.status)) { store.releaseDependency(slot.id, now); }
+            return true;
         }
+        return false;
     }
 
     private Verdict verdict(EtlScheduleStore.DependencyRecord dependency, Instant plannedAt) {
@@ -227,73 +223,110 @@ public class EtlScheduleService {
         return Verdict.blocked("ETL_DEPENDENCY_UPSTREAM_BLOCKED");
     }
 
-    /** Any SUCCEEDED releases; a frozen commit outcome blocks forever; live states keep waiting. */
+    /** Unknown takes precedence over success, including a successful sibling rerun. */
     private Verdict runFamilyVerdict(String runId) {
         EtlScheduleStore.RunFamily family = store.runFamily(runId);
-        boolean active = false;
-        boolean unresolved = false;
-        for (String status : family.statuses) {
-            if ("SUCCEEDED".equals(status)) { return Verdict.passed(); }
-            if ("COMMIT_OUTCOME_UNKNOWN".equals(status) || "PARTIALLY_COMMITTED".equals(status)) {
-                unresolved = true;
-            } else if (ACTIVE_RUN_STATES.contains(status)) {
-                active = true;
-            }
-        }
-        if (unresolved) { return Verdict.blocked(UNRESOLVED); }
-        if (active) { return Verdict.waiting("ETL_DEPENDENCY_WAITING"); }
+        if (family.unresolved()) { return Verdict.blocked(UNRESOLVED); }
+        if (!family.settled()) { return Verdict.waiting("ETL_DEPENDENCY_WAITING"); }
+        if (family.statuses.contains("SUCCEEDED")) { return Verdict.passed(); }
         return Verdict.blocked("ETL_DEPENDENCY_UPSTREAM_NOT_SUCCEEDED");
     }
 
     private void triggerPending(Instant now) {
-        for (EtlScheduleStore.SlotRecord slot : store.pendingSlots(MAX_PENDING_PER_SCAN)) {
-            final EtlScheduleStore.ScheduleRecord schedule;
-            try {
-                schedule = store.schedule(slot.scheduleId);
-            } catch (EtlFlowException missing) {
-                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_NOT_FOUND");
-                continue;
+        List<EtlScheduleStore.SlotRecord> page = store.pendingSlots(MAX_PENDING_PER_SCAN);
+        if (page.isEmpty()) { return; }
+        Instant rank = store.nextReviewRank(now);
+        for (EtlScheduleStore.SlotRecord hint : page) {
+            store.withCurrentSlot(hint, (schedule, slot) -> {
+                if (!PENDING.equals(slot.status) || !review(schedule, slot, now, rank)) { return; }
+                admit(schedule, slot, now);
+            });
+        }
+    }
+
+    /** Keep the schedule lock across admission; only the independent INSERT transaction owns the slot CAS. */
+    private void admit(EtlScheduleStore.ScheduleRecord schedule, EtlScheduleStore.SlotRecord slot, Instant now) {
+        if ("SKIP".equals(schedule.overlapPolicy) && store.hasActiveRun(schedule.id)) {
+            store.markStatus(slot.id, PENDING, "SKIPPED_OVERLAP", null);
+            return;
+        }
+        String key = "sched:" + schedule.id + ":" + slot.slotKey;
+        if (key.length() > 128) {
+            store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_INVALID");
+            return;
+        }
+        if (store.hasAdmissionConflict(schedule, key)) {
+            store.markStatus(slot.id, PENDING, BLOCKED, UNRESOLVED);
+            LOG.warn("Schedule slot {} has an unbound request; automatic admission frozen", slot.id);
+            return;
+        }
+        if (ADMISSION.get() != null) { throw error("ETL_SCHEDULE_SLOT_EXISTS", 409); }
+        Admission admission = new Admission(schedule, slot, key, now);
+        ADMISSION.set(admission);
+        try {
+            Map<String, Object> accepted = runs.createRun(schedule.createBy, schedule.flowId, schedule.versionId,
+                    key, stripRetryPolicy(schedule.parameters));
+            Object id = accepted == null ? null : accepted.get("id");
+            if (admission.runId == null || !admission.runId.equals(id) || !store.isBound(slot, admission.runId)) {
+                // A replay without a matching durable claim must never attach a manual or stale run.
+                store.markStatus(slot.id, PENDING, BLOCKED, UNRESOLVED);
             }
-            if (!schedule.enabled) {
-                store.markStatus(slot.id, PENDING, "CANCELLED", null);
-                continue;
+        } catch (EtlFlowException failure) {
+            boolean retryable = RETRYABLE.contains(failure.getCode());
+            int attempts = slot.attempts + 1;
+            EtlRetryPolicy customPolicy = extractRetryPolicy(schedule.parameters);
+            if (customPolicy != null ? customPolicy.shouldRetry(attempts, retryable) : retryable) {
+                long delay = customPolicy == null ? backoffSeconds(attempts)
+                        : Math.max(1L, customPolicy.computeDelayMs(attempts) / 1000L);
+                store.markRetry(slot.id, failure.getCode(), now.plusSeconds(delay));
+            } else {
+                store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
             }
-            if ("SKIP".equals(schedule.overlapPolicy) && store.hasActiveRun(schedule.id)) {
-                store.markStatus(slot.id, PENDING, "SKIPPED_OVERLAP", null);
-                continue;
-            }
-            String idempotencyKey = "sched:" + schedule.id + ":" + slot.slotKey;
-            if (idempotencyKey.length() > 128) {
-                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_INVALID");
-                continue;
-            }
-            try {
-                Map<String, Object> accepted = runs.createRun(schedule.createBy, schedule.flowId, schedule.versionId,
-                        idempotencyKey, stripRetryPolicy(schedule.parameters));
-                Object runId = accepted == null ? null : accepted.get("id");
-                if (!(runId instanceof String) || ((String) runId).isEmpty()) {
-                    throw new EtlFlowException("ETL_SCHEDULE_TRIGGER_FAILED", 503);
-                }
-                store.markTriggered(slot.id, (String) runId);
-            } catch (EtlFlowException failure) {
-                boolean retryable = RETRYABLE.contains(failure.getCode());
-                int attempts = slot.attempts + 1;
-                EtlRetryPolicy customPolicy = extractRetryPolicy(schedule.parameters);
-                if (customPolicy != null) {
-                    if (customPolicy.shouldRetry(attempts, retryable)) {
-                        long delaySec = Math.max(1L, customPolicy.computeDelayMs(attempts) / 1000L);
-                        store.markRetry(slot.id, failure.getCode(), now.plusSeconds(delaySec));
-                    } else {
-                        store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
-                    }
-                } else if (retryable) {
-                    store.markRetry(slot.id, failure.getCode(), now.plusSeconds(backoffSeconds(attempts)));
-                } else {
-                    store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
-                }
-            } catch (RuntimeException failure) {
-                store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
-            }
+        } catch (RuntimeException failure) {
+            store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
+        } finally {
+            ADMISSION.remove();
+        }
+    }
+
+    /** Operation identity is derived from the synchronous trusted caller, never a public key prefix. */
+    public static String runOperation(String flowId, String versionId, long actorId, String idempotencyKey) {
+        Admission scope = ADMISSION.get();
+        if (scope == null) { return "CREATE_RUN:" + flowId; }
+        if (!scope.matches(flowId, versionId) || scope.schedule.createBy != actorId
+                || !scope.key.equals(idempotencyKey)) {
+            throw error("ETL_SCHEDULE_INVALID", 422);
+        }
+        return "SCHEDULE_RUN:" + flowId;
+    }
+
+    /** Called by EtlFlowStore.insertRun before listener dispatch and commit. No nested transaction. */
+    public static void bindScheduledRun(JdbcTemplate jdbc, String runId, String flowId, String versionId) {
+        Admission scope = ADMISSION.get();
+        if (scope == null) { return; }
+        if (!scope.matches(flowId, versionId) || scope.runId != null || blank(runId)) {
+            throw error("ETL_SCHEDULE_SLOT_EXISTS", 409);
+        }
+        EtlScheduleStore.bindTriggered(jdbc, scope.slot, runId, scope.now);
+        scope.runId = runId;
+    }
+
+    private static final class Admission {
+        final EtlScheduleStore.ScheduleRecord schedule;
+        final EtlScheduleStore.SlotRecord slot;
+        final String key;
+        final Instant now;
+        String runId;
+
+        Admission(EtlScheduleStore.ScheduleRecord schedule, EtlScheduleStore.SlotRecord slot, String key, Instant now) {
+            this.schedule = schedule;
+            this.slot = slot;
+            this.key = key;
+            this.now = now;
+        }
+
+        boolean matches(String flowId, String versionId) {
+            return schedule.flowId.equals(flowId) && schedule.versionId.equals(versionId);
         }
     }
 

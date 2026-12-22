@@ -103,7 +103,15 @@ public final class EtlWorkerMain {
         boolean executorEntered = false;
         try {
             hooks.checkMayWrite(); // No connection is opened without current ownership/admission.
-            if (start.rejectExecutionPlan != null) {
+            if (start.rejectExecutionPlan != null && start.rejectExecutionPlan.jdbc() != null) {
+                SnapshotPlan.FrozenTable sink = start.rejectExecutionPlan.jdbc().sink();
+                target = opener.open(start.connections.get(sink.connectionId));
+                PhysicalConnectionVerifier.verify(target, sink);
+                executorEntered = true;
+                var outcome = new RejectJdbcArtifactExecutor().execute(start, target, hooks, started);
+                result = outcome.primary();
+                reject = outcome.reject();
+            } else if (start.rejectExecutionPlan != null) {
                 executorEntered = true;
                 RejectFileArtifactExecutor.Outcome outcome = new RejectFileArtifactExecutor().execute(start.rejectExecutionPlan,
                         start.runId, start.generation, start.snapshotHash, start.rejectFileRoot, start.rejectOutputRoot,
@@ -142,21 +150,15 @@ public final class EtlWorkerMain {
             } else if (start.fileDagPlan != null && start.fileDagPlan.multiSink()) {
                 // EXP-11D / R5-B2: serial per-sink commit tours with single-pass shared source replay cache.
                 executorEntered = true;
-                java.util.Map<String, java.util.List<com.sqlmanager.etl.core.TypedRecord>> sourceCache =
-                        start.fileDagPlan.sinks.size() > 1 ? new java.util.HashMap<>() : null;
                 MultiSinkExecutor.Connections dagConnections =
                         connectionId -> opener.open(start.connections.get(connectionId));
-                try {
-                    long maxCachedRows = start.fileDagPlan.maxSinkRows();
+                try (var sources = start.fileDagPlan.replaySources(start.fileDagRoots, start.fileDagHttpPolicies,
+                        dagConnections, start.secrets, hooks, started, nodes)) {
                     MultiSinkExecutor.Outcome outcome = new MultiSinkExecutor().execute(start.fileDagPlan,
-                            sink -> sink.source(start.fileDagRoots, start.fileDagHttpPolicies, dagConnections,
-                                    start.secrets, sourceCache, maxCachedRows, hooks, started, nodes),
-                            dagConnections, hooks, hooks, started, nodes,
+                            sources, dagConnections, hooks, hooks, started, nodes,
                             start.fileDagOutputs, hooks, start.secrets);
                     result = outcome.primary;
                     sinkSection = outcome.sinks;
-                } finally {
-                    if (sourceCache != null) sourceCache.clear();
                 }
             } else if (start.fileDagPlan != null) {
                 target = opener.open(start.connections.get(start.fileDagPlan.sink.connectionId));

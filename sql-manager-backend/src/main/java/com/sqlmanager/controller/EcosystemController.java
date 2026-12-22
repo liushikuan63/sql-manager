@@ -41,10 +41,12 @@ public class EcosystemController {
     public Result<Map<String, Object>> listRejects(
             @PathVariable("runId") String runId,
             @RequestParam(value = "limit", required = false, defaultValue = "200") int limit,
+            @RequestParam(value = "afterLine", required = false, defaultValue = "0") int afterLine,
+            @RequestParam(value = "artifactId", required = false) String artifactId,
             HttpServletRequest request) {
         long actorId = requireActor(request);
         String role = requireRole(request);
-        return Result.success(ecosystemService.listRejects(runId, limit, actorId, role));
+        return Result.success(ecosystemService.listRejects(runId, limit, afterLine, artifactId, actorId, role));
     }
 
     @PostMapping("/runs/{runId}/rejects/replay")
@@ -59,13 +61,19 @@ public class EcosystemController {
         String role = requireRole(request);
         Map<String, Object> overrides = Collections.emptyMap();
         List<Map<String, Object>> patches = Collections.emptyList();
+        if (body != null && ((body.containsKey("overrides") && !(body.get("overrides") instanceof Map))
+                || (body.containsKey("patches") && !(body.get("patches") instanceof List))
+                || (body.containsKey("artifactId") && !(body.get("artifactId") instanceof String)))) {
+            throw new EtlFlowException("ETL_INVALID_ARGUMENT", 400);
+        }
         if (body != null && body.get("overrides") instanceof Map) {
             overrides = (Map<String, Object>) body.get("overrides");
         }
         if (body != null && body.get("patches") instanceof List) {
             patches = (List<Map<String, Object>>) body.get("patches");
         }
-        return Result.success(ecosystemService.replayRejects(runId, overrides, patches, actorId, role, idempotencyKey));
+        return Result.success(ecosystemService.replayRejects(runId, overrides, patches, actorId, role,
+                idempotencyKey, body == null ? null : (String) body.get("artifactId")));
     }
 
     @GetMapping("/runs/{runId}/rejects/receipts")
@@ -94,6 +102,10 @@ public class EcosystemController {
 
     @ExceptionHandler(EtlFlowException.class)
     public ResponseEntity<Result<?>> handleEtlError(EtlFlowException ex) {
+        if (ex.isReplayClaimBlocked()) {
+            return ResponseEntity.status(ex.getStatus()).body(new Result<>(ex.getStatus(), ex.getCode(),
+                    Collections.singletonMap("replayClaimed", false), "etl.error." + ex.getCode()));
+        }
         return ResponseEntity.status(ex.getStatus())
                 .body(Result.localizedFail(ex.getStatus(), ex.getCode(), "etl.error." + ex.getCode()));
     }

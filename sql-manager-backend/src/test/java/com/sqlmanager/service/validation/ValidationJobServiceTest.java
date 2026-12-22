@@ -158,6 +158,60 @@ class ValidationJobServiceTest {
     }
 
     @Test
+    void samplingUsesTargetPhysicalKeyEvenWhenItOnlyDiffersInCase() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement source = f.sourceKeepAlive.createStatement(); Statement target = f.targetKeepAlive.createStatement()) {
+                source.execute("CREATE TABLE sampled (id INT PRIMARY KEY, note VARCHAR(8))");
+                source.execute("INSERT INTO sampled VALUES (1, 'before'), (2, 'same')");
+                target.execute("CREATE TABLE sampled (id INT, \"ID\" INT PRIMARY KEY, note VARCHAR(8))");
+                target.execute("INSERT INTO sampled VALUES (10, 1, 'after'), (20, 2, 'same')");
+            }
+            f.task(1).setSrcTable("sampled");
+            f.task(1).setDestTable("sampled");
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 3));
+            assertEquals(0, response.getCode());
+            Long id = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            ValidationReportView view = f.service.detail(id);
+            assertEquals("SUCCEEDED", view.getStatus());
+            assertEquals(2, view.getResult());
+            assertEquals(1L, view.getDiffCount());
+            assertEquals("1", view.getDetails().get(0).get("pkValue"));
+            assertEquals("note", view.getDetails().get(0).get("column"));
+        }
+    }
+
+    @Test
+    void samplingChecksTheTypeOfTheMappedColumnNotACaseVariant() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement target = f.targetKeepAlive.createStatement()) {
+                target.execute("CREATE TABLE sampled (id CLOB, \"ID\" INT PRIMARY KEY, state VARCHAR(20))");
+                target.execute("INSERT INTO sampled VALUES ('not the key', 1, 'READY')");
+            }
+            f.task(1).setDestTable("sampled");
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 3));
+            assertEquals(0, response.getCode());
+            Long id = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            assertEquals(1, f.service.detail(id).getResult());
+        }
+    }
+
+    @Test
+    void samplingDoesNotAcceptUnsupportedOrAmbiguousTargetColumns() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement target = f.targetKeepAlive.createStatement()) {
+                target.execute("CREATE TABLE unsupported (id INT PRIMARY KEY, \"STATE\" VARCHAR(20), state CLOB)");
+                target.execute("CREATE TABLE ambiguous (id INT PRIMARY KEY, \"STATE\" VARCHAR(20), \"State\" VARCHAR(20))");
+            }
+            for (long taskId : Arrays.asList(1L, 2L)) {
+                f.task(taskId).setDestTable(taskId == 1 ? "unsupported" : "ambiguous");
+                Result<?> response = f.service.submit(taskId, Collections.singletonMap("checkType", 3));
+                assertEquals(422, response.getCode());
+                assertEquals("validation.unsupportedColumns", response.getMessageKey());
+            }
+        }
+    }
+
+    @Test
     void unsupportedRequestCannotOverridePersistedScopeOrSilentlySelectOneOfManyStrategies() throws Exception {
         try (Fixture f = new Fixture(true)) {
             assertEquals(400, f.service.submit(1L, Collections.singletonMap("whereCondition", "1=1")).getCode());

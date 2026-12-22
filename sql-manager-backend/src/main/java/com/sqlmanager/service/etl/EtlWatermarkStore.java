@@ -1,6 +1,8 @@
 package com.sqlmanager.service.etl;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -46,7 +48,9 @@ public class EtlWatermarkStore {
         this.jdbc = Objects.requireNonNull(jdbc);
         this.transactions = new TransactionTemplate(Objects.requireNonNull(transactionManager));
         this.transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-        this.json = Objects.requireNonNull(objectMapper);
+        this.json = Objects.requireNonNull(objectMapper).copy()
+                .enable(com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+                .setNodeFactory(com.fasterxml.jackson.databind.node.JsonNodeFactory.withExactBigDecimals(true));
         this.clock = Objects.requireNonNull(clock);
     }
 
@@ -60,7 +64,13 @@ public class EtlWatermarkStore {
                             "cursorHash", row.getString(2), "committedGeneration", row.getLong(3),
                             "committedRunId", row.getString(4), "committedAt", row.getTimestamp(5).toInstant().toString(),
                             "stateVersion", row.getInt(6)), identity(flowId, versionId, sourceNodeId));
-            return rows.isEmpty() ? null : rows.get(0);
+            if (rows.isEmpty()) return null;
+            Map<String, Object> row = rows.get(0);
+            if (!Integer.valueOf(STATE_VERSION).equals(row.get("stateVersion"))
+                    || !hash((String) row.get("cursorJson")).equals(row.get("cursorHash"))) {
+                throw error("ETL_WATERMARK_STALE", 503);
+            }
+            return row;
         } catch (DataAccessException unavailable) {
             throw error("ETL_WATERMARK_STALE", 503);
         }
@@ -73,6 +83,31 @@ public class EtlWatermarkStore {
     public Map<String, Object> advance(String flowId, String versionId, String sourceNodeId,
                                        String expectedHash, long expectedGeneration, String runId, long runGeneration,
                                        List<String> columns, List<String> typeTags, List<Object> values) {
+        return persist(flowId, versionId, sourceNodeId, expectedHash, expectedGeneration, runId, runGeneration,
+                columns, typeTags, values, null);
+    }
+
+    /** Obtain proof outside the ledger transaction. Its old and new cursor bytes are checked again under lock. */
+    Map<String, Object> advanceText(String flowId, String versionId, String sourceNodeId,
+                                    String expectedHash, long expectedGeneration, String runId, long runGeneration,
+                                    List<String> columns, List<String> typeTags, List<Object> values,
+                                    EtlJdbcCompiler compiler, JsonNode source) {
+        String next = cursor(columns, typeTags, values);
+        Map<String, Object> prior = load(flowId, versionId, sourceNodeId);
+        if (prior == null || !Objects.equals(expectedHash, prior.get("cursorHash"))
+                || !typeTags.contains("STRING") || !sourceNodeId.equals(source.path("nodeId").textValue())) {
+            throw error("ETL_WATERMARK_CONFLICT", 409);
+        }
+        if (!compiler.increasingCursor(source, forWorker((JsonNode) prior.get("cursor")), parse(next))) {
+            throw error("ETL_WATERMARK_STALE", 409);
+        }
+        return persist(flowId, versionId, sourceNodeId, expectedHash, expectedGeneration, runId, runGeneration,
+                columns, typeTags, values, next);
+    }
+
+    private Map<String, Object> persist(String flowId, String versionId, String sourceNodeId,
+                                        String expectedHash, long expectedGeneration, String runId, long runGeneration,
+                                        List<String> columns, List<String> typeTags, List<Object> values, String sourceCheckedCursor) {
         if (runGeneration < 1L || runId == null || runId.isEmpty()
                 || columns == null || typeTags == null || values == null
                 || columns.isEmpty() || columns.size() != typeTags.size() || columns.size() != values.size()) {
@@ -90,6 +125,7 @@ public class EtlWatermarkStore {
                             "committedAt", row.getTimestamp(5).toInstant().toString()), id);
             Timestamp now = Timestamp.from(clock.instant());
             if (rows.isEmpty()) {
+                if (expectedGeneration != 0L) throw error("ETL_WATERMARK_CONFLICT", 409);
                 jdbc.update("INSERT INTO t_etl_watermark (id,flow_id,version_id,source_node_id,state_version,"
                                 + "cursor_json,cursor_hash,committed_generation,committed_run_id,committed_at,"
                                 + "create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -100,13 +136,15 @@ public class EtlWatermarkStore {
             Map<String, Object> existing = rows.get(0);
             String oldHash = (String) existing.get("cursorHash");
             long oldGeneration = ((Number) existing.get("committedGeneration")).longValue();
-            if (!oldHash.equals(expectedHash) || oldGeneration != expectedGeneration) {
+            if (!oldHash.equals(expectedHash) || oldGeneration != expectedGeneration
+                    || !oldHash.equals(hash((String) existing.get("cursorJson")))) {
                 throw error("ETL_WATERMARK_CONFLICT", 409);
             }
             if (newHash.equals(oldHash) && runId.equals(existing.get("committedRunId"))) {
                 return row(id);
             }
-            if (compare(values, parseValues((String) existing.get("cursorJson")), typeTags) <= 0) {
+            if (sourceCheckedCursor != null ? !sourceCheckedCursor.equals(cursorJson)
+                    : compare(values, parseValues((String) existing.get("cursorJson")), typeTags) <= 0) {
                 throw error("ETL_WATERMARK_STALE", 409);
             }
             int changed = jdbc.update("UPDATE t_etl_watermark SET cursor_json=?,cursor_hash=?,"
@@ -166,7 +204,26 @@ public class EtlWatermarkStore {
         if ("INT64".equals(tag) || "DECIMAL".equals(tag)) {
             return new BigDecimal(left.toString()).compareTo(new BigDecimal(right.toString()));
         }
+        // ISO instants with and without a fractional part and base64 strings do not sort
+        // like their underlying database values. Compare the decoded values, not the wire text.
+        try {
+            if ("INSTANT".equals(tag)) return Instant.parse(left.toString()).compareTo(Instant.parse(right.toString()));
+            if ("BINARY".equals(tag)) {
+                byte[] a = binary(left), b = binary(right);
+                for (int i = 0; i < Math.min(a.length, b.length); i++) {
+                    int cmp = Integer.compare(a[i] & 0xff, b[i] & 0xff);
+                    if (cmp != 0) return cmp;
+                }
+                return Integer.compare(a.length, b.length);
+            }
+        } catch (java.time.DateTimeException | IllegalArgumentException invalid) {
+            throw error("ETL_WATERMARK_KEY_UNSUPPORTED", 422);
+        }
         return left.toString().compareTo(right.toString());
+    }
+
+    private static byte[] binary(Object value) {
+        return value instanceof byte[] ? (byte[]) value : java.util.Base64.getDecoder().decode(value.toString());
     }
 
     private Map<String, Object> row(String id) {
@@ -177,6 +234,20 @@ public class EtlWatermarkStore {
                         "committedRunId", result.getString(9), "committedAt", result.getTimestamp(10).toInstant().toString(),
                         "stateVersion", result.getInt(5)), id);
         return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /** Older supervisors persisted JSON booleans as text. Never rewrite the bytes that back the CAS. */
+    static JsonNode forWorker(JsonNode persisted) {
+        JsonNode copy = persisted.deepCopy();
+        if (copy.path("values").isArray()) {
+            ArrayNode values = (ArrayNode) copy.get("values");
+            for (int i = 0; i < values.size(); i++) {
+                if (!"BOOLEAN".equals(copy.path("typeTags").path(i).textValue())) continue;
+                String text = values.get(i).textValue();
+                if ("true".equals(text) || "false".equals(text)) values.set(i, Boolean.valueOf(text));
+            }
+        }
+        return copy;
     }
 
     private List<Object> parseValues(String cursorJson) {

@@ -87,6 +87,32 @@ class EtlWorkerProtocolTest {
         assertNull(assertDoesNotThrow(() -> protocol().read(new ByteArrayInputStream(new byte[0]))));
     }
 
+    private static EtlWorkerProtocol incremental() {
+        return new EtlWorkerProtocol(RUN, 2L, HASH, NONCE, null, 0, null, true);
+    }
+
+    @Test void successfulEmptyIncrementHasNoNewCursor() throws Exception {
+        ObjectNode empty = result("SUCCEEDED", "NONE", "COMMITTED").put("readRows", 0).put("batchedRows", 0);
+        assertFalse(incremental().read(input(empty.toString())).has("watermark"));
+        assertThrows(IOException.class, () -> incremental().read(input(empty.putNull("watermark").toString())));
+    }
+
+    @Test void failedIncrementDoesNotRequireACursor() throws Exception {
+        ObjectNode failed = result("FAILED", "READ_FAILED", "ROLLED_BACK");
+        assertFalse(incremental().read(input(failed.toString())).has("watermark"));
+    }
+
+    @Test void nonemptyIncrementStillRequiresCursorEvenAfterFiltering() throws Exception {
+        ObjectNode filtered = result("SUCCEEDED", "NONE", "COMMITTED").put("batchedRows", 0);
+        assertThrows(IOException.class, () -> incremental().read(input(filtered.toString())));
+        ObjectNode cursor = filtered.putObject("watermark");
+        cursor.putArray("cols").add("id");
+        cursor.putArray("typeTags").add("INT64");
+        cursor.putArray("values").add(3);
+        assertEquals(3, incremental().read(input(filtered.toString())).at("/watermark/values/0").asInt());
+        assertThrows(IOException.class, () -> protocol().read(input(filtered.toString())));
+    }
+
     @Test void validatesResultStatusCodeTargetAndCountersTogether() throws Exception {
         ObjectNode success = result("SUCCEEDED", "NONE", "COMMITTED");
         assertNotNull(protocol().read(input(success.toString())));

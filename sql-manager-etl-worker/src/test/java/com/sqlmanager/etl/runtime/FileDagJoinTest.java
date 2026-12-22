@@ -109,6 +109,42 @@ class FileDagJoinTest {
         assertEquals(FailureCode.JOIN_CARDINALITY_EXCEEDED, failure.code());
     }
 
+    @Test void leftCountsAllOutputsIncludingMissesAndNullKeysBeforeSecondDelivery() throws Exception {
+        ArrayNode nullableLeft = fields(intField("id", true), decimalField("amount", false, 30, 8));
+        TypedRecord hit = row(nullableLeft, 1L, BigDecimal.ONE);
+        TypedRecord miss = row(nullableLeft, 2L, BigDecimal.ONE);
+        TypedRecord noKey = row(nullableLeft, null, BigDecimal.ONE);
+        List<TypedRecord> right = List.of(row(RIGHT, 1L, "match"));
+        for (List<TypedRecord> pair : List.of(List.of(miss, miss), List.of(hit, miss), List.of(miss, hit),
+                List.of(noKey, noKey), List.of(hit, noKey), List.of(noKey, hit))) {
+            NodeMetrics metrics = new NodeMetrics();
+            DagOperatorFailure failure = assertThrows(DagOperatorFailure.class,
+                    () -> run(fixture("LEFT", 1, null, null, nullableLeft), pair, right, metrics));
+            assertEquals(FailureCode.JOIN_CARDINALITY_EXCEEDED, failure.code());
+            assertEquals(2, count(metrics, "jn").input());
+            assertEquals(1, count(metrics, "jn").output());
+        }
+        List<TypedRecord> inner = run(fixture("INNER", 1, null, null, nullableLeft),
+                List.of(noKey, miss, hit, miss), right, null);
+        assertEquals(1, inner.size());
+        assertEquals("match", inner.getFirst().get("user_name"));
+    }
+
+    @Test void leftReservesWholeFanoutAfterOnePaddedRow() throws Exception {
+        List<TypedRecord> left = List.of(row(LEFT, 9L, BigDecimal.ONE), row(LEFT, 1L, BigDecimal.ONE));
+        List<TypedRecord> right = List.of(row(RIGHT, 1L, "first"), row(RIGHT, 1L, "second"));
+        NodeMetrics metrics = new NodeMetrics();
+        DagOperatorFailure failure = assertThrows(DagOperatorFailure.class,
+                () -> run(fixture("LEFT", 2, null, null), left, right, metrics));
+        assertEquals(FailureCode.JOIN_CARDINALITY_EXCEEDED, failure.code());
+        assertEquals(1, count(metrics, "jn").output());
+        List<TypedRecord> exact = run(fixture("LEFT", 3, null, null), left, right, null);
+        assertEquals(3, exact.size());
+        assertNull(exact.getFirst().get("user_name"));
+        assertEquals("first", exact.get(1).get("user_name"));
+        assertEquals("second", exact.get(2).get("user_name"));
+    }
+
     @Test void item20RightByteBudgetOverflowFails() throws Exception {
         ObjectNode frame = fixture("INNER", null, 1024, null);
         DagOperatorFailure failure = assertThrows(DagOperatorFailure.class,

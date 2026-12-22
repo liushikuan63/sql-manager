@@ -163,17 +163,40 @@ final class JdbcMetadata {
     }
 
     static void result(ResultSetMetaData metadata, List<JdbcColumn> columns) throws SQLException, JdbcProblem {
+        // Query snapshots come from ResultSetMetaData itself, not DatabaseMetaData.getColumns.
+        result(metadata, columns, null);
+    }
+
+    static void result(ResultSetMetaData metadata, List<JdbcColumn> columns, JdbcDialect tableDialect)
+            throws SQLException, JdbcProblem {
         if (metadata.getColumnCount() != columns.size()) throw new JdbcProblem(FailureCode.SCHEMA_DRIFT);
         for (int index = 0; index < columns.size(); index++) {
             JdbcColumn column = columns.get(index);
             int i = index + 1;
             if (!column.name().equals(metadata.getColumnLabel(i)) || column.jdbcType() != metadata.getColumnType(i)
-                    || !column.databaseTypeName().equalsIgnoreCase(metadata.getColumnTypeName(i))
+                    || !resultTypeMatches(metadata, i, column, tableDialect)
                     || column.precision() != metadata.getPrecision(i) || column.scale() != metadata.getScale(i)
                     || (column.nullable() ? ResultSetMetaData.columnNullable : ResultSetMetaData.columnNoNulls) != metadata.isNullable(i)) {
                 throw new JdbcProblem(FailureCode.SCHEMA_DRIFT);
             }
         }
+    }
+
+    private static boolean resultTypeMatches(ResultSetMetaData metadata, int i, JdbcColumn column,
+                                             JdbcDialect tableDialect) throws SQLException {
+        String type = metadata.getColumnTypeName(i);
+        String frozen = column.databaseTypeName();
+        if (frozen.equalsIgnoreCase(type)) return true;
+        // pgjdbc 42.7.1 keeps IDENTITY's intN in getColumns but reports a serial alias for
+        // the same auto-increment result column. Never normalize the physical table snapshot.
+        if (tableDialect != JdbcDialect.POSTGRESQL16 || !column.identity() || column.nullable()
+                || column.scale() != 0 || !metadata.isAutoIncrement(i)) return false;
+        return switch (column.jdbcType()) {
+            case Types.SMALLINT -> column.precision() == 5 && frozen.equals("int2") && "smallserial".equals(type);
+            case Types.INTEGER -> column.precision() == 10 && frozen.equals("int4") && "serial".equals(type);
+            case Types.BIGINT -> column.precision() == 19 && frozen.equals("int8") && "bigserial".equals(type);
+            default -> false;
+        };
     }
 
     private static String pattern(String name, String escape) throws JdbcProblem {

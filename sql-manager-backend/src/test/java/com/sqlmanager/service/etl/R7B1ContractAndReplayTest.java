@@ -20,6 +20,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -86,13 +87,14 @@ class R7B1ContractAndReplayTest {
         service.setPatchedReplayTargetWriter((parentId, patchedRows) -> patchedRows.size());
         ObjectNode obs = MAPPER.createObjectNode();
         obs.put("status", "CONFIRMED");
-        obs.putObject("artifact").put("artifactId", "art-001");
+        obs.putObject("artifact").put("artifactId", "art-001").put("rowCount", 1);
         when(accessService.read("run-durable-1", 1L, "ADMIN")).thenReturn(obs);
 
         String ndjson = "{\"id\":1,\"amount\":\"bad\",\"_rejectReason\":\"TYPE_MISMATCH\"}\n";
-        when(accessService.open("run-durable-1", "art-001", 1L, "ADMIN")).thenAnswer(inv ->
+        when(accessService.openPage(org.mockito.Mockito.eq("run-durable-1"), org.mockito.Mockito.eq("art-001"),
+                org.mockito.Mockito.eq(1L), org.mockito.Mockito.eq("ADMIN"), org.mockito.Mockito.eq(0), org.mockito.Mockito.anyInt())).thenAnswer(inv ->
                 new EtlRejectArtifactAccessService.Download(
-                        MAPPER.createObjectNode().put("artifactId", "art-001"),
+                        (ObjectNode) obs.get("artifact"),
                         new ByteArrayInputStream(ndjson.getBytes(StandardCharsets.UTF_8))));
         service.setRejectArtifactAccessService(accessService);
 
@@ -114,8 +116,9 @@ class R7B1ContractAndReplayTest {
                 "run-durable-1", Collections.<String, Object>singletonMap("amount", 100), null, 1L, "ADMIN", "idem-r7b1");
         assertEquals("PATCHED_REPLAY", replay.get("mode"));
         assertEquals(1, replay.get("replayed"));
-        assertNotNull(replay.get("patchedArtifactPath"));
-        assertTrue(Files.exists(java.nio.file.Paths.get(String.valueOf(replay.get("patchedArtifactPath")))));
+        assertFalse(replay.containsKey("patchedArtifactPath"));
+        assertFalse(replay.containsKey("samplePatched"));
+        assertFalse(Files.exists(tempDir.resolve(replay.get("replayReceiptId") + ".patched.ndjson")));
         assertEquals("SUCCEEDED", replay.get("status"));
         assertEquals(Boolean.FALSE, replay.get("realRunTriggered"));
         assertNotNull(replay.get("replayReceiptId"));

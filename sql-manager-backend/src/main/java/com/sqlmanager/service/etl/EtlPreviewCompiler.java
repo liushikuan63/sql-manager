@@ -99,7 +99,8 @@ public class EtlPreviewCompiler {
             if ("DAG".equals(mode)) {
                 report.put("capability", EtlDagPlanner.capability(validated));
             } else if ("CHAIN".equals(mode)) {
-                report.put("capability", EtlChainPlanner.capability(validated));
+                report.put("capability", EtlRejectSnapshotContract.applies(validated)
+                        ? EtlRejectSnapshotContract.capability(validated) : EtlChainPlanner.capability(validated));
             }
             ArrayNode nodeIds = report.putArray("nodeIds");
             for (JsonNode node : nodes) {

@@ -20,6 +20,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.stubbing.Answer;
 import org.slf4j.LoggerFactory;
 
 import java.io.BufferedReader;
@@ -212,7 +213,7 @@ class EtlRunServiceFileTest {
             fixture.disconnectAfterMayWrite = true;
             fixture.launch();
             fixture.await("COMMIT_OUTCOME_UNKNOWN");
-            verify(fixture.store, never()).transitionRun(eq(RUN), anyLong(), anyString(), eq("FAILED"), any());
+            fixture.assertWorkerExitAfterMayWrite();
         }
     }
 
@@ -437,12 +438,7 @@ class EtlRunServiceFileTest {
             fixture.disconnectAfterMayWrite = true;
             fixture.launch();
             fixture.await("COMMIT_OUTCOME_UNKNOWN");
-            verify(fixture.store).transitionRun(RUN, 2L, "RUNNING", "COMMIT_OUTCOME_UNKNOWN", EtlFlowStore.OutcomeEvidence.NONE);
-            verify(fixture.store, never()).transitionRun(eq(RUN), anyLong(), anyString(), anyString(),
-                    eq(EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED));
-            verify(fixture.store, never()).transitionRun(eq(RUN), anyLong(), anyString(), anyString(),
-                    eq(EtlFlowStore.OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED));
-            assertEquals("ACKNOWLEDGED", fixture.child.get().acknowledgements.get(0).path("decision").textValue());
+            fixture.assertWorkerExitAfterMayWrite();
         }
     }
 
@@ -588,11 +584,12 @@ class EtlRunServiceFileTest {
                 ((Runnable) invocation.getArgument(5)).run();
                 return new HashMap<>(state.get());
             });
-            when(store.transitionRun(eq(RUN), anyLong(), anyString(), anyString(), any())).thenAnswer(invocation -> {
+            Answer<Map<String, Object>> transition = invocation -> {
                 synchronized (state) {
                     Map<String, Object> current = state.get();
                     if (!current.get("status").equals(invocation.getArgument(2))
-                            || ((Number) current.get("executionGeneration")).longValue() != (Long) invocation.getArgument(1)) {
+                            || ((Number) current.get("executionGeneration")).longValue() != (Long) invocation.getArgument(1)
+                            || (invocation.getArguments().length == 7 && !current.get("snapshotHash").equals(invocation.getArgument(5)))) {
                         throw new EtlFlowException("ETL_STATE_CONFLICT", 409);
                     }
                     Map<String, Object> next = new HashMap<>(current);
@@ -603,7 +600,10 @@ class EtlRunServiceFileTest {
                     if (names("SUCCEEDED", "FAILED", "CANCELLED", "COMMIT_OUTCOME_UNKNOWN").contains(status)) terminal.countDown();
                     return new HashMap<>(next);
                 }
-            });
+            };
+            when(store.transitionRun(eq(RUN), anyLong(), anyString(), anyString(), any())).thenAnswer(transition);
+            when(store.transitionRun(eq(RUN), anyLong(), anyString(), anyString(), any(), anyString(),
+                    any(EtlRunSession.SupervisorStop.class))).thenAnswer(transition);
             when(sources.selectById(2L)).thenReturn(sink);
             when(sources.selectById(1L)).thenReturn(jdbcSource);
             when(cipher.decrypt("synthetic-encrypted-2")).thenReturn(PASSWORD);
@@ -746,6 +746,20 @@ class EtlRunServiceFileTest {
             assertTrue(terminal.await(5, TimeUnit.SECONDS));
             if (child.get() != null) child.get().awaitScript();
             assertEquals(status, state.get().get("status"));
+        }
+        void assertWorkerExitAfterMayWrite() {
+            assertEquals(1, child.get().acknowledgements.size());
+            assertEquals("ACKNOWLEDGED", child.get().acknowledgements.get(0).path("decision").textValue());
+            verify(store).transitionRun(RUN, 2L, "RUNNING", "COMMIT_OUTCOME_UNKNOWN", EtlFlowStore.OutcomeEvidence.NONE,
+                    (String) version.get("snapshotHash"), EtlRunSession.SupervisorStop.WORKER_EXITED);
+            verify(store, times(1)).transitionRun(eq(RUN), anyLong(), anyString(), anyString(), any(), any(), any());
+            verify(store, never()).transitionRun(eq(RUN), anyLong(), anyString(), eq("FAILED"), any(), any(), any());
+            verify(store, never()).transitionRun(eq(RUN), anyLong(), anyString(), eq("FAILED"), any());
+            verify(store, never()).transitionRun(eq(RUN), anyLong(), anyString(), eq("COMMIT_OUTCOME_UNKNOWN"), any());
+            verify(store, never()).transitionRun(eq(RUN), anyLong(), anyString(), anyString(),
+                    eq(EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED));
+            verify(store, never()).transitionRun(eq(RUN), anyLong(), anyString(), anyString(),
+                    eq(EtlFlowStore.OutcomeEvidence.PRE_COMMIT_ROLLBACK_CONFIRMED));
         }
         void assertNoWorkerOrCredentials() throws Exception {
             verify(service, never()).startWorker(any(String[].class));

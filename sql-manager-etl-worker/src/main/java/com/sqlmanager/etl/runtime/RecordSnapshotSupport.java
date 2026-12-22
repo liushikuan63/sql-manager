@@ -88,6 +88,11 @@ final class RecordSnapshotSupport {
 
     static List<JdbcBatchPlan.Mapping> mappings(List<FieldSpec> fields, SnapshotPlan.FrozenTable sink,
                                                ArrayNode mappings) throws IOException {
+        return mappings(fields, sink, mappings, null);
+    }
+
+    static List<JdbcBatchPlan.Mapping> mappings(List<FieldSpec> fields, SnapshotPlan.FrozenTable sink,
+                                               ArrayNode mappings, RejectFileOutputSnapshotPlan.AcceptedRows accepted) throws IOException {
         Map<String, FieldSpec> source = new LinkedHashMap<>();
         fields.forEach(spec -> source.put(spec.field.name(), spec));
         Set<String> targets = new HashSet<>();
@@ -100,8 +105,9 @@ final class RecordSnapshotSupport {
             JsonNode dst = sink.columns.get(to);
             if (spec == null || dst == null || !targets.add(to) || dst.get("generated").booleanValue()
                     || dst.get("unsigned").booleanValue() || !SnapshotPlan.supported(dst, sink.jdbc.dialect())
-                    || !spec.field.type().name().equals(dst.get("type").textValue())
-                    || spec.field.nullable() && !dst.get("nullable").booleanValue()) throw WorkerJson.invalid();
+                    || !spec.field.type().name().equals(dst.get("type").textValue())) throw WorkerJson.invalid();
+            if (spec.field.nullable() && !dst.get("nullable").booleanValue()
+                    && (accepted == null || !accepted.provesNonNull(from, to))) throw WorkerJson.invalid();
             int precision = dst.get("precision").intValue();
             int scale = dst.get("scale").intValue();
             switch (spec.field.type()) {
@@ -133,12 +139,14 @@ final class RecordSnapshotSupport {
 
     record Budgets(JdbcBudgets budgets, RecordJdbcPlan.WriteMode writeMode) { }
 
-    static JdbcBudgets budgets(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config) throws IOException {
-        return budgetsAndMode(budget, sink, config).budgets();
+    static JdbcBudgets budgets(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config,
+                               List<JdbcBatchPlan.Mapping> mappings) throws IOException {
+        return budgetsAndMode(budget, sink, config, mappings).budgets();
     }
 
-    static Budgets budgetsAndMode(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config) throws IOException {
-        WorkerJson.fieldsWithBinding(budget, "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+    static Budgets budgetsAndMode(JsonNode budget, SnapshotPlan.FrozenTable sink, JsonNode config,
+                                  List<JdbcBatchPlan.Mapping> mappings) throws IOException {
+        JdbcSinkContract.checkBudget(budget, sink, config, mappings);
         String mode = WorkerJson.text(budget, "writeMode", 16, false);
         RecordJdbcPlan.WriteMode writeMode = switch (mode) {
             case "INSERT" -> RecordJdbcPlan.WriteMode.INSERT;

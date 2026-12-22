@@ -63,6 +63,10 @@ public class EtlRunService {
     private final EtlRejectArtifactStore rejected;
     private final EtlHttpPolicy httpPolicy;
     private final EtlAdmissionGuard admission;
+    private EtlJdbcCompiler tableCompiler;
+
+    @Autowired
+    public void setTableCompiler(EtlJdbcCompiler value) { this.tableCompiler = value; }
     private final DataSourceMapper dataSources;
     private final DataSourcePasswordCipher cipher;
     private volatile com.sqlmanager.common.security.DataSourceCredentialResolver credentialResolver;
@@ -91,11 +95,12 @@ public class EtlRunService {
         return snap;
     }
     private final ScheduledExecutorService deadlines = Executors.newSingleThreadScheduledExecutor(daemonThreads("etl-deadline-"));
+    // Best-effort log/reconciliation only. Terminal alerts use EtlAlertDispatcher's durable queue.
     private final ThreadPoolExecutor postRunNotifier = new ThreadPoolExecutor(
             1, 2, 30L, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(64),
             daemonThreads("etl-post-run-"),
-            new ThreadPoolExecutor.DiscardOldestPolicy());
+            new ThreadPoolExecutor.AbortPolicy());
     private final SecureRandom random = new SecureRandom();
     private final Object lifecycle = new Object();
     private volatile boolean recovered;
@@ -110,8 +115,7 @@ public class EtlRunService {
     public void setDriverStore(com.sqlmanager.common.driver.JdbcDriverStore driverStore) {
         this.driverStore = driverStore;
     }
-    /** P6: optional alert center & observability hooks; failures never block run teardown. */
-    private com.sqlmanager.service.alert.AlertCenterService alertCenterService;
+    /** P6: optional observability hooks; failures never block run teardown. */
     private com.sqlmanager.service.observability.ObservabilityService observabilityService;
     /** R8-B12: optional post-run automatic reconciliation persisted in t_etl_reconcile_report. */
     private EtlReconcileService reconcileService;
@@ -218,9 +222,6 @@ public class EtlRunService {
     public void setEvidenceService(EtlRunEvidenceService value) { this.evidence = value; }
 
     @Autowired(required = false)
-    public void setAlertCenterService(com.sqlmanager.service.alert.AlertCenterService value) { this.alertCenterService = value; }
-
-    @Autowired(required = false)
     public void setObservabilityService(com.sqlmanager.service.observability.ObservabilityService value) { this.observabilityService = value; }
 
     @Autowired(required = false)
@@ -284,6 +285,11 @@ public class EtlRunService {
         JsonNode snapshot = (JsonNode) store.getVersion(flowId, versionId).get("snapshot");
         if (snapshot == null) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         ObjectNode resolved = EtlParameterContract.resolve(snapshot.get("definition"), overrides);
+        return admitRun(actorId, flowId, versionId, idempotencyKey, snapshot, resolved, null);
+    }
+
+    private Map<String, Object> admitRun(long actorId, String flowId, String versionId, String idempotencyKey,
+                                         JsonNode snapshot, ObjectNode resolved, String rerunOf) {
         if (EtlJdbcCompiler.queryChainCapability(snapshot.path("capabilityVersion").asText())
                 && snapshot.at("/plan/source/parameterSchema").size() != (resolved == null ? 0 : resolved.size())) {
             throw failure("ETL_PARAMETER_REQUIRED", 422);
@@ -291,8 +297,7 @@ public class EtlRunService {
         EtlFlowStore.ResolvedParameters parameters = resolved == null ? null
                 : new EtlFlowStore.ResolvedParameters(resolved, EtlParameterContract.hash(resolved));
         return admission.admitRun(() -> {
-            Map<String, Object> accepted = store.createRun(actorId, flowId, versionId, idempotencyKey,
-                    parameters, () -> {
+            Runnable beforeNewRun = () -> {
                 admission.checkNewRun();
                 if (EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText())) {
                     if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
@@ -308,16 +313,17 @@ public class EtlRunService {
                     artifacts.checkReady(snapshot);
                 }
                 if (closing || workers.getQueue().remainingCapacity() == 0) throw failure("ETL_WORKER_CAPACITY", 503);
-            });
-            return scheduleAccepted(accepted);
+            };
+            Map<String, Object> accepted = rerunOf == null
+                    ? store.createRun(actorId, flowId, versionId, idempotencyKey, parameters, beforeNewRun)
+                    : store.createRerun(actorId, flowId, versionId, idempotencyKey, parameters, beforeNewRun, rerunOf);
+            return scheduleAccepted(accepted, rerunOf);
         });
     }
 
     /**
-     * EXP-12B rerun: a new run through the existing admission path, bound to the original run's
-
-     * frozen version, snapshot hash and parameter hash. The link row is written only after createRun
-     * committed; a failed link cancels the new run instead of leaving an unbound run behind.
+     * EXP-12B: validate the frozen identity before admission. The store commits the child and its
+     * link together before the run can enter the worker queue.
      */
     public Map<String, Object> rerun(long actorId, String runId, String idempotencyKey) {
         if (!recovered || closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
@@ -344,32 +350,18 @@ public class EtlRunService {
         if (!Objects.equals(snapshotHash, version.get("snapshotHash"))) {
             throw failure("ETL_RUN_RERUN_CONFLICT", 409);
         }
-        if (parameters != null) {
-            ObjectNode resolved;
-            try {
-                resolved = EtlParameterContract.resolve(((JsonNode) version.get("snapshot")).get("definition"), parameters);
-            } catch (RuntimeException invalid) {
-                throw failure("ETL_RUN_RERUN_CONFLICT", 409);
-            }
-            if (resolved == null || !EtlParameterContract.hash(resolved).equals(parametersHash)) {
-                throw failure("ETL_RUN_RERUN_CONFLICT", 409);
-            }
-        } else if (parametersHash != null) {
+        JsonNode snapshot = (JsonNode) version.get("snapshot");
+        ObjectNode resolved;
+        try {
+            resolved = EtlParameterContract.resolve(snapshot.get("definition"), parameters);
+        } catch (RuntimeException invalid) {
             throw failure("ETL_RUN_RERUN_CONFLICT", 409);
         }
-
-        Map<String, Object> accepted = createRun(actorId, flowId, versionId, idempotencyKey, parameters);
-        String newRunId = accepted == null ? null : (String) accepted.get("id");
-        if (newRunId == null || newRunId.isEmpty()) throw failure("ETL_STORE_UNAVAILABLE", 503);
-        try {
-            store.writeRerunLink(newRunId, runId, versionId, snapshotHash, parametersHash, actorId);
-        } catch (RuntimeException linkFailure) {
-            try { cancel(newRunId); } catch (RuntimeException compensation) { /* residual risk documented */ }
-            throw failure("ETL_STORE_UNAVAILABLE", 503);
+        if ((parameters == null) != (resolved == null)
+                || !Objects.equals(parametersHash, resolved == null ? null : EtlParameterContract.hash(resolved))) {
+            throw failure("ETL_RUN_RERUN_CONFLICT", 409);
         }
-        Map<String, Object> result = new LinkedHashMap<>(accepted);
-        result.put("rerunOfRunId", runId);
-        return result;
+        return admitRun(actorId, flowId, versionId, idempotencyKey, snapshot, resolved, (String) original.get("id"));
     }
 
     /** EXP-16C: durable UNKNOWN recovery link; run creation and link CAS are owned by EtlFlowStore. */
@@ -389,18 +381,22 @@ public class EtlRunService {
                 Map<String, Object> current = store.getRun((String) accepted.get("newRunId"));
                 accepted = new LinkedHashMap<>(accepted);
                 accepted.put("newRunStatus", current.get("status"));
-                scheduleAccepted(current);
+                scheduleAccepted(current, null);
             }
             return accepted;
         });
         return result;
     }
 
-    private Map<String, Object> scheduleAccepted(Map<String, Object> accepted) {
+    private Map<String, Object> scheduleAccepted(Map<String, Object> accepted, String rerunOf) {
         String id = (String) accepted.get("newRunId");
         if (id == null) id = (String) accepted.get("id");
         if (id == null) throw failure("ETL_STORE_UNAVAILABLE", 503);
         Map<String, Object> current = store.getRun(id);
+        if (rerunOf != null && (!rerunOf.equals(accepted.get("rerunOfRunId"))
+                || !rerunOf.equals(current.get("rerunOfRunId")))) {
+            throw failure("ETL_RUN_RERUN_CONFLICT", 409);
+        }
         if (!"QUEUED".equals(current.get("status"))) return accepted;
         Execution execution = new Execution(id);
         if (active.putIfAbsent(id, execution) == null) {
@@ -456,7 +452,8 @@ public class EtlRunService {
                     || !hash.equals(EtlJdbcCompiler.hash(EtlGraphContract.canonical(snapshot).toString()))) {
                 throw failure("ETL_SNAPSHOT_CORRUPT", 503);
             }
-            baselineEvidence(execution.runId);
+            boolean prepareTables = EtlTargetPlans.automatic(snapshot);
+            if (!prepareTables) baselineEvidence(execution.runId);
             String nonce = nonce();
             boolean reject = EtlRejectSnapshotContract.supports(snapshot.path("capabilityVersion").asText());
             execution.generation = generation(run);
@@ -465,6 +462,19 @@ public class EtlRunService {
             session = new EtlRunSession(store, admission, gate, execution.runId, generation(run), hash, nonce, snapshot, artifacts, rejected);
             ObjectNode start = start(run, snapshot, nonce);
             String[] command = installation();
+            if (prepareTables) {
+                if (tableCompiler == null) throw failure("ETL_TABLE_CREATION_UNSUPPORTED", 422);
+                // The target lease is already durable. Recheck it, the scheduler's current authority
+                // and cancellation immediately before every statement, not just at admission.
+                tableCompiler.prepareTargets(snapshot, store::resolveSubflow, start.has("watermark"), () -> {
+                    if (closing || Thread.currentThread().isInterrupted()) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
+                    admission.checkWorkerMayWrite();
+                    store.checkTablePreparationLease(execution.runId, generation(run), hash);
+                    store.authorizeTableConnections((String) run.get("flowId"), ((Number) run.get("createBy")).longValue(),
+                            snapshot.get("connections"));
+                }, (nodeId, state) -> store.recordTablePreparation(execution.runId, generation(run), hash, nodeId, state));
+                baselineEvidence(execution.runId);
+            }
             Process process;
             synchronized (lifecycle) {
                 if (closing) throw failure("ETL_RUNTIME_UNAVAILABLE", 503);
@@ -495,8 +505,29 @@ public class EtlRunService {
                     || EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(snapshot.path("capabilityVersion").asText());
             long maxTimeout = multiSinkRun ? 4830L : 600L;
             if (timeout < 1 || timeout > maxTimeout) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
-            deadline = deadlines.schedule(process::destroyForcibly, timeout + 30L, TimeUnit.SECONDS);
-            BufferedInputStream workerInput = new BufferedInputStream(process.getInputStream());
+            deadline = deadlines.schedule(() -> {
+                synchronized (execution) {
+                    if (closing || execution.stopping || !process.isAlive()) return;
+                    // Publish the winner before killing the child: the kill itself can trigger EOF.
+                    execution.hardDeadline = true;
+                }
+                process.destroyForcibly();
+            }, timeout + 30L, TimeUnit.SECONDS);
+            BufferedInputStream workerInput = new BufferedInputStream(process.getInputStream()) {
+                @Override public int read() throws IOException { return observed(super.read()); }
+                @Override public int read(byte[] b, int off, int len) throws IOException {
+                    return observed(super.read(b, off, len));
+                }
+                private int observed(int count) {
+                    if (count < 0) {
+                        synchronized (execution) {
+                            execution.workerEof = true;
+                            execution.stopping = true;
+                        }
+                    }
+                    return count;
+                }
+            };
             ObjectNode protectedStart = null;
             try {
                 EtlWorkerProtocol.Handshake handshake = EtlWorkerProtocol.readHandshake(workerInput, true, reject);
@@ -536,13 +567,14 @@ public class EtlRunService {
             process.getOutputStream().close();
             if (!process.waitFor(10L, TimeUnit.SECONDS)) stopWorker(execution);
         } catch (Exception unsafe) {
+            EtlRunSession.SupervisorStop cause = stopCause(execution, unsafe);
             stopWorker(execution);
-            reconcileWorkerStopped(execution.runId, session);
+            reconcileWorkerStopped(execution.runId, session, cause);
             if (unsafe instanceof InterruptedException) Thread.currentThread().interrupt();
         } catch (Error unsafe) {
             try {
                 stopWorker(execution);
-                reconcileWorkerStopped(execution.runId, session);
+                reconcileWorkerStopped(execution.runId, session, null);
             } finally {
                 throw unsafe;
             }
@@ -579,24 +611,25 @@ public class EtlRunService {
                 }
             }
             if (stderr != null) stderr.interrupt();
+            expectedWatermarks.remove(execution.runId);
             active.remove(execution.runId, execution);
             schedulePostRunNotify(execution.runId);
         }
     }
 
-    private void schedulePostRunNotify(String runId) {
-        if (alertCenterService == null && observabilityService == null && reconcileService == null) {
+    void schedulePostRunNotify(String runId) {
+        if (observabilityService == null && reconcileService == null) {
             return;
         }
         try {
             postRunNotifier.execute(() -> notifyRunFinished(runId));
         } catch (RuntimeException ex) {
-            LOG.warn("P6 post-run notification skipped for runId={}: {}", runId, ex.getMessage());
+            LOG.warn("P6 post-run log/reconciliation skipped for runId={}", runId);
         }
     }
 
     private void notifyRunFinished(String runId) {
-        if (alertCenterService == null && observabilityService == null && reconcileService == null) {
+        if (observabilityService == null && reconcileService == null) {
             return;
         }
         try {
@@ -605,7 +638,6 @@ public class EtlRunService {
                 return;
             }
             String status = finalRun.get("status") == null ? "UNKNOWN" : String.valueOf(finalRun.get("status"));
-            String flowId = finalRun.get("flowId") == null ? "" : String.valueOf(finalRun.get("flowId"));
             if (observabilityService != null) {
                 String level = "SUCCEEDED".equals(status) ? "INFO" : "ERROR";
                 observabilityService.publishRunLog(runId, level, "supervisor", "Run finished with status=" + status);
@@ -624,64 +656,8 @@ public class EtlRunService {
                     LOG.warn("R8-B12 post-run reconciliation failed for runId={}: {}", runId, reconEx.getMessage());
                 }
             }
-            if (alertCenterService != null) {
-                String errorCode = finalRun.get("errorCode") == null ? "" : String.valueOf(finalRun.get("errorCode"));
-                if ("TIMEOUT".equalsIgnoreCase(errorCode)) {
-                    alertCenterService.evaluateAndDispatch(
-                            "RUN_TIMEOUT",
-                            "FLOW",
-                            flowId,
-                            runId,
-                            "ETL run " + runId + " (flow=" + flowId + ") timed out"
-                    );
-                }
-                if ("WORKER_EXITED".equalsIgnoreCase(errorCode)
-                        || "LEASE_LOST".equalsIgnoreCase(errorCode)
-                        || "ADMISSION_DENIED".equalsIgnoreCase(errorCode)
-                        || "ETL_WORKER_NOT_CONFIGURED".equalsIgnoreCase(errorCode)) {
-                    alertCenterService.evaluateAndDispatch(
-                            "WORKER_OFFLINE",
-                            "FLOW",
-                            flowId,
-                            runId,
-                            "ETL worker unavailable for run " + runId + " (errorCode=" + errorCode + ")"
-                    );
-                }
-                if ("FAILED".equals(status)
-                        || "COMMIT_OUTCOME_UNKNOWN".equals(status)
-                        || "PARTIALLY_COMMITTED".equals(status)) {
-                    alertCenterService.evaluateAndDispatch(
-                            "RUN_FAILED",
-                            "FLOW",
-                            flowId,
-                            runId,
-                            "ETL run " + runId + " (flow=" + flowId + ") finished with status " + status
-                    );
-                }
-                long rejectedRows = extractLongMetric(finalRun, "rejectedRows", "rejectCount");
-                if (rejectedRows > 0L) {
-                    alertCenterService.evaluateAndDispatch(
-                            "REJECT_THRESHOLD",
-                            "FLOW",
-                            flowId,
-                            runId,
-                            "ETL run " + runId + " (flow=" + flowId + ") recorded " + rejectedRows + " rejected rows"
-                    );
-                }
-                long durationMs = extractLongMetric(finalRun, "durationMs", "elapsedMs");
-                long slaThresholdMs = extractLongMetric(finalRun, "slaThresholdMs", "timeoutMs");
-                if (durationMs > 0L && slaThresholdMs > 0L && durationMs > slaThresholdMs) {
-                    alertCenterService.evaluateAndDispatch(
-                            "SLA_BREACH",
-                            "FLOW",
-                            flowId,
-                            runId,
-                            "ETL run " + runId + " (flow=" + flowId + ") breached SLA (" + durationMs + "ms > " + slaThresholdMs + "ms)"
-                    );
-                }
-            }
         } catch (RuntimeException ex) {
-            LOG.warn("P6 post-run observability/alert hook failed for runId={}: {}", runId, ex.getMessage());
+            LOG.warn("P6 post-run observability hook failed for runId={}", runId);
         }
     }
 
@@ -689,26 +665,6 @@ public class EtlRunService {
      * EXP-11D: a v6 run commits its sinks serially, so the supervisor deadline must cover the sum
      * of the frozen per-sink budgets instead of the only legacy single-sink budget.
      */
-    private static long extractLongMetric(Map<String, Object> run, String primaryKey, String secondaryKey) {
-        if (run == null) {
-            return 0L;
-        }
-        Object direct = run.containsKey(primaryKey) ? run.get(primaryKey) : run.get(secondaryKey);
-        if (direct instanceof Number) {
-            return ((Number) direct).longValue();
-        }
-        Object summaryObj = run.get("summary");
-        if (summaryObj instanceof Map) {
-            @SuppressWarnings("unchecked")
-            Map<String, Object> summary = (Map<String, Object>) summaryObj;
-            Object nested = summary.containsKey(primaryKey) ? summary.get(primaryKey) : summary.get(secondaryKey);
-            if (nested instanceof Number) {
-                return ((Number) nested).longValue();
-            }
-        }
-        return 0L;
-    }
-
     private static long budgetTimeout(JsonNode snapshot) {
         JsonNode sinks = snapshot.path("plan").path("sinks");
         if (sinks.isArray() && sinks.size() >= 1) {
@@ -728,7 +684,7 @@ public class EtlRunService {
 
     /**
      * EXP-13A: advance only after the run reached SUCCEEDED (the commit ACK is already durable).
-     * A failure here never rewrites the run; it keeps the old cursor for the next attempt.
+     * The version stays blocked if RESULT, cursor storage, or settlement is lost. Never undo a data commit.
      */
     private void advanceWatermark(String runId, EtlRunSession session, JsonNode snapshot) {
         if (session != null) { advanceWatermark(runId, session.resultWatermark(), snapshot); }
@@ -742,34 +698,83 @@ public class EtlRunService {
     /** Package-private: the SUCCEEDED status gate is the A5/A6 contract and is tested directly. */
     void advanceWatermark(String runId, JsonNode cursor, JsonNode snapshot) {
         Map<String, Object> expected = expectedWatermarks.remove(runId);
-        if (watermarks == null || cursor == null) { return; }
+        if (watermarks == null) { return; }
         JsonNode source = snapshot.path("plan").path("source");
         if (!source.has("watermarkMode")) { return; }
         Map<String, Object> run = store.getRun(runId);
         if (!"SUCCEEDED".equals(run.get("status"))) { return; }
+        if (cursor == null) {
+            // A missing cursor is valid only after a persisted, committed, empty RESULT.
+            JsonNode result = (JsonNode) store.getRunDetails(runId).get("resultSummary");
+            if (result != null && result.path("readRows").asLong(-1) == 0
+                    && "COMMITTED".equals(result.path("targetState").textValue())) store.confirmCheckpoint(run);
+            return;
+        }
+        if (!source.path("watermarkColumns").equals(cursor.path("cols"))) return;
         java.util.List<String> columns = new java.util.ArrayList<>();
         java.util.List<String> tags = new java.util.ArrayList<>();
         java.util.List<Object> values = new java.util.ArrayList<>();
         for (JsonNode column : cursor.path("cols")) { columns.add(column.asText()); }
         for (JsonNode tag : cursor.path("typeTags")) { tags.add(tag.asText()); }
         for (JsonNode value : cursor.path("values")) {
-            values.add(value.isNumber() ? value.decimalValue() : value.asText());
+            if (value.isBoolean()) values.add(value.booleanValue());
+            else values.add(value.isNumber() ? value.decimalValue() : value.asText());
+        }
+        if (source.has("columns")) {
+            for (int i = 0; i < columns.size(); i++) {
+                boolean found = false;
+                for (JsonNode field : source.path("columns")) {
+                    if (columns.get(i).equals(field.path("name").textValue()) && tags.get(i).equals(field.path("type").textValue())) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) return;
+            }
         }
         String expectedHash = expected == null ? null : (String) expected.get("cursorHash");
         long expectedGeneration = expected == null ? 0L
                 : ((Number) expected.get("committedGeneration")).longValue();
         try {
-            watermarks.advance((String) run.get("flowId"), (String) run.get("versionId"),
-                    source.path("nodeId").asText(), expectedHash, expectedGeneration, runId,
-                    ((Number) run.get("executionGeneration")).longValue(), columns, tags, values);
+            if (expected != null && tags.contains("STRING")) {
+                watermarks.advanceText((String) run.get("flowId"), (String) run.get("versionId"),
+                        source.path("nodeId").asText(), expectedHash, expectedGeneration, runId,
+                        ((Number) run.get("executionGeneration")).longValue(), columns, tags, values, tableCompiler, source);
+            } else {
+                watermarks.advance((String) run.get("flowId"), (String) run.get("versionId"),
+                        source.path("nodeId").asText(), expectedHash, expectedGeneration, runId,
+                        ((Number) run.get("executionGeneration")).longValue(), columns, tags, values);
+            }
+            store.confirmCheckpoint(run);
         } catch (RuntimeException failure) {
-            LOG.warn("ETL watermark advance rejected; the old cursor is kept: runId={}", runId);
+            LOG.warn("ETL checkpoint unconfirmed; same-version incremental runs are blocked: runId={}", runId);
         }
     }
 
-    private void reconcileWorkerStopped(String runId, EtlRunSession session) {
+    /** Observe before cleanup: killing a child for a local protocol error cannot prove a worker exit. */
+    private EtlRunSession.SupervisorStop stopCause(Execution execution, Exception failure) {
+        synchronized (execution) {
+            execution.stopping = true;
+            if (closing || failure instanceof InterruptedException || Thread.currentThread().isInterrupted()) return null;
+            if (execution.hardDeadline) return EtlRunSession.SupervisorStop.TIMEOUT;
+            if (!execution.workerEof) return null;
+        }
+        // EOF can precede publication of the exit status on some JVMs. A live worker that merely
+        // closed stdout is a protocol failure, not a proven exit. Never use our own cleanup as proof.
+        Process child = execution.process;
         try {
-            if (session == null) failBeforeStart(runId); else session.interrupted();
+            if (child.waitFor(1L, TimeUnit.SECONDS) && !child.isAlive() && !closing) {
+                return EtlRunSession.SupervisorStop.WORKER_EXITED;
+            }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        }
+        return null;
+    }
+
+    private void reconcileWorkerStopped(String runId, EtlRunSession session, EtlRunSession.SupervisorStop cause) {
+        try {
+            if (session == null) failBeforeStart(runId); else session.interrupted(cause);
         } catch (RuntimeException unknown) {
             LOG.warn("ETL state could not be reconciled; reservations retained: runId={}", runId);
         }
@@ -797,11 +802,12 @@ public class EtlRunService {
         JsonNode capability = snapshot.get("capabilityVersion");
         if (capability == null || !capability.isTextual()) throw failure("ETL_SNAPSHOT_CORRUPT", 503);
         boolean reject = EtlRejectSnapshotContract.supports(capability.textValue());
-        boolean fileOutput = reject || EtlFileOutputContract.supports(capability.textValue());
+        boolean jdbcReject = EtlRejectSnapshotContract.jdbc(capability.textValue());
+        boolean fileOutput = (reject && !jdbcReject) || EtlFileOutputContract.supports(capability.textValue());
         boolean fileChain = EtlJdbcCompiler.fileChainCapability(capability.textValue());
         boolean httpChain = EtlJdbcCompiler.httpChainCapability(capability.textValue());
         boolean jdbcChain = EtlJdbcCompiler.jdbcChainCapability(capability.textValue());
-        if (fileOutput) {
+        if (reject || fileOutput) {
             try {
                 if (reject) EtlRejectSnapshotContract.validateSnapshot(snapshot);
                 else EtlFileOutputContract.validateSnapshot(snapshot);
@@ -822,7 +828,7 @@ public class EtlRunService {
         }
         boolean httpOutput = EtlFileOutputContract.httpSource(capability.textValue());
         boolean jdbcFileOutput = EtlFileOutputContract.jdbcSource(capability.textValue());
-        boolean fileSource = fileChain || "file-jdbc-v1".equals(capability.textValue());
+        boolean fileSource = jdbcReject || fileChain || "file-jdbc-v1".equals(capability.textValue());
         boolean httpSource = httpChain || EtlJdbcCompiler.httpJdbcCapability(capability.textValue()) || httpOutput;
         boolean inputFile = fileSource || fileOutput && !httpOutput && !jdbcFileOutput;
         if (!fileOutput && !fileSource && !fileDag && !httpSource && !jdbcChain && !"jdbc-batch-v1".equals(capability.textValue())) {
@@ -855,7 +861,7 @@ public class EtlRunService {
             if (rejected == null) throw failure("ETL_REJECT_RUNTIME_UNAVAILABLE", 422);
             rejected.checkReady(snapshot);
         }
-        ObjectNode output = reject ? artifacts.bootstrapRejectPrimary(snapshot, (String) run.get("id"), generation(run),
+        ObjectNode output = reject && !jdbcReject ? artifacts.bootstrapRejectPrimary(snapshot, (String) run.get("id"), generation(run),
                 (String) run.get("snapshotHash")) : fileOutput ? artifacts.bootstrap(snapshot, (String) run.get("id"), generation(run),
                 (String) run.get("snapshotHash")) : null;
         ObjectNode start = json.createObjectNode().put("protocolVersion", 1).put("type", "START")
@@ -898,7 +904,9 @@ public class EtlRunService {
         if (output != null) start.set("output", output);
         if (reject) {
             EtlRejectArtifactContract.Plan plan = store.rejectPlan((String) run.get("id"), generation(run), (String) run.get("snapshotHash"));
-            start.set("rejectOutput", output.deepCopy().put("artifactId", plan.identity().path("artifactId").textValue()));
+            ObjectNode rejectOutput = jdbcReject ? json.createObjectNode().put("root", artifacts.rootPath())
+                    .put("storageIdentity", plan.identity().path("storageIdentity").textValue()) : output.deepCopy();
+            start.set("rejectOutput", rejectOutput.put("artifactId", plan.identity().path("artifactId").textValue()));
         }
         if (http != null) start.set("http", http);
         ArrayNode connections = start.putArray("connections");
@@ -949,11 +957,12 @@ public class EtlRunService {
                 throw failure("ETL_CONNECTION_UNAVAILABLE", 503);
             }
         }
-        if (watermarks != null && snapshot.path("plan").path("source").has("watermarkMode")) {
+        if (snapshot.path("plan").path("source").has("watermarkMode")) {
+            if (watermarks == null) throw failure("ETL_CHECKPOINT_UNAVAILABLE", 503);
             Map<String, Object> cursor = watermarks.load((String) run.get("flowId"), (String) run.get("versionId"),
                     snapshot.path("plan").path("source").path("nodeId").asText());
             if (cursor != null && cursor.get("cursor") != null) {
-                start.set("watermark", ((JsonNode) cursor.get("cursor")).deepCopy());
+                start.set("watermark", EtlWatermarkStore.forWorker((JsonNode) cursor.get("cursor")));
                 expectedWatermarks.put((String) run.get("id"), cursor);
                 loadedWatermarks.put((String) run.get("id"), cursor);
             }
@@ -1217,6 +1226,10 @@ public class EtlRunService {
         final String runId;
         volatile boolean started;
         volatile Process process;
+        // Guarded by this invocation, never shared with reruns or a later claimant.
+        boolean stopping;
+        boolean hardDeadline;
+        boolean workerEof;
         boolean reject;
         boolean launchAttempted;
         long generation;

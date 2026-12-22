@@ -10,6 +10,7 @@ import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.config.TestExecutionGate;
 import com.sqlmanager.mapper.DataSourceMapper;
 import org.h2.jdbcx.JdbcDataSource;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -17,17 +18,23 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -66,6 +73,226 @@ class EtlRunRerunTest {
                 mock(DataSourceMapper.class), mock(DataSourcePasswordCipher.class), gate, json,
                 java.toString(), jar.toString());
         service.recoverUnfinishedRuns();
+    }
+
+    @AfterEach
+    void close() {
+        service.close();
+    }
+
+    @Test
+    void manualSuccessCannotReleaseAFailedScheduledParentThroughItsIdempotencyKey() {
+        pauseWorkers();
+        Map<String, Object> published = publishFlow();
+        String flow = (String) published.get("flowId");
+        String version = (String) published.get("id");
+        ObjectNode values = json.createObjectNode().put("window", "2026-12-01");
+        String key = repeat('k') + repeat('k');
+        String manual = (String) service.createRun(7L, flow, version, key, values).get("id");
+        succeed(manual);
+
+        Instant due = Instant.parse("2026-12-10T10:00:00Z");
+        EtlScheduleStore schedules = new EtlScheduleStore(jdbc, new DataSourceTransactionManager(jdbc.getDataSource()),
+                json, Clock.fixed(due.minusSeconds(60), ZoneOffset.UTC));
+        EtlScheduleService scheduler = new EtlScheduleService(schedules, service, TestExecutionGate.ready(),
+                Clock.fixed(due, ZoneOffset.UTC));
+        String up = (String) schedules.create(7L, "up", flow, version, "0 0 10 * * *", "UTC", values,
+                "SKIP", 60L, 1, "ALLOW", true).get("id");
+        String down = (String) schedules.create(7L, "down", flow, version, "0 0 10 * * *", "UTC", values,
+                "SKIP", 60L, 1, "ALLOW", true).get("id");
+        schedules.replaceDependencies(7L, down, Collections.singletonList(up));
+        scheduler.scanOnce();
+        String parent = schedules.upstreamSlot(up, due).runId;
+        assertNotNull(parent);
+        assertNotEquals(manual, parent);
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_request WHERE operation=?",
+                Integer.class, "SCHEDULE_RUN:" + flow));
+        store.transitionRun(parent, 1L, "QUEUED", "FAILED", EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
+        scheduler.scanOnce();
+        assertEquals("BLOCKED", schedules.upstreamSlot(down, due).status);
+
+        String child = (String) service.rerun(7L, parent, key).get("id");
+        scheduler.scanOnce();
+        assertEquals("WAITING_DEPENDENCY", schedules.upstreamSlot(down, due).status);
+        assertNull(schedules.upstreamSlot(down, due).runId);
+        assertNotEquals(manual, child);
+        assertEquals(parent, store.getRun(child).get("rerunOfRunId"));
+        assertFalse(store.getRun(manual).containsKey("rerunOfRunId"));
+        assertEquals("SUCCEEDED", store.getRun(manual).get("status"));
+        assertEquals(manual, service.createRun(7L, flow, version, key, values).get("id"));
+        assertEquals(child, service.rerun(7L, parent.toUpperCase(java.util.Locale.ROOT), key).get("id"));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_request WHERE operation=?",
+                Integer.class, "RERUN:" + parent));
+        assertEquals(3, service.runtimeSnapshot().get("workerQueuedTasks"));
+
+        succeed(child);
+        scheduler.scanOnce();
+        scheduler.scanOnce();
+        assertEquals("TRIGGERED", schedules.upstreamSlot(down, due).status);
+        assertNotNull(schedules.upstreamSlot(down, due).runId);
+        assertEquals(4, count("t_etl_run"));
+    }
+
+    @Test
+    void linkInsertFailureRollsBackRunStepsLockAndRequestBeforeDispatch() {
+        pauseWorkers();
+        String parent = originalRun("FAILED");
+        long requests = count("t_etl_request");
+        long steps = count("t_etl_step_run");
+        jdbc.execute("ALTER TABLE t_etl_run_rerun ADD CONSTRAINT reject_actor CHECK (create_by<>7)");
+        assertCode("ETL_STORE_UNAVAILABLE", 503, () -> service.rerun(7L, parent, "fault"));
+        assertAll(() -> assertEquals(0, service.runtimeSnapshot().get("workerQueuedTasks")),
+                () -> assertEquals(0, service.runtimeSnapshot().get("activeRuns")),
+                () -> assertEquals(1, count("t_etl_run")),
+                () -> assertEquals(steps, count("t_etl_step_run")),
+                () -> assertEquals(0, count("t_etl_target_lock")),
+                () -> assertEquals(0, count("t_etl_run_rerun")),
+                () -> assertEquals(requests, count("t_etl_request")));
+        assertEquals(parent, service.rerun(8L, parent, "fault").get("rerunOfRunId"));
+        assertEquals(1, service.runtimeSnapshot().get("workerQueuedTasks"));
+    }
+
+    @Test
+    void sameKeyCannotAttachOrCancelAnUnrelatedQueuedRun() {
+        pauseWorkers();
+        String parent = originalRun("FAILED");
+        Map<String, Object> original = store.getRun(parent);
+        String manual = (String) service.createRun(7L, (String) original.get("flowId"),
+                (String) original.get("versionId"), "busy", (JsonNode) original.get("parameters")).get("id");
+        jdbc.execute("ALTER TABLE t_etl_run_rerun ADD CONSTRAINT reject_actor CHECK (create_by<>7)");
+        assertAll(() -> assertCode("ETL_TARGET_BUSY", 409, () -> service.rerun(7L, parent, "busy")),
+                () -> assertEquals("QUEUED", store.getRun(manual).get("status")),
+                () -> assertEquals(1, count("t_etl_target_lock")),
+                () -> assertEquals(0, count("t_etl_run_rerun")));
+    }
+
+    @Test
+    void ambiguousLegacyKeyCannotResubmitAnAlreadySuccessfulOrphan() throws Exception {
+        pauseWorkers();
+        String parent = originalRun("FAILED");
+        Map<String, Object> original = store.getRun(parent);
+        String flow = (String) original.get("flowId");
+        String version = (String) original.get("versionId");
+        JsonNode values = (JsonNode) original.get("parameters");
+        String child = (String) service.createRun(7L, flow, version, "orphan", values).get("id");
+        makeLegacyRequest(flow, "orphan"); // Old process lost after createRun, before writeRerunLink.
+        succeed(child);
+        long requests = count("t_etl_request");
+        for (int retry = 0; retry < 2; retry++) {
+            assertCode("ETL_RUN_RERUN_CONFLICT", 409, () -> service.rerun(7L, parent, "orphan"));
+        }
+        assertEquals(requests, count("t_etl_request"));
+        assertEquals(2, count("t_etl_run"));
+        assertEquals(0, count("t_etl_run_rerun"));
+        assertEquals(0, count("t_etl_target_lock"));
+        assertEquals(1, service.runtimeSnapshot().get("workerQueuedTasks"));
+        assertEquals("SUCCEEDED", store.getRun(child).get("status"));
+        Map<String, Object> replay = service.createRun(7L, flow, version, "orphan", values);
+        assertEquals(child, replay.get("id"));
+        assertFalse(replay.containsKey("_manualRunV2"));
+        assertCode("ETL_IDEMPOTENCY_CONFLICT", 409, () -> service.createRun(7L, flow, version, "orphan",
+                json.createObjectNode().put("window", "2026-12-02")));
+        assertCode("ETL_RUN_RERUN_CONFLICT", 409, () -> service.rerun(7L, parent, "orphan"));
+    }
+
+    @Test
+    void manualOriginIsDurableButPrivateOnFirstResponseAndConcurrentReplay() throws Exception {
+        pauseWorkers();
+        Map<String, Object> published = publishFlow();
+        String flow = (String) published.get("flowId");
+        String version = (String) published.get("id");
+        ObjectNode values = json.createObjectNode().put("window", "2026-12-01");
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Map<String, Object>> create = () -> {
+                start.await();
+                return service.createRun(7L, flow, version, "race", values);
+            };
+            Future<Map<String, Object>> first = callers.submit(create);
+            Future<Map<String, Object>> second = callers.submit(create);
+            start.countDown();
+            Map<String, Object> a = first.get(10, TimeUnit.SECONDS);
+            Map<String, Object> b = second.get(10, TimeUnit.SECONDS);
+            Map<String, Object> replay = service.createRun(7L, flow, version, "race", values);
+            assertEquals(a.get("id"), b.get("id"));
+            assertEquals(a.get("id"), replay.get("id"));
+            assertFalse(a.containsKey("_manualRunV2"));
+            assertFalse(b.containsKey("_manualRunV2"));
+            assertFalse(replay.containsKey("_manualRunV2"));
+            assertTrue(manualResponse(flow, "race").path("_manualRunV2").booleanValue());
+            assertEquals(1, count("t_etl_run"));
+            assertEquals(1, service.runtimeSnapshot().get("workerQueuedTasks"));
+        } finally {
+            callers.shutdownNow();
+        }
+    }
+
+    @Test
+    void legacyReplayRequiresAnExistingMatchingLinkAndNeverReparentsItsRun() throws Exception {
+        pauseWorkers();
+        String parent = originalRun("FAILED");
+        Map<String, Object> original = store.getRun(parent);
+        String legacy = (String) service.createRun(7L, (String) original.get("flowId"),
+                (String) original.get("versionId"), "legacy", (JsonNode) original.get("parameters")).get("id");
+        makeLegacyRequest((String) original.get("flowId"), "legacy");
+        jdbc.update("INSERT INTO t_etl_run_rerun(run_id,rerun_of_run_id,original_version_id,original_snapshot_hash,"
+                        + "original_parameters_hash,create_by,create_time) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP)",
+                legacy, parent, original.get("versionId"), original.get("snapshotHash"), original.get("parametersHash"), 7L);
+        succeed(legacy);
+        Map<String, Object> replay = service.rerun(7L, parent, "legacy");
+        assertEquals(legacy, replay.get("id"));
+        assertEquals(parent, replay.get("rerunOfRunId"));
+        assertEquals(2, count("t_etl_run"));
+        assertEquals(1, service.runtimeSnapshot().get("workerQueuedTasks"));
+        String next = (String) service.rerun(7L, legacy, "legacy").get("id");
+        assertNotEquals(legacy, next);
+        assertEquals(legacy, store.getRun(next).get("rerunOfRunId"));
+        assertEquals(parent, store.getRun(legacy).get("rerunOfRunId"));
+        assertEquals(next, service.rerun(7L, legacy, "legacy").get("id"));
+        assertEquals(2, count("t_etl_run_rerun"));
+        succeed(next);
+        assertEquals(next, service.rerun(7L, next, "legacy").get("rerunOfRunId"));
+        assertEquals(parent, store.getRun(legacy).get("rerunOfRunId"));
+    }
+
+    @Test
+    void concurrentParameterlessRetriesNotifyAndQueueOnlyOneLinkedChild() throws Exception {
+        pauseWorkers();
+        ObjectNode definition = graph();
+        definition.remove("parameters");
+        Map<String, Object> published = publishFlow(definition);
+        String parent = (String) store.createRun(7L, (String) published.get("flowId"),
+                (String) published.get("id"), "first", () -> { }).get("id");
+        store.transitionRun(parent, 1L, "QUEUED", "FAILED", EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
+        AtomicInteger notifications = new AtomicInteger();
+        store.setRunInsertListener((run, flow, version, snapshot) -> {
+            assertEquals(parent, jdbc.queryForObject("SELECT rerun_of_run_id FROM t_etl_run_rerun WHERE run_id=?",
+                    String.class, run));
+            assertEquals(0, service.runtimeSnapshot().get("workerQueuedTasks"));
+            notifications.incrementAndGet();
+        });
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService callers = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<String> retry = () -> {
+                start.await();
+                return (String) service.rerun(7L, parent, "retry").get("id");
+            };
+            Future<String> first = callers.submit(retry);
+            Future<String> second = callers.submit(retry);
+            start.countDown();
+            String child = first.get(10, TimeUnit.SECONDS);
+            assertEquals(child, second.get(10, TimeUnit.SECONDS));
+            assertEquals(parent, store.getRun(child).get("rerunOfRunId"));
+            assertFalse(store.getRun(child).containsKey("parameters"));
+            assertEquals(1, notifications.get());
+            assertEquals(1, count("t_etl_run_rerun"));
+            assertEquals(2, count("t_etl_run"));
+            assertEquals(1, service.runtimeSnapshot().get("workerQueuedTasks"));
+        } finally {
+            callers.shutdownNow();
+        }
     }
 
     @Test
@@ -378,12 +605,48 @@ class EtlRunRerunTest {
 
     // ------------------------------------------------------------------------ fixtures
 
-    private String originalRun(String status) {
+    private ObjectNode manualResponse(String flow, String key) throws Exception {
+        String response = jdbc.queryForObject("SELECT response_json FROM t_etl_request WHERE actor_id=?"
+                        + " AND operation=? AND idempotency_key_hash=?", String.class,
+                7L, "CREATE_RUN:" + flow, EtlJdbcCompiler.hash(key));
+        return (ObjectNode) json.readTree(response);
+    }
+
+    private void makeLegacyRequest(String flow, String key) throws Exception {
+        ObjectNode response = manualResponse(flow, key);
+        response.remove("_manualRunV2");
+        assertEquals(1, jdbc.update("UPDATE t_etl_request SET response_json=? WHERE actor_id=?"
+                        + " AND operation=? AND idempotency_key_hash=?", response.toString(),
+                7L, "CREATE_RUN:" + flow, EtlJdbcCompiler.hash(key)));
+    }
+
+    private void pauseWorkers() {
+        // Keep real submissions observable without starting a worker process. The test drives the run CAS.
+        ThreadPoolExecutor workers = (ThreadPoolExecutor) ReflectionTestUtils.getField(service, "workers");
+        workers.setThreadFactory(task -> null);
+    }
+
+    private void succeed(String run) {
+        store.transitionRun(run, 1L, "QUEUED", "STARTING", EtlFlowStore.OutcomeEvidence.NONE);
+        store.transitionRun(run, 2L, "STARTING", "RUNNING", EtlFlowStore.OutcomeEvidence.NONE);
+        store.transitionRun(run, 2L, "RUNNING", "COMMITTING", EtlFlowStore.OutcomeEvidence.NONE);
+        store.transitionRun(run, 2L, "COMMITTING", "SUCCEEDED", EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED);
+    }
+
+    private Map<String, Object> publishFlow() {
+        return publishFlow(graph());
+    }
+
+    private Map<String, Object> publishFlow(ObjectNode graph) {
         final String target = String.format(java.util.Locale.ROOT, "%064d", ++targets);
-        final String runFlow = (String) store.create(7L, "flow-" + UUID.randomUUID(), "Rerun flow", "", graph())
-                .get("id");
-        final String runVersion = (String) store.publish(7L, runFlow, 1L, "publish-" + UUID.randomUUID(),
-                definition -> snapshot(definition, target)).get("id");
+        final String flow = (String) store.create(7L, "flow-" + UUID.randomUUID(), "Rerun flow", "", graph).get("id");
+        return store.publish(7L, flow, 1L, "publish-" + UUID.randomUUID(), definition -> snapshot(definition, target));
+    }
+
+    private String originalRun(String status) {
+        Map<String, Object> published = publishFlow();
+        final String runFlow = (String) published.get("flowId");
+        final String runVersion = (String) published.get("id");
         JsonNode snapshot = (JsonNode) store.getVersion(runFlow, runVersion).get("snapshot");
         ObjectNode values = EtlParameterContract.resolve(snapshot.get("definition"),
                 json.createObjectNode().put("window", "2026-12-01"));

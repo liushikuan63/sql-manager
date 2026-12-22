@@ -152,7 +152,11 @@ final class ChainSnapshotSupport {
                             if (!"QUERY".equals(WorkerJson.text(config, "sourceMode", 16, false))) throw WorkerJson.invalid();
                             WorkerJson.text(config, "querySql", 16384, false);
                         } else {
-                            WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition", "deleteFlagColumn", "sourceMode");
+                            WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition",
+                                    "deleteFlagColumn", "sourceMode", "watermarkMode", "watermarkColumns");
+                            boolean incremental = config.has("watermarkMode") || config.has("watermarkColumns");
+                            if (incremental && !"jdbc-chain-v5-watermark-v1".equals(capability)
+                                    && !"jdbc-chain-v6-upsert-v1".equals(capability)) throw WorkerJson.invalid();
                             if (config.has("sourceMode") && !"TABLE".equals(WorkerJson.text(config, "sourceMode", 16, false))) throw WorkerJson.invalid();
                             WorkerJson.bindingId(config);
                             WorkerJson.identifier(config, "schema", true);
@@ -170,7 +174,7 @@ final class ChainSnapshotSupport {
                 if (sink != null) throw WorkerJson.invalid();
                 sink = node;
                 if ("JDBC_SINK".equals(sinkKind)) {
-                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    JdbcSinkContract.configFields(config, false);
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);

@@ -1,19 +1,26 @@
 package com.sqlmanager.service.workbench;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.common.dialect.DatabaseDialectFamily;
+import com.sqlmanager.common.dialect.DatabaseProductRegistry;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.config.ManagementDatabasePlatform;
+import com.sqlmanager.config.RuntimeExecutionGate;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.OperationLog;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.OperationLogMapper;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
-import java.sql.ResultSetMetaData;
+import java.sql.SQLFeatureNotSupportedException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -25,6 +32,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Interactive SQL Workbench execution, export, history, saved snippets, and ETL draft conversion (P4-B1).
@@ -59,6 +67,7 @@ public class SqlWorkbenchService {
         private Integer maxRows;
         private Integer timeoutSeconds;
         private boolean explain;
+        private boolean saveHistory;
     }
 
     @Data
@@ -82,234 +91,218 @@ public class SqlWorkbenchService {
         private boolean shared;
     }
 
+    @Autowired
+    private RuntimeExecutionGate executionGate;
+
+    @Autowired
+    private ManagementDatabasePlatform managementPlatform;
+
+    @Value("${workbench.history.retention-days:7}")
+    private int retentionDays = 7;
+
+    private int historyDays() {
+        return Math.max(1, Math.min(retentionDays, 365));
+    }
+
+    private final AtomicLong historyFailures = new AtomicLong();
+    private final AtomicLong auditFailures = new AtomicLong();
+    private final AtomicLong historyBackloggedSweeps = new AtomicLong();
+
+    public long getHistoryFailureCount() { return historyFailures.get(); }
+    public long getAuditFailureCount() { return auditFailures.get(); }
+    public long getHistoryBackloggedSweepCount() { return historyBackloggedSweeps.get(); }
+
+    /** Never carry a JDBC exception, request token or SQL fragment across the service boundary. */
+    public static final class WorkbenchFailure extends RuntimeException {
+        public final int code;
+        public final String correlationId;
+        public final String messageKey;
+
+        private WorkbenchFailure(int code, String correlationId, String messageKey) {
+            super("Workbench request failed; correlationId=" + correlationId);
+            this.code = code;
+            this.correlationId = correlationId;
+            this.messageKey = messageKey;
+        }
+    }
+
     public Map<String, Object> execute(Long userId, String clientIp, ExecuteRequest req) throws Exception {
-        if (req == null || req.getDatasourceId() == null) {
-            throw new IllegalArgumentException("datasourceId is required");
-        }
-        DataSource ds = requireDataSource(req.getDatasourceId());
-        String effectiveSql = req.getSql();
-        if (req.isExplain() && effectiveSql != null && !effectiveSql.trim().toUpperCase(Locale.ROOT).startsWith("EXPLAIN")) {
-            effectiveSql = "EXPLAIN " + effectiveSql.trim();
-        }
-        SqlWorkbenchGuard.GuardDecision decision = SqlWorkbenchGuard.validate(
-                effectiveSql, req.isAllowWrite(), req.getMaxRows(), req.getTimeoutSeconds(), false);
-
-        long startMs = System.currentTimeMillis();
-        String historyId = UUID.randomUUID().toString();
-        try (Connection conn = connectionFactory.getConnection(ds)) {
-            if (!req.isAllowWrite()) {
-                try {
-                    conn.setReadOnly(true);
-                } catch (Exception ignored) {
-                    // Some JDBC drivers do not support setReadOnly(true)
-                }
-            }
-            if (req.getSchemaName() != null && !req.getSchemaName().trim().isEmpty()) {
-                try {
-                    conn.setSchema(req.getSchemaName().trim());
-                } catch (Exception ignored) {
-                    // Some drivers use catalog instead of schema
-                }
-            }
-
-            try (Statement stmt = conn.createStatement()) {
-                stmt.setQueryTimeout(decision.timeoutSeconds);
-                if (decision.readOnly) {
-                    stmt.setMaxRows(decision.maxRows + 1);
-                }
-                boolean hasResultSet = stmt.execute(decision.normalizedSql);
-                long durationMs = System.currentTimeMillis() - startMs;
-
-                Map<String, Object> result = new LinkedHashMap<>();
-                result.put("historyId", historyId);
-                result.put("statementType", decision.statementType);
-                result.put("readOnly", decision.readOnly);
-                result.put("durationMs", durationMs);
-
-                long rowCount;
-                if (hasResultSet) {
-                    try (ResultSet rs = stmt.getResultSet()) {
-                        ResultSetMetaData meta = rs.getMetaData();
-                        int colCount = meta.getColumnCount();
-                        List<Map<String, Object>> columns = new ArrayList<>(colCount);
-                        for (int i = 1; i <= colCount; i++) {
-                            Map<String, Object> col = new LinkedHashMap<>();
-                            col.put("name", meta.getColumnName(i));
-                            col.put("label", meta.getColumnLabel(i));
-                            col.put("typeName", meta.getColumnTypeName(i));
-                            columns.add(col);
-                        }
-                        List<Map<String, Object>> rows = new ArrayList<>();
-                        boolean truncated = false;
-                        while (rs.next()) {
-                            if (rows.size() >= decision.maxRows) {
-                                truncated = true;
-                                break;
-                            }
-                            Map<String, Object> row = new LinkedHashMap<>();
-                            for (int i = 1; i <= colCount; i++) {
-                                String label = meta.getColumnLabel(i);
-                                Object val = rs.getObject(i);
-                                row.put(label, val == null ? null : String.valueOf(val));
-                            }
-                            rows.add(row);
-                        }
-                        rowCount = rows.size();
-                        result.put("columns", columns);
-                        result.put("rows", rows);
-                        result.put("rowCount", rowCount);
-                        result.put("truncated", truncated);
-                    }
-                } else {
-                    int affected = stmt.getUpdateCount();
-                    rowCount = Math.max(0, affected);
-                    result.put("columns", Collections.emptyList());
-                    result.put("rows", Collections.emptyList());
-                    result.put("affectedRows", rowCount);
-                    result.put("rowCount", rowCount);
-                    result.put("truncated", false);
-                }
-
-                recordHistory(historyId, userId, ds.getId(), req.getSchemaName(), decision.normalizedSql,
-                        decision.statementType, req.isAllowWrite(), "SUCCESS", rowCount, durationMs, null);
-                recordAudit(userId, clientIp, "WORKBENCH_SQL_" + decision.statementType,
-                        "datasource:" + ds.getId(),
-                        "status=SUCCESS, rows=" + rowCount + ", durationMs=" + durationMs);
-                return result;
-            }
-        } catch (Exception ex) {
-            long durationMs = System.currentTimeMillis() - startMs;
-            recordHistory(historyId, userId, ds.getId(), req.getSchemaName(), decision.normalizedSql,
-                    decision.statementType, req.isAllowWrite(), "FAILED", 0L, durationMs, ex.getMessage());
-            recordAudit(userId, clientIp, "WORKBENCH_SQL_" + decision.statementType,
-                    "datasource:" + ds.getId(),
-                    "status=FAILED, error=" + truncate(ex.getMessage(), 300));
-            throw ex;
-        }
+        return run(userId, clientIp, req, null);
     }
 
     public Map<String, Object> export(Long userId, String clientIp, ExportRequest req) throws Exception {
-        if (req == null || req.getDatasourceId() == null) {
-            throw new IllegalArgumentException("datasourceId is required");
+        ExecuteRequest query = new ExecuteRequest();
+        if (req != null) {
+            query.setDatasourceId(req.getDatasourceId());
+            query.setSchemaName(req.getSchemaName());
+            query.setMaxRows(req.getMaxRows());
+            query.setTimeoutSeconds(req.getTimeoutSeconds());
+            query.setSql(req.getSql());
         }
-        DataSource ds = requireDataSource(req.getDatasourceId());
-        SqlWorkbenchGuard.GuardDecision decision = SqlWorkbenchGuard.validate(
-                req.getSql(), false, req.getMaxRows(), req.getTimeoutSeconds(), true);
-        String format = req.getFormat() == null ? "CSV" : req.getFormat().trim().toUpperCase(Locale.ROOT);
-        if (!"CSV".equals(format) && !"JSON".equals(format)) {
-            throw new IllegalArgumentException("Unsupported export format: " + format);
-        }
+        String format = req == null || req.getFormat() == null ? "CSV" : req.getFormat().trim().toUpperCase(Locale.ROOT);
+        return run(userId, clientIp, query, format);
+    }
 
-        List<String> headers = new ArrayList<>();
-        List<Map<String, Object>> rows = new ArrayList<>();
-        try (Connection conn = connectionFactory.getConnection(ds)) {
-            try {
-                conn.setReadOnly(true);
-            } catch (Exception ignored) {
-                // ignore
+    private Map<String, Object> run(Long userId, String clientIp, ExecuteRequest req, String format) {
+        String id = UUID.randomUUID().toString();
+        long started = System.nanoTime();
+        Long dsId = req == null ? null : req.getDatasourceId();
+        String action = format == null ? "WORKBENCH_SQL_EXECUTE" : "WORKBENCH_SQL_EXPORT";
+        SqlWorkbenchGuard.GuardDecision decision = null;
+        String type = "OTHER";
+        try {
+            if (dsId == null || (format != null && !"CSV".equals(format) && !"JSON".equals(format))) {
+                throw new IllegalArgumentException();
             }
-            try (Statement stmt = conn.createStatement()) {
-                stmt.setQueryTimeout(decision.timeoutSeconds);
-                stmt.setMaxRows(decision.maxRows);
-                try (ResultSet rs = stmt.executeQuery(decision.normalizedSql)) {
-                    ResultSetMetaData meta = rs.getMetaData();
-                    int colCount = meta.getColumnCount();
-                    for (int i = 1; i <= colCount; i++) {
-                        headers.add(meta.getColumnLabel(i));
+            if (req.isSaveHistory() && (userId == null || userId <= 0)) {
+                throw new WorkbenchFailure(403, id, "dfWorkbench.forbidden");
+            }
+            String sql = req.getSql();
+            if (req.isExplain() && sql != null && !sql.trim().toUpperCase(Locale.ROOT).startsWith("EXPLAIN")) {
+                sql = "EXPLAIN " + sql.trim();
+            }
+            decision = SqlWorkbenchGuard.validate(sql, req.isAllowWrite(), req.getMaxRows(),
+                    req.getTimeoutSeconds(), format != null);
+            // The guard permits driver-specific verbs in write mode; don't log arbitrary first tokens.
+            type = safeStatementType(decision.statementType);
+            if (format == null) action = "WORKBENCH_SQL_" + type;
+            DataSource ds = requireDataSource(dsId);
+            WorkbenchResult result = new WorkbenchResult(decision.maxRows);
+            try (Connection conn = connectionFactory.getConnection(ds)) {
+                if (!req.isAllowWrite()) {
+                    try {
+                        conn.setReadOnly(true);
+                    } catch (SQLFeatureNotSupportedException unsupported) {
+                        // Advisory hint only; the read-only SQL guard above remains mandatory.
                     }
-                    while (rs.next() && rows.size() < decision.maxRows) {
-                        Map<String, Object> row = new LinkedHashMap<>();
-                        for (int i = 1; i <= colCount; i++) {
-                            Object val = rs.getObject(i);
-                            row.put(headers.get(i - 1), val == null ? null : String.valueOf(val));
+                }
+                selectNamespace(conn, ds.getDbType(), req.getSchemaName(), id);
+                try (Statement stmt = conn.createStatement()) {
+                    stmt.setQueryTimeout(decision.timeoutSeconds);
+                    if (decision.readOnly) stmt.setMaxRows(decision.maxRows + 1);
+                    if (format != null) {
+                        try (ResultSet rs = stmt.executeQuery(decision.normalizedSql)) {
+                            result.read(rs);
                         }
-                        rows.add(row);
+                    } else if (stmt.execute(decision.normalizedSql)) {
+                        try (ResultSet rs = stmt.getResultSet()) {
+                            result.read(rs);
+                        }
+                    } else {
+                        result.updated(stmt.getUpdateCount());
                     }
                 }
             }
-        }
-
-        String content;
-        String contentType;
-        String fileName;
-        if ("JSON".equals(format)) {
-            content = JSON.writerWithDefaultPrettyPrinter().writeValueAsString(rows);
-            contentType = "application/json;charset=UTF-8";
-            fileName = "workbench-export.json";
-        } else {
-            StringBuilder csv = new StringBuilder();
-            for (int i = 0; i < headers.size(); i++) {
-                if (i > 0) csv.append(',');
-                csv.append(escapeCsv(headers.get(i)));
+            Map<String, Object> out = result.response(format, JSON);
+            long duration = elapsedMs(started);
+            out.put("datasourceId", dsId);
+            out.put("schemaName", req.getSchemaName());
+            out.put("durationMs", duration);
+            if (format == null) {
+                out.put("statementType", decision.statementType);
+                out.put("readOnly", decision.readOnly);
+                out.put("historyId", historyId(id));
+                out.put("historySaved", req.isSaveHistory() && recordHistory(id, userId, req, type,
+                        "SUCCESS", result.rowCount(), duration));
             }
-            csv.append('\n');
-            for (Map<String, Object> row : rows) {
-                for (int i = 0; i < headers.size(); i++) {
-                    if (i > 0) csv.append(',');
-                    Object v = row.get(headers.get(i));
-                    csv.append(v == null ? "" : escapeCsv(String.valueOf(v)));
-                }
-                csv.append('\n');
+            recordAudit(userId, clientIp, action, dsId, id, "status=SUCCESS, rows=" + result.rowCount()
+                    + ", durationMs=" + duration + ", truncated=" + out.get("truncated")
+                    + (format == null ? "" : ", format=" + format));
+            return out;
+        } catch (Exception ex) {
+            long duration = elapsedMs(started);
+            WorkbenchFailure failure = ex instanceof WorkbenchFailure ? (WorkbenchFailure) ex
+                    : ex instanceof IllegalArgumentException ? new WorkbenchFailure(400, id, "dfWorkbench.invalid")
+                    : new WorkbenchFailure(500, id, "dfWorkbench.failed");
+            if (decision != null && req.isSaveHistory()) {
+                recordHistory(id, userId, req, type, "FAILED", 0, duration);
             }
-            content = csv.toString();
-            contentType = "text/csv;charset=UTF-8";
-            fileName = "workbench-export.csv";
+            recordAudit(userId, clientIp, action, dsId, id, "status=FAILED, durationMs=" + duration
+                    + ", reason=" + failure.messageKey);
+            throw failure;
         }
+    }
 
-        recordAudit(userId, clientIp, "WORKBENCH_SQL_EXPORT", "datasource:" + ds.getId(),
-                "format=" + format + ", rows=" + rows.size());
+    private static long elapsedMs(long started) {
+        return (System.nanoTime() - started) / 1_000_000L;
+    }
 
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("format", format);
-        out.put("fileName", fileName);
-        out.put("contentType", contentType);
-        out.put("rowCount", rows.size());
-        out.put("content", content);
-        return out;
+    private static String safeStatementType(String type) {
+        switch (type) {
+            case "SELECT": case "WITH": case "SHOW": case "DESCRIBE": case "DESC": case "VALUES":
+            case "EXPLAIN": case "INSERT": case "UPDATE": case "DELETE": case "MERGE": case "CREATE":
+            case "ALTER": case "GRANT": case "REVOKE": return type;
+            default: return "OTHER";
+        }
+    }
+
+    private static void selectNamespace(Connection conn, String dbType, String name, String id) {
+        if (name == null || name.isEmpty()) return;
+        boolean catalog = DatabaseProductRegistry.familyOf(dbType) == DatabaseDialectFamily.MYSQL
+                || (dbType != null && "MARIADB".equalsIgnoreCase(dbType.trim()));
+        try {
+            if (catalog) conn.setCatalog(name);
+            else conn.setSchema(name);
+            if (name.equals(catalog ? conn.getCatalog() : conn.getSchema())) return;
+        } catch (Exception | AbstractMethodError ignored) {
+            // Driver refusal, unsupported API and a silent no-op are all terminal for this request.
+        }
+        throw new WorkbenchFailure(400, id, "dfWorkbench.namespaceFailed");
     }
 
     public Map<String, Object> listHistory(Long userId, Long datasourceId, int page, int pageSize) {
+        return listHistory(userId, datasourceId, page, pageSize, null);
+    }
+
+    public Map<String, Object> listHistory(Long userId, Long datasourceId, int page, int pageSize, String ip) {
+        String id = UUID.randomUUID().toString();
+        if (userId == null || userId <= 0) {
+            recordAudit(userId, ip, "WORKBENCH_HISTORY_READ", datasourceId, id, "status=DENIED");
+            throw new WorkbenchFailure(403, id, "dfWorkbench.forbidden");
+        }
         int safePage = Math.max(1, page);
         int safeSize = Math.min(100, Math.max(1, pageSize));
-        int offset = (safePage - 1) * safeSize;
-
         List<Object> params = new ArrayList<>();
-        StringBuilder where = new StringBuilder(" WHERE 1=1 ");
-        if (userId != null) {
-            where.append(" AND user_id = ? ");
-            params.add(userId);
-        }
-        if (datasourceId != null) {
-            where.append(" AND datasource_id = ? ");
-            params.add(datasourceId);
-        }
-
+        String where = " WHERE user_id = ? AND created_at > ?";
+        params.add(userId);
         try {
-            Long total = jdbcTemplate.queryForObject(
-                    "SELECT COUNT(*) FROM sql_query_history" + where, params.toArray(), Long.class);
-            List<Object> listParams = new ArrayList<>(params);
-            listParams.add(safeSize);
-            listParams.add(offset);
-            List<Map<String, Object>> records = jdbcTemplate.queryForList(
+            params.add(cutoff());
+            if (datasourceId != null) {
+                where += " AND datasource_id = ?";
+                params.add(datasourceId);
+            }
+            Long total = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM sql_query_history" + where,
+                    params.toArray(), Long.class);
+            params.add(safeSize);
+            params.add((long) (safePage - 1) * safeSize);
+            // Never select legacy error messages: old JDBC diagnostics can include bound values.
+            List<Map<String, Object>> databaseRows = jdbcTemplate.queryForList(
                     "SELECT id, user_id, datasource_id, schema_name, sql_text, statement_type, allow_write, "
-                            + "status, row_count, duration_ms, error_message, created_at "
-                            + "FROM sql_query_history" + where
-                            + " ORDER BY created_at DESC LIMIT ? OFFSET ?",
-                    listParams.toArray());
-            Map<String, Object> res = new LinkedHashMap<>();
-            res.put("total", total == null ? 0L : total);
-            res.put("page", safePage);
-            res.put("pageSize", safeSize);
-            res.put("records", records);
-            return res;
+                            + "status, row_count, duration_ms, created_at, CASE WHEN id LIKE 'wb2-%' "
+                            + "THEN error_message ELSE NULL END AS error_message FROM sql_query_history" + where
+                            + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", params.toArray());
+            List<Map<String, Object>> records = new ArrayList<>();
+            for (Map<String, Object> row : databaseRows) {
+                Map<String, Object> record = new LinkedHashMap<>();
+                row.forEach((key, value) -> record.put(key.toLowerCase(Locale.ROOT), value));
+                records.add(record);
+                Object error = record.get("error_message");
+                if (error != null && !error.toString().matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) {
+                    record.put("error_message", null);
+                }
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("total", total == null ? 0L : total);
+            out.put("page", safePage);
+            out.put("pageSize", safeSize);
+            out.put("records", records);
+            out.put("retentionDays", historyDays());
+            recordAudit(userId, ip, "WORKBENCH_HISTORY_READ", datasourceId, id, "status=SUCCESS, rows=" + records.size());
+            return out;
         } catch (Exception ex) {
-            log.warn("sql_query_history query failed (v10 migration may not be applied): {}", ex.getMessage());
-            Map<String, Object> res = new LinkedHashMap<>();
-            res.put("total", 0L);
-            res.put("page", safePage);
-            res.put("pageSize", safeSize);
-            res.put("records", Collections.emptyList());
-            return res;
+            countFailure(historyFailures, "history.read", id);
+            recordAudit(userId, ip, "WORKBENCH_HISTORY_READ", datasourceId, id, "status=FAILED");
+            throw new WorkbenchFailure(503, id, "dfWorkbench.failed");
         }
     }
 
@@ -327,7 +320,7 @@ public class SqlWorkbenchService {
                             + "FROM sql_saved_snippets WHERE user_id = ? OR shared = TRUE ORDER BY updated_at DESC",
                     userId);
         } catch (Exception ex) {
-            log.warn("sql_saved_snippets query failed: {}", ex.getMessage());
+            log.warn("Workbench snippet list unavailable");
             return Collections.emptyList();
         }
     }
@@ -460,49 +453,103 @@ public class SqlWorkbenchService {
         return ds;
     }
 
-    private void recordHistory(String id, Long userId, Long dsId, String schemaName, String sql,
-                               String statementType, boolean allowWrite, String status,
-                               long rowCount, long durationMs, String errorMessage) {
-        try {
-            jdbcTemplate.update(
-                    "INSERT INTO sql_query_history (id, user_id, datasource_id, schema_name, sql_text, "
-                            + "statement_type, allow_write, status, row_count, duration_ms, error_message, created_at) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    id, userId == null ? 0L : userId, dsId, schemaName, sql, statementType, allowWrite,
-                    status, rowCount, durationMs, truncate(errorMessage, 2000), Timestamp.from(Instant.now()));
-        } catch (Exception ex) {
-            log.debug("Skipping sql_query_history insert: {}", ex.getMessage());
-        }
+    // The prefix distinguishes rows covered by the opt-in policy from pre-upgrade UUIDs.
+    private static String historyId(String id) {
+        return "wb2-" + id.replace("-", "");
     }
 
-    private void recordAudit(Long userId, String clientIp, String action, String target, String detail) {
-        if (operationLogMapper == null) {
-            return;
+    private boolean recordHistory(String id, Long userId, ExecuteRequest req, String type, String status,
+                                  long rows, long duration) {
+        try {
+            int count = jdbcTemplate.update(
+                    "INSERT INTO sql_query_history (id, user_id, datasource_id, schema_name, sql_text, "
+                            + "statement_type, allow_write, status, row_count, duration_ms, error_message, created_at) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)",
+                    historyId(id), userId, req.getDatasourceId(), req.getSchemaName(), req.getSql(), type,
+                    req.isAllowWrite(), status, rows, duration, "FAILED".equals(status) ? id : null);
+            if (count == 1) return true;
+        } catch (Exception ignored) {
+            // Never log exception text: it may contain the entire insert and its arguments.
         }
+        countFailure(historyFailures, "history.insert", id);
+        return false;
+    }
+
+    private void recordAudit(Long userId, String ip, String action, Long datasourceId, String id, String summary) {
         try {
             OperationLog entry = new OperationLog();
             entry.setUserId(userId == null ? 0L : userId);
             entry.setAction(action);
-            entry.setTarget(target);
-            entry.setDetail(truncate(detail, 500));
-            entry.setIpAddress(clientIp == null ? "127.0.0.1" : clientIp);
+            entry.setTarget(datasourceId == null ? "workbench" : "datasource:" + datasourceId);
+            entry.setDetail("wb2:correlationId=" + id + ", " + summary);
+            entry.setIpAddress(ip);
             entry.setCreateTime(LocalDateTime.now());
-            operationLogMapper.insert(entry);
-        } catch (Exception ex) {
-            log.debug("Skipping operation_log insert: {}", ex.getMessage());
+            if (operationLogMapper != null && operationLogMapper.insert(entry) == 1) return;
+        } catch (Exception ignored) {
+            // An unavailable audit store must not make a committed statement look retryable.
         }
+        countFailure(auditFailures, "audit.insert", id);
     }
 
-    private static String escapeCsv(String value) {
-        if (value == null) return "";
-        if (value.contains(",") || value.contains("\"") || value.contains("\n") || value.contains("\r")) {
-            return "\"" + value.replace("\"", "\"\"") + "\"";
-        }
-        return value;
+    private static void countFailure(AtomicLong counter, String operation, String id) {
+        log.warn("Workbench recording failed operation={} count={} correlationId={}", operation, counter.incrementAndGet(), id);
     }
 
-    private static String truncate(String text, int maxLen) {
-        if (text == null || text.length() <= maxLen) return text;
-        return text.substring(0, maxLen);
+    private Timestamp cutoff() {
+        // Match the management DB clock used by the insert, even if a backend host's clock drifts.
+        Timestamp now = jdbcTemplate.queryForObject("SELECT CURRENT_TIMESTAMP", Timestamp.class);
+        if (now == null) throw new IllegalStateException("WORKBENCH_CLOCK_UNAVAILABLE");
+        return Timestamp.from(now.toInstant().minus(historyDays(), java.time.temporal.ChronoUnit.DAYS));
+    }
+
+    private static final int EXPIRY_BATCH_SIZE = 256;
+    private static final int EXPIRY_SWEEP_LIMIT = 8 * EXPIRY_BATCH_SIZE;
+    private static final String HISTORY_KEY = "^wb2-[0-9a-f]{32}$";
+
+    // Filter before LIMIT: malformed or legacy ids must neither be deleted nor starve the queue.
+    private String expiryPredicate() {
+        String match = "id REGEXP ";
+        if (managementPlatform == ManagementDatabasePlatform.POSTGRESQL) {
+            match = "id COLLATE \"C\" ~ ";
+        } else if (managementPlatform == ManagementDatabasePlatform.MYSQL) {
+            // A case-insensitive management collation would otherwise accept uppercase ids.
+            match = "CONVERT(id USING utf8mb4) COLLATE utf8mb4_bin REGEXP ";
+        }
+        return "id LIKE 'wb2-%' AND created_at <= ? AND " + match + "'" + HISTORY_KEY + "'";
+    }
+
+    /** Read one bounded, oldest-first candidate list. The extra row is a backlog sentinel only. */
+    @Scheduled(initialDelay = 60000L, fixedDelay = 3600000L)
+    public void expireWorkbenchRecords() {
+        if (executionGate == null || !executionGate.isReady()) return;
+        try {
+            Timestamp until = cutoff();
+            String predicate = expiryPredicate();
+            List<Map<String, Object>> candidates = jdbcTemplate.queryForList(
+                    "SELECT id, created_at FROM sql_query_history WHERE " + predicate
+                            + " ORDER BY created_at ASC, id ASC LIMIT ?", until, EXPIRY_SWEEP_LIMIT + 1);
+            int limit = Math.min(candidates.size(), EXPIRY_SWEEP_LIMIT);
+            int deleted = 0;
+            for (int start = 0; start < limit; start += EXPIRY_BATCH_SIZE) {
+                int end = Math.min(start + EXPIRY_BATCH_SIZE, limit);
+                List<Object> args = new ArrayList<>();
+                for (int i = start; i < end; i++) {
+                    String key = (String) candidates.get(i).get("id");
+                    if (key != null && key.matches(HISTORY_KEY)) args.add(key);
+                }
+                if (args.isEmpty()) continue;
+                String placeholders = String.join(",", Collections.nCopies(args.size(), "?"));
+                args.add(until);
+                executionGate.assertReady();
+                deleted += jdbcTemplate.update("DELETE FROM sql_query_history WHERE id IN (" + placeholders
+                        + ") AND " + predicate, args.toArray());
+            }
+            if (candidates.size() > limit) {
+                log.warn("Workbench history.expire.backlog sweeps={} deleted={} oldestRemainingAt={}",
+                        historyBackloggedSweeps.incrementAndGet(), deleted, candidates.get(limit).get("created_at"));
+            }
+        } catch (Exception ignored) {
+            countFailure(historyFailures, "history.expire", UUID.randomUUID().toString());
+        }
     }
 }

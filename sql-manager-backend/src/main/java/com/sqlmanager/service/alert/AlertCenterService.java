@@ -147,7 +147,7 @@ public class AlertCenterService {
         String body = (message == null || message.trim().isEmpty())
                 ? "[DataForge] Alert channel test message"
                 : message.trim();
-        return deliverToChannel(null, ch, null, "TEST", body);
+        return deliverToChannel(null, ch, null, "TEST", body, null);
     }
 
     public List<Map<String, Object>> listRules() {
@@ -215,6 +215,11 @@ public class AlertCenterService {
         if (!EVENT_TYPES.contains(eventType)) {
             throw new IllegalArgumentException("Unsupported eventType: " + eventType);
         }
+        if (!"GLOBAL".equals(scopeType) && (scopeId.isEmpty() || scopeId.length() > 64)) {
+            throw new IllegalArgumentException("A scopeId is required for " + scopeType);
+        }
+        if ("GLOBAL".equals(scopeType)) scopeId = "";
+        TerminalAlertPolicy.validate(eventType, payload.get("threshold"));
         List<String> channelIds = toStringList(payload.get("channelIds"));
         if (channelIds.isEmpty()) {
             throw new IllegalArgumentException("At least one channelId is required");
@@ -250,6 +255,8 @@ public class AlertCenterService {
         out.put("eventType", eventType);
         out.put("channelIds", channelIds);
         out.put("cooldownSeconds", cooldownSeconds);
+        out.put("threshold", payload.get("threshold"));
+        out.put("thresholdValid", true);
         out.put("enabled", enabled);
         return out;
     }
@@ -262,11 +269,8 @@ public class AlertCenterService {
         int safeLimit = Math.max(1, Math.min(limit, 200));
         List<Map<String, Object>> rows = jdbcTemplate.queryForList(
                 "SELECT id, rule_id, channel_id, run_id, event_type, status, http_status, error_message, delivered_at "
-                        + "FROM etl_alert_delivery_log ORDER BY delivered_at DESC"
+                        + "FROM etl_alert_delivery_log ORDER BY delivered_at DESC, id DESC LIMIT ?", safeLimit
         );
-        if (rows.size() > safeLimit) {
-            rows = rows.subList(0, safeLimit);
-        }
         List<Map<String, Object>> out = new ArrayList<>();
         for (Map<String, Object> row : rows) {
             Map<String, Object> item = new LinkedHashMap<>();
@@ -279,6 +283,7 @@ public class AlertCenterService {
             item.put("httpStatus", row.get("HTTP_STATUS") != null ? row.get("HTTP_STATUS") : row.get("http_status"));
             item.put("errorMessage", row.get("ERROR_MESSAGE") != null ? row.get("ERROR_MESSAGE") : row.get("error_message"));
             item.put("deliveredAt", row.get("DELIVERED_AT") != null ? row.get("DELIVERED_AT") : row.get("delivered_at"));
+            TerminalReceipt.describe(item);
             out.add(item);
         }
         return out;
@@ -288,8 +293,10 @@ public class AlertCenterService {
      * Evaluates enabled alert rules for the given event and dispatches to matching channels,
      * respecting per-rule cooldown_seconds.
      */
-    public List<Map<String, Object>> evaluateAndDispatch(String eventType, String scopeType, String scopeId, String runId, String message) {
+    public synchronized List<Map<String, Object>> evaluateAndDispatch(String eventType, String scopeType, String scopeId, String runId, String message) {
         String normalizedEvent = str(eventType).toUpperCase(Locale.ROOT);
+        // This compatibility entry point has no trusted numeric observation.
+        if (TerminalAlertPolicy.metric(normalizedEvent) != null) return Collections.emptyList();
         String normalizedScope = str(scopeType).toUpperCase(Locale.ROOT);
         List<Map<String, Object>> rules = listRules();
         Map<String, Map<String, Object>> channelMap = new LinkedHashMap<>();
@@ -308,7 +315,7 @@ public class AlertCenterService {
             String rScopeType = String.valueOf(rule.get("scopeType"));
             String rScopeId = str(rule.get("scopeId"));
             if (!"GLOBAL".equals(rScopeType)) {
-                if (!rScopeType.equals(normalizedScope) || (!rScopeId.isEmpty() && !rScopeId.equals(str(scopeId)))) {
+                if (!rScopeType.equals(normalizedScope) || rScopeId.isEmpty() || !rScopeId.equals(str(scopeId))) {
                     continue;
                 }
             }
@@ -333,10 +340,82 @@ public class AlertCenterService {
                             "Channel missing or disabled"));
                     continue;
                 }
-                results.add(deliverToChannel(ruleId, ch, runId, normalizedEvent, message));
+                results.add(deliverToChannel(ruleId, ch, runId, normalizedEvent, message, null));
             }
         }
         return results;
+    }
+
+    @FunctionalInterface
+    public interface TerminalTarget {
+        void accept(String event, String ruleId, String channelId);
+    }
+
+    /** One pass over the union of global, flow and trusted schedule scopes. */
+    public void forEachTerminalTarget(Map<String, Object> facts, TerminalTarget target) {
+        for (Map<String, Object> rule : listRules()) {
+            if (!TerminalAlertPolicy.matches(rule, facts)) continue;
+            for (String channel : toStringList(rule.get("channelIds"))) {
+                target.accept(str(rule.get("eventType")), str(rule.get("id")), channel);
+            }
+        }
+    }
+
+    /** Recover a committed receipt after a process stop between logging and acknowledging the intent. */
+    public String terminalReceipt(String key, long generation) {
+        TerminalReceipt receipt = new TerminalReceipt(key, generation, 0);
+        List<String> statuses = jdbcTemplate.queryForList(
+                "SELECT status FROM etl_alert_delivery_log WHERE id LIKE ? AND status <> 'FAILED' LIMIT 1",
+                String.class, receipt.prefix() + "%");
+        return statuses.isEmpty() ? null : statuses.get(0);
+    }
+
+    /**
+     * The supported deployment has a single Alert Center. Serialize the rule cooldown decision through
+     * the first durable receipt, without holding a JDBC transaction open across a network operation.
+     */
+    public synchronized String dispatchTerminal(Map<String, Object> facts, String event, String ruleId,
+                                                 String channelId, String key, int attempt) {
+        long generation = ((Number) facts.get("executionGeneration")).longValue();
+        String recorded = terminalReceipt(key, generation);
+        if (recorded != null) return recorded;
+        TerminalReceipt receipt = new TerminalReceipt(key, generation, attempt);
+        String runId = str(facts.get("id"));
+        List<Map<String, Object>> rules = jdbcTemplate.queryForList(
+                "SELECT * FROM etl_alert_rule WHERE id = ?", ruleId);
+        Map<String, Object> rule = rules.isEmpty() ? Collections.emptyMap() : toRuleView(rules.get(0));
+        if (!event.equals(rule.get("eventType")) || !toStringList(rule.get("channelIds")).contains(channelId)
+                || !TerminalAlertPolicy.matches(rule, facts)) {
+            recordDelivery(receipt, ruleId, channelId, runId, event, "SKIPPED_DISABLED", null, "Rule no longer matches");
+            return "SKIPPED_DISABLED";
+        }
+        int cooldown = ((Number) rule.get("cooldownSeconds")).intValue();
+        if (cooldown > 0 && suppressed(receipt, ruleId, runId, event, cooldown)) {
+            recordDelivery(receipt, ruleId, channelId, runId, event, "SUPPRESSED_COOLDOWN", null, "Suppressed by cooldown");
+            return "SUPPRESSED_COOLDOWN";
+        }
+        List<Map<String, Object>> channels = jdbcTemplate.queryForList(
+                "SELECT * FROM etl_alert_channel WHERE id = ?", channelId);
+        if (channels.isEmpty() || !toBool(val(channels.get(0), "enabled"))) {
+            recordDelivery(receipt, ruleId, channelId, runId, event, "SKIPPED_DISABLED", null, "Channel missing or disabled");
+            return "SKIPPED_DISABLED";
+        }
+        String body = "ETL run=" + runId + " generation=" + generation + " flow=" + facts.get("flowId")
+                + (facts.get("scheduleId") == null ? "" : " schedule=" + facts.get("scheduleId"))
+                + " status=" + facts.get("status") + " rule=" + ruleId + " delivery=" + key;
+        String metric = TerminalAlertPolicy.metric(event);
+        if (metric != null) body += " " + metric + "=" + facts.get(metric);
+        Map<String, Object> result = deliverToChannel(ruleId, toChannelView(channels.get(0)), runId, event, body, receipt);
+        return str(result.get("status"));
+    }
+
+    private boolean suppressed(TerminalReceipt receipt, String ruleId, String runId, String event, int cooldown) {
+        // The decision is per rule and run generation, not per channel. A failed first delivery
+        // must not be suppressed on retry by its successful sibling or a later notification.
+        List<String> group = jdbcTemplate.queryForList("SELECT status FROM etl_alert_delivery_log"
+                        + " WHERE rule_id=? AND run_id=? AND event_type=? AND id LIKE ? LIMIT 1",
+                String.class, ruleId, runId, event, receipt.sameGenerationPattern());
+        return group.isEmpty() ? isInCooldown(ruleId, cooldown) : "SUPPRESSED_COOLDOWN".equals(group.get(0));
     }
 
     private boolean isInCooldown(String ruleId, int cooldownSeconds) {
@@ -357,7 +436,7 @@ public class AlertCenterService {
             Map<String, Object> channel,
             String runId,
             String eventType,
-            String message) {
+            String message, TerminalReceipt receipt) {
         String channelId = String.valueOf(channel.get("id"));
         String channelType = String.valueOf(channel.get("channelType"));
         Map<String, Object> cfg = channel.get("config") instanceof Map
@@ -367,11 +446,11 @@ public class AlertCenterService {
         if ("EMAIL".equals(channelType)) {
             String to = str(cfg.get("to"));
             if (to.isEmpty()) {
-                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, "Missing recipient email 'to'");
+                return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", null, "Missing recipient email 'to'");
             }
             String smtpHost = str(cfg.get("smtpHost"));
             if (smtpHost.isEmpty()) {
-                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, "Missing smtpHost in EMAIL channel config");
+                return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", null, "Missing smtpHost in EMAIL channel config");
             }
             int smtpPort = 587;
             if (cfg.get("smtpPort") instanceof Number) {
@@ -402,11 +481,13 @@ public class AlertCenterService {
                 int smtpCode = sendSmtpEmail(smtpHost, smtpPort, from, to, "[DataForge] " + eventType, message,
                         smtpUser, smtpPassword, useSsl, useStartTls);
                 if (smtpCode >= 200 && smtpCode < 300) {
-                    return recordDelivery(ruleId, channelId, runId, eventType, "SENT", smtpCode, "Delivered to " + to);
+                    return recordDelivery(receipt, ruleId, channelId, runId, eventType, "SENT", smtpCode, "Delivered to " + to);
                 }
-                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", smtpCode, "SMTP status " + smtpCode);
+                return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", smtpCode, "SMTP status " + smtpCode);
+            } catch (org.springframework.dao.DataAccessException failure) {
+                throw failure;
             } catch (Exception ex) {
-                return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
+                return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
             }
         }
 
@@ -415,7 +496,7 @@ public class AlertCenterService {
             webhookUrl = str(cfg.get("url"));
         }
         if (webhookUrl.isEmpty()) {
-            return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, "Missing webhookUrl in channel config");
+            return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", null, "Missing webhookUrl in channel config");
         }
 
         try {
@@ -447,6 +528,7 @@ public class AlertCenterService {
             conn.setReadTimeout(8000);
             conn.setDoOutput(true);
             conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            if (receipt != null) conn.setRequestProperty("X-DataForge-Delivery-Id", receipt.key);
             if (signatureHeader != null) {
                 conn.setRequestProperty("X-DataForge-Timestamp", String.valueOf(timestampMs));
                 conn.setRequestProperty("X-DataForge-Signature-256", signatureHeader);
@@ -458,11 +540,13 @@ public class AlertCenterService {
             int code = conn.getResponseCode();
             conn.disconnect();
             if (code >= 200 && code < 300) {
-                return recordDelivery(ruleId, channelId, runId, eventType, "SENT", code, null);
+                return recordDelivery(receipt, ruleId, channelId, runId, eventType, "SENT", code, null);
             }
-            return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", code, "HTTP status " + code);
+            return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", code, "HTTP status " + code);
+        } catch (org.springframework.dao.DataAccessException failure) {
+            throw failure;
         } catch (Exception ex) {
-            return recordDelivery(ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
+            return recordDelivery(receipt, ruleId, channelId, runId, eventType, "FAILED", null, redactError(ex.getMessage()));
         }
     }
 
@@ -681,7 +765,15 @@ public class AlertCenterService {
             String status,
             Integer httpStatus,
             String errorMessage) {
-        String id = "dlv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+        return recordDelivery(null, ruleId, channelId, runId, eventType, status, httpStatus, errorMessage);
+    }
+
+    private Map<String, Object> recordDelivery(TerminalReceipt receipt, String ruleId, String channelId,
+                                                String runId, String eventType, String status, Integer httpStatus,
+                                                String errorMessage) {
+        String id = receipt == null ? "dlv-" + UUID.randomUUID().toString().replace("-", "").substring(0, 12)
+                : receipt.id();
+        if (receipt != null && "FAILED".equals(status)) errorMessage = "Alert delivery failed";
         Timestamp now = Timestamp.from(Instant.now());
         jdbcTemplate.update(
                 "INSERT INTO etl_alert_delivery_log (id, rule_id, channel_id, run_id, event_type, status, http_status, error_message, delivered_at) "
@@ -745,6 +837,7 @@ public class AlertCenterService {
         m.put("cooldownSeconds", cd instanceof Number ? ((Number) cd).intValue() : 600);
         Object th = val(row, "threshold_json");
         m.put("threshold", th == null ? null : readMap(String.valueOf(th)));
+        m.put("thresholdValid", TerminalAlertPolicy.thresholdValid(str(m.get("eventType")), m.get("threshold")));
         m.put("enabled", toBool(val(row, "enabled")));
         m.put("createdAt", val(row, "created_at"));
         m.put("updatedAt", val(row, "updated_at"));
@@ -843,7 +936,7 @@ public class AlertCenterService {
         List<String> list = new ArrayList<>();
         for (Object o : (List<?>) raw) {
             String s = str(o);
-            if (!s.isEmpty()) {
+            if (!s.isEmpty() && !list.contains(s)) {
                 list.add(s);
             }
         }

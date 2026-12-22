@@ -419,8 +419,15 @@ final class EtlWorkerProtocol {
                     EtlGraphContract.fields(frame, resultFields(false));
                 }
                 validateResult(frame, cardinalityVersion);
-                if (watermarkExpected) validateWatermark(frame.get("watermark"));
-                else if (frame.has("watermark")) throw invalid();
+                // Empty increments and failures have no checkpoint to advance. A successful
+                // scan still owes a cursor when all its rows were filtered out downstream.
+                if (frame.has("watermark")) {
+                    if (!watermarkExpected) throw invalid();
+                    validateWatermark(frame.get("watermark"));
+                } else if (watermarkExpected && "SUCCEEDED".equals(frame.path("status").textValue())
+                        && frame.path("readRows").longValue() > 0) {
+                    throw invalid();
+                }
                 if (multiSink()) validateSinkSection(frame, sinkNodeIds);
                 if (multiSink() || diagnosticsSnapshot != null || rejectPlan != null) {
                     EtlResultFrameBudget.validate(raw, payloadExpectation());

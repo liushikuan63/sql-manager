@@ -185,6 +185,9 @@ final class EtlChainPlanner {
                 ObjectNode field = p5Field(target, type, ext, 1024);
                 output.add(field);
                 named.put(target, field);
+            } else if (EtlP5TransformContract.hasArrayWildcard(ext.get("path").textValue())
+                    && !"STRING".equals(named.get(target).path("type").asText())) {
+                throw invalid(); // Existing columns keep their original type, even for default STRING rules.
             }
         }
         return output;

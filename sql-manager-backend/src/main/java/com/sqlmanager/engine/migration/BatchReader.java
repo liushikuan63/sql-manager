@@ -7,6 +7,8 @@ import com.sqlmanager.engine.validation.ValidationScopeException;
 import lombok.extern.slf4j.Slf4j;
 
 import java.sql.*;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -611,6 +613,9 @@ public class BatchReader {
         }
 
         String nativeType = normalizeNativeType(originalTypeName);
+        if (JdbcTemporalValues.isMySqlDateTime(sourceDbType, originalTypeName)) {
+            return restoreMySqlDateTime(value);
+        }
         if (JdbcTemporalValues.isMySqlTimestamp(sourceDbType, originalTypeName)) {
             // Older checkpoints encoded only session calendar fields. Their
             // original time zone cannot be recovered after correcting JDBC URLs.
@@ -682,6 +687,22 @@ public class BatchReader {
             default:
                 // 未知类型：沿用启发式（纯数字→Long，其余字符串），与历史行为兼容
                 return restoreScalar(value);
+        }
+    }
+
+    /**
+     * DATETIME 是本地日历值。直接还原 LocalDateTime，避免经 Timestamp 和 JVM 默认时区
+     * 归一化。兼容 LocalDateTime.toString() 省略零秒和旧 Timestamp 的空格分隔格式。
+     */
+    private static LocalDateTime restoreMySqlDateTime(String value) throws SQLException {
+        // MySQL 年份 1000..9999，最多六位小数。不能把残缺时间、偏移或尾缀当纯日期。
+        if (!value.matches("[1-9]\\d{3}-\\d{2}-\\d{2}(?:T\\d{2}:\\d{2}|[T ]\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?)")) {
+            throw new SQLException("MySQL DATETIME 主键断点格式或精度无效，拒绝恢复");
+        }
+        try {
+            return LocalDateTime.parse(value.replace(' ', 'T'));
+        } catch (DateTimeParseException e) {
+            throw new SQLException("MySQL DATETIME 主键断点日期或时间无效，拒绝恢复", e);
         }
     }
 

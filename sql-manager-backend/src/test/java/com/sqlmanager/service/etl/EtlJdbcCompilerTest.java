@@ -5,7 +5,11 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.config.RoleAuthorizationInterceptor;
 import com.sqlmanager.config.RuntimeExecutionGate;
+import com.sqlmanager.controller.EtlDraftDiagnosticsController;
+import com.sqlmanager.controller.EtlFlowController;
+import com.sqlmanager.controller.EtlRunController;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
 import org.h2.jdbcx.JdbcDataSource;
@@ -17,6 +21,9 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -31,9 +38,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.sqlmanager.service.etl.EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED;
+import static com.sqlmanager.service.etl.EtlFlowStore.OutcomeEvidence.NONE;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class EtlJdbcCompilerTest {
     private final ObjectMapper json = new ObjectMapper();
@@ -988,6 +999,78 @@ class EtlJdbcCompilerTest {
         return asset;
     }
 
+    @Test void jdbcRejectFreezesBothReservationsAndOnlyAnInspectedInsertTarget() throws Exception {
+        EtlArtifactStore artifacts = mock(EtlArtifactStore.class);
+        String storage = EtlJdbcCompiler.hash("reject-root");
+        when(artifacts.storageIdentity()).thenReturn(storage);
+        EtlJdbcCompiler publisher = new EtlJdbcCompiler(mapper, factory, gate, files, httpPolicy, artifacts);
+        ObjectNode graph = jdbcRejectGraph();
+        ObjectNode snapshot = publisher.compile(graph);
+        assertEquals("file-jdbc-quality-reject-v1", snapshot.path("capabilityVersion").asText());
+        assertEquals(2, snapshot.path("targetKeys").size());
+        assertEquals(snapshot.at("/plan/sink/tableIdentity"), snapshot.at("/targetKeys/0"));
+        assertEquals(EtlFileOutputContract.targetKey(storage), snapshot.at("/targetKeys/1").textValue());
+        assertEquals("orders_copy", snapshot.at("/plan/sink/table").asText());
+        assertEquals("INSERT", snapshot.at("/plan/budgets/writeMode").asText());
+        assertEquals(2L, snapshot.at("/connections/0/id").longValue());
+        assertEquals(snapshot.at("/connections/0/configurationHash"), snapshot.at("/plan/sink/configurationHash"));
+        assertEquals(snapshot.at("/plan/source/fields"), snapshot.at("/plan/reject/recordFields"));
+        assertEquals(1, snapshot.at("/plan/reject/fieldIndex").intValue());
+        assertEquals("REJECT", snapshot.at("/plan/steps/0/config/quality/action").asText());
+        verify(factory).getConnection(targetDataSource);
+        verify(factory, never()).getConnection(sourceDataSource);
+        assertThrows(EtlGraphContract.ContractException.class, () -> EtlChainPlanner.validateSnapshot(snapshot));
+        EtlRejectSnapshotContract.derive(snapshot, EtlFileOutputTestSupport.RUN, 1, EtlFileOutputTestSupport.hash(snapshot));
+        for (String[] drift : new String[][] {{"/plan/sink", "table"}, {"/plan/sink", "tableIdentity"},
+                {"/plan/reject", "storageIdentity"}, {"/plan/sink", "configurationHash"},
+                {"/plan/mappings/0", "target"}, {"/plan/steps/0/config/quality", "action"}}) {
+            ObjectNode changed = snapshot.deepCopy();
+            ((ObjectNode) changed.at(drift[0])).put(drift[1], EtlJdbcCompiler.hash("other"));
+            assertThrows(EtlGraphContract.ContractException.class, () -> EtlRejectSnapshotContract.derive(changed,
+                    EtlFileOutputTestSupport.RUN, 1, EtlFileOutputTestSupport.hash(changed)));
+        }
+        ((ObjectNode) graph.at("/nodes/2/config")).put("writeMode", "UPSERT");
+        assertThrows(EtlGraphContract.ContractException.class, () -> publisher.compile(graph));
+        verify(factory, times(1)).getConnection(targetDataSource);
+    }
+
+    @Test void jdbcRejectPersistsDefaultInsertAndRetainsBothLocksAcrossUnknownAndRestart() throws Exception {
+        EtlArtifactStore artifacts = mock(EtlArtifactStore.class);
+        when(artifacts.storageIdentity()).thenReturn(EtlJdbcCompiler.hash("reject-root"));
+        EtlJdbcCompiler publisher = new EtlJdbcCompiler(mapper, factory, gate, files, httpPolicy, artifacts);
+        JdbcDataSource db = new JdbcDataSource();
+        db.setURL("jdbc:h2:mem:etl-jdbc-reject-" + java.util.UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        new ResourceDatabasePopulator(new ClassPathResource("sql/schema-h2.sql")).execute(db);
+        EtlFlowStore store = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "jdbc-reject-create", "JDBC reject", "", jdbcRejectGraph()).get("id");
+        String version = (String) store.publish(7L, flow, 1L, "jdbc-reject-publish", publisher::compile).get("id");
+        JsonNode snapshot = (JsonNode) store.getVersion(flow, version).get("snapshot");
+        assertEquals("file-jdbc-quality-reject-v1", snapshot.path("capabilityVersion").asText());
+        assertTrue(snapshot.at("/definition/nodes/2/config/writeMode").isMissingNode());
+        assertEquals("INSERT", snapshot.at("/plan/budgets/writeMode").asText());
+        String table = snapshot.at("/plan/sink/tableIdentity").textValue();
+        String root = EtlFileOutputContract.targetKey(snapshot.at("/plan/reject/storageIdentity").textValue());
+        String run = (String) store.createRun(7L, flow, version, "jdbc-reject-run", () -> {}).get("id");
+        assertTrue(store.isTargetLocked(table)); assertTrue(store.isTargetLocked(root));
+        store.transitionRun(run, 1L, "QUEUED", "STARTING", EtlFlowStore.OutcomeEvidence.NONE);
+        store.transitionRun(run, 2L, "STARTING", "RUNNING", EtlFlowStore.OutcomeEvidence.NONE);
+        assertEquals("RUNNING", store.checkExecutionLease(run, 2L, (String) store.getRun(run).get("snapshotHash")).get("status"));
+        store.transitionRun(run, 2L, "RUNNING", "COMMITTING", EtlFlowStore.OutcomeEvidence.NONE);
+        store.transitionRun(run, 2L, "COMMITTING", "COMMIT_OUTCOME_UNKNOWN", EtlFlowStore.OutcomeEvidence.NONE);
+        EtlFlowStore restarted = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        assertTrue(restarted.isTargetLocked(table)); assertTrue(restarted.isTargetLocked(root));
+        assertEquals("ETL_TARGET_BUSY", assertThrows(EtlFlowException.class,
+                () -> restarted.createRun(7L, flow, version, "jdbc-reject-retry", () -> {})).getCode());
+    }
+
+    private ObjectNode jdbcRejectGraph() {
+        ObjectNode graph = fileGraph().put("protocolVersion", 2);
+        ObjectNode guard = ((ObjectNode) graph.at("/nodes/1")).put("kind", "ASSERT").putObject("config");
+        guard.putObject("predicate").put("op", "IS_NOT_NULL").put("field", "amount");
+        guard.putObject("quality").put("action", "REJECT");
+        return graph;
+    }
+
     private ObjectNode fileGraph() {
         ObjectNode graph = graph();
         ObjectNode source = (ObjectNode) graph.withArray("nodes").get(0);
@@ -1063,6 +1146,580 @@ class EtlJdbcCompilerTest {
         edges.addObject().put("id", "b").put("source", "map").put("sourcePort", "out")
                 .put("target", "sink").put("targetPort", "in");
         return graph;
+    }
+
+    @Test
+    void v7SavesEmptyDraftButPublishesOnlyAfterBindingBothInputsAndBothMappedBranches() throws Exception {
+        JdbcDataSource db = new JdbcDataSource();
+        db.setURL("jdbc:h2:mem:etl-v7-" + java.util.UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        new ResourceDatabasePopulator(new ClassPathResource("sql/schema-h2.sql")).execute(db);
+        EtlFlowStore store = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        EtlEnvironmentProvider env = mock(EtlEnvironmentProvider.class);
+        when(env.current()).thenReturn(new EtlEnvironment("dev", "Development"));
+        when(gate.isReady()).thenReturn(true);
+        MockMvc http = MockMvcBuilders.standaloneSetup(new EtlFlowController(store, compiler, gate, env, mapper))
+                .addInterceptors(new RoleAuthorizationInterceptor()).build();
+        ObjectNode empty = json.createObjectNode().put("protocolVersion", 2);
+        // Flow designer's unbound UNION starter: draft persistence is not publication.
+        for (String id : new String[]{"source_1", "source_2"}) {
+            node(empty, id, "JDBC_SOURCE").putNull("dataSourceId").put("schema", "").put("table", "").put("whereCondition", "");
+        }
+        node(empty, "map_1", "MAP").putArray("mappings");
+        node(empty, "map_2", "MAP").putArray("mappings");
+        node(empty, "union_1", "UNION_ALL");
+        node(empty, "sink_1", "JDBC_SINK").putNull("dataSourceId").put("schema", "").put("table", "")
+                .put("writeMode", "INSERT").put("batchSize", 200);
+        edge(empty, "source_1", "out", "map_1", "in");
+        edge(empty, "source_2", "out", "map_2", "in");
+        edge(empty, "map_1", "out", "union_1", "in0");
+        edge(empty, "map_2", "out", "union_1", "in1");
+        edge(empty, "union_1", "out", "sink_1", "in");
+        ObjectNode body = json.createObjectNode().put("name", "Both branches");
+        body.set("definition", empty);
+        String root = "/etl/flows";
+        String id = request(http, post(root).header("Idempotency-Key", "draft-v7"), body, 201).at("/data/id").asText();
+        assertFalse(id.isEmpty());
+        String path = root + "/" + id;
+        assertEquals(empty, request(http, get(path), null, 200).at("/data/definition"));
+        ObjectNode revision = json.createObjectNode().put("expectedRevision", 1);
+        request(http, post(path + "/publish").header("Idempotency-Key", "incomplete-v7"), revision, 422);
+        node(empty, "sink_2", "JDBC_SINK").setAll((ObjectNode) empty.at("/nodes/5/config"));
+        edge(empty, "union_1", "out", "sink_2", "in");
+        request(http, put(path + "/draft"), body.put("expectedRevision", 1), 200);
+        assertEquals(empty, request(http, get(path), null, 200).at("/data/definition"));
+        request(http, post(path + "/publish").header("Idempotency-Key", "two-empty-v7"),
+                revision.put("expectedRevision", 2), 422);
+        assertNull(store.latestVersion(id));
+        verifyNoInteractions(factory);
+
+        ObjectNode graph = mappedBranches("JOIN", true);
+        body.set("definition", graph);
+        request(http, put(path + "/draft"), body.put("expectedRevision", 2), 200);
+        assertEquals(graph, request(http, get(path), null, 200).at("/data/definition"));
+        JsonNode check = request(http, post(path + "/validate"), revision.put("expectedRevision", 3), 200);
+        assertEquals("file-dag-v7", check.at("/data/capabilityVersion").asText());
+        http.perform(post(path + "/publish").header("Idempotency-Key", "viewer-v7").requestAttr("role", "VIEWER")
+                .requestAttr("userId", 8L).contentType("application/json").content(revision.toString()))
+                .andExpect(status().isForbidden());
+        assertNull(store.latestVersion(id));
+        String version = request(http, post(path + "/publish").header("Idempotency-Key", "bound-v7"),
+                revision, 200).at("/data/id").asText();
+        assertFalse(version.isEmpty());
+        JsonNode snapshot = request(http, get(path + "/versions/" + version), null, 200).at("/data/snapshot");
+        EtlDagPlanner.validateSnapshot(snapshot);
+        assertEquals(graph, snapshot.get("definition"));
+        assertEquals(check.at("/data/plan"), snapshot.get("plan"));
+        assertEquals(4, snapshot.path("connections").size());
+        assertEquals("id > 0", snapshot.at("/plan/sources/0/whereCondition").asText());
+        assertEquals("orderKey", snapshot.at("/plan/steps/2/inputFields/0/name").asText());
+        assertEquals("accountKey", snapshot.at("/plan/steps/2/rightFields/0/name").asText());
+        assertEquals("joined", snapshot.at("/plan/steps/2/outputFields/1/name").asText());
+        assertTrue(snapshot.at("/plan/steps/2/outputFields/1/nullable").asBoolean());
+        assertEquals("amount", snapshot.at("/plan/sinks/0/outputFields/1/name").asText());
+        assertEquals(1, snapshot.at("/plan/sinks/1/outputFields").size());
+        assertEquals("orders_copy", snapshot.at("/plan/sinks/0/table").asText());
+        assertEquals("orders_copy", snapshot.at("/plan/sinks/1/table").asText());
+        assertNotEquals(snapshot.at("/targetKeys/0"), snapshot.at("/targetKeys/1"));
+        assertEquals(200, snapshot.at("/plan/sinks/0/budgets/batchSize").intValue());
+        assertEquals("INSERT", snapshot.at("/plan/sinks/0/budgets/writeMode").textValue());
+        assertEquals("amount", snapshot.at("/plan/sinks/0/mappings/1/target").textValue());
+        // Edits affect the next draft, never the immutable definition or plan of a published version.
+        ((ObjectNode) graph.at("/nodes/0/config")).put("whereCondition", "id > 99");
+        request(http, put(path + "/draft"), body.put("expectedRevision", 3), 200);
+        assertEquals(graph, request(http, get(path), null, 200).at("/data/definition"));
+        assertEquals(snapshot, request(http, get(path + "/versions/" + version), null, 200).at("/data/snapshot"));
+        ObjectNode altered = snapshot.deepCopy();
+        ((ObjectNode) altered.at("/plan/steps/2/rightFields/0")).put("name", "id");
+        assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(altered));
+        ObjectNode duplicate = snapshot.deepCopy();
+        ((ObjectNode) duplicate.at("/plan/sinks/1")).put("tableIdentity", snapshot.at("/targetKeys/0").asText());
+        ((ArrayNode) duplicate.get("targetKeys")).set(1, snapshot.at("/targetKeys/0"));
+        assertEquals("ETL_MULTI_SINK_DUPLICATE_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagPlanner.validateSnapshot(duplicate)).getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LEFT_ROUTE", "INNER", "UNION_ALL"})
+    void v7PublishedMultiEndpointRunShowsOnlyReceiptsAndNeverScansForReconciliation(String shape) throws Exception {
+        ObjectNode graph = mappedBranches("JOIN", true);
+        boolean twoSinks = "LEFT_ROUTE".equals(shape);
+        if (!twoSinks) {
+            // Keep both independent frozen sources and bind the merged rows directly to one sink.
+            ArrayNode nodes = (ArrayNode) graph.get("nodes"), edges = (ArrayNode) graph.get("edges");
+            nodes.remove(9);
+            nodes.remove(7);
+            nodes.remove(5);
+            while (edges.size() > 4) edges.remove(edges.size() - 1);
+            edge(graph, "merge", "out", "present", "in");
+            edge(graph, "present", "out", "sink_a", "in");
+            if ("INNER".equals(shape)) {
+                ((ObjectNode) nodes.get(4).get("config")).put("type", "INNER");
+            } else {
+                ((ObjectNode) nodes.get(4)).put("kind", "UNION_ALL").putObject("config");
+                ((ObjectNode) edges.get(2)).put("targetPort", "in1");
+                ((ObjectNode) edges.get(3)).put("targetPort", "in0");
+                ((ArrayNode) nodes.at("/3/config/mappings")).remove(1);
+                ((ObjectNode) nodes.at("/3/config/mappings/0")).put("target", "orderKey");
+                ((ArrayNode) nodes.at("/5/config/mappings")).remove(1);
+            }
+        }
+        ObjectNode snapshot = compiler.compile(graph);
+        assertEquals("file-dag-v7", snapshot.get("capabilityVersion").asText());
+        assertEquals(2, snapshot.at("/plan/sources").size());
+        assertEquals(twoSinks ? 2 : 1, snapshot.at("/plan/sinks").size());
+        JdbcDataSource db = versionDatabase();
+        JdbcTemplate jdbc = new JdbcTemplate(db);
+        jdbc.execute("CREATE TABLE IF NOT EXISTS t_etl_reconcile_report (run_id VARCHAR(64) PRIMARY KEY, "
+                + "source_count BIGINT NOT NULL, target_count BIGINT NOT NULL, reject_count BIGINT NOT NULL, "
+                + "diff_count BIGINT NOT NULL, status VARCHAR(32) NOT NULL, detail_json TEXT, created_at TIMESTAMP NOT NULL)");
+        EtlFlowStore store = new EtlFlowStore(jdbc, new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "multi", "Multi", "", snapshot.get("definition")).get("id");
+        String version = (String) store.publish(7L, flow, 1L, "publish-multi", ignored -> snapshot).get("id");
+        String run = (String) store.createRun(7L, flow, version, "run-multi", () -> { }).get("id");
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        store.transitionRun(run, 1, "QUEUED", "STARTING", NONE);
+        store.transitionRun(run, 2, "STARTING", "RUNNING", NONE);
+        store.transitionRun(run, 2, "RUNNING", "COMMITTING", NONE);
+        ArrayNode sinks = json.createArrayNode();
+        for (JsonNode target : snapshot.at("/plan/sinks")) {
+            String name = target.get("nodeId").asText();
+            store.recordSinkCommit(run, 2L, hash, name, sinks.size() + 1);
+            long n = sinks.isEmpty() ? 7L : 0L;
+            sinks.addObject().put("nodeId", name).put("status", "SUCCEEDED").put("code", "NONE")
+                    .put("targetState", "COMMITTED").put("readRows", n).put("batchedRows", n)
+                    .put("valueBytes", 8 * n).put("elapsedMillis", 2);
+        }
+        store.transitionRun(run, 2, "COMMITTING", "SUCCEEDED", COMMIT_CONFIRMED);
+        ObjectNode summary = json.createObjectNode().put("status", "SUCCEEDED").put("code", "NONE")
+                .put("targetState", "COMMITTED").put("readRows", 7).put("batchedRows", 7)
+                .put("valueBytes", 56).put("elapsedMillis", 5);
+        store.recordMultiSinkResultObservation(run, 2L, hash, summary, null, sinks);
+        clearInvocations(mapper, factory);
+        EtlReconcileService service = new EtlReconcileService(jdbc, mapper, factory, store, json);
+        EtlRunController controller = new EtlRunController(null, null, gate, null);
+        controller.setReconcileService(service);
+        MockMvc http = MockMvcBuilders.standaloneSetup(controller,
+                new EtlFlowController(store, compiler, gate, mock(EtlEnvironmentProvider.class), mapper)).build();
+        String path = "/etl/runs/" + run;
+        // A previous automatic ERROR is history until a new reconciliation is actually requested.
+        String prior = json.createObjectNode().put("factsVersion", 2).put("executionGeneration", 2)
+                .put("snapshotHash", hash).put("runStatus", "SUCCEEDED").put("matched", false)
+                .put("error", "RECONCILE_SNAPSHOT_ERROR: ETL_RECONCILE_MULTI_ENDPOINT_UNSUPPORTED").toString();
+        jdbc.update("INSERT INTO t_etl_reconcile_report VALUES (?,-1,-1,-1,-1,'ERROR',?,CURRENT_TIMESTAMP)", run, prior);
+        String find = "SELECT * FROM t_etl_reconcile_report WHERE run_id=?";
+        Map<String, Object> before = jdbc.queryForMap(find, run);
+        JsonNode old = request(http, get(path + "/reconciliation"), null, 200).path("data");
+        assertEquals("ERROR", old.path("status").asText());
+        assertEquals(json.readTree(prior).get("error"), old.at("/detail/error"));
+        assertEquals(before, jdbc.queryForMap(find, run));
+        // The automatic path, explicit POST and durable GET must give the same bounded interpretation.
+        JsonNode automatic = json.valueToTree(service.reconcileRun(run));
+        JsonNode posted = request(http, post(path + "/reconciliation"), null, 200).path("data");
+        JsonNode loaded = request(http, get(path + "/reconciliation"), null, 200).path("data");
+        for (JsonNode report : new JsonNode[]{automatic, posted, loaded}) {
+            assertEquals("INCOMPLETE", report.path("status").asText());
+            assertEquals("COUNTER_BASED", report.at("/detail/mode").asText());
+            assertEquals("COUNTERS_ONLY", report.at("/detail/coverageMode").asText());
+            assertEquals("MULTI_ENDPOINT", report.at("/detail/inconclusiveReason").asText());
+            assertFalse(report.at("/detail/counterApplicable").asBoolean(true));
+            assertFalse(report.path("matched").asBoolean(true));
+            assertEquals(2, report.path("executionGeneration").asInt());
+            assertEquals(hash, report.path("snapshotHash").asText());
+            assertEquals(7, report.path("targetCount").asLong(-1L));
+            for (String field : new String[]{"sourceCount", "rejectCount", "counterGap", "diffCount", "checksumMatched"}) {
+                assertFalse(report.hasNonNull(field), field);
+            }
+            assertFalse(report.get("detail").hasNonNull("readRows"));
+        }
+        JsonNode receipts = request(http, get(path), null, 200).at("/data/sinkReceipts");
+        assertEquals(sinks.size(), receipts.size());
+        for (int i = 0; i < sinks.size(); i++) {
+            JsonNode receipt = receipts.get(i);
+            assertEquals(6, receipt.size());
+            assertEquals(sinks.get(i).get("nodeId"), receipt.get("nodeId"));
+            assertEquals(i + 1, receipt.get("commitOrder").intValue());
+            assertEquals("COMMITTED", receipt.path("status").asText());
+            assertEquals("COMMITTED", receipt.path("targetState").asText());
+            assertEquals(i == 0 ? 7L : 0L, receipt.path("readRows").asLong(-1L));
+            assertEquals(i == 0 ? 7L : 0L, receipt.path("batchedRows").asLong(-1L));
+        }
+        verifyNoInteractions(mapper, factory);
+    }
+
+    @Test
+    void v7CanLookupThroughAProjectedRightInputAndRejectsUnavailableKeys() throws Exception {
+        ObjectNode graph = mappedBranches("LOOKUP", true);
+        ObjectNode snapshot = compiler.compile(graph);
+        EtlDagPlanner.validateSnapshot(snapshot);
+        assertEquals("accountKey", snapshot.at("/plan/steps/2/lookupFields/0/name").asText());
+        assertEquals("joined", snapshot.at("/plan/steps/2/outputFields/1/name").asText());
+        ((ObjectNode) graph.at("/nodes/4/config/match/0")).put("lookup", "id");
+        assertEquals("ETL_JOIN_SCHEMA_CONFLICT", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+    }
+
+    @Test
+    void v7ForksOneSourceThenRejoinsThroughIndependentMaps() throws Exception {
+        ObjectNode graph = mappedBranches("JOIN", true);
+        ((ArrayNode) graph.get("nodes")).remove(1);
+        ((ObjectNode) graph.at("/edges/1")).put("source", "a");
+        ((ObjectNode) graph.at("/nodes/2/config/mappings/1")).put("source", "amount");
+        ObjectNode snapshot = compiler.compile(graph);
+        EtlDagPlanner.validateSnapshot(snapshot);
+        assertEquals(1, snapshot.at("/plan/sources").size());
+        assertEquals("orderKey", snapshot.at("/plan/steps/2/inputFields/0/name").textValue());
+        assertEquals("price", snapshot.at("/plan/steps/2/rightFields/1/name").textValue());
+    }
+
+    @Test
+    void v7AllowsOneOutputOnBothPortsEvenWhenAnotherMergeSuppliesState() {
+        ObjectNode graph = json.createObjectNode().put("protocolVersion", 2);
+        node(graph, "src", "JDBC_SOURCE").put("dataSourceId", 1).put("schema", "public").put("table", "orders");
+        node(graph, "union", "UNION_ALL");
+        ObjectNode join = node(graph, "join", "JOIN").put("type", "INNER");
+        join.putArray("keys").addObject().put("left", "id").put("right", "id");
+        join.putArray("project").addObject().put("right", "amount").put("as", "fromJoin");
+        ObjectNode lookup = node(graph, "lookup", "LOOKUP").put("onMissing", "FAIL");
+        lookup.putArray("match").addObject().put("main", "id").put("lookup", "id");
+        lookup.putArray("project").addObject().put("lookup", "fromJoin").put("as", "fromLookup");
+        map(graph, "project", "id", "id", "fromLookup", "amount");
+        node(graph, "sink", "JDBC_SINK").put("dataSourceId", 2).put("schema", "public").put("table", "orders_copy");
+        edge(graph, "src", "out", "union", "in0");
+        edge(graph, "src", "out", "union", "in1");
+        edge(graph, "union", "out", "join", "right");
+        edge(graph, "union", "out", "join", "left");
+        edge(graph, "join", "out", "lookup", "main");
+        edge(graph, "join", "out", "lookup", "lookup");
+        edge(graph, "lookup", "out", "project", "in");
+        edge(graph, "project", "out", "sink", "in");
+        ObjectNode snapshot = compiler.compile(graph);
+        EtlDagPlanner.validateSnapshot(snapshot);
+        assertEquals("UNION_ALL", snapshot.at("/plan/steps/0/kind").textValue());
+        assertEquals("JOIN", snapshot.at("/plan/steps/1/kind").textValue());
+        assertEquals("fromJoin", snapshot.at("/plan/steps/2/lookupFields/2/name").textValue());
+        assertEquals("fromLookup", snapshot.at("/plan/steps/3/inputFields/3/name").textValue());
+        ((ObjectNode) graph.at("/edges/3")).put("targetPort", "right");
+        assertEquals("ETL_DUPLICATE_EDGE", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+    }
+
+    @Test
+    void v7ChecksPredicateColumnsAndTypedLiteralsOnPublicationAndReplay() throws Exception {
+        ObjectNode graph = mappedBranches("JOIN", true);
+        ObjectNode sourceConfig = (ObjectNode) graph.at("/nodes/0/config");
+        String valid = "(id IN (1, +2, 3) OR amount IS NULL) AND amount BETWEEN -12.34 AND 10";
+        sourceConfig.put("whereCondition", valid);
+        ObjectNode snapshot = compiler.compile(graph);
+        assertEquals(valid, snapshot.at("/plan/sources/0/whereCondition").textValue());
+        ((ObjectNode) snapshot.at("/plan/sources/0")).put("whereCondition", "");
+        assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(snapshot));
+        for (String invalid : new String[]{"unknown_column = 1", "id = 'x'", "id = NULL", "id > 1.5",
+                "id IN (1, 'x')", "amount BETWEEN -1 AND 1.23456", "id > 1 OR nonexistent IS NULL"}) {
+            sourceConfig.put("whereCondition", invalid);
+            assertEquals("ETL_PREDICATE_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                    () -> compiler.compile(graph), invalid).getCode());
+            ((ObjectNode) snapshot.at("/definition/nodes/0/config")).put("whereCondition", invalid);
+            ((ObjectNode) snapshot.at("/plan/sources/0")).put("whereCondition", invalid);
+            assertEquals("ETL_PREDICATE_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                    () -> EtlDagPlanner.validateSnapshot(snapshot), invalid).getCode());
+        }
+    }
+
+    @Test
+    void v7RejectsPhysicalCollisionsAcrossIndependentBindings() throws Exception {
+        ObjectNode graph = mappedBranches("JOIN", false);
+        assertEquals("ETL_MULTI_SINK_DUPLICATE_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+        ((ObjectNode) graph.at("/nodes/9/config")).put("dataSourceId", 1).put("table", "orders");
+        assertEquals("ETL_SOURCE_EQUALS_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"default", "case_0", "case_1"})
+    void v7UnwiredRouteCanBeSavedButFailsLiveCheckValidationAndPublish(String missing) throws Exception {
+        JdbcDataSource db = versionDatabase();
+        EtlFlowStore store = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        EtlEnvironmentProvider env = mock(EtlEnvironmentProvider.class);
+        when(env.current()).thenReturn(new EtlEnvironment("dev", "Development"));
+        when(gate.isReady()).thenReturn(true);
+        MockMvc http = MockMvcBuilders.standaloneSetup(new EtlFlowController(store, compiler, gate, env, mapper),
+                        new EtlDraftDiagnosticsController(new EtlPreviewCompiler(compiler, gate), gate))
+                .addInterceptors(new RoleAuthorizationInterceptor()).build();
+        ObjectNode graph = singleBranch();
+        ObjectNode route = (ObjectNode) graph.at("/nodes/1/config");
+        if ("case_1".equals(missing)) {
+            route.withArray("cases").addObject().put("port", missing).putObject("predicate")
+                    .put("op", "LT").put("field", "id").put("value", 0);
+        } else {
+            route.put("defaultPort", "default");
+            if ("case_0".equals(missing)) ((ObjectNode) graph.at("/edges/1")).put("sourcePort", "default");
+        }
+        ObjectNode body = json.createObjectNode().set("definition", graph);
+        JsonNode report = request(http, post("/etl/drafts/validate"), body, 200).path("data");
+        String flow = request(http, post("/etl/flows").header("Idempotency-Key", "save-route"),
+                body.put("name", "Incomplete route"), 201).at("/data/id").asText();
+        String path = "/etl/flows/" + flow;
+        assertEquals(graph, request(http, get(path), null, 200).at("/data/definition"));
+        ObjectNode revision = json.createObjectNode().put("expectedRevision", 1);
+        assertAll(missing,
+                () -> assertFalse(report.path("valid").asBoolean(true)),
+                () -> assertEquals("ETL_INVALID_PORT", report.path("errorCode").textValue()),
+                () -> assertEquals("ETL_INVALID_PORT", request(http, post(path + "/validate"), revision, 422)
+                        .path("message").textValue()),
+                () -> assertEquals("ETL_INVALID_PORT", request(http, post(path + "/publish")
+                        .header("Idempotency-Key", "publish-route"), revision, 422).path("message").textValue()),
+                () -> assertNull(store.latestVersion(flow)));
+    }
+
+    @Test
+    void v7RouteCoversDistinctPortsPerNodeNotJustEdgeCounts() {
+        ObjectNode graph = singleBranch();
+        ObjectNode route = (ObjectNode) graph.at("/nodes/1/config");
+        route.put("matchMode", "ALL_MATCH");
+        node(graph, "out", "HTTP_SINK").put("url", "https://example.invalid/out");
+        edge(graph, "branch", "case_0", "out", "in");
+        // Fan-out is valid and an undeclared default remains optional.
+        assertEquals(2, compiler.compile(graph).at("/plan/sinks").size());
+        route.put("defaultPort", "default");
+        assertEquals("ETL_INVALID_PORT", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+        ((ObjectNode) graph.at("/edges/2")).put("sourcePort", "default");
+        assertEquals(2, compiler.compile(graph).at("/plan/sinks").size());
+        // A second router cannot use the first router's default edge as its own.
+        node(graph, "downstream", "ROUTE").setAll(route);
+        ((ObjectNode) graph.at("/edges/1")).put("target", "downstream");
+        edge(graph, "downstream", "case_0", "sink", "in");
+        assertEquals("ETL_INVALID_PORT", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(graph)).getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"case_0", "default"})
+    void v7OldRouteOrSingleSinkProjectionReplaysButCannotBecomeANewPublication(String port) {
+        ObjectNode snapshot = compiler.compile(singleBranch());
+        ObjectNode definition = (ObjectNode) snapshot.get("definition");
+        ((ObjectNode) definition.at("/nodes/1/config")).put("defaultPort", "default");
+        ((ObjectNode) snapshot.at("/plan/steps/0/config")).put("defaultPort", "default");
+        ((ObjectNode) definition.at("/edges/1")).put("sourcePort", port);
+        EtlDagPlanner.validateSnapshot(snapshot);
+        JdbcDataSource db = versionDatabase();
+        EtlFlowStore store = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "route-projection", "Projection", "", definition).get("id");
+        assertEquals("ETL_INVALID_SNAPSHOT", assertThrows(EtlFlowException.class,
+                () -> store.publish(7L, flow, 1L, "republish-route", ignored -> snapshot)).getCode());
+        String version = insertVersion(db, flow, snapshot, EtlJdbcCompiler.hash(snapshot.toString()));
+        assertTrue(EtlChainPlanner.same(snapshot, (JsonNode) store.getVersion(flow, version).get("snapshot")));
+        ((ObjectNode) definition.at("/edges/1")).put("sourcePort", "case_7");
+        assertEquals("ETL_INVALID_PORT", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagPlanner.validateSnapshot(snapshot)).getCode());
+    }
+
+    @Test
+    void v7SameTableHistoryIsReadableButNeverPublishableOrRunnable() {
+        // fee1ac8 could publish public.orders -> ROUTE(case_0: id > 0) -> public.orders.
+        // Reproduce the original single connection and all matching frozen table bindings.
+        ObjectNode snapshot = compiler.compile(singleBranch());
+        ObjectNode definition = (ObjectNode) snapshot.get("definition");
+        JsonNode source = snapshot.at("/plan/sources/0");
+        ObjectNode sink = (ObjectNode) snapshot.at("/plan/sinks/0");
+        for (String path : new String[]{"/definition/nodes/2/config", "/plan/sinks/0/budgets"}) {
+            ((ObjectNode) snapshot.at(path)).put("dataSourceId", 1).put("table", "orders");
+        }
+        for (String field : new String[]{"connectionId", "configurationHash", "table", "tableIdentity", "columns"}) {
+            sink.set(field, source.get(field).deepCopy());
+        }
+        snapshot.withArray("connections").remove(1);
+        snapshot.withArray("targetKeys").set(0, source.get("tableIdentity"));
+        assertEquals("ETL_SOURCE_EQUALS_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> compiler.compile(definition)).getCode());
+        assertEquals("ETL_SOURCE_EQUALS_TARGET", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlDagPlanner.validateSnapshot(snapshot)).getCode());
+
+        JdbcDataSource db = versionDatabase();
+        JdbcTemplate jdbc = new JdbcTemplate(db);
+        EtlFlowStore store = new EtlFlowStore(jdbc, new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "same-table-create", "Historical", "", definition).get("id");
+        assertEquals("ETL_INVALID_SNAPSHOT", assertThrows(EtlFlowException.class,
+                () -> store.publish(7L, flow, 1L, "same-table-publish", ignored -> snapshot)).getCode());
+        String hash = EtlJdbcCompiler.hash(snapshot.toString());
+        String version = insertVersion(db, flow, snapshot, hash);
+        assertEquals("ETL_SNAPSHOT_CORRUPT", assertThrows(EtlFlowException.class,
+                () -> store.createRun(7L, flow, version, "same-table-run", () -> { })).getCode());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock", Integer.class));
+        assertAll(() -> assertTrue(EtlChainPlanner.same(snapshot, (JsonNode) store.getVersion(flow, version).get("snapshot"))),
+                () -> assertEquals(hash, store.latestVersion(flow).get("snapshotHash")));
+
+        String corruptFlow = (String) store.create(7L, "bad-same-table", "Bad hash", "", definition).get("id");
+        String corrupt = insertVersion(db, corruptFlow, snapshot, EtlJdbcCompiler.hash("wrong"));
+        assertEquals("ETL_SNAPSHOT_CORRUPT", assertThrows(EtlFlowException.class,
+                () -> store.getVersion(corruptFlow, corrupt)).getCode());
+        assertEquals("ETL_SNAPSHOT_CORRUPT", assertThrows(EtlFlowException.class,
+                () -> store.latestVersion(corruptFlow)).getCode());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"UPSERT", "DELETE_MARKED", "watermarkMode", "watermarkColumns", "deleteFlagColumn", "whereCondition"})
+    void v7ReadsHistoricalJdbcOptionsWithoutAllowingNewPublicationOrExecution(String option) {
+        // fee1ac8 retained incremental options in the definition, writeMode also in budgets,
+        // and the trimmed predicate in the frozen scan. Rebuild that shape without relaxing the compiler.
+        ObjectNode snapshot = compiler.compile(singleBranch());
+        ObjectNode definition = (ObjectNode) snapshot.get("definition");
+        ObjectNode source = (ObjectNode) definition.at("/nodes/0/config");
+        String expected = "ETL_WRITE_MODE_UNAVAILABLE";
+        switch (option) {
+            case "watermarkMode": source.put(option, "APPEND_ONLY"); expected = "ETL_WATERMARK_KEY_UNSUPPORTED"; break;
+            case "watermarkColumns": source.putArray(option).add("id"); expected = "ETL_WATERMARK_KEY_UNSUPPORTED"; break;
+            case "deleteFlagColumn": source.put(option, "deleted"); break;
+            case "whereCondition":
+                source.put(option, "unknown_column = 1");
+                ((ObjectNode) snapshot.at("/plan/sources/0")).put(option, "unknown_column = 1");
+                expected = "ETL_PREDICATE_UNSUPPORTED";
+                break;
+            default:
+                ((ObjectNode) definition.at("/nodes/2/config")).put("writeMode", option);
+                ((ObjectNode) snapshot.at("/plan/sinks/0/budgets")).put("writeMode", option);
+        }
+        assertEquals(expected, assertThrows(EtlGraphContract.ContractException.class, () -> compiler.compile(definition)).getCode());
+        assertEquals(expected, assertThrows(EtlGraphContract.ContractException.class, () -> EtlDagPlanner.validateSnapshot(snapshot)).getCode());
+        JdbcDataSource db = versionDatabase();
+        JdbcTemplate jdbc = new JdbcTemplate(db);
+        EtlFlowStore store = new EtlFlowStore(jdbc, new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "legacy-create", "Historical", "", definition).get("id");
+        assertEquals("ETL_INVALID_SNAPSHOT", assertThrows(EtlFlowException.class,
+                () -> store.publish(7L, flow, 1L, "legacy-publish", ignored -> snapshot)).getCode());
+        String hash = EtlJdbcCompiler.hash(snapshot.toString());
+        String version = insertVersion(db, flow, snapshot, hash);
+        for (Map<String, Object> read : java.util.Arrays.asList(store.getVersion(flow, version), store.latestVersion(flow))) {
+            assertEquals(hash, read.get("snapshotHash"));
+            assertTrue(EtlChainPlanner.same(snapshot, (JsonNode) read.get("snapshot")));
+        }
+        assertEquals("ETL_SNAPSHOT_CORRUPT", assertThrows(EtlFlowException.class,
+                () -> store.createRun(7L, flow, version, "legacy-run", () -> { })).getCode());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run", Integer.class));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_target_lock", Integer.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"hash", "budget", "writeMode", "watermarkColumns", "predicate", "route"})
+    void v7HistoryStillRejectsHashAndStructuralCorruption(String field) {
+        ObjectNode snapshot = compiler.compile(singleBranch());
+        ObjectNode definition = (ObjectNode) snapshot.get("definition");
+        String mode = "writeMode".equals(field) ? "UNKNOWN" : "UPSERT";
+        ((ObjectNode) definition.at("/nodes/2/config")).put("writeMode", mode);
+        if (!"budget".equals(field)) ((ObjectNode) snapshot.at("/plan/sinks/0/budgets")).put("writeMode", mode);
+        if ("watermarkColumns".equals(field)) ((ObjectNode) definition.at("/nodes/0/config")).put("watermarkColumns", 1);
+        if ("predicate".equals(field)) ((ObjectNode) definition.at("/nodes/0/config")).put("whereCondition", "id = 1");
+        if ("route".equals(field)) ((ObjectNode) definition.at("/edges/1")).put("sourcePort", "case_7");
+        JdbcDataSource db = versionDatabase();
+        EtlFlowStore store = new EtlFlowStore(new JdbcTemplate(db), new DataSourceTransactionManager(db), json);
+        String flow = (String) store.create(7L, "bad-create", "Corrupt", "", definition).get("id");
+        String version = insertVersion(db, flow, snapshot, EtlJdbcCompiler.hash("hash".equals(field) ? "bad" : snapshot.toString()));
+        for (EtlFlowException error : java.util.Arrays.asList(
+                assertThrows(EtlFlowException.class, () -> store.getVersion(flow, version)),
+                assertThrows(EtlFlowException.class, () -> store.latestVersion(flow)))) {
+            assertEquals(503, error.getStatus());
+            assertEquals("ETL_SNAPSHOT_CORRUPT", error.getCode());
+        }
+    }
+
+    private static JdbcDataSource versionDatabase() {
+        JdbcDataSource db = new JdbcDataSource();
+        db.setURL("jdbc:h2:mem:etl-v7-history-" + java.util.UUID.randomUUID() + ";DB_CLOSE_DELAY=-1");
+        new ResourceDatabasePopulator(new ClassPathResource("sql/schema-h2.sql")).execute(db);
+        return db;
+    }
+
+    private static String insertVersion(JdbcDataSource db, String flow, ObjectNode snapshot, String hash) {
+        String version = java.util.UUID.randomUUID().toString();
+        assertEquals(1, new JdbcTemplate(db).update("INSERT INTO t_etl_flow_version "
+                        + "(id,flow_id,version_no,draft_revision,protocol_version,snapshot_json,snapshot_hash,create_by,create_time) "
+                        + "VALUES (?,?,1,1,2,?,?,7,CURRENT_TIMESTAMP)", version, flow, snapshot.toString(), hash));
+        return version;
+    }
+
+    private ObjectNode singleBranch() {
+        ObjectNode graph = json.createObjectNode().put("protocolVersion", 2);
+        node(graph, "src", "JDBC_SOURCE").put("dataSourceId", 1).put("schema", "public").put("table", "orders");
+        node(graph, "branch", "ROUTE").put("matchMode", "FIRST_MATCH").putArray("cases").addObject()
+                .put("port", "case_0").putObject("predicate").put("op", "GT").put("field", "id").put("value", 0);
+        node(graph, "sink", "JDBC_SINK").put("dataSourceId", 2).put("schema", "public").put("table", "orders_copy")
+                .put("writeMode", "INSERT");
+        edge(graph, "src", "out", "branch", "in");
+        edge(graph, "branch", "case_0", "sink", "in");
+        return graph;
+    }
+
+    private JsonNode request(MockMvc http, MockHttpServletRequestBuilder request, JsonNode body, int expected) throws Exception {
+        request.requestAttr("role", "DBA").requestAttr("userId", 7L);
+        if (body != null) request.contentType("application/json").content(body.toString());
+        return json.readTree(http.perform(request).andExpect(status().is(expected)).andReturn().getResponse().getContentAsByteArray());
+    }
+
+    private ObjectNode mappedBranches(String kind, boolean separateDatabase) throws Exception {
+        List<Map<String, Object>> accounts = new ArrayList<>();
+        accounts.add(column("id", Types.BIGINT, "int8", 19, 0, false));
+        accounts.add(column("balance", Types.NUMERIC, "numeric", 18, 4, false));
+        DataSource dimension = dataSource(3L);
+        DataSource other = dataSource(4L);
+        when(mapper.selectById(3L)).thenReturn(dimension);
+        when(mapper.selectById(4L)).thenReturn(other);
+        Connection dimensionConnection = connection("accounts", accounts);
+        Connection archive = connection("orders_copy", targetColumns);
+        if (separateDatabase) {
+            when(archive.getCatalog()).thenReturn("archive");
+            setTableIdentity(archive, "archive", "public", "orders_copy");
+        }
+        when(factory.getConnection(dimension)).thenReturn(dimensionConnection);
+        when(factory.getConnection(other)).thenReturn(archive);
+        ObjectNode graph = json.createObjectNode().put("protocolVersion", 2);
+        node(graph, "a", "JDBC_SOURCE").put("dataSourceId", 1).put("schema", "public").put("table", "orders")
+                .put("whereCondition", " id > 0 ");
+        node(graph, "b", "JDBC_SOURCE").put("dataSourceId", 3).put("schema", "public").put("table", "accounts");
+        map(graph, "leftMap", "id", "orderKey");
+        map(graph, "rightMap", "id", "accountKey", "balance", "price");
+        ObjectNode merge = node(graph, "merge", kind);
+        boolean lookup = "LOOKUP".equals(kind);
+        String first = lookup ? "main" : "left";
+        String second = lookup ? "lookup" : "right";
+        merge.put(lookup ? "onMissing" : "type", lookup ? "NULL" : "LEFT");
+        merge.putArray(lookup ? "match" : "keys").addObject().put(first, "orderKey").put(second, "accountKey");
+        merge.putArray("project").addObject().put(second, "price").put("as", "joined");
+        node(graph, "branch", "ROUTE").put("defaultPort", "default").putArray("cases").addObject()
+                .put("port", "case_0").putObject("predicate").put("op", "IS_NOT_NULL").put("field", "joined");
+        map(graph, "present", "orderKey", "id", "joined", "amount");
+        map(graph, "missing", "orderKey", "id");
+        node(graph, "sink_a", "JDBC_SINK").put("dataSourceId", 2).put("schema", "public").put("table", "orders_copy")
+                .put("writeMode", "INSERT").put("batchSize", 200);
+        node(graph, "sink_b", "JDBC_SINK").put("dataSourceId", 4).put("schema", "public").put("table", "orders_copy");
+        edge(graph, "a", "out", "leftMap", "in");
+        edge(graph, "b", "out", "rightMap", "in");
+        edge(graph, "rightMap", "out", "merge", second);
+        edge(graph, "leftMap", "out", "merge", first);
+        edge(graph, "merge", "out", "branch", "in");
+        edge(graph, "branch", "case_0", "present", "in");
+        edge(graph, "branch", "default", "missing", "in");
+        edge(graph, "present", "out", "sink_a", "in");
+        edge(graph, "missing", "out", "sink_b", "in");
+        return graph;
+    }
+
+    private static ObjectNode node(ObjectNode graph, String id, String kind) {
+        return graph.withArray("nodes").addObject().put("id", id).put("kind", kind).putObject("config");
+    }
+
+    private static void map(ObjectNode graph, String id, String... fields) {
+        ArrayNode mappings = node(graph, id, "MAP").putArray("mappings");
+        for (int i = 0; i < fields.length; i += 2) {
+            mappings.addObject().put("source", fields[i]).put("target", fields[i + 1]);
+        }
+    }
+
+    private static void edge(ObjectNode graph, String from, String port, String to, String input) {
+        ArrayNode edges = graph.withArray("edges");
+        edges.addObject().put("id", "edge_" + edges.size()).put("source", from).put("sourcePort", port)
+                .put("target", to).put("targetPort", input);
     }
 
     private void setTableIdentity(Connection connection, String catalog, String schema, String table) throws Exception {

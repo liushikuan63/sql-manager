@@ -136,6 +136,28 @@ class EtlScheduleControllerTest {
     }
 
     @Test
+    void slotDecisionsNeedAnOperatorAndTheExactImpactVersion() throws Exception {
+        String url = "/etl/schedules/" + SCHEDULE + "/dependencies";
+        String version = "0123456789012345678901234567890123456789012";
+        String body = "{\"upstreamScheduleIds\":[],\"existingSlotAction\":\"RELEASE\",\"expectedVersion\":\"" + version + "\"}";
+        http.perform(put(url).requestAttr("role", "VIEWER").requestAttr("userId", 7L)
+                .contentType(MediaType.APPLICATION_JSON).content(body)).andExpect(status().isForbidden());
+        for (String invalid : Arrays.asList(body.replace("RELEASE", "FORCE"), body.replace(version, ""),
+                body.replace("\"upstreamScheduleIds\":[],", ""), "{\"upstreamScheduleIds\":[],\"existingSlotAction\":\"CANCEL\"}")) {
+            http.perform(operator(put(url)).content(invalid)).andExpect(status().isUnprocessableEntity());
+        }
+        verifyNoInteractions(store);
+        Map<String, Object> view = dependencies();
+        view.put("decision", Collections.singletonMap("released", 2));
+        when(store.replaceDependencies(7L, SCHEDULE, Collections.emptyList(), "RELEASE", version))
+                .thenReturn(view).thenThrow(new EtlFlowException("ETL_SCHEDULE_DEPENDENCY_STALE", 409));
+        http.perform(operator(put(url)).content(body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.decision.released").value(2));
+        http.perform(operator(put(url)).content(body)).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.messageKey").value("etl.error.ETL_SCHEDULE_DEPENDENCY_STALE"));
+    }
+
+    @Test
     void dependencyAndBackfillBodiesAndErrorsStayTyped() throws Exception {
         http.perform(operator(put("/etl/schedules/" + SCHEDULE + "/dependencies"))
                         .content("{\"upstreamScheduleIds\":[],\"force\":true}"))

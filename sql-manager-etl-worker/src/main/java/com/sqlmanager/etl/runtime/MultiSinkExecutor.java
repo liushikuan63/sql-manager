@@ -33,7 +33,10 @@ final class MultiSinkExecutor {
     interface Connections { Connection open(long connectionId) throws Exception; }
 
     /** Builds the source of one sink tour; tests substitute an in-memory reader. */
-    interface Sources { RecordSource open(FileDagSnapshotPlan.Sink sink); }
+    interface Sources {
+        default void prepare() throws Exception { }
+        RecordSource open(FileDagSnapshotPlan.Sink sink);
+    }
 
     /** Names the sink whose commit boundary is in flight, so the protocol frame can bind it. */
     interface SinkSelection {
@@ -105,6 +108,21 @@ final class MultiSinkExecutor {
         boolean anyUnknown = false;
         String firstFailure = null;
         String firstFailureTarget = null;
+        // A shared input may belong only to later tours. Read, bound and close all such inputs
+        // before opening even the first target; do not fabricate a rollback for this failure.
+        try {
+            sources.prepare();
+        } catch (Exception failure) {
+            FailureCode code = failure instanceof PhysicalConnectionVerifier.PreflightFailure preflight
+                    ? preflight.code : RecordJdbcExecutor.readFailureCode(failure);
+            ExecutionResult primary = new ExecutionResult(ExecutionResult.Status.FAILED, code,
+                    ExecutionResult.TargetState.NOT_STARTED, 0, 0, 0,
+                    Math.max(0L, (System.nanoTime() - started) / 1_000_000L));
+            for (String nodeId : nodeIds) {
+                observations.add(observation(nodeId, observations.isEmpty() ? Observed.of(primary) : Observed.notStarted()));
+            }
+            return new Outcome(primary, observations);
+        }
         for (String nodeId : nodeIds) {
             FileDagSnapshotPlan.Sink sink = plan.sink(nodeId);
             Observed observed;

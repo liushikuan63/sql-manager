@@ -7,6 +7,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static com.sqlmanager.service.etl.EtlGraphContract.identifier;
 import static com.sqlmanager.service.etl.EtlGraphContract.invalid;
@@ -104,6 +105,29 @@ public final class EtlP5TransformContract {
         }
     }
 
+    private static final Pattern ARRAY_WILDCARD = Pattern.compile("\\[[\\x00-\\x20]*\\*[\\x00-\\x20]*]");
+    private static final Pattern PROJECTION_STEP = Pattern.compile("[^\\[\\]*]*(?:\\[\\s*(\\*|[0-9]+)\\s*])?");
+
+    static boolean hasArrayWildcard(String path) {
+        return ARRAY_WILDCARD.matcher(path).find();
+    }
+
+    // Keep the wildcard grammar in sync with Worker TransformOperatorsP5. Do not reinterpret scalar paths.
+    private static void validateProjection(String rawPath) {
+        String path = rawPath.trim();
+        if (path.startsWith("$.")) path = path.substring(2);
+        else if (path.startsWith("$")) path = path.substring(1);
+        for (String step : path.replace("][", "].[").split("\\.", -1)) {
+            java.util.regex.Matcher matcher = PROJECTION_STEP.matcher(step);
+            if (step.trim().isEmpty() || !matcher.matches()) throw invalid("ETL_JSON_EXTRACT_INVALID");
+            String index = matcher.group(1);
+            if (index != null && !"*".equals(index)) {
+                try { Integer.parseInt(index); }
+                catch (NumberFormatException overflow) { throw invalid("ETL_JSON_EXTRACT_INVALID"); }
+            }
+        }
+    }
+
     public static void validateJsonExtract(JsonNode config) {
         JsonNode extractions = config.get("extractions");
         if (extractions == null || !extractions.isArray() || extractions.size() == 0 || extractions.size() > 64) {
@@ -116,7 +140,13 @@ public final class EtlP5TransformContract {
             String src = e.has("sourceField") && !e.get("sourceField").isNull()
                     ? identifier(e, "sourceField", false) : defaultSrc;
             if (src == null) throw invalid("ETL_JSON_EXTRACT_SOURCE_REQUIRED");
-            text(e, "path", 256, false);
+            String path = text(e, "path", 256, false);
+            if (hasArrayWildcard(path)) {
+                validateProjection(path);
+                if (e.hasNonNull("type") && !"STRING".equalsIgnoreCase(text(e, "type", 32, false))) {
+                    throw invalid("ETL_JSON_EXTRACT_INVALID");
+                }
+            }
             identifier(e, "targetField", false);
             if (e.has("onError") && !e.get("onError").isNull()) {
                 String onError = text(e, "onError", 16, false).toUpperCase(Locale.ROOT);

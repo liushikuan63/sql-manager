@@ -65,22 +65,8 @@ final class SnapshotPlan {
             if (!mappings.equals(definition.get("MAP").get("config").get("mappings"))) throw WorkerJson.invalid();
             List<JdbcBatchPlan.Mapping> converted = mappings(source, sink, mappings);
             JsonNode budget = WorkerJson.object(plan, "budgets");
-            WorkerJson.fieldsWithBinding(budget, "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
             JsonNode sinkConfig = definition.get("JDBC_SINK").get("config");
-            if (!WorkerJson.bindsConnection(budget, sink.connectionId)
-                    || !WorkerJson.identifier(budget, "schema", true).equals(WorkerJson.identifier(sinkConfig, "schema", true))
-                    || !WorkerJson.identifier(budget, "table", false).equals(sink.jdbc.table())
-                    || !"INSERT".equals(WorkerJson.text(budget, "writeMode", 16, false))) throw WorkerJson.invalid();
-            int batchSize = (int) WorkerJson.integer(budget, "batchSize", 1, 500);
-            long maxRows = WorkerJson.integer(budget, "maxRows", 1, 100_000);
-            int timeout = (int) WorkerJson.integer(budget, "timeoutSeconds", 1, 600);
-            int maxValueBytes = (int) WorkerJson.integer(budget, "maxValueBytes", 1024, 1_048_576);
-            if (batchSize != optionalInteger(sinkConfig, "batchSize", 200, 1, 500)
-                    || maxRows != optionalInteger(sinkConfig, "maxRows", 10_000, 1, 100_000)
-                    || timeout != optionalInteger(sinkConfig, "timeoutSeconds", 300, 1, 600)
-                    || maxValueBytes != optionalInteger(sinkConfig, "maxValueBytes", 65_536, 1024, 1_048_576)) throw WorkerJson.invalid();
-            JdbcBudgets budgets = new JdbcBudgets(batchSize, maxRows, timeout, maxValueBytes,
-                    8L * 1024 * 1024, Math.min(batchSize, 200));
+            JdbcBudgets budgets = RecordSnapshotSupport.budgets(budget, sink, sinkConfig, converted);
             Map<Long, String> hashes = new HashMap<>();
             for (JsonNode ref : WorkerJson.array(snapshot, "connections", 1, 2)) {
                 WorkerJson.fields(ref, "id", "configurationHash", "credentialRef");
@@ -158,7 +144,7 @@ final class SnapshotPlan {
             JsonNode flag = metadata.get(deleteFlagColumn);
             if (flag == null || !"BOOLEAN".equals(flag.path("type").asText())) throw WorkerJson.invalid();
         }
-        return new FrozenTable(nodeId, connectionId, configHash, catalog, schema,
+        return new FrozenTable(nodeId, connectionId, configHash, dialect, catalog, schema,
                 WorkerJson.hex(node, "tableIdentity"), WorkerJson.hex(node, "serverIdentity"),
                 WorkerJson.text(node, "driverName", 256, false), WorkerJson.text(node, "driverVersion", 256, false),
                 major, source ? WorkerJson.text(node, "whereCondition", 1024, true) : "", table, Map.copyOf(metadata),
@@ -300,7 +286,7 @@ final class SnapshotPlan {
                     WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "whereCondition");
                     if (config.has("whereCondition")) WorkerJson.text(config, "whereCondition", 1024, true);
                 } else {
-                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    JdbcSinkContract.configFields(config, false);
                     if (config.has("writeMode") && !WorkerJson.text(config, "writeMode", 16, false).equals("INSERT")) throw WorkerJson.invalid();
                     optionalInteger(config, "batchSize", 200, 1, 500);
                     optionalInteger(config, "maxRows", 10_000, 1, 100_000);
@@ -375,6 +361,7 @@ final class SnapshotPlan {
         final String nodeId;
         final long connectionId;
         final String configurationHash;
+        final String protocolDialect;
         final String catalog;
         final String schema;
         final String tableIdentity;
@@ -389,11 +376,13 @@ final class SnapshotPlan {
         final String watermarkMode;
         final String deleteFlagColumn;
 
-        private FrozenTable(String nodeId, long connectionId, String configurationHash, String catalog, String schema,
+        private FrozenTable(String nodeId, long connectionId, String configurationHash, String protocolDialect,
+                            String catalog, String schema,
                             String tableIdentity, String serverIdentity, String driverName, String driverVersion,
                             int serverMajorVersion, String whereCondition, JdbcTable jdbc, Map<String, JsonNode> columns,
                             List<String> watermarkColumns, String watermarkMode, String deleteFlagColumn) {
             this.nodeId = nodeId; this.connectionId = connectionId; this.configurationHash = configurationHash;
+            this.protocolDialect = protocolDialect;
             this.catalog = catalog; this.schema = schema; this.tableIdentity = tableIdentity; this.serverIdentity = serverIdentity;
             this.driverName = driverName; this.driverVersion = driverVersion; this.serverMajorVersion = serverMajorVersion;
             this.whereCondition = whereCondition; this.jdbc = jdbc; this.columns = columns;

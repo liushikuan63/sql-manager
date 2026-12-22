@@ -5,14 +5,24 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static com.sqlmanager.service.etl.EtlGraphContract.*;
 
@@ -244,6 +254,11 @@ final class EtlDagPlanner {
      * or deleted version surfaces as {@code ETL_SUBFLOW_STALE} instead of executing a stale inline plan.
      */
     static void validateSnapshot(JsonNode snapshot, EtlSubflowContract.Resolver resolver) {
+        validateSnapshot(snapshot, resolver, EtlDagContract.Validation.REPLAY);
+    }
+
+    static void validateSnapshot(JsonNode snapshot, EtlSubflowContract.Resolver resolver,
+                                 EtlDagContract.Validation validation) {
         String capability = text(snapshot, "capabilityVersion", 64, false);
         boolean subflow = SUBFLOW_CAPABILITY.equals(capability);
         boolean multiSink = MULTI_SINK_CAPABILITY.equals(capability);
@@ -257,7 +272,7 @@ final class EtlDagPlanner {
         integer(snapshot, "protocolVersion", 2, 2);
         if (snapshot.size() != (subflow ? 8 : 6) || !supports(capability)
                 || snapshot.toString().getBytes(StandardCharsets.UTF_8).length > SNAPSHOT_BYTES) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
-        ObjectNode graph = EtlDagContract.validate(snapshot.get("definition"));
+        ObjectNode graph = EtlDagContract.validate(snapshot.get("definition"), validation);
         if (!capability(graph).equals(capability)) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
         ObjectNode derived;
         ObjectNode stepGraph = graph;
@@ -313,7 +328,7 @@ final class EtlDagPlanner {
             if (EtlRouteOutboundContract.isAnySink(kind)) sinkNodes.put(node.get("id").textValue(), node);
         }
         if (routeOutbound) {
-            validateRouteOutboundSnapshot(snapshot, graph, derived, plan, sources, sinkNodes);
+            validateRouteOutboundSnapshot(snapshot, graph, derived, plan, sources, sinkNodes, validation);
             return;
         }
         if (multiSink) {
@@ -444,13 +459,85 @@ final class EtlDagPlanner {
         }
     }
 
+    // EtlGraphContract.config has already checked the bounded ValidationQueryScope grammar.
+    // Resolve only its column/literal pairs here, against the same frozen fields as the worker's
+    // JdbcPredicate. Never execute the caller's predicate as SQL during publication or replay.
+    private static final Pattern PREDICATE_TOKEN = Pattern.compile(
+            "\\G\\s*([A-Za-z_][A-Za-z0-9_]*|'(?:''|[^'\\x00])*+'|[-+]?\\d+(?:\\.\\d+)?|<=|>=|<>|!=|[=<>(),])");
+
+    private static void validateJdbcPredicate(String predicate, ArrayNode fields) {
+        if (predicate.isEmpty()) return;
+        Map<String, JsonNode> byName = new HashMap<>();
+        for (JsonNode field : fields) byName.put(field.get("name").textValue(), field);
+        Matcher matcher = PREDICATE_TOKEN.matcher(predicate);
+        int end = 0;
+        while (end < predicate.length()) {
+            String name = nextToken(matcher);
+            if (!"(".equals(name) && !")".equals(name) && !"AND".equalsIgnoreCase(name) && !"OR".equalsIgnoreCase(name)) {
+                JsonNode field = byName.get(name);
+                if (field == null) throw invalid("ETL_PREDICATE_UNSUPPORTED");
+                String operator = nextToken(matcher);
+                if ("IS".equalsIgnoreCase(operator)) {
+                    if ("NOT".equalsIgnoreCase(nextToken(matcher))) nextToken(matcher);
+                } else if ("IN".equalsIgnoreCase(operator)) {
+                    nextToken(matcher); // opening parenthesis
+                    do {
+                        validatePredicateValue(field, nextToken(matcher));
+                    } while (",".equals(nextToken(matcher)));
+                } else {
+                    validatePredicateValue(field, nextToken(matcher));
+                    if ("BETWEEN".equalsIgnoreCase(operator)) {
+                        nextToken(matcher); // AND
+                        validatePredicateValue(field, nextToken(matcher));
+                    }
+                }
+            }
+            end = matcher.end();
+        }
+    }
+
+    private static String nextToken(Matcher matcher) {
+        if (!matcher.find()) throw invalid("ETL_PREDICATE_UNSUPPORTED");
+        return matcher.group(1);
+    }
+
+    private static void validatePredicateValue(JsonNode field, String token) {
+        String literal = token.startsWith("'") ? token.substring(1, token.length() - 1).replace("''", "'") : null;
+        try {
+            switch (field.get("type").textValue()) {
+                case "INT64":
+                    new BigDecimal(token).longValueExact();
+                    return;
+                case "DECIMAL":
+                    BigDecimal decimal = new BigDecimal(token);
+                    int digits = decimal.signum() == 0 ? 0 : Math.max(0, decimal.precision() - decimal.scale());
+                    int scale = field.get("scale").intValue();
+                    if (decimal.scale() <= scale && digits <= field.get("precision").intValue() - scale) return;
+                    break;
+                case "BOOLEAN":
+                    if ("TRUE".equalsIgnoreCase(token) || "FALSE".equalsIgnoreCase(token)) return;
+                    break;
+                case "STRING": if (literal != null) return; break;
+                case "DATE": if (literal != null) { LocalDate.parse(literal); return; } break;
+                case "TIME": if (literal != null) { LocalTime.parse(literal); return; } break;
+                case "LOCAL_DATETIME": if (literal != null) { LocalDateTime.parse(literal); return; } break;
+                case "INSTANT": if (literal != null) { Instant.parse(literal); return; } break;
+                default: break; // Binary predicates support IS [NOT] NULL only.
+            }
+        } catch (NumberFormatException | ArithmeticException | DateTimeException badLiteral) {
+            throw invalid("ETL_PREDICATE_UNSUPPORTED");
+        }
+        throw invalid("ETL_PREDICATE_UNSUPPORTED");
+    }
+
     /**
      * P3 (file-dag-v7): {@code plan} is {@code sources,steps,sinks}. Each sink carries its {@code kind}
      * ({@code JDBC_SINK} or one of the four outbound sinks) and frozen target identity; JDBC connections
      * may be empty when a flow emits purely to Kafka/MQ/HTTP.
      */
     private static void validateRouteOutboundSnapshot(JsonNode snapshot, JsonNode graph, JsonNode derived, JsonNode plan,
-                                                      Map<String, JsonNode> sources, Map<String, JsonNode> sinkNodes) {
+                                                      Map<String, JsonNode> sources, Map<String, JsonNode> sinkNodes,
+                                                      EtlDagContract.Validation validation) {
         fields(plan, "sources", "steps", "sinks");
         if (plan.size() != 3 || !EtlChainPlanner.same(derived.get("steps"), plan.get("steps"))
                 || !plan.get("sinks").isArray() || !plan.get("sources").isArray()) {
@@ -458,6 +545,8 @@ final class EtlDagPlanner {
         }
         JsonNode frozen = plan.get("sources");
         if (frozen.size() != sources.size()) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+        Set<String> inputTables = new HashSet<>();
+        Set<String> outputTables = new HashSet<>();
         Map<Long, String> refs = new TreeMap<Long, String>();
         String previous = "";
         for (JsonNode source : frozen) {
@@ -498,7 +587,12 @@ final class EtlDagPlanner {
                         || !text(source, "serverIdentity", 64, false).matches("[0-9a-f]{64}")) {
                     throw invalid("ETL_CHAIN_SCHEMA_INVALID");
                 }
-                EtlChainPlanner.jdbcFields(source);
+                // Reading a historical definition still checks syntax and the exact frozen predicate
+                // above. Column/type compatibility is required before publishing or running the scan.
+                if (validation != EtlDagContract.Validation.HISTORY_READ) {
+                    validateJdbcPredicate(predicate, EtlChainPlanner.jdbcFields(source));
+                }
+                inputTables.add(source.get("tableIdentity").textValue());
             } else {
                 throw invalid("ETL_CHAIN_SCHEMA_INVALID");
             }
@@ -538,6 +632,11 @@ final class EtlDagPlanner {
                 EtlChainPlanner.bindTable(sink, sinkNode, refs);
                 String identity = text(sink, "tableIdentity", 64, false);
                 if (!identity.matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
+                // Older v7 compilers allowed same-table bindings. Keep them readable, never executable.
+                if (validation != EtlDagContract.Validation.HISTORY_READ && inputTables.contains(identity)) {
+                    throw invalid("ETL_SOURCE_EQUALS_TARGET");
+                }
+                if (!outputTables.add(identity)) throw invalid("ETL_MULTI_SINK_DUPLICATE_TARGET");
                 identities.add(identity);
             } else if ("FILE_SINK".equals(kind)) {
                 fields(sink, "nodeId", "kind", "targetKey", "format", "storageIdentity", "outputFields", "mappings", "budgets");

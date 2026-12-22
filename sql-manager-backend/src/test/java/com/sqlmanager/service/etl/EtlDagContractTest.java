@@ -158,6 +158,53 @@ class EtlDagContractTest {
         }
     }
 
+    @Test void legacyStateStillRequiresAnExclusiveSourceAndDistinctPaths() {
+        for (boolean lookup : new boolean[]{false, true}) {
+            ObjectNode graph = lookup ? lookupGraph() : joinGraph();
+            String code = lookup ? "ETL_LOOKUP_INVALID" : "ETL_JOIN_INVALID";
+            String from = lookup ? "lk_src" : "right_src";
+            ((ArrayNode) graph.get("nodes")).addObject().put("id", "map").put("kind", "MAP").putObject("config")
+                    .putArray("mappings").addObject().put("source", "uid").put("target", "uid");
+            edge((ArrayNode) graph.get("edges"), "d", from, "map", "in");
+            ((ObjectNode) graph.at("/edges/1")).put("source", "map");
+            assertEquals(code, assertThrows(EtlGraphContract.ContractException.class,
+                    () -> EtlDagContract.validate(graph)).getCode());
+            ((ObjectNode) graph.at("/edges/1")).put("source", from);
+            ((ObjectNode) graph.at("/edges/0")).put("source", "map");
+            ((ObjectNode) graph.at("/edges/3")).put("source", "src");
+            assertDoesNotThrow(() -> EtlDagContract.validate(graph));
+            ((ObjectNode) graph.at("/edges/0")).put("source", from);
+            assertEquals("ETL_DUPLICATE_EDGE", assertThrows(EtlGraphContract.ContractException.class,
+                    () -> EtlDagContract.validate(graph)).getCode());
+        }
+    }
+
+    @Test void v7DoesNotSilentlyIgnoreIncrementalOrNonInsertSettings() {
+        ObjectNode graph = multiSinkGraph();
+        ObjectNode node = (ObjectNode) graph.at("/nodes/0");
+        ObjectNode source = node.put("kind", "JDBC_SOURCE").putObject("config")
+                .put("dataSourceId", 1).put("schema", "public").put("table", "orders");
+        source.put("watermarkMode", "").putArray("watermarkColumns");
+        assertEquals("file-dag-v7", EtlDagPlanner.capability(EtlGraphContract.validate(graph)));
+        source.put("watermarkMode", "APPEND_ONLY");
+        assertEquals("ETL_WATERMARK_KEY_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlGraphContract.validate(graph)).getCode());
+        source.remove("watermarkMode");
+        source.withArray("watermarkColumns").add("id");
+        assertEquals("ETL_WATERMARK_KEY_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlGraphContract.validate(graph)).getCode());
+        source.remove("watermarkColumns");
+        source.put("deleteFlagColumn", "deleted");
+        assertEquals("ETL_WRITE_MODE_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlGraphContract.validate(graph)).getCode());
+        source.remove("deleteFlagColumn");
+        for (String mode : Arrays.asList("DELETE_MARKED", "UPSERT")) {
+            ((ObjectNode) graph.at("/nodes/3/config")).put("writeMode", mode);
+            assertEquals("ETL_WRITE_MODE_UNAVAILABLE", assertThrows(EtlGraphContract.ContractException.class,
+                    () -> EtlGraphContract.validate(graph)).getCode());
+        }
+    }
+
     private static ObjectNode noSinkGraph() {
         ObjectNode graph = JSON.createObjectNode().put("protocolVersion", 2);
         ArrayNode nodes = graph.putArray("nodes");

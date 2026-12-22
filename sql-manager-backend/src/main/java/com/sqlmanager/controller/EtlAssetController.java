@@ -213,6 +213,15 @@ public class EtlAssetController {
                 body.getExpectedRevision(), userId, role, key));
     }
 
+    @ApiOperation("读取流程所属的资产目录作用域（含未发布的草稿）")
+    @GetMapping("/flows/{flowId}/scope")
+    public Result<?> flowScope(@PathVariable String flowId,
+                               @RequestAttribute("userId") Long userId,
+                               @RequestAttribute("role") String role) {
+        assertReady();
+        return Result.success(assets.flowScope(flowId, userId, role));
+    }
+
     @ApiOperation("流程生命周期状态")
     @GetMapping("/flows/{flowId}/lifecycle")
     public Result<?> flowLifecycle(@PathVariable String flowId,
@@ -242,6 +251,15 @@ public class EtlAssetController {
                                    @Valid @RequestBody RevisionBody body) {
         assertReady();
         return Result.success(assets.unarchiveFlow(flowId, body.getExpectedRevision(), userId, role, key));
+    }
+
+    @ApiOperation("读取流程版本的完整引用集和当前 CAS 修订号")
+    @GetMapping("/flows/{flowId}/versions/{flowVersionNo}/refs")
+    public Result<?> getRefs(@PathVariable String flowId, @PathVariable Long flowVersionNo,
+                             @RequestAttribute("userId") Long userId,
+                             @RequestAttribute("role") String role) {
+        assertReady();
+        return Result.success(assets.getFlowRefs(flowId, flowVersionNo, userId, role));
     }
 
     @ApiOperation("替换流程版本的完整引用集（追加新修订并 CAS）")

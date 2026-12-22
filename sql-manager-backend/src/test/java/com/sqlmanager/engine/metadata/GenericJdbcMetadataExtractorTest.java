@@ -4,6 +4,8 @@ import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.IndexMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
@@ -49,6 +51,7 @@ class GenericJdbcMetadataExtractorTest {
         assertEquals("int4", columns.get(1).getOriginalTypeName());
         assertNull(columns.get(1).getPrecision());
         assertNull(columns.get(3).getPrecision());
+        assertEquals(Integer.valueOf(6), columns.get(3).getScale());
         assertEquals("VARCHAR", columns.get(2).getBridgeType());
         assertEquals(Integer.valueOf(32), columns.get(2).getCharMaxLength());
         assertEquals("N/A", columns.get(2).getDefaultValue());
@@ -62,6 +65,35 @@ class GenericJdbcMetadataExtractorTest {
         assertEquals("UX_orders_code", uniqueIndex.getIndexName());
         assertTrue(uniqueIndex.isUnique());
         assertEquals(Collections.singletonList("code"), uniqueIndex.getColumnNames());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"time,TIME,0", "timetz,TIME,3", "timetz,TIME_WITH_TIMEZONE,2", "timestamp,TIMESTAMP,3",
+            "timestamptz,TIMESTAMP,5", "timestamptz,TIMESTAMP_WITH_TIMEZONE,6"})
+    void onlyPostgresKeepsTemporalFractionalSeconds(String type, java.sql.JDBCType jdbcType, int digits) {
+        DatabaseMetaData md = (DatabaseMetaData) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[] {DatabaseMetaData.class}, (proxy, method, args) -> {
+                    if ("getPrimaryKeys".equals(method.getName())) return resultSet(Collections.emptyList());
+                    if ("getColumns".equals(method.getName())) return resultSet(Collections.singletonList(row(
+                            "TABLE_CAT", "warehouse", "TABLE_SCHEM", "public", "TABLE_NAME", "orders", "COLUMN_NAME", "created_at",
+                            "DATA_TYPE", jdbcType.getVendorTypeNumber(), "TYPE_NAME", type, "COLUMN_SIZE", 29, "DECIMAL_DIGITS", digits)));
+                    return defaultValue(method.getReturnType());
+                });
+        Connection db = connection("warehouse", "public", md);
+        ColumnMeta pg = new PostgreSQLMetadataExtractor().extractColumns(db, "public", "orders").get(0);
+        assertEquals(type, pg.getOriginalTypeName());
+        assertNull(pg.getPrecision(), "COLUMN_SIZE is a display width, not temporal precision");
+        assertEquals(Integer.valueOf(digits), pg.getScale());
+        ColumnMeta sqlServer = new SQLServerMetadataExtractor().extractColumns(db, "public", "orders").get(0);
+        assertNull(sqlServer.getScale());
+        assertNull(sqlServer.getPrecision());
+    }
+
+    @Test
+    void usesTheDriverEscapeForLiteralsAndDoesNotAssumeBackslash() {
+        assertEquals("rate!!!_!%", JdbcMetadataIdentifiers.pattern("rate!_%", "!"));
+        assertEquals("rate_%", JdbcMetadataIdentifiers.pattern("rate_%", ""));
+        assertNull(JdbcMetadataIdentifiers.pattern(null, "!"));
     }
 
     @Test
@@ -138,22 +170,25 @@ class GenericJdbcMetadataExtractorTest {
                     catalogArgument.set((String) args[0]);
                 }
                 return resultSet(Collections.singletonList(row(
+                        "TABLE_CAT", args[0],
                         "TABLE_SCHEM", "dbo".equals(args[1]) ? "dbo" : "public",
                         "TABLE_NAME", "orders",
                         "REMARKS", "订单数据")));
             }
             if ("getColumns".equals(method.getName())) {
                 return resultSet(Arrays.asList(
-                        row("COLUMN_NAME", "created_at", "DATA_TYPE", Types.TIMESTAMP, "TYPE_NAME", "timestamp",
+                        row("TABLE_NAME", "orders", "TABLE_SCHEM", "public", "COLUMN_NAME", "created_at", "DATA_TYPE", Types.TIMESTAMP, "TYPE_NAME", "timestamp",
                                 "COLUMN_SIZE", 29, "DECIMAL_DIGITS", 6, "IS_NULLABLE", "YES",
                                 "COLUMN_DEF", null, "REMARKS", "创建时间", "IS_AUTOINCREMENT", "NO", "ORDINAL_POSITION", 4),
-                        row("COLUMN_NAME", "id", "DATA_TYPE", Types.INTEGER, "TYPE_NAME", "int4",
+                        row("TABLE_NAME", "orders", "TABLE_SCHEM", "public", "COLUMN_NAME", "id", "DATA_TYPE", Types.INTEGER, "TYPE_NAME", "int4",
                                 "COLUMN_SIZE", 10, "DECIMAL_DIGITS", 0, "IS_NULLABLE", "NO",
                                 "COLUMN_DEF", null, "REMARKS", "主键", "IS_AUTOINCREMENT", "YES", "ORDINAL_POSITION", 2),
-                        row("COLUMN_NAME", "code", "DATA_TYPE", Types.VARCHAR, "TYPE_NAME", "varchar",
+                        row("TABLE_NAME", "orders", "TABLE_SCHEM", "public", "COLUMN_NAME", "code", "DATA_TYPE", Types.VARCHAR, "TYPE_NAME", "varchar",
                                 "COLUMN_SIZE", 32, "DECIMAL_DIGITS", null, "IS_NULLABLE", "YES",
                                 "COLUMN_DEF", "N/A", "REMARKS", "订单编码", "IS_AUTOINCREMENT", "NO", "ORDINAL_POSITION", 3),
-                        row("COLUMN_NAME", "tenant_id", "DATA_TYPE", Types.BIGINT, "TYPE_NAME", "int8",
+                        row("TABLE_NAME", "orderx", "TABLE_SCHEM", "public", "COLUMN_NAME", "wrong_table"),
+                        row("TABLE_NAME", "orders", "TABLE_SCHEM", "other", "COLUMN_NAME", "wrong_schema"),
+                        row("TABLE_NAME", "orders", "TABLE_SCHEM", "public", "COLUMN_NAME", "tenant_id", "DATA_TYPE", Types.BIGINT, "TYPE_NAME", "int8",
                                 "COLUMN_SIZE", 19, "DECIMAL_DIGITS", 0, "IS_NULLABLE", "NO",
                                 "COLUMN_DEF", null, "REMARKS", "租户", "IS_AUTOINCREMENT", "NO", "ORDINAL_POSITION", 1)));
             }

@@ -14,6 +14,8 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.sql.Timestamp;
 import java.time.Clock;
@@ -56,6 +58,8 @@ class EtlScheduleServiceTest {
             Map<String, Object> accepted = new LinkedHashMap<>();
             accepted.put("id", "run-" + runSequence.incrementAndGet());
             accepted.put("status", "QUEUED");
+            EtlScheduleService.bindScheduledRun(jdbc, (String) accepted.get("id"),
+                    invocation.getArgument(1), invocation.getArgument(2));
             return accepted;
         });
         service = new EtlScheduleService(store, runs, gate, clock);
@@ -188,8 +192,10 @@ class EtlScheduleServiceTest {
         service.scanOnce();
         verify(runs, times(1)).createRun(anyLong(), anyString(), anyString(), anyString(), any());
 
-        doReturn(map("id", "run-busy", "status", "QUEUED"))
-                .when(runs).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        doAnswer(invocation -> {
+            EtlScheduleService.bindScheduledRun(jdbc, "run-busy", fixture.flowId, fixture.versionId);
+            return map("id", "run-busy", "status", "QUEUED");
+        }).when(runs).createRun(anyLong(), anyString(), anyString(), anyString(), any());
         clock.set("2026-12-10T10:00:06Z");
         service.scanOnce();
         assertEquals(1, countWhere("schedule_id", fixture.scheduleId, "TRIGGERED"));
@@ -208,6 +214,72 @@ class EtlScheduleServiceTest {
         ArgumentCaptor<JsonNode> parameters = ArgumentCaptor.forClass(JsonNode.class);
         verify(runs).createRun(eq(7L), eq(fixture.flowId), eq(fixture.versionId), anyString(), parameters.capture());
         assertEquals("2026-12-01", parameters.getValue().path("window").asText());
+    }
+
+    @Test
+    void slotBindingIsVisibleBeforeDispatchAndRollsBackWithAFailedAdmission() {
+        ScheduleFixture fixture = schedule("atomic", "0 0 10 * * *", "UTC", "SKIP", 10, null);
+        String key = "sched:" + fixture.scheduleId + ":" + fixture.scheduleId + ":2026-12-10T10:00:00Z";
+        assertEquals("CREATE_RUN:" + fixture.flowId,
+                EtlScheduleService.runOperation(fixture.flowId, fixture.versionId, 7L, key));
+        TransactionTemplate independent = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
+        independent.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        AtomicInteger attempts = new AtomicInteger();
+        doAnswer(invocation -> independent.execute(tx -> {
+            assertEquals("SCHEDULE_RUN:" + fixture.flowId, EtlScheduleService.runOperation(fixture.flowId,
+                    fixture.versionId, 7L, invocation.getArgument(3)));
+            assertThrows(EtlFlowException.class, () -> EtlScheduleService.runOperation(fixture.flowId,
+                    fixture.versionId, 8L, key));
+            String runId = UUID.randomUUID().toString();
+            String status = attempts.incrementAndGet() == 1 ? "QUEUED" : "FAILED";
+            Timestamp now = Timestamp.from(clock.instant());
+            jdbc.update("INSERT INTO t_etl_run(id,flow_id,version_id,version_no,protocol_version,snapshot_hash,"
+                    + "status,execution_generation,create_by,create_time,update_time) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    runId, fixture.flowId, fixture.versionId, 1L, 1, repeat('c'), status, 1L, 7L, now, now);
+            EtlScheduleService.bindScheduledRun(jdbc, runId, fixture.flowId, fixture.versionId);
+            assertEquals(fixture.scheduleId, jdbc.queryForObject("SELECT schedule_id FROM t_etl_schedule_slot"
+                    + " WHERE run_id=? AND status='TRIGGERED'", String.class, runId));
+            assertThrows(EtlFlowException.class, () -> EtlScheduleService.bindScheduledRun(jdbc,
+                    runId, fixture.flowId, fixture.versionId));
+            if (attempts.get() == 1) { throw new EtlFlowException("ETL_WORKER_CAPACITY", 503); }
+            return map("id", runId, "status", status);
+        })).when(runs).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        assertEquals(0L, count("t_etl_run"));
+        assertEquals(1L, countWhereStatus("PENDING"));
+        assertNull(jdbc.queryForObject("SELECT run_id FROM t_etl_schedule_slot", String.class));
+        assertEquals("CREATE_RUN:" + fixture.flowId,
+                EtlScheduleService.runOperation(fixture.flowId, fixture.versionId, 7L, key));
+        clock.set("2026-12-10T10:00:11Z");
+        service.scanOnce();
+        service.scanOnce();
+        assertEquals(2, attempts.get());
+        assertEquals(1L, countWhereStatus("TRIGGERED"));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run r JOIN t_etl_schedule_slot s"
+                + " ON s.run_id=r.id WHERE r.status='FAILED' AND s.schedule_id=? AND s.attempts=2",
+                Integer.class, fixture.scheduleId));
+        assertEquals("CREATE_RUN:" + fixture.flowId,
+                EtlScheduleService.runOperation(fixture.flowId, fixture.versionId, 7L, key));
+    }
+
+    @Test
+    void anUnboundReplayOrLegacyKeyConflictNeverAttachesAManualRun() {
+        ScheduleFixture legacy = schedule("legacy", "0 0 10 * * *", "UTC", "SKIP", 10, null);
+        ScheduleFixture replay = schedule("replay", "0 0 10 * * *", "UTC", "SKIP", 10, null);
+        String key = "sched:" + legacy.scheduleId + ":" + legacy.scheduleId + ":2026-12-10T10:00:00Z";
+        jdbc.update("INSERT INTO t_etl_request(id,actor_id,operation,idempotency_key_hash,request_hash,"
+                + "response_json,create_time) VALUES(?,?,?,?,?,?,?)", UUID.randomUUID().toString(), 7L,
+                "CREATE_RUN:" + legacy.flowId, EtlJdbcCompiler.hash(key), repeat('a'), "{}", Timestamp.from(clock.instant()));
+        doReturn(map("id", "manual", "status", "QUEUED")).when(runs)
+                .createRun(anyLong(), eq(replay.flowId), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        service.scanOnce();
+        verify(runs, never()).createRun(anyLong(), eq(legacy.flowId), anyString(), anyString(), any());
+        verify(runs, times(1)).createRun(anyLong(), eq(replay.flowId), anyString(), anyString(), any());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_schedule_slot WHERE status='BLOCKED'"
+                + " AND run_id IS NULL AND last_error='ETL_DEPENDENCY_UNRESOLVED'", Integer.class));
     }
 
     private ScheduleFixture schedule(String name, String cron, String zone, String policy, int maxCatchUp,

@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** EXP-11B equi JOIN state: right side materialised in phase 1, left side streamed in phase 2. */
+/** Immutable equi JOIN plan. Every reader owns independent buckets and output counters. */
 final class JoinOperator {
     private final List<RecordSnapshotSupport.FieldSpec> leftFields;
     private final List<RecordSnapshotSupport.FieldSpec> rightFields;
@@ -31,9 +31,6 @@ final class JoinOperator {
     private final int maxFanoutPerKey;
     private final long maxBufferBytes;
     private final int maxValueBytes;
-    private final Map<List<Object>, List<TypedRecord>> table = new HashMap<>();
-    private long bytes;
-    private long outputRows;
 
     private JoinOperator(List<RecordSnapshotSupport.FieldSpec> leftFields, List<RecordSnapshotSupport.FieldSpec> rightFields,
                          RecordSchema rightSchema, List<Integer> leftKeyIndexes, List<Integer> rightKeyIndexes,
@@ -119,31 +116,40 @@ final class JoinOperator {
 
     List<RecordSnapshotSupport.FieldSpec> outputFields() { return List.copyOf(output); }
 
-    /** Phase-1 build: one right row enters its insertion-ordered bucket. NULL keys never enter. */
-    void build(TypedRecord row) throws Exception {
-        List<Object> key = DagKeys.key(rightFields, rightKeyIndexes, row);
-        if (key == null) return;
-        long size = TransformChain.check(rightSchema, rightFields, row, maxValueBytes);
-        List<TypedRecord> bucket = table.computeIfAbsent(key, ignored -> new ArrayList<>());
-        if (bucket.size() == maxFanoutPerKey) throw new DagOperatorFailure(FailureCode.JOIN_CARDINALITY_EXCEEDED);
-        if (bytes + size > maxBufferBytes) throw new DagOperatorFailure(FailureCode.JOIN_LIMIT_EXCEEDED);
-        bucket.add(row);
-        bytes += size;
-    }
+    final class Execution {
+        private final Map<List<Object>, List<TypedRecord>> table = new HashMap<>();
+        private long bytes;
+        private long outputRows;
 
-    /** Phase-2 match: outputs expand in right-source insertion order. */
-    List<TypedRecord> apply(TypedRecord row) throws DagOperatorFailure {
-        List<Object> key = DagKeys.key(leftFields, leftKeyIndexes, row);
-        List<TypedRecord> bucket = key == null ? null : table.get(key);
-        if (bucket == null || bucket.isEmpty()) {
-            return leftJoin ? List.of(output(row, null)) : List.of();
+        /** One right row enters its insertion-ordered bucket. NULL keys never enter. */
+        void build(TypedRecord row) throws Exception {
+            List<Object> key = DagKeys.key(rightFields, rightKeyIndexes, row);
+            if (key == null) return;
+            long size = TransformChain.check(rightSchema, rightFields, row, maxValueBytes);
+            List<TypedRecord> bucket = table.computeIfAbsent(key, ignored -> new ArrayList<>());
+            if (bucket.size() == maxFanoutPerKey) throw new DagOperatorFailure(FailureCode.JOIN_CARDINALITY_EXCEEDED);
+            if (bytes + size > maxBufferBytes) throw new DagOperatorFailure(FailureCode.JOIN_LIMIT_EXCEEDED);
+            bucket.add(row);
+            bytes += size;
         }
-        if (bucket.size() > maxFanoutPerKey) throw new DagOperatorFailure(FailureCode.JOIN_CARDINALITY_EXCEEDED);
-        if (outputRows + bucket.size() > maxOutputRows) throw new DagOperatorFailure(FailureCode.JOIN_CARDINALITY_EXCEEDED);
-        List<TypedRecord> result = new ArrayList<>(bucket.size());
-        for (TypedRecord right : bucket) result.add(output(row, right));
-        outputRows += bucket.size();
-        return result;
+
+        /** Outputs expand in right-stream insertion order. */
+        List<TypedRecord> apply(TypedRecord row) throws DagOperatorFailure {
+            List<Object> key = DagKeys.key(leftFields, leftKeyIndexes, row);
+            List<TypedRecord> bucket = key == null ? null : table.get(key);
+            boolean matched = bucket != null && !bucket.isEmpty();
+            if (!matched && !leftJoin) return List.of();
+            // Reserve the entire fan-out before emitting, including a LEFT miss's null-padded row.
+            int count = matched ? bucket.size() : 1;
+            if (count > maxFanoutPerKey || outputRows + count > maxOutputRows) {
+                throw new DagOperatorFailure(FailureCode.JOIN_CARDINALITY_EXCEEDED);
+            }
+            outputRows += count;
+            if (!matched) return List.of(output(row, null));
+            List<TypedRecord> result = new ArrayList<>(count);
+            for (TypedRecord right : bucket) result.add(output(row, right));
+            return result;
+        }
     }
 
     private TypedRecord output(TypedRecord left, TypedRecord right) {
@@ -151,11 +157,5 @@ final class JoinOperator {
         values.addAll(left.values());
         for (int index : projectIndexes) values.add(right == null ? null : right.get(index));
         return new TypedRecord(outputSchema, values);
-    }
-
-    void release() {
-        table.clear();
-        bytes = 0;
-        outputRows = 0;
     }
 }

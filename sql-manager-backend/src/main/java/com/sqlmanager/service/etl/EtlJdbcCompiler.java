@@ -149,17 +149,151 @@ public class EtlJdbcCompiler {
      * must carry the referenced version identity and the fully inlined graph.
      */
     public ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver) {
+        return compile(definition, resolver, new EtlTargetPlans(false));
+    }
+
+    ArrayNode tableReferences(JsonNode definition) {
+        ArrayNode references = JSON.createArrayNode();
+        for (JsonNode node : EtlGraphContract.validate(definition).path("nodes")) {
+            String kind = node.path("kind").textValue();
+            if (!"JDBC_SOURCE".equals(kind) && !"JDBC_SINK".equals(kind)) continue;
+            JsonNode config = node.path("config");
+            long id = EtlGraphContract.dataSource(config);
+            if (id < 0) id = EtlEnvironmentBinding.resolve(dataSources, config.get("dataSourceRef").textValue()).getId();
+            references.addObject().put("id", id);
+        }
+        return references;
+    }
+
+    public ObjectNode previewTarget(JsonNode definition, EtlSubflowContract.Resolver resolver, String nodeId) {
+        EtlTargetPlans plans = new EtlTargetPlans(true);
+        ObjectNode snapshot = compile(definition, resolver, plans);
+        return plans.get(nodeId).view(snapshot);
+    }
+
+    public ObjectNode createTarget(JsonNode definition, EtlSubflowContract.Resolver resolver, String nodeId, String planHash) {
+        return createTarget(definition, resolver, nodeId, planHash, key -> gate.assertReady());
+    }
+
+    ObjectNode createTarget(JsonNode definition, EtlSubflowContract.Resolver resolver, String nodeId, String planHash,
+                            java.util.function.Consumer<String> checkReservation) {
+        EtlTargetPlans plans = new EtlTargetPlans(true);
+        ObjectNode snapshot = compile(definition, resolver, plans);
+        EtlTargetPlans.Target target = plans.get(nodeId);
+        if (!"BEFORE_PUBLISH".equals(target.mode)) throw failure(422, "ETL_TABLE_CREATION_INVALID");
+        if (target.exists()) throw failure(409, "ETL_TABLE_ALREADY_EXISTS");
+        ObjectNode view = target.view(snapshot);
+        if (!view.get("planHash").textValue().equals(planHash)) throw failure(409, "ETL_TABLE_PLAN_CHANGED");
+        createMissing(target, () -> checkReservation.accept(target.frozen.get("tableIdentity").textValue()));
+        return view.put("exists", true).put("created", true);
+    }
+
+    /** Only the execution supervisor calls this after validating and reserving the entire published version. */
+    void prepareTargets(JsonNode snapshot, EtlSubflowContract.Resolver resolver, boolean resuming, Runnable checkLease,
+                        java.util.function.BiConsumer<String, String> receipt) {
+        if (!EtlTargetPlans.automatic(snapshot)) return;
+        checkLease.run();
+        EtlTargetPlans plans = new EtlTargetPlans(false);
+        ObjectNode actual = compile(snapshot.get("definition"), resolver, plans);
+        // Reject drift in any branch before the first DDL, including a rebound datasource or upstream schema.
+        if (!EtlGraphContract.canonical(snapshot).toString().equals(actual.toString())) {
+            throw failure(409, "ETL_TABLE_PLAN_CHANGED");
+        }
+        // Never resume into a new empty target: the source predicate would omit all prior rows.
+        // Check the whole plan before any branch can issue DDL.
+        if (resuming) {
+            for (EtlTargetPlans.Target target : plans.targets.values()) {
+                if (!target.exists() && "ON_RUN".equals(target.mode)) {
+                    checkLease.run();
+                    receipt.accept(target.node.get("id").textValue(), "WATERMARK_BLOCKED");
+                    throw failure(409, "ETL_WATERMARK_TARGET_MISSING");
+                }
+            }
+        }
+        for (EtlTargetPlans.Target target : plans.targets.values()) {
+            if (!"ON_RUN".equals(target.mode)) continue;
+            String node = target.node.get("id").textValue();
+            if (target.exists()) {
+                receipt.accept(node, "EXISTING");
+                continue;
+            }
+            // Commit the intent first. Failure to record a verified outcome must remain visible
+            // as UNCERTAIN, including after an interrupted process or a disconnected JDBC driver.
+            createMissing(target, () -> {
+                checkLease.run();
+                receipt.accept(node, "UNCERTAIN");
+            });
+            receipt.accept(node, "CREATED");
+        }
+        checkLease.run();
+    }
+
+    private void createMissing(EtlTargetPlans.Target target, Runnable checkLease) {
+        ObjectNode expected = target.frozen;
+        long id = expected.get("connectionId").longValue();
+        DataSource source = dataSources.selectById(id);
+        if (source == null || Integer.valueOf(1).equals(source.getDeleted()) || !Long.valueOf(id).equals(source.getId())
+                || !expected.get("configurationHash").textValue().equals(configurationHash(source))) {
+            throw failure(409, "ETL_CONNECTION_CHANGED");
+        }
+        boolean sent = false;
+        try {
+            if (credentialResolver != null) credentialResolver.assertLegacySnapshotCredentialUnchanged(source);
+            try (Connection connection = connections.getConnection(source)) {
+                connection.setNetworkTimeout(Runnable::run, 10000);
+                if (!connection.getAutoCommit() || connection.isReadOnly()) throw failure(422, "ETL_TABLE_CREATION_FAILED");
+                if (!EtlTargetPlans.missing(connection, target.dialect, target.namespace, target.table)) {
+                    throw failure(409, "ETL_TABLE_ALREADY_EXISTS");
+                }
+                ServerIdentity identity = serverIdentity(connection, target.dialect, target.namespace, target.table, true, true);
+                if (!identity.tableIdentity.equals(expected.get("tableIdentity").textValue())
+                        || !identity.serverIdentity.equals(expected.get("serverIdentity").textValue())
+                        || connection.getMetaData().getDatabaseMajorVersion() != expected.get("serverMajorVersion").intValue()) {
+                    throw failure(409, "ETL_TABLE_PLAN_CHANGED");
+                }
+                try (Statement statement = connection.createStatement()) {
+                    statement.setQueryTimeout(15);
+                    checkLease.run();
+                    gate.assertReady();
+                    sent = true;
+                    // No IF NOT EXISTS: a concurrent creator must never be reported as our success.
+                    statement.executeUpdate(target.ddl);
+                }
+            }
+            ObjectNode created = inspect(target.node, true, new TreeMap<Long, String>());
+            if (!EtlChainPlanner.same(expected, created)) throw failure(409, "ETL_TABLE_PLAN_CHANGED");
+        } catch (Exception error) {
+            if (sent) throw failure(503, "ETL_TABLE_CREATION_UNCERTAIN");
+            if (error instanceof CompilationException) throw (CompilationException) error;
+            if (error instanceof EtlFlowException) throw (EtlFlowException) error;
+            throw failure(422, "ETL_TABLE_CREATION_FAILED");
+        }
+    }
+
+    private ObjectNode compile(JsonNode definition, EtlSubflowContract.Resolver resolver, EtlTargetPlans plans) {
         gate.assertReady();
         ObjectNode graph = EtlGraphContract.validate(definition);
         if (graph.get("protocolVersion").intValue() == EtlChainContract.PROTOCOL_VERSION) {
             if (EtlRejectSnapshotContract.applies(graph)) {
-                JsonNode source = null;
-                for (JsonNode node : graph.get("nodes")) if ("FILE_SOURCE".equals(node.path("kind").asText())) source = node;
-                ObjectNode snapshot = EtlRejectSnapshotContract.compile(definition, inspectFile(source), artifacts.storageIdentity());
+                JsonNode source = null, target = null;
+                for (JsonNode node : graph.get("nodes")) {
+                    if ("FILE_SOURCE".equals(node.path("kind").asText())) source = node;
+                    if ("JDBC_SINK".equals(node.path("kind").asText())) target = node;
+                }
+                ObjectNode inspected = inspectFile(source);
+                String storage = artifacts.storageIdentity();
+                ObjectNode sink = target == null ? null : inspectSink(target, new TreeMap<Long, String>(), plans,
+                        () -> EtlTargetPlans.acceptedFields(graph, inspected));
+                if (sink != null && !"MYSQL".equals(sink.path("dialect").asText())
+                        && !"POSTGRESQL".equals(sink.path("dialect").asText())) {
+                    throw failure(422, "ETL_CONNECTOR_UNAVAILABLE");
+                }
+                // The dedicated contract checks the accepted branch at compile and snapshot readback.
+                ObjectNode snapshot = EtlRejectSnapshotContract.compile(definition, inspected, storage, sink);
                 gate.assertReady();
                 return snapshot;
             }
-            return EtlDagContract.applies(graph) ? compileDag(definition, graph, resolver) : compileChain(definition, graph);
+            return EtlDagContract.applies(graph) ? compileDag(definition, graph, resolver, plans) : compileChain(definition, graph, plans);
         }
         Map<String, JsonNode> nodes = new HashMap<>();
         for (JsonNode node : graph.withArray("nodes")) nodes.put(node.path("kind").asText(), node);
@@ -172,8 +306,9 @@ public class EtlJdbcCompiler {
         if (nodes.get("JDBC_SOURCE") != null && nodes.get("JDBC_SOURCE").path("config").has("deleteFlagColumn")) {
             throw failure(422, "ETL_WRITE_MODE_UNAVAILABLE");
         }
-        ObjectNode sink = inspect(nodes.get("JDBC_SINK"), true, references);
         ArrayNode mappings = (ArrayNode) nodes.get("MAP").path("config").path("mappings");
+        ObjectNode sink = inspectSink(nodes.get("JDBC_SINK"), references, plans,
+                () -> EtlTargetPlans.mappedFields(source, mappings));
         if (fileSource || httpSource) {
             validateRecordMappings(source, sink, mappings);
         } else {
@@ -203,7 +338,7 @@ public class EtlJdbcCompiler {
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
 
-    private ObjectNode compileChain(JsonNode definition, ObjectNode graph) {
+    private ObjectNode compileChain(JsonNode definition, ObjectNode graph, EtlTargetPlans plans) {
         if (EtlFileOutputContract.applies(graph)) return compileFileOutput(definition, graph);
         JsonNode sourceNode = null;
         JsonNode sinkNode = null;
@@ -220,11 +355,7 @@ public class EtlJdbcCompiler {
         ObjectNode source = "FILE_SOURCE".equals(sourceKind) ? inspectFile(sourceNode)
                 : "HTTP_SOURCE".equals(sourceKind) ? inspectHttp(sourceNode)
                 : querySource ? inspectQuery(sourceNode, definition, references) : inspect(sourceNode, false, references);
-        ObjectNode sink = inspect(sinkNode, true, references);
         if ("JDBC_SOURCE".equals(sourceKind) && !querySource) {
-            if (source.path("tableIdentity").asText().equals(sink.path("tableIdentity").asText())) {
-                throw failure(422, "ETL_SOURCE_EQUALS_TARGET");
-            }
             validatePredicate(source, sourceNode.get("config"),
                     EtlChainPlanner.identityMappings(EtlChainPlanner.jdbcFields(source)), true);
         }
@@ -235,6 +366,11 @@ public class EtlJdbcCompiler {
             source.set("queryBudget", queryBudget(sinkNode.get("config")));
         }
         ObjectNode derived = EtlChainPlanner.compile(graph, source);
+        ObjectNode sink = inspectSink(sinkNode, references, plans, () -> (ArrayNode) derived.get("outputFields"));
+        if ("JDBC_SOURCE".equals(sourceKind) && !querySource
+                && source.path("tableIdentity").asText().equals(sink.path("tableIdentity").asText())) {
+            throw failure(422, "ETL_SOURCE_EQUALS_TARGET");
+        }
         ArrayNode mappings = EtlChainPlanner.identityMappings(derived.get("outputFields"));
         ObjectNode output = JSON.createObjectNode();
         output.set("fields", derived.get("outputFields").deepCopy());
@@ -268,7 +404,7 @@ public class EtlJdbcCompiler {
      * EXP-11D section 1: a v6 plan freezes the shared topology once and one seventeen-key entry per
      * sink, in ascending nodeId order. All sinks share one connection and one target-key per sink.
      */
-    private ObjectNode compileMultiSinkDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+    private ObjectNode compileMultiSinkDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver, EtlTargetPlans plans) {
         ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
         Map<String, JsonNode> inputs = new TreeMap<String, JsonNode>();
         Map<String, JsonNode> sinkNodes = new TreeMap<String, JsonNode>();
@@ -286,8 +422,8 @@ public class EtlJdbcCompiler {
             String nodeId = derivedSink.get("nodeId").textValue();
             JsonNode sinkNode = sinkNodes.get(nodeId);
             if (sinkNode == null) throw failure(422, "ETL_CHAIN_SCHEMA_INVALID");
-            ObjectNode sink = inspect(sinkNode, true, references);
             ArrayNode outputFields = (ArrayNode) derivedSink.get("outputFields");
+            ObjectNode sink = inspectSink(sinkNode, references, plans, () -> outputFields);
             ArrayNode mappings = EtlChainPlanner.identityMappings(outputFields);
             ObjectNode output = JSON.createObjectNode();
             output.set("fields", outputFields.deepCopy());
@@ -368,7 +504,7 @@ public class EtlJdbcCompiler {
     /**
      * P3 (file-dag-v7): freezes conditional ROUTE nodes and mixed JDBC / outbound MQ+HTTP sinks.
      */
-    private ObjectNode compileRouteOutboundDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+    private ObjectNode compileRouteOutboundDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver, EtlTargetPlans plans) {
         Map<String, JsonNode> inputs = new TreeMap<String, JsonNode>();
         Map<String, JsonNode> sinkNodes = new TreeMap<String, JsonNode>();
         for (JsonNode node : graph.get("nodes")) {
@@ -413,7 +549,7 @@ public class EtlJdbcCompiler {
             ArrayNode outputFields = (ArrayNode) derivedSink.get("outputFields");
             ArrayNode mappings = EtlChainPlanner.identityMappings(outputFields);
             if ("JDBC_SINK".equals(kind)) {
-                ObjectNode sink = inspect(sinkNode, true, references);
+                ObjectNode sink = inspectSink(sinkNode, references, plans, () -> outputFields);
                 ObjectNode output = JSON.createObjectNode();
                 output.set("fields", outputFields.deepCopy());
                 validateRecordMappings(output, sink, mappings);
@@ -472,13 +608,13 @@ public class EtlJdbcCompiler {
         return (ObjectNode) EtlGraphContract.canonical(snapshot);
     }
 
-    private ObjectNode compileDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver) {
+    private ObjectNode compileDag(JsonNode definition, ObjectNode graph, EtlSubflowContract.Resolver resolver, EtlTargetPlans plans) {
         String cap = EtlDagPlanner.capability(graph);
         if (EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(cap)) {
-            return compileRouteOutboundDag(definition, graph, resolver);
+            return compileRouteOutboundDag(definition, graph, resolver, plans);
         }
         if (EtlDagPlanner.MULTI_SINK_CAPABILITY.equals(cap)) {
-            return compileMultiSinkDag(definition, graph, resolver);
+            return compileMultiSinkDag(definition, graph, resolver, plans);
         }
         ObjectNode derived = EtlDagPlanner.compile(graph, resolver);
         Map<String, JsonNode> inputs = new TreeMap<>();
@@ -491,7 +627,7 @@ public class EtlJdbcCompiler {
         ObjectNode plan = JSON.createObjectNode();
         ArrayNode sources = plan.putArray("sources");
         for (JsonNode node : inputs.values()) sources.add(inspectFile(node));
-        ObjectNode sink = inspect(sinkNode, true, references);
+        ObjectNode sink = inspectSink(sinkNode, references, plans, () -> (ArrayNode) derived.get("outputFields"));
         ArrayNode mappings = EtlChainPlanner.identityMappings(derived.get("outputFields"));
         ObjectNode output = JSON.createObjectNode();
         output.set("fields", derived.get("outputFields").deepCopy());
@@ -590,7 +726,11 @@ public class EtlJdbcCompiler {
         return frozen;
     }
 
-    private static void validateRecordMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings) {
+    static void validateRecordMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings) {
+        validateRecordMappings(source, sink, mappings, null);
+    }
+
+    static void validateRecordMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings, String acceptedNonNullField) {
         Map<String, JsonNode> sourceFields = new LinkedHashMap<>();
         for (JsonNode field : source.withArray("fields")) sourceFields.put(field.get("name").textValue(), field);
         Map<String, JsonNode> sinkColumns = columns(sink);
@@ -606,7 +746,8 @@ public class EtlJdbcCompiler {
             if (!type.equals(dst.get("type").textValue()) || dst.get("unsigned").booleanValue()) {
                 throw failure(422, "ETL_MAPPING_TYPE_MISMATCH");
             }
-            if (src.get("nullable").booleanValue() && !dst.get("nullable").booleanValue()) {
+            if (src.get("nullable").booleanValue() && !dst.get("nullable").booleanValue()
+                    && !(from.equals(acceptedNonNullField) && from.equals(to))) {
                 throw failure(422, "ETL_MAPPING_NULLABILITY_MISMATCH");
             }
             int precision = dst.get("precision").intValue();
@@ -651,7 +792,20 @@ public class EtlJdbcCompiler {
         }
     }
 
+    private ObjectNode inspectSink(JsonNode node, Map<Long, String> references, EtlTargetPlans plans,
+                                   java.util.function.Supplier<ArrayNode> output) {
+        if (!node.at("/config/tableCreation").isMissingNode()) {
+            return inspect(node, true, references, plans, output);
+        }
+        return inspect(node, true, references);
+    }
+
     ObjectNode inspect(JsonNode node, boolean target, Map<Long, String> references) {
+        return inspect(node, target, references, null, null);
+    }
+
+    private ObjectNode inspect(JsonNode node, boolean target, Map<Long, String> references, EtlTargetPlans plans,
+                               java.util.function.Supplier<ArrayNode> output) {
         JsonNode config = node.path("config");
         boolean byId = config.has("dataSourceId");
         boolean byRef = config.has("dataSourceRef");
@@ -709,8 +863,9 @@ public class EtlJdbcCompiler {
                 throw failure(422, "ETL_NAMESPACE_REQUIRED");
             }
             String table = config.path("table").textValue();
-            assertTable(metadata, mysql ? namespace : catalog, mysql ? null : namespace, table);
-            ServerIdentity identity = serverIdentity(connection, dialect, namespace, table, target);
+            boolean missing = plans != null && EtlTargetPlans.missing(connection, dialect, namespace, table);
+            if (!missing) assertTable(metadata, mysql ? namespace : catalog, mysql ? null : namespace, table);
+            ServerIdentity identity = serverIdentity(connection, dialect, namespace, table, target, missing);
             ObjectNode frozen = JSON.createObjectNode().put("nodeId", node.path("id").asText())
                     .put("connectionId", id).put("configurationHash", configHash).put("dialect", dialect)
                     .put("catalog", mysql ? namespace : catalog).put("schema", mysql ? "" : namespace)
@@ -718,6 +873,11 @@ public class EtlJdbcCompiler {
                     .put("serverIdentity", identity.serverIdentity)
                     .put("driverName", metadata.getDriverName()).put("driverVersion", metadata.getDriverVersion())
                     .put("serverMajorVersion", metadata.getDatabaseMajorVersion());
+            if (missing) {
+                plans.planMissing(node, frozen, output.get());
+                gate.assertReady();
+                return frozen;
+            }
             ArrayNode columns = frozen.putArray("columns");
             String escape = metadata.getSearchStringEscape();
             try (ResultSet rows = metadata.getColumns(mysql ? namespace : catalog,
@@ -763,8 +923,14 @@ public class EtlJdbcCompiler {
                 if (key.getKey() != primaryKeys.size() + 1) throw failure(422, "ETL_INVALID_PRIMARY_KEY");
                 primaryKeys.add(key.getValue());
             }
+            if (plans != null) {
+                EtlTargetDdl.validateNames(dialect, namespace, table, output.get());
+                plans.existing(node, frozen);
+            }
             gate.assertReady();
             return frozen;
+        } catch (EtlFlowException | EtlGraphContract.ContractException ex) {
+            throw ex;
         } catch (CompilationException ex) {
             throw ex;
         } catch (Exception ex) {
@@ -947,6 +1113,11 @@ public class EtlJdbcCompiler {
 
     static ServerIdentity serverIdentity(Connection connection, String dialect, String namespace,
                                                   String table, boolean target) throws Exception {
+        return serverIdentity(connection, dialect, namespace, table, target, false);
+    }
+
+    private static ServerIdentity serverIdentity(Connection connection, String dialect, String namespace,
+                                                 String table, boolean target, boolean missing) throws Exception {
         String normalizedDialect = dialect == null ? "POSTGRESQL" : dialect.toUpperCase(Locale.ROOT);
         boolean mysql = "MYSQL".equals(normalizedDialect);
         boolean postgres = "POSTGRESQL".equals(normalizedDialect);
@@ -971,7 +1142,7 @@ public class EtlJdbcCompiler {
                     }
                 }
             }
-            if (target) {
+            if (target && !missing) {
                 try (PreparedStatement query = connection.prepareStatement(
                         "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?")) {
                     query.setQueryTimeout(10);
@@ -1053,6 +1224,98 @@ public class EtlJdbcCompiler {
         }
     }
 
+
+    /** A Java String comparison cannot reproduce the ordering or equality of a database collation.
+     * Require a witness for the entire new tuple using the same column-side > as the Worker. No
+     * source values leave the database. An unavailable source cannot confirm a checkpoint. */
+    boolean increasingCursor(JsonNode source, JsonNode previous, JsonNode next) {
+        String dialect = source.path("dialect").asText();
+        boolean mysql = "MYSQL".equals(dialect);
+        JsonNode names = source.path("watermarkColumns"), tags = next.path("typeTags");
+        int count = names.size();
+        if ((!mysql && !"POSTGRESQL".equals(dialect)) || !names.isArray() || count < 1 || count > 8
+                || !names.equals(previous.path("cols")) || !names.equals(next.path("cols"))
+                || !tags.isArray() || tags.size() != count || !tags.equals(previous.path("typeTags"))
+                || !previous.path("values").isArray() || previous.path("values").size() != count
+                || !next.path("values").isArray() || next.path("values").size() != count) return false;
+        String namespace = source.path(mysql ? "catalog" : "schema").asText();
+        String table = source.path("table").asText();
+        List<String> keys = new ArrayList<>();
+        List<String> predicates = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            String key = names.get(i).textValue();
+            boolean verified = false;
+            for (JsonNode column : source.path("columns")) {
+                if (key != null && key.equals(column.path("name").textValue()) && tags.get(i).equals(column.get("type"))) {
+                    verified = true;
+                    break;
+                }
+            }
+            if (!verified) return false;
+            keys.add(quoted(dialect, key));
+            predicates.add(keys.get(i) + " = ?");
+        }
+        String sql = "SELECT 1 FROM " + quoted(dialect, namespace) + "." + quoted(dialect, table)
+                + " WHERE " + String.join(" AND ", predicates) + " AND (" + String.join(",", keys)
+                + ") > (" + String.join(",", java.util.Collections.nCopies(count, "?")) + ") LIMIT 1";
+        gate.assertReady();
+        long id = source.path("connectionId").asLong();
+        DataSource data = dataSources.selectById(id);
+        if (data == null || Integer.valueOf(1).equals(data.getDeleted()) || !Long.valueOf(id).equals(data.getId())
+                || !configurationHash(data).equals(source.path("configurationHash").textValue())) return false;
+        if (credentialResolver != null) credentialResolver.assertLegacySnapshotCredentialUnchanged(data);
+        try (Connection connection = connections.getConnection(data)) {
+            connection.setNetworkTimeout(Runnable::run, 10000);
+            connection.setReadOnly(true);
+            if (!connection.isReadOnly()) return false;
+            if (mysql) {
+                try (Statement session = connection.createStatement()) {
+                    session.setQueryTimeout(10);
+                    session.execute("SET SESSION time_zone = '+00:00'");
+                }
+            }
+            ServerIdentity identity = serverIdentity(connection, dialect, namespace, table, false);
+            if (!identity.serverIdentity.equals(source.path("serverIdentity").textValue())
+                    || !identity.tableIdentity.equals(source.path("tableIdentity").textValue())) return false;
+            try (PreparedStatement query = connection.prepareStatement(sql)) {
+                query.setQueryTimeout(10);
+                for (int i = 0; i < count; i++) {
+                    String tag = tags.get(i).textValue();
+                    bindCursor(query, i + 1, tag, next.get("values").get(i), mysql);
+                    bindCursor(query, count + i + 1, tag, previous.get("values").get(i), mysql);
+                }
+                gate.assertReady();
+                try (ResultSet row = query.executeQuery()) { return row.next(); }
+            }
+        } catch (Exception unproven) {
+            throw failure(503, "ETL_CHECKPOINT_UNAVAILABLE");
+        }
+    }
+
+    private static void bindCursor(PreparedStatement query, int index, String tag, JsonNode value, boolean mysql)
+            throws java.sql.SQLException {
+        if (value.isNumber()) {
+            if ("INT64".equals(tag)) { query.setLong(index, value.decimalValue().longValueExact()); return; }
+            if ("DECIMAL".equals(tag)) { query.setBigDecimal(index, value.decimalValue()); return; }
+        }
+        if ("BOOLEAN".equals(tag) && value.isBoolean()) { query.setBoolean(index, value.booleanValue()); return; }
+        if (!value.isTextual()) throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+        String text = value.textValue();
+        switch (tag) {
+            case "STRING": query.setString(index, text); break;
+            case "BINARY": query.setBytes(index, java.util.Base64.getDecoder().decode(text)); break;
+            case "DATE": query.setObject(index, java.time.LocalDate.parse(text), Types.DATE); break;
+            case "TIME": query.setObject(index, java.time.LocalTime.parse(text), Types.TIME); break;
+            case "LOCAL_DATETIME": query.setObject(index, java.time.LocalDateTime.parse(text), Types.TIMESTAMP); break;
+            case "INSTANT":
+                java.time.Instant instant = java.time.Instant.parse(text);
+                if (mysql) query.setTimestamp(index, java.sql.Timestamp.from(instant),
+                        java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")));
+                else query.setObject(index, instant.atOffset(java.time.ZoneOffset.UTC), Types.TIMESTAMP_WITH_TIMEZONE);
+                break;
+            default: throw failure(422, "ETL_WATERMARK_KEY_UNSUPPORTED");
+        }
+    }
 
     /** EXP-13A: an append-only cursor must be declared on a subset of the source primary key. */
     static void applyWatermark(ObjectNode source, JsonNode config) {

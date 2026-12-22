@@ -2,6 +2,7 @@ package com.sqlmanager.etl.runtime;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.file.FileRecordSource;
 import com.sqlmanager.etl.core.RecordSchema;
 
@@ -15,6 +16,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.SequencedMap;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
@@ -79,7 +81,8 @@ final class FileDagProgram {
 
     private record Incoming(String from, String port) { }
 
-    final Map<String, Node> nodes;
+    /** Dependency order, also retained when a sink tour projects out unrelated branches. */
+    final SequencedMap<String, Node> nodes;
     final Map<String, JsonNode> sources;
     /** The single frozen sink node of a v1..v5 graph, or null for a v6 graph. */
     final JsonNode sink;
@@ -89,17 +92,17 @@ final class FileDagProgram {
     final Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs;
     /** The single-sink output schema; null for a v6 graph. */
     final List<RecordSnapshotSupport.FieldSpec> outputFields;
-    /** FILE_SOURCE node ids that only feed a LOOKUP.lookup or JOIN.right state port, in id order. */
+    /** Exclusive direct build sources, read before every streaming source. */
     final Set<String> stateSources;
-    /** All remaining FILE_SOURCE node ids, in id order. */
+    /** All remaining sources (including v7 shared build inputs), in id order. */
     final Set<String> streamSources;
 
-    private FileDagProgram(Map<String, Node> nodes, Map<String, JsonNode> sources, JsonNode sink,
+    private FileDagProgram(SequencedMap<String, Node> nodes, Map<String, JsonNode> sources, JsonNode sink,
                            Map<String, JsonNode> sinkNodes,
                            Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs,
                            List<RecordSnapshotSupport.FieldSpec> outputFields, Set<String> stateSources,
                            Set<String> streamSources) {
-        this.nodes = Map.copyOf(nodes);
+        this.nodes = Collections.unmodifiableSequencedMap(new LinkedHashMap<>(nodes));
         this.sources = Collections.unmodifiableMap(new TreeMap<>(sources));
         this.sink = sink;
         this.sinkNodes = Collections.unmodifiableMap(new TreeMap<>(sinkNodes));
@@ -152,10 +155,8 @@ final class FileDagProgram {
         JsonNode graph = definition;
         if (subflow) {
             if (!snapshot.get("subflowRefs").isArray()) throw WorkerJson.invalid();
-            // The capability function is a pure function of the original graph, so a v5 snapshot must
-            // really declare a SUBFLOW node there. Its config is the backend's contract and is not
-            // interpreted; the frozen reference triples are only shape-checked as an array.
-            if (!declaresSubflow(definition)) throw WorkerJson.invalid();
+            // The frozen reference triples are only shape-checked. Check the audit sink
+            // against the expanded one below, without interpreting SUBFLOW configs.
             graph = WorkerJson.object(snapshot, "expandedDefinition");
             WorkerJson.fieldsWithParameters(graph, "protocolVersion", "nodes", "edges");
             WorkerJson.integer(graph, "protocolVersion", 2, 2);
@@ -177,6 +178,7 @@ final class FileDagProgram {
             String id = SnapshotPlan.nodeId(node, "id");
             String kind = WorkerJson.text(node, "kind", 32, false);
             JsonNode config = WorkerJson.object(node, "config");
+            if (!"JDBC_SINK".equals(kind) && config.has("tableCreation")) throw WorkerJson.invalid();
             if (declarations.put(id, node) != null) throw WorkerJson.invalid();
             incoming.put(id, new ArrayList<>());
             children.put(id, new ArrayList<>());
@@ -209,15 +211,13 @@ final class FileDagProgram {
                 case "JDBC_SINK" -> {
                     // EXP-11D: a v6 graph freezes two to four sinks; every other capability one.
                     if (sinkNodes.put(id, node) != null) throw WorkerJson.invalid();
+                    JdbcSinkContract.configFields(config, routeOutbound);
                     if (routeOutbound) {
-                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table",
-                                "writeMode", "conflictKeys", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
                         if (config.has("writeMode")) {
                             String wm = WorkerJson.text(config, "writeMode", 16, false);
                             if (!"INSERT".equals(wm) && !"UPSERT".equals(wm)) throw WorkerJson.invalid();
                         }
                     } else {
-                        WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
                         if (config.has("writeMode") && !"INSERT".equals(WorkerJson.text(config, "writeMode", 16, false))) throw WorkerJson.invalid();
                     }
                     WorkerJson.bindingId(config);
@@ -295,6 +295,7 @@ final class FileDagProgram {
         } else if (multiSink) {
             if (sinkNodes.size() < 2 || sinkNodes.size() > 4) throw WorkerJson.invalid();
         } else if (sinkNodes.size() != 1) throw WorkerJson.invalid();
+        if (subflow) checkSubflowDefinition(definition, sinkNodes.values().iterator().next());
         // v5 is the only capability whose inline graph may be a plain linear chain: a subflow already
         // supplies the second branch, so UNION_ALL is not required there. v6 splits the stream into
         // its sinks, so it needs no merge node either.
@@ -308,15 +309,17 @@ final class FileDagProgram {
             String from = SnapshotPlan.nodeId(edge, "source");
             String to = SnapshotPlan.nodeId(edge, "target");
             String sourcePort = WorkerJson.text(edge, "sourcePort", 16, false);
+            String port = WorkerJson.text(edge, "targetPort", 16, false);
+            // A v7 output may feed two distinct input ports on the same merge node.
+            String path = from + "\u0000" + sourcePort + "\u0000" + to + (routeOutbound ? "\u0000" + port : "");
             if (!edgeIds.add(SnapshotPlan.nodeId(edge, "id")) || !declarations.containsKey(from) || !declarations.containsKey(to)
-                    || from.equals(to) || !paths.add(from + "\u0000" + sourcePort + "\u0000" + to)) throw WorkerJson.invalid();
+                    || from.equals(to) || !paths.add(path)) throw WorkerJson.invalid();
             String sourceKind = declarations.get(from).get("kind").textValue();
             if ("ROUTE".equals(sourceKind)) {
                 if (!"default".equals(sourcePort) && !sourcePort.matches("case_[0-7]")) throw WorkerJson.invalid();
             } else if (!"out".equals(sourcePort)) {
                 throw WorkerJson.invalid();
             }
-            String port = WorkerJson.text(edge, "targetPort", 16, false);
             String targetKind = declarations.get(to).get("kind").textValue();
             if (multiSink && isSinkKind(sourceKind)) throw WorkerJson.invalid();
             if ("UNION_ALL".equals(targetKind)) {
@@ -353,8 +356,8 @@ final class FileDagProgram {
                 } else if (inputs.size() != 1 || !"in".equals(inputs.getFirst().port())) throw WorkerJson.invalid();
             }
         }
-        // State source: the single source of a LOOKUP.lookup / JOIN.right port must be a
-        // FILE_SOURCE whose only outgoing edge is that state port.
+        // Only an exclusive direct source can be read early. A v7 build may instead depend on
+        // ordinary stream processing or on another node's EOF; these probes wait for that node.
         Set<String> stateSources = new TreeSet<>();
         for (Map.Entry<String, JsonNode> item : declarations.entrySet()) {
             String id = item.getKey();
@@ -362,14 +365,12 @@ final class FileDagProgram {
             if (!"LOOKUP".equals(kind) && !"JOIN".equals(kind)) continue;
             String statePort = "LOOKUP".equals(kind) ? "lookup" : "right";
             Incoming state = incoming.get(id).stream().filter(input -> statePort.equals(input.port())).findFirst().orElseThrow();
-            String stateSourceKind = declarations.get(state.from()).get("kind").textValue();
-            if (routeOutbound ? !isSourceKind(stateSourceKind) : !"FILE_SOURCE".equals(stateSourceKind)) {
+            if (sources.containsKey(state.from()) && children.get(state.from()).size() == 1) {
+                stateSources.add(state.from());
+            } else if (!routeOutbound) {
+                // v1..v6 only admit FILE_SOURCE and require an exclusive direct build.
                 throw WorkerJson.invalid();
             }
-            List<Edge> sourceChildren = children.get(state.from());
-            if (sourceChildren.size() != 1 || !id.equals(sourceChildren.getFirst().target())
-                    || sourceChildren.getFirst().port() != Port.of(statePort, kind)) throw WorkerJson.invalid();
-            stateSources.add(state.from());
         }
         Map<String, Integer> remaining = new HashMap<>();
         PriorityQueue<String> ready = new PriorityQueue<>();
@@ -399,7 +400,7 @@ final class FileDagProgram {
             planSourcesById.put(SnapshotPlan.nodeId(ps, "nodeId"), ps);
         }
         Map<String, List<RecordSnapshotSupport.FieldSpec>> outputs = new HashMap<>();
-        Map<String, Node> compiled = new LinkedHashMap<>();
+        SequencedMap<String, Node> compiled = new LinkedHashMap<>();
         Map<String, List<RecordSnapshotSupport.FieldSpec>> sinkOutputs = new TreeMap<>();
         List<RecordSnapshotSupport.FieldSpec> finalFields = null;
         for (String id : ordered) {
@@ -471,15 +472,21 @@ final class FileDagProgram {
                     if (index == steps.size()) throw WorkerJson.invalid();
                     JsonNode step = steps.get(index++);
                     WorkerJson.fields(step, "nodeId", "kind", "config", "inputFields", "outputFields");
+                    JsonNode config = node.get("config");
+                    if ("ROUTE".equals(kind) && !config.has("matchMode")) {
+                        // EtlRouteOutboundContract.routeDefaults only normalizes the compiled step.
+                        ObjectNode normalized = config.deepCopy();
+                        config = normalized.put("matchMode", "FIRST_MATCH");
+                    }
                     if (!id.equals(SnapshotPlan.nodeId(step, "nodeId")) || !kind.equals(WorkerJson.text(step, "kind", 32, false))
-                            || !node.get("config").equals(step.get("config"))
+                            || !config.equals(step.get("config"))
                             || !input.equals(RecordSnapshotSupport.fields(WorkerJson.array(step, "inputFields", 1, 256)))) throw WorkerJson.invalid();
                     if ("UNION_ALL".equals(kind)) {
                         for (Incoming parent : parents) if (!input.equals(outputs.get(parent.from()))) throw WorkerJson.invalid();
                         output = RecordSnapshotSupport.fields(WorkerJson.array(step, "outputFields", 1, 256));
                         if (!input.equals(output)) throw WorkerJson.invalid();
                     } else if ("ROUTE".equals(kind)) {
-                        routeOperator = RouteOperator.compile(node.get("config"), input, maximum);
+                        routeOperator = RouteOperator.compile(config, input, maximum);
                         for (Edge edge : children.get(id)) {
                             if (!routeOperator.isValidPort(edge.sourcePort())) throw WorkerJson.invalid();
                         }
@@ -545,7 +552,7 @@ final class FileDagProgram {
                 }
             }
         }
-        Map<String, Node> restricted = new LinkedHashMap<>();
+        SequencedMap<String, Node> restricted = new LinkedHashMap<>();
         for (Map.Entry<String, Node> entry : nodes.entrySet()) {
             if (!keep.contains(entry.getKey())) continue;
             Node node = entry.getValue();
@@ -564,14 +571,21 @@ final class FileDagProgram {
                 Map.of(sinkNodeId, sinkOutputs.get(sinkNodeId)), sinkOutputs.get(sinkNodeId), state, stream);
     }
 
-    /**
-     * Runs the capability function on the original graph: only the node kinds matter, and v5 is
-     * exactly the graph that declares a SUBFLOW node. Nothing else of the audit copy is read.
-     */
-    private static boolean declaresSubflow(JsonNode definition) throws IOException {
+    /** Inlining replaces SUBFLOW nodes, never the outer target or its creation declaration. */
+    private static void checkSubflowDefinition(JsonNode definition, JsonNode expandedSink) throws IOException {
+        boolean subflow = false;
+        JsonNode expected = expandedSink.path("config").path("tableCreation");
+        boolean found = false;
         for (JsonNode node : WorkerJson.array(definition, "nodes", 1, 32)) {
-            if ("SUBFLOW".equals(node.path("kind").asText())) return true;
+            if ("SUBFLOW".equals(node.path("kind").asText())) subflow = true;
+            JsonNode option = node.path("config").path("tableCreation");
+            if (option.isMissingNode()) continue;
+            if (found || !"JDBC_SINK".equals(node.path("kind").asText())
+                    || !expandedSink.path("id").equals(node.path("id")) || !expected.equals(option)) {
+                throw WorkerJson.invalid();
+            }
+            found = true;
         }
-        return false;
+        if (!subflow || (!expected.isMissingNode() && !found)) throw WorkerJson.invalid();
     }
 }

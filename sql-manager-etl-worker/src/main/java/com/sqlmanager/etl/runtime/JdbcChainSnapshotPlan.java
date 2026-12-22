@@ -65,7 +65,7 @@ final class JdbcChainSnapshotPlan {
             List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(transform.outputSpecs(), sink,
                     WorkerJson.array(plan, "mappings", 1, 256));
             RecordSnapshotSupport.Budgets snapshotBudgets = RecordSnapshotSupport.budgetsAndMode(
-                    WorkerJson.object(plan, "budgets"), sink, graph.sink().get("config"));
+                    WorkerJson.object(plan, "budgets"), sink, graph.sink().get("config"), mappings);
             JdbcBudgets budgets = snapshotBudgets.budgets();
             RecordJdbcPlan.WriteMode writeMode = snapshotBudgets.writeMode();
             boolean upsertCapability = "jdbc-chain-v6-upsert-v1".equals(
@@ -117,19 +117,15 @@ final class JdbcChainSnapshotPlan {
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos) {
-        return source(connection, hooks, startedNanos, null, null);
+        return source(connection, hooks, startedNanos, null);
     }
 
     RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics) {
-        return source(connection, hooks, startedNanos, metrics, null);
-    }
-
-    RecordSource source(Connection connection, ExecutionHooks hooks, long startedNanos, NodeMetrics metrics,
-                        com.sqlmanager.etl.connector.jdbc.JdbcWatermark watermark) {
+        // The frozen columns drive capture even on the first run, before START has a lower bound.
         JdbcPredicate effective = watermark == null ? predicate
                 : predicate.withTupleGreater(watermark.columns(), watermark.typeTags(), watermark.values());
         JdbcRecordSource raw = new JdbcRecordSource(connection, source.jdbc, effective, records.budgets(), hooks, false,
-                watermark == null ? null : watermark.columns());
+                source.watermarkMode == null ? null : source.watermarkColumns);
         this.lastSource = raw;
         RecordSource delegate = ObservedRecordSource.wrap(raw, metrics, source.nodeId, "JDBC_SOURCE");
         if (records.writeMode() == RecordJdbcPlan.WriteMode.DELETE_MARKED) {

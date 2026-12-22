@@ -280,7 +280,8 @@ public final class EtlGraphContract {
             }
         } else {
             fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "batchSize", "maxRows",
-                    "timeoutSeconds", "maxValueBytes", "writeMode");
+                    "timeoutSeconds", "maxValueBytes", "writeMode", "tableCreation");
+            tableCreation(config);
             optionalInteger(config, "batchSize", 1, 500);
             optionalInteger(config, "maxRows", 1, 100000);
             optionalInteger(config, "timeoutSeconds", 1, 600);
@@ -310,7 +311,30 @@ public final class EtlGraphContract {
         return integer(config, "dataSourceId", 1, Long.MAX_VALUE);
     }
 
-    static String identifier(JsonNode node, String field, boolean blankAllowed) {
+    static void tableCreation(JsonNode config) {
+        if (!config.has("tableCreation")) return;
+        JsonNode option = config.get("tableCreation");
+        String mode = option.path("mode").textValue();
+        JsonNode keys = option.path("primaryKeys");
+        if (!option.isObject() || option.size() != 2 || !("BEFORE_PUBLISH".equals(mode) || "ON_RUN".equals(mode))
+                || !keys.isArray() || keys.size() == 0 || keys.size() > 16
+                || !creationIdentifier(config.path("schema")) || !creationIdentifier(config.path("table"))) {
+            throw invalid("ETL_TABLE_CREATION_INVALID");
+        }
+        Set<String> seen = new HashSet<>();
+        for (JsonNode key : keys) {
+            if (!creationIdentifier(key) || !seen.add(key.textValue().toUpperCase(java.util.Locale.ROOT))) {
+                throw invalid("ETL_TABLE_CREATION_INVALID");
+            }
+        }
+    }
+
+    private static boolean creationIdentifier(JsonNode node) {
+        String value = node.textValue();
+        return value != null && value.length() <= 64 && value.matches("[\\p{L}_][\\p{L}\\p{Nd}_]*");
+    }
+
+    public static String identifier(JsonNode node, String field, boolean blankAllowed) {
         String value = text(node, field, 128, blankAllowed);
         for (int i = 0; i < value.length(); i++) {
             if (Character.isISOControl(value.charAt(i)) || Character.isSurrogate(value.charAt(i))) {

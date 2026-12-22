@@ -1,6 +1,12 @@
 package com.sqlmanager.service;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.sqlmanager.common.exception.GlobalExceptionHandler;
 import com.sqlmanager.common.security.EtlAssetException;
+import com.sqlmanager.controller.EtlAssetController;
 import com.sqlmanager.service.audit.OperationEventService;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
@@ -9,20 +15,29 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
+import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** Asset lifecycle, sharing, consumer refs and the 100/101 fanout boundary. */
 class EtlAssetServiceTest {
 
+    private static final String FLOW = "aaaaaaaa-0000-0000-0000-000000000001";
+    private static final String REFS = "/etl/assets/flows/{flowId}/versions/{version}/refs";
     private JdbcTemplate jdbc;
     private EtlAssetService service;
 
@@ -44,7 +59,7 @@ class EtlAssetServiceTest {
         DataSourceTransactionManager manager = new DataSourceTransactionManager(dataSource);
         service = new EtlAssetService(jdbc, new ProjectAccessService(jdbc),
                 new OperationEventService(jdbc, manager), manager);
-        flow("aaaaaaaa-0000-0000-0000-000000000001", 5L);
+        flow(FLOW, 5L);
     }
 
     @Test
@@ -93,6 +108,202 @@ class EtlAssetServiceTest {
         assertThrows(EtlAssetException.class, () -> service.setFlowRefs(foreignFlow, 2L,
                 Collections.singletonList(new EtlAssetService.RefSpec("out", asset, "LATEST", null)),
                 null, 1L, "ADMIN", key("SHARE000000000007")));
+    }
+
+    @Test
+    void flowScopeResolvesDraftProjectOrGlobalCatalogWithoutMixingScopes() throws Exception {
+        MockMvc api = refsApi();
+        member(5L, 7L, "EDITOR");
+        String local = publishedAsset(5L, "local");
+        publishedAsset(6L, "other");
+        String global = (String) service.createAsset("GLOBAL", null, "global", "TABLE", "{}", 1L,
+                "ADMIN", key("GLOBAL")).get("assetId");
+        service.publishAsset(global, 1L, 1L, "ADMIN", key("GLOBAL_PUBLISH"));
+
+        String route = "/etl/assets/flows/{flowId}/scope";
+        // Existing drafts do not yet have a version or a reference head.
+        api.perform(get(route, FLOW).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.flowId").value(FLOW))
+                .andExpect(jsonPath("$.data.scopeType").value("PROJECT"))
+                .andExpect(jsonPath("$.data.scopeId").value(5));
+        api.perform(get("/etl/assets/catalog").param("scopeType", "PROJECT").param("scopeId", "5")
+                        .requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andExpect(jsonPath("$.data.items[0].assetId").value(local));
+        api.perform(get(route, FLOW).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.data.scopeType").value("PROJECT"))
+                .andExpect(jsonPath("$.data.scopeId").value(5));
+        String unbound = "cccccccc-0000-0000-0000-000000000003";
+        api.perform(get(route, unbound).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.code").value(404)).andExpect(jsonPath("$.data").doesNotExist());
+        flowOnly(unbound);
+        api.perform(get(route, unbound).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.data.flowId").value(unbound))
+                .andExpect(jsonPath("$.data.scopeType").value("GLOBAL"))
+                .andExpect(jsonPath("$.data.scopeId").value(0));
+        api.perform(get("/etl/assets/catalog").param("scopeType", "GLOBAL")
+                        .requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.data.items", hasSize(1)))
+                .andExpect(jsonPath("$.data.items[0].assetId").value(global));
+        api.perform(get(route, unbound).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.code").value(403)).andExpect(jsonPath("$.data").doesNotExist());
+    }
+
+    @Test
+    void flowScopeRejectsForeignProjectAndRechecksOwnershipAfterTransfer() throws Exception {
+        MockMvc api = refsApi();
+        member(5L, 7L, "VIEWER");
+        member(6L, 8L, "EDITOR");
+        String route = "/etl/assets/flows/{flowId}/scope";
+        api.perform(get(route, FLOW).requestAttr("userId", 7L).requestAttr("role", "VIEWER"))
+                .andExpect(jsonPath("$.data.scopeId").value(5));
+        api.perform(get(route, FLOW).param("scopeId", "6").requestAttr("userId", 8L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.code").value(404)).andExpect(jsonPath("$.data").doesNotExist());
+        service.bindFlowProject(FLOW, 6L, 1L, 1L, "ADMIN", key("TRANSFER"));
+        api.perform(get(route, FLOW).requestAttr("userId", 7L).requestAttr("role", "VIEWER"))
+                .andExpect(jsonPath("$.code").value(404)).andExpect(jsonPath("$.data").doesNotExist());
+        api.perform(get(route, FLOW).requestAttr("userId", 8L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.scopeType").value("PROJECT"))
+                .andExpect(jsonPath("$.data.scopeId").value(6));
+    }
+
+    @Test
+    void flowRefsReadReturnsCompleteCurrentRevisionAndStalePutCannotClearIt() throws Exception {
+        MockMvc api = refsApi();
+        member(5L, 7L, "EDITOR");
+        String asset = publishedAsset(5L, "local");
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.flowId").value(FLOW))
+                .andExpect(jsonPath("$.data.flowVersionNo").value(1))
+                .andExpect(jsonPath("$.data.headRevision").value(0))
+                .andExpect(jsonPath("$.data.refs", hasSize(0)));
+
+        String initial = "{\"expectedHeadRevision\":0,\"refs\":["
+                + "{\"refSlot\":\"z\",\"mode\":\"LATEST\",\"assetId\":\"" + asset + "\"},"
+                + "{\"refSlot\":\"a\",\"mode\":\"IMMUTABLE\",\"versionNo\":1,\"assetId\":\"" + asset + "\"}]}";
+        api.perform(put(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA")
+                        .header("Idempotency-Key", key("INITIAL")).contentType("application/json").content(initial))
+                .andExpect(jsonPath("$.code").value(0)).andExpect(jsonPath("$.data.revision").value(1));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(1))
+                .andExpect(jsonPath("$.data.refs", hasSize(2)))
+                .andExpect(jsonPath("$.data.refs[0].refSlot").value("a"))
+                .andExpect(jsonPath("$.data.refs[0].assetId").value(asset))
+                .andExpect(jsonPath("$.data.refs[0].mode").value("IMMUTABLE"))
+                .andExpect(jsonPath("$.data.refs[0].versionNo").value(1))
+                .andExpect(jsonPath("$.data.refs[1].refSlot").value("z"))
+                .andExpect(jsonPath("$.data.refs[1].assetId").value(asset))
+                .andExpect(jsonPath("$.data.refs[1].mode").value("LATEST"))
+                .andExpect(jsonPath("$.data.refs[1].versionNo").doesNotExist());
+        api.perform(get(REFS, FLOW, 2).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(0))
+                .andExpect(jsonPath("$.data.refs", hasSize(0)));
+
+        api.perform(put(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA")
+                        .header("Idempotency-Key", key("STALE")).contentType("application/json")
+                        .content("{\"expectedHeadRevision\":0,\"refs\":[]}"))
+                .andExpect(jsonPath("$.code").value(409))
+                .andExpect(jsonPath("$.messageKey").value("ETL_ASSET_REVISION_CONFLICT"));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(1))
+                .andExpect(jsonPath("$.data.refs", hasSize(2)));
+        service.setFlowRefs(FLOW, 1, Collections.emptyList(), 1L, 7L, "DBA", key("CLEAR"));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(2))
+                .andExpect(jsonPath("$.data.refs", hasSize(0)));
+    }
+
+    @Test
+    void flowRefsReadCanRoundTripAndMergeWithoutReplacingOthersOrAcceptingStaleWrites() throws Exception {
+        MockMvc api = refsApi();
+        member(5L, 7L, "EDITOR");
+        String pinned = publishedAsset(5L, "pinned");
+        String added = publishedAsset(5L, "added");
+        service.setFlowRefs(FLOW, 1, Collections.singletonList(new EtlAssetService.RefSpec(
+                "original", pinned, "IMMUTABLE", 1L)), 0L, 7L, "DBA", key("ORIGINAL"));
+        service.saveDraft(pinned, "{\"v\":2}", 2L, 1L, "ADMIN", key("CHANGED"));
+        service.publishAsset(pinned, 3L, 1L, "ADMIN", key("REPUBLISHED"));
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode snapshot = mapper.readTree(api.perform(get(REFS, FLOW, 1)
+                        .requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(1))
+                .andExpect(jsonPath("$.data.refs[0].versionNo").value(1))
+                .andReturn().getResponse().getContentAsByteArray()).get("data");
+        ObjectNode request = mapper.createObjectNode();
+        request.set("expectedHeadRevision", snapshot.get("headRevision"));
+        ArrayNode refs = (ArrayNode) snapshot.get("refs");
+        refs.addObject().put("refSlot", "second").put("assetId", added).put("mode", "LATEST");
+        request.set("refs", refs);
+        api.perform(put(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA")
+                        .header("Idempotency-Key", key("MERGE")).contentType("application/json")
+                        .content(mapper.writeValueAsBytes(request)))
+                .andExpect(jsonPath("$.code").value(0)).andExpect(jsonPath("$.data.revision").value(2));
+        api.perform(put(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA")
+                        .header("Idempotency-Key", key("OLD")).contentType("application/json")
+                        .content("{\"expectedHeadRevision\":1,\"refs\":[]}"))
+                .andExpect(jsonPath("$.code").value(409));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.data.headRevision").value(2))
+                .andExpect(jsonPath("$.data.refs", hasSize(2)))
+                .andExpect(jsonPath("$.data.refs[0].assetId").value(pinned))
+                .andExpect(jsonPath("$.data.refs[0].mode").value("IMMUTABLE"))
+                .andExpect(jsonPath("$.data.refs[0].versionNo").value(1))
+                .andExpect(jsonPath("$.data.refs[1].assetId").value(added));
+    }
+
+    @Test
+    void flowRefsReadRequiresFlowMembershipAndRejectsEntireSnapshotAfterShareRevocation() throws Exception {
+        MockMvc api = refsApi();
+        member(5L, 7L, "VIEWER");
+        member(6L, 8L, "OWNER");
+        String local = publishedAsset(5L, "local");
+        String shared = publishedAsset(6L, "shared");
+        service.grantShare(shared, 5L, 1L, "ADMIN", key("GRANT"));
+        service.setFlowRefs(FLOW, 1, Arrays.asList(new EtlAssetService.RefSpec("a", local, "LATEST", null),
+                new EtlAssetService.RefSpec("b", shared, "IMMUTABLE", 1L)), 0L, 1L, "ADMIN", key("MIXED"));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 8L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.code").value(404)).andExpect(jsonPath("$.data").doesNotExist());
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "VIEWER"))
+                .andExpect(jsonPath("$.data.refs", hasSize(2)))
+                .andExpect(jsonPath("$.data.refs[0].assetId").value(local))
+                .andExpect(jsonPath("$.data.refs[1].assetId").value(shared));
+        api.perform(put(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "VIEWER")
+                        .header("Idempotency-Key", key("NO_WRITE")).contentType("application/json")
+                        .content("{\"expectedHeadRevision\":1,\"refs\":[]}"))
+                .andExpect(jsonPath("$.code").value(403));
+        service.revokeShare(shared, 5L, 1L, "ADMIN", key("REVOKE"));
+        api.perform(get(REFS, FLOW, 1).requestAttr("userId", 7L).requestAttr("role", "VIEWER"))
+                .andExpect(jsonPath("$.code").value(403)).andExpect(jsonPath("$.data").doesNotExist());
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_asset_ref", Integer.class).intValue());
+    }
+
+    @Test
+    void flowRefsReadDeniesUnboundGlobalFlowToNonAdminAndRejectsInvalidTargets() throws Exception {
+        MockMvc api = refsApi();
+        String unbound = "cccccccc-0000-0000-0000-000000000003";
+        api.perform(get(REFS, unbound, 1).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.code").value(404));
+        api.perform(get(REFS, FLOW, 0).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.code").value(400));
+        flowOnly(unbound);
+        String global = (String) service.createAsset("GLOBAL", null, "global", "TABLE", "{}", 1L,
+                "ADMIN", key("GLOBAL")).get("assetId");
+        service.publishAsset(global, 1L, 1L, "ADMIN", key("GLOBAL_PUBLISH"));
+        service.setFlowRefs(unbound, 1, Collections.singletonList(new EtlAssetService.RefSpec(
+                "global", global, "LATEST", null)), 0L, 1L, "ADMIN", key("GLOBAL_REF"));
+        api.perform(get(REFS, unbound, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.code").value(403)).andExpect(jsonPath("$.data").doesNotExist());
+        api.perform(get(REFS, unbound, 1).requestAttr("userId", 1L).requestAttr("role", "ADMIN"))
+                .andExpect(jsonPath("$.data.headRevision").value(1))
+                .andExpect(jsonPath("$.data.refs[0].assetId").value(global));
+        // Ownership transfer does not implicitly share the old GLOBAL asset with the project.
+        member(5L, 7L, "EDITOR");
+        service.bindFlowProject(unbound, 5L, null, 1L, "ADMIN", key("TRANSFER"));
+        api.perform(get(REFS, unbound, 1).requestAttr("userId", 7L).requestAttr("role", "DBA"))
+                .andExpect(jsonPath("$.code").value(403)).andExpect(jsonPath("$.data").doesNotExist());
     }
 
     @Test
@@ -230,6 +441,24 @@ class EtlAssetServiceTest {
         assertEquals(2L, ((Number) transferred.get("revision")).longValue());
         assertThrows(EtlAssetException.class,
                 () -> service.bindFlowProject(flowId, 6L, 1L, 1L, "ADMIN", key("FLOWBIND000000003")));
+    }
+
+    private MockMvc refsApi() {
+        return MockMvcBuilders.standaloneSetup(new EtlAssetController(service))
+                .setControllerAdvice(new GlobalExceptionHandler()).build();
+    }
+
+    private String publishedAsset(long projectId, String name) {
+        String id = (String) service.createAsset("PROJECT", projectId, name, "TABLE", "{}", 1L,
+                "ADMIN", key("CREATE_" + name)).get("assetId");
+        service.publishAsset(id, 1L, 1L, "ADMIN", key("PUBLISH_" + name));
+        return id;
+    }
+
+    private void member(long projectId, long userId, String role) {
+        jdbc.update("INSERT INTO t_project_member (project_id,user_id,role,revision,create_by,update_by,"
+                + "create_time,update_time) VALUES (?,?,?,1,1,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                projectId, userId, role);
     }
 
     private void flow(String flowId, long projectId) {

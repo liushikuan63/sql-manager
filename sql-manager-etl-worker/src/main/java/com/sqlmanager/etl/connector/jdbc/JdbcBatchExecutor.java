@@ -115,7 +115,7 @@ public final class JdbcBatchExecutor {
                         JdbcValues.bind(read, parameterIndex++, parameter.field(), parameter.value(), plan.source().dialect(), c.jdbcType());
                     }
                     try (ResultSet rows = read.executeQuery()) {
-                        JdbcMetadata.result(rows.getMetaData(), inputs);
+                        JdbcMetadata.result(rows.getMetaData(), inputs, plan.source().dialect());
                         int queued = 0;
                         long batchBytes = 0;
                         RecordSchema outputSchema = new RecordSchema(outputs.stream().map(JdbcColumn::field).toList());
@@ -230,7 +230,9 @@ public final class JdbcBatchExecutor {
         try (PreparedStatement probe = connection.prepareStatement("SELECT " + names(projected, table.dialect())
                 + " FROM " + table.qualifiedName() + " WHERE 1=0")) {
             probe.setQueryTimeout(run.remainingSeconds());
-            try (ResultSet metadata = probe.executeQuery()) { JdbcMetadata.result(metadata.getMetaData(), projected); }
+            try (ResultSet metadata = probe.executeQuery()) {
+                JdbcMetadata.result(metadata.getMetaData(), projected, table.dialect());
+            }
         }
     }
     private static JdbcColumn column(JdbcTable table, String name) {

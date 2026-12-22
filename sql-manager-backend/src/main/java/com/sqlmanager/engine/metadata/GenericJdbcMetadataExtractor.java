@@ -19,6 +19,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers.matches;
+import static com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers.pattern;
+
 /**
  * 基于 JDBC {@link DatabaseMetaData} 的通用结构采集器。
  *
@@ -41,8 +44,11 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
         try {
             String effectiveSchema = resolveSchema(conn, schema);
             DatabaseMetaData metaData = conn.getMetaData();
-            try (ResultSet rs = metaData.getTables(resolveCatalog(conn, effectiveSchema), effectiveSchema, "%", TABLE_TYPES)) {
+            String catalog = resolveCatalog(conn, effectiveSchema);
+            String schemaPattern = pattern(effectiveSchema, metaData.getSearchStringEscape());
+            try (ResultSet rs = metaData.getTables(catalog, schemaPattern, "%", TABLE_TYPES)) {
                 while (rs.next()) {
+                    if (!matches(rs, catalog, effectiveSchema, null)) continue;
                     String tableName = rs.getString("TABLE_NAME");
                     if (isBlank(tableName)) {
                         continue;
@@ -111,6 +117,11 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
         }
     }
 
+    /** 仅在驱动能可靠提供时间小数秒精度的方言中启用，避免误解其他方言的 TIMESTAMP。 */
+    protected boolean hasTemporalScale(int jdbcType) {
+        return false;
+    }
+
     /**
      * JDBC catalog 参数。默认不限定 catalog，以兼容没有 catalog 概念的驱动；
      * SQL Server 等有 catalog 语义的实现可覆盖该方法。
@@ -142,8 +153,11 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
         }
 
         DatabaseMetaData metaData = conn.getMetaData();
-        try (ResultSet rs = metaData.getColumns(resolveCatalog(conn, schema), schema, tableName, "%")) {
+        String catalog = resolveCatalog(conn, schema);
+        String escape = metaData.getSearchStringEscape();
+        try (ResultSet rs = metaData.getColumns(catalog, pattern(schema, escape), pattern(tableName, escape), "%")) {
             while (rs.next()) {
+                if (!matches(rs, catalog, schema, tableName)) continue;
                 int jdbcType = rs.getInt("DATA_TYPE");
                 String columnName = rs.getString("COLUMN_NAME");
                 Integer columnSize = getIntOrNull(rs, "COLUMN_SIZE");
@@ -165,7 +179,7 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
                         // produces invalid expressions such as INT4(10) and
                         // TIMESTAMP(29,6) in the mapping engine.
                         .precision(decimalType || binaryType ? columnSize : null)
-                        .scale(decimalType ? getIntOrNull(rs, "DECIMAL_DIGITS") : null)
+                        .scale(decimalType || hasTemporalScale(jdbcType) ? getIntOrNull(rs, "DECIMAL_DIGITS") : null)
                         .charMaxLength(characterType ? columnSize : null)
                         .nullable(nullable)
                         .defaultValue(rs.getString("COLUMN_DEF"))
@@ -256,9 +270,11 @@ public abstract class GenericJdbcMetadataExtractor implements MetadataExtractor 
     private String readTableRemark(Connection conn, String schema, String tableName) {
         try {
             DatabaseMetaData metaData = conn.getMetaData();
-            try (ResultSet rs = metaData.getTables(resolveCatalog(conn, schema), schema, tableName, TABLE_TYPES)) {
+            String catalog = resolveCatalog(conn, schema);
+            String escape = metaData.getSearchStringEscape();
+            try (ResultSet rs = metaData.getTables(catalog, pattern(schema, escape), pattern(tableName, escape), TABLE_TYPES)) {
                 while (rs.next()) {
-                    if (tableName.equals(rs.getString("TABLE_NAME"))) {
+                    if (matches(rs, catalog, schema, tableName)) {
                         return rs.getString("REMARKS");
                     }
                 }

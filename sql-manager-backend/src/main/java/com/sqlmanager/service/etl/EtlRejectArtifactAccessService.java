@@ -23,16 +23,27 @@ public class EtlRejectArtifactAccessService {
 
     public Download open(String runId, String artifactId, long actorId, String role) {
         EtlFlowStore.RejectArtifactReadContext context = store.rejectArtifactReadContext(runId, actorId, role);
+        ObjectNode descriptor = confirmed(context, artifactId);
+        return new Download(descriptor, artifacts.open(context.plan(), descriptor));
+    }
+
+    /** The metadata describes the entire confirmed artifact; the stream starts after the given physical line. */
+    public Download openPage(String runId, String artifactId, long actorId, String role, int afterLine, int limit) {
+        // Never cache authorization or the owning SQL observation, even for an empty page.
+        EtlFlowStore.RejectArtifactReadContext context = store.rejectArtifactReadContext(runId, actorId, role);
+        ObjectNode descriptor = confirmed(context, artifactId);
+        if (afterLine < 0 || limit <= 0) throw new EtlFlowException("ETL_INVALID_ARGUMENT", 400);
+        return new Download(descriptor, artifacts.openPage(context.plan(), descriptor, afterLine, limit));
+    }
+
+    private static ObjectNode confirmed(EtlFlowStore.RejectArtifactReadContext context, String artifactId) {
         ObjectNode observation = context.observation();
         if (context.plan() == null || observation == null || !"CONFIRMED".equals(observation.path("status").asText())) {
             throw unavailable();
         }
         ObjectNode descriptor = EtlRejectArtifactContract.descriptor(observation.get("artifact"), context.plan());
         if (!descriptor.path("artifactId").asText().equals(artifactId)) throw unavailable();
-        // The store rechecks independent sidecar, typed content, exact bytes/hash/rows and budgets.
-        // It returns the verified handle; this read never confirms, repairs, publishes or updates SQL.
-        InputStream content = artifacts.open(context.plan(), descriptor);
-        return new Download(descriptor, content);
+        return descriptor;
     }
 
     private static EtlFlowException unavailable() {

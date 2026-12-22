@@ -2,9 +2,11 @@ package com.sqlmanager.etl.runtime;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.file.FileOutputFormat;
 import com.sqlmanager.etl.connector.http.HttpEndpointPolicy;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
+import com.sqlmanager.etl.connector.jdbc.FailureCode;
 import com.sqlmanager.etl.connector.jdbc.JdbcBatchPlan;
 import com.sqlmanager.etl.connector.jdbc.JdbcBudgets;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
@@ -19,9 +21,11 @@ import java.io.IOException;
 import java.sql.Connection;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 
 final class FileDagSnapshotPlan {
@@ -74,6 +78,11 @@ final class FileDagSnapshotPlan {
     final Map<String, DagSource> allSources;
     /** EXP-11D: one frozen execution plan per sink, ascending node id; empty for v1..v5. */
     final Map<String, Sink> sinks;
+
+    @FunctionalInterface
+    interface SourceOpener {
+        RecordSource open(DagSource source, JdbcBudgets budgets);
+    }
 
     /** One sink's independently committed tour: its own subgraph, source factory and write plan. */
     static final class Sink {
@@ -146,64 +155,8 @@ final class FileDagSnapshotPlan {
             return "FILE_SINK".equals(kind);
         }
 
-        RecordSource source(Map<String, String> roots, ExecutionHooks hooks, long started, NodeMetrics metrics) {
-            return source(roots, Map.of(), null, Map.of(), null, hooks, started, metrics);
-        }
-
-        RecordSource source(Map<String, String> roots,
-                            Map<String, HttpEndpointPolicy> httpPolicies,
-                            MultiSinkExecutor.Connections connections,
-                            Map<String, String> secrets,
-                            Map<String, List<TypedRecord>> sourceCache,
-                            ExecutionHooks hooks, long started, NodeMetrics metrics) {
-            return source(roots, httpPolicies, connections, secrets, sourceCache, -1L, hooks, started, metrics);
-        }
-
-        RecordSource source(Map<String, String> roots,
-                            Map<String, HttpEndpointPolicy> httpPolicies,
-                            MultiSinkExecutor.Connections connections,
-                            Map<String, String> secrets,
-                            Map<String, List<TypedRecord>> sourceCache,
-                            long maxCacheRowsOverride,
-                            ExecutionHooks hooks, long started, NodeMetrics metrics) {
-            JdbcBudgets budgets = (isOutbound() || isFileSink()) ? outboundBudgets : records.budgets();
-            Map<String, RecordSource> sources = new LinkedHashMap<>();
-            for (Map.Entry<String, DagSource> entry : dagSources.entrySet()) {
-                String srcId = entry.getKey();
-                DagSource ds = entry.getValue();
-                if (sourceCache != null && sourceCache.containsKey(srcId)) {
-                    List<TypedRecord> cached = sourceCache.get(srcId);
-                    sources.put(srcId, new RecordSource() {
-                        @Override public void read(RowConsumer consumer) throws Exception {
-                            for (TypedRecord row : cached) consumer.accept(row);
-                        }
-                        @Override public void close() { /* Replay buffer owned by MultiSinkExecutor. */ }
-                    });
-                    continue;
-                }
-                long effectiveMaxRows = maxCacheRowsOverride > budgets.maxRows() ? maxCacheRowsOverride : budgets.maxRows();
-                JdbcBudgets readBudgets = effectiveMaxRows == budgets.maxRows() ? budgets
-                        : new JdbcBudgets(budgets.batchSize(), effectiveMaxRows, budgets.timeoutSeconds(),
-                                budgets.maxValueBytes(), budgets.maxBatchBytes(), budgets.fetchSize());
-                RecordSource opened = openDagSource(ds, roots, httpPolicies, connections, secrets, readBudgets, hooks, started);
-                if (sourceCache != null) {
-                    RecordSource delegate = opened;
-                    long maxCachedRows = effectiveMaxRows;
-                    opened = new RecordSource() {
-                        @Override public void read(RowConsumer consumer) throws Exception {
-                            List<TypedRecord> captured = new ArrayList<>();
-                            delegate.read(row -> {
-                                if (captured.size() < maxCachedRows) captured.add(row);
-                                consumer.accept(row);
-                            });
-                            sourceCache.put(srcId, List.copyOf(captured));
-                        }
-                        @Override public void close() throws Exception { delegate.close(); }
-                    };
-                }
-                sources.put(srcId, opened);
-            }
-            return new FileDagRecordSource(program, sources, budgets, hooks, started, metrics);
+        JdbcBudgets budgets() {
+            return records == null ? outboundBudgets : records.budgets();
         }
 
         private static RecordSource openDagSource(DagSource ds,
@@ -309,7 +262,7 @@ final class FileDagSnapshotPlan {
             List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(program.outputFields, sink,
                     WorkerJson.array(plan, "mappings", 1, 256));
             JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(plan, "budgets"), sink,
-                    WorkerJson.object(program.sink, "config"));
+                    WorkerJson.object(program.sink, "config"), mappings);
             JsonNode ref = WorkerJson.array(snapshot, "connections", 1, 1).get(0);
             WorkerJson.fields(ref, "id", "configurationHash", "credentialRef");
             if (WorkerJson.integer(ref, "id", 1, Long.MAX_VALUE) != sink.connectionId
@@ -376,6 +329,7 @@ final class FileDagSnapshotPlan {
                 JsonNode target = targets.get(index);
                 if (!target.isTextual() || !targetKey.equals(target.textValue())) throw WorkerJson.invalid();
                 JsonNode sinkCfg = WorkerJson.object(entry, "config");
+                if (sinkCfg.has("tableCreation")) throw WorkerJson.invalid();
                 int batchSize = (int) SnapshotPlan.optionalInteger(sinkCfg, "batchSize", 100, 1, 500);
                 int timeoutSeconds = (int) SnapshotPlan.optionalInteger(sinkCfg, "timeoutSeconds", 30, 1, 300);
                 JdbcBudgets budgets = new JdbcBudgets(batchSize, 100_000L, timeoutSeconds, 65_536, JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
@@ -408,6 +362,7 @@ final class FileDagSnapshotPlan {
                 JsonNode target = targets.get(index);
                 if (!target.isTextual() || !targetKey.equals(target.textValue())) throw WorkerJson.invalid();
                 JsonNode budgetsNode = WorkerJson.object(entry, "budgets");
+                if (budgetsNode.has("tableCreation")) throw WorkerJson.invalid();
                 long maxRows = WorkerJson.integer(budgetsNode, "maxRows", 1, 100_000);
                 int timeoutSeconds = (int) WorkerJson.integer(budgetsNode, "timeoutSeconds", 1, 600);
                 int maxValueBytes = (int) WorkerJson.integer(budgetsNode, "maxValueBytes", 1024, 1_048_576);
@@ -437,7 +392,8 @@ final class FileDagSnapshotPlan {
             previous = nodeId;
             JsonNode sinkNode = program.sinkNodes.get(nodeId);
             List<RecordSnapshotSupport.FieldSpec> outputFields = program.sinkOutputs.get(nodeId);
-            if (sinkNode == null || outputFields == null) throw WorkerJson.invalid();
+            if (sinkNode == null || outputFields == null || !"JDBC_SINK".equals(entryKind)
+                    || !entryKind.equals(sinkNode.get("kind").textValue())) throw WorkerJson.invalid();
             if (!outputFields.equals(RecordSnapshotSupport.fields(WorkerJson.array(entry, "outputFields", 1, 256)))) {
                 throw WorkerJson.invalid();
             }
@@ -446,15 +402,16 @@ final class FileDagSnapshotPlan {
             if (expectedHash == null || !table.configurationHash.equals(expectedHash)) {
                 throw WorkerJson.invalid();
             }
-            if (!WorkerJson.bindsConnection(WorkerJson.object(sinkNode, "config"), table.connectionId)) throw WorkerJson.invalid();
-            if (!WorkerJson.canonical(WorkerJson.object(entry, "budgets"))
-                    .equals(WorkerJson.canonical(WorkerJson.object(sinkNode, "config")))) throw WorkerJson.invalid();
+            JsonNode config = WorkerJson.object(sinkNode, "config");
+            JsonNode budget = WorkerJson.object(entry, "budgets");
+            if (!WorkerJson.bindsConnection(config, table.connectionId)) throw WorkerJson.invalid();
+            JsonNode expected = routeOutbound ? jdbcSinkDefaults(config) : config;
+            if (!expected.equals(budget)) throw WorkerJson.invalid();
             JsonNode target = targets.get(index);
             if (!target.isTextual() || !table.tableIdentity.equals(target.textValue())) throw WorkerJson.invalid();
             List<JdbcBatchPlan.Mapping> mappings = RecordSnapshotSupport.mappings(outputFields, table,
                     WorkerJson.array(entry, "mappings", 1, 256));
-            JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(entry, "budgets"), table,
-                    WorkerJson.object(sinkNode, "config"));
+            JdbcBudgets budgets = RecordSnapshotSupport.budgets(budget, table, config, mappings);
             FileDagProgram projected = program.project(nodeId);
             Map<String, FileSnapshotPlan> inputs = new TreeMap<>();
             Map<String, DagSource> dagSources = parseDagSources(plan, projected, capability, declaredConns,
@@ -463,7 +420,31 @@ final class FileDagSnapshotPlan {
                     table.jdbc, mappings, budgets), projected, inputs, dagSources));
         }
         if (!sinks.keySet().equals(program.sinkNodes.keySet())) throw WorkerJson.invalid();
-        return new FileDagSnapshotPlan(program, null, null, Collections.emptyMap(), sinks);
+        FileDagSnapshotPlan result = new FileDagSnapshotPlan(program, null, null, Collections.emptyMap(), sinks);
+        if (routeOutbound) {
+            // Check the entire graph, even when a source and a conflicting sink belong to different tours.
+            // Physical identities include the database namespace; names and connection ids alone do not.
+            Set<String> written = new HashSet<>();
+            for (Sink sink : sinks.values()) {
+                if (sink.table != null && !written.add(sink.table.tableIdentity)) throw WorkerJson.invalid();
+            }
+            for (DagSource source : result.allSources.values()) {
+                if (source.jdbcTable != null && written.contains(source.jdbcTable.tableIdentity)) throw WorkerJson.invalid();
+            }
+        }
+        return result;
+    }
+
+    // v7 preserves the draft in definition but freezes EtlChainContract.sinkDefaults in budgets.
+    // Only absent keys may be filled: explicit nulls and contradictory values must still fail.
+    private static ObjectNode jdbcSinkDefaults(JsonNode draft) {
+        ObjectNode config = draft.deepCopy();
+        if (!config.has("batchSize")) config.put("batchSize", 200);
+        if (!config.has("maxRows")) config.put("maxRows", 10_000);
+        if (!config.has("timeoutSeconds")) config.put("timeoutSeconds", 300);
+        if (!config.has("maxValueBytes")) config.put("maxValueBytes", 65_536);
+        if (!config.has("writeMode")) config.put("writeMode", "INSERT");
+        return config;
     }
 
     private static Map<String, DagSource> parseDagSources(JsonNode plan,
@@ -520,13 +501,111 @@ final class FileDagSnapshotPlan {
 
     boolean multiSink() { return !sinks.isEmpty(); }
 
-    long maxSinkRows() {
-        long max = 0L;
-        for (Sink sink : sinks.values()) {
-            JdbcBudgets b = (sink.isOutbound() || sink.isFileSink()) ? sink.outboundBudgets : sink.records.budgets();
-            if (b != null && b.maxRows() > max) max = b.maxRows();
+    ReplaySources replaySources(Map<String, String> roots, Map<String, HttpEndpointPolicy> httpPolicies,
+                                MultiSinkExecutor.Connections connections, Map<String, String> secrets,
+                                ExecutionHooks hooks, long started, NodeMetrics metrics) {
+        return new ReplaySources((ds, budget) -> Sink.openDagSource(ds, roots, httpPolicies, connections,
+                secrets, budget, hooks, started), hooks, started, metrics);
+    }
+
+    /** One run owns one cache. Exclusive sources (including all single-sink inputs) still stream. */
+    final class ReplaySources implements MultiSinkExecutor.Sources, AutoCloseable {
+        // Logical bytes alone do not bound wide rows of nulls/empty strings. Also cap the number
+        // of retained field slots at one 8 MiB batch of 64-bit references, not an estimated heap size.
+        private static final long MAX_CELLS = JdbcBudgets.DEFAULT_BATCH_BYTES / Long.BYTES;
+        private final SourceOpener opener;
+        private final ExecutionHooks hooks;
+        private final long started;
+        private final NodeMetrics metrics;
+        private final Map<String, List<TypedRecord>> cache = new LinkedHashMap<>();
+        private long rows, bytes, cells;
+        private boolean attempted, ready;
+
+        ReplaySources(SourceOpener opener, ExecutionHooks hooks, long started, NodeMetrics metrics) {
+            this.opener = opener;
+            this.hooks = hooks;
+            this.started = started;
+            this.metrics = metrics;
         }
-        return max;
+
+        @Override public void prepare() throws Exception {
+            if (attempted) throw new IllegalStateException("DAG_SOURCE_STATE");
+            attempted = true;
+            long maxRows = sinks.values().stream().mapToLong(s -> s.budgets().maxRows()).max().orElseThrow();
+            long maxBytes = sinks.values().stream().mapToLong(s -> s.budgets().maxBatchBytes()).min().orElseThrow();
+            try {
+                for (DagSource ds : allSources.values()) {
+                    List<Sink> consumers = sinks.values().stream().filter(s -> s.dagSources.containsKey(ds.nodeId)).toList();
+                    // A frozen file is its own replay store: open() streams it again per tour,
+                    // rechecking size, digest and asset identity. Batch bytes are not a file limit.
+                    if (consumers.size() < 2 || "FILE_SOURCE".equals(ds.kind)) continue;
+                    // Count this source once globally and against the remaining raw rows of each
+                    // consuming tour. A zero remaining budget still permits a genuinely empty source.
+                    long available = Math.min(maxRows - rows,
+                            consumers.stream().mapToLong(this::remainingRows).min().orElseThrow());
+                    int maxValue = consumers.stream().mapToInt(s -> s.budgets().maxValueBytes()).min().orElseThrow();
+                    int timeout = consumers.stream().mapToInt(s -> s.budgets().timeoutSeconds()).min().orElseThrow();
+                    JdbcBudgets first = consumers.getFirst().budgets();
+                    JdbcBudgets budget = new JdbcBudgets(first.batchSize(), maxRows, timeout, maxValue,
+                            maxBytes, first.fetchSize());
+                    FileDagProgram.Node node = program.nodes.get(ds.nodeId);
+                    List<TypedRecord> captured = new ArrayList<>();
+                    cache.put(ds.nodeId, captured);
+                    hooks.checkMayWrite();
+                    try (RecordSource input = ChainRecordSource.route(opener.open(ds, budget),
+                            (row, output) -> output.accept(row), hooks, started, budget.timeoutSeconds())) {
+                        input.read(row -> {
+                            if (captured.size() >= available) {
+                                throw new RecordSource.LimitExceeded(FailureCode.ROW_LIMIT_EXCEEDED);
+                            }
+                            long size = TransformChain.check(node.schema(), node.fields(), row, maxValue);
+                            if (size > maxBytes - bytes || row.size() > MAX_CELLS - cells) {
+                                throw new RecordSource.LimitExceeded(FailureCode.BATCH_LIMIT_EXCEEDED);
+                            }
+                            captured.add(row);
+                            rows++;
+                            bytes += size;
+                            cells += row.size();
+                        });
+                    }
+                    hooks.checkMayWrite();
+                }
+                ready = true;
+            } finally {
+                if (!ready) close();
+            }
+        }
+
+        private long remainingRows(Sink sink) {
+            long remaining = sink.budgets().maxRows();
+            for (String id : sink.dagSources.keySet()) remaining -= cache.getOrDefault(id, List.of()).size();
+            return remaining;
+        }
+
+        @Override public RecordSource open(Sink sink) {
+            if (!ready) throw new IllegalStateException("DAG_SOURCE_STATE");
+            Map<String, RecordSource> sources = new LinkedHashMap<>();
+            for (DagSource ds : sink.dagSources.values()) {
+                List<TypedRecord> cached = cache.get(ds.nodeId);
+                sources.put(ds.nodeId, cached == null ? opener.open(ds, sink.budgets()) : new RecordSource() {
+                    @Override public void read(RowConsumer consumer) throws Exception {
+                        for (TypedRecord row : cached) consumer.accept(row);
+                    }
+                    @Override public void close() { /* The run owns this list across tours. */ }
+                });
+            }
+            return new FileDagRecordSource(sink.program, sources, sink.budgets(), hooks, started, metrics);
+        }
+
+        long cachedRows() { return cache.values().stream().mapToLong(List::size).sum(); }
+
+        @Override public void close() {
+            attempted = true;
+            ready = false;
+            cache.values().forEach(List::clear);
+            cache.clear();
+            rows = bytes = cells = 0;
+        }
     }
 
     Map<String, String> roots(JsonNode files) throws IOException {

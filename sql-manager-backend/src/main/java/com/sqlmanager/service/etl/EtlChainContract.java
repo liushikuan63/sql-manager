@@ -379,7 +379,8 @@ public final class EtlChainContract {
 
     private static void sink(JsonNode config) {
         fields(config, "dataSourceId", "dataSourceRef", "schema", "table", "batchSize", "maxRows",
-                "timeoutSeconds", "maxValueBytes", "writeMode");
+                "timeoutSeconds", "maxValueBytes", "writeMode", "tableCreation");
+        EtlGraphContract.tableCreation(config);
         optionalInteger(config, "batchSize", 1, 500);
         optionalInteger(config, "maxRows", 1, 100000);
         optionalInteger(config, "timeoutSeconds", 1, 600);

@@ -102,7 +102,16 @@ public class ProjectController {
         wrapper.orderByDesc(MigrationProject::getCreateTime);
         Page<MigrationProject> result = projectMapper.selectPage(pageObj, wrapper);
 
-        // 为每个项目附加任务统计信息
+        // 分页和权限过滤后再汇总，空页不发任务查询。
+        Map<Long, Map<Integer, Integer>> countsByProject = new HashMap<>();
+        if (!result.getRecords().isEmpty()) {
+            List<Long> projectIds = new ArrayList<>();
+            for (MigrationProject project : result.getRecords()) projectIds.add(project.getId());
+            for (MigrationTaskMapper.StatusCount group : taskMapper.countByProjectAndStatus(projectIds)) {
+                countsByProject.computeIfAbsent(group.getProjectId(), id -> new HashMap<>())
+                        .put(group.getStatus(), group.getTaskCount());
+            }
+        }
         java.util.List<java.util.Map<String, Object>> records = new java.util.ArrayList<>();
         // EXP-15A: a global VIEWER never receives source ids or schema names, only the summary.
         boolean minimalList = "VIEWER".equals(ProjectViewPolicy.globalRole());
@@ -124,25 +133,15 @@ public class ProjectController {
             record.put("createTime", p.getCreateTime());
             record.put("updateTime", p.getUpdateTime());
 
-            // 查询任务统计
-            java.util.List<MigrationTask> tasks = taskMapper.selectList(
-                    new LambdaQueryWrapper<MigrationTask>()
-                            .eq(MigrationTask::getProjectId, p.getId())
-                            .select(MigrationTask::getStatus));
-            int total = tasks.size();
-            int failedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 4).count();
-            int runningCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 2).count();
-            int completedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 3).count();
-            int pendingCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 1).count();
-            int queuedCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 7).count();
-            int cancellingCount = (int) tasks.stream().filter(t -> t.getStatus() != null && t.getStatus() == 8).count();
-            record.put("taskTotal", total);
-            record.put("taskFailed", failedCount);
-            record.put("taskRunning", runningCount);
-            record.put("taskCompleted", completedCount);
-            record.put("taskPending", pendingCount);
-            record.put("taskQueued", queuedCount);
-            record.put("taskCancelling", cancellingCount);
+            Map<Integer, Integer> counts = countsByProject.getOrDefault(p.getId(), Collections.emptyMap());
+            // 暂停、已取消及其他未单列的状态仍计入总数。
+            record.put("taskTotal", counts.values().stream().mapToInt(Integer::intValue).sum());
+            record.put("taskFailed", counts.getOrDefault(4, 0));
+            record.put("taskRunning", counts.getOrDefault(2, 0));
+            record.put("taskCompleted", counts.getOrDefault(3, 0));
+            record.put("taskPending", counts.getOrDefault(1, 0));
+            record.put("taskQueued", counts.getOrDefault(7, 0));
+            record.put("taskCancelling", counts.getOrDefault(8, 0));
             records.add(record);
         }
 

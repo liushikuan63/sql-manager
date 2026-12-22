@@ -81,7 +81,7 @@ final class HttpSnapshotPlan {
             ArrayNode mappings = WorkerJson.array(plan, "mappings", 1, 256);
             if (!chained && !mappings.equals(nodes.get("MAP").get("config").get("mappings"))) throw WorkerJson.invalid();
             List<JdbcBatchPlan.Mapping> converted = RecordSnapshotSupport.mappings(outputFields, sink, mappings);
-            JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(plan, "budgets"), sink, sinkConfig);
+            JdbcBudgets budgets = RecordSnapshotSupport.budgets(WorkerJson.object(plan, "budgets"), sink, sinkConfig, converted);
             JsonNode connection = WorkerJson.array(snapshot, "connections", 1, 1).get(0);
             WorkerJson.fields(connection, "id", "configurationHash", "credentialRef");
             if (WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE) != sink.connectionId
@@ -151,7 +151,7 @@ final class HttpSnapshotPlan {
                     }
                 }
                 case "JDBC_SINK" -> {
-                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    JdbcSinkContract.configFields(config, false);
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);

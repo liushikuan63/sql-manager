@@ -6,7 +6,9 @@ import com.sqlmanager.service.workbench.SqlWorkbenchService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.DeleteMapping;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -17,6 +19,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 import javax.servlet.http.HttpServletRequest;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Interactive SQL Workbench REST Controller (P4-B1).
@@ -41,11 +44,8 @@ public class SqlWorkbenchController {
         try {
             Long userId = currentUserId(httpRequest);
             return Result.success(workbenchService.execute(userId, httpRequest.getRemoteAddr(), request));
-        } catch (IllegalArgumentException ex) {
-            return Result.fail(400, ex.getMessage());
         } catch (Exception ex) {
-            log.warn("Workbench execute failed: {}", ex.getMessage());
-            return Result.fail(500, "SQL execution failed: " + ex.getMessage());
+            return failure(ex);
         }
     }
 
@@ -56,11 +56,8 @@ public class SqlWorkbenchController {
         try {
             Long userId = currentUserId(httpRequest);
             return Result.success(workbenchService.export(userId, httpRequest.getRemoteAddr(), request));
-        } catch (IllegalArgumentException ex) {
-            return Result.fail(400, ex.getMessage());
         } catch (Exception ex) {
-            log.warn("Workbench export failed: {}", ex.getMessage());
-            return Result.fail(500, "SQL export failed: " + ex.getMessage());
+            return failure(ex);
         }
     }
 
@@ -70,8 +67,13 @@ public class SqlWorkbenchController {
                              @RequestParam(defaultValue = "1") int page,
                              @RequestParam(defaultValue = "20") int pageSize,
                              HttpServletRequest httpRequest) {
-        Long userId = currentUserId(httpRequest);
-        return Result.success(workbenchService.listHistory(userId, datasourceId, page, pageSize));
+        try {
+            Long userId = currentUserId(httpRequest);
+            return Result.success(workbenchService.listHistory(userId, datasourceId, page, pageSize,
+                    httpRequest.getRemoteAddr()));
+        } catch (Exception ex) {
+            return failure(ex);
+        }
     }
 
     @ApiOperation("查询保存的 SQL 脚本片段")
@@ -89,19 +91,21 @@ public class SqlWorkbenchController {
         try {
             Long userId = currentUserId(httpRequest);
             return Result.success(workbenchService.saveSnippet(userId, request));
-        } catch (IllegalArgumentException ex) {
-            return Result.fail(400, ex.getMessage());
         } catch (Exception ex) {
-            return Result.fail(500, "Save snippet failed: " + ex.getMessage());
+            return failure(ex);
         }
     }
 
     @ApiOperation("删除 SQL 脚本片段")
     @DeleteMapping("/snippets/{id}")
     public Result<?> deleteSnippet(@PathVariable String id, HttpServletRequest httpRequest) {
-        Long userId = currentUserId(httpRequest);
-        boolean deleted = workbenchService.deleteSnippet(userId, id);
-        return deleted ? Result.success("deleted") : Result.fail(404, "Snippet not found");
+        try {
+            Long userId = currentUserId(httpRequest);
+            boolean deleted = workbenchService.deleteSnippet(userId, id);
+            return deleted ? Result.success("deleted") : Result.fail(404, "Snippet not found");
+        } catch (Exception ex) {
+            return failure(ex);
+        }
     }
 
     @ApiOperation("只读 SELECT 真实执行计划分析（EXPLAIN）")
@@ -124,11 +128,8 @@ public class SqlWorkbenchController {
             Long userId = httpRequest == null ? 0L : currentUserId(httpRequest);
             String remoteAddr = httpRequest == null ? "127.0.0.1" : httpRequest.getRemoteAddr();
             return Result.success(workbenchService.explain(userId, remoteAddr, datasourceId, schemaName, sql));
-        } catch (IllegalArgumentException ex) {
-            return Result.fail(400, ex.getMessage());
         } catch (Exception ex) {
-            log.warn("Workbench explain failed: {}", ex.getMessage());
-            return Result.fail(500, "SQL explain failed: " + ex.getMessage());
+            return failure(ex);
         }
     }
 
@@ -140,9 +141,24 @@ public class SqlWorkbenchController {
             String schemaName = body.get("schemaName") == null ? "" : String.valueOf(body.get("schemaName"));
             String sql = body.get("sql") == null ? "" : String.valueOf(body.get("sql"));
             return Result.success(workbenchService.convertToEtlDraft(datasourceId, schemaName, sql));
-        } catch (IllegalArgumentException ex) {
-            return Result.fail(400, ex.getMessage());
+        } catch (Exception ex) {
+            return failure(ex);
         }
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public Result<?> invalidRequest() {
+        return failure(new IllegalArgumentException());
+    }
+
+    private static Result<?> failure(Exception ex) {
+        SqlWorkbenchService.WorkbenchFailure known = ex instanceof SqlWorkbenchService.WorkbenchFailure
+                ? (SqlWorkbenchService.WorkbenchFailure) ex : null;
+        int code = known != null ? known.code : ex instanceof IllegalArgumentException ? 400 : 500;
+        String id = known == null ? UUID.randomUUID().toString() : known.correlationId;
+        String key = known != null ? known.messageKey : code == 400 ? "dfWorkbench.invalid" : "dfWorkbench.failed";
+        log.warn("Workbench failure category={} correlationId={}", key, id);
+        return Result.localizedFail(code, "Workbench request failed; correlationId=" + id, key, id);
     }
 
     private static Long currentUserId(HttpServletRequest request) {

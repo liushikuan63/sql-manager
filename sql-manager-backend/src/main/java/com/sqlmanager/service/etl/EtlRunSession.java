@@ -102,10 +102,11 @@ final class EtlRunSession {
                 throw new EtlFlowException("ETL_SNAPSHOT_CORRUPT", 503);
             }
         }
-        this.fileOutputSnapshot = fileOutput || reject || !this.dagFileSinkFormats.isEmpty() ? snapshot.deepCopy() : null;
-        this.artifacts = fileOutput || reject || !this.dagFileSinkFormats.isEmpty() ? artifacts : null;
+        boolean rejectFile = EtlRejectSnapshotContract.CAPABILITY.equals(cap);
+        this.fileOutputSnapshot = fileOutput || rejectFile || !this.dagFileSinkFormats.isEmpty() ? snapshot.deepCopy() : null;
+        this.artifacts = fileOutput || rejectFile || !this.dagFileSinkFormats.isEmpty() ? artifacts : null;
         this.protocol = new EtlWorkerProtocol(runId, generation, snapshotHash, nonce,
-                reject ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
+                rejectFile ? EtlArtifactFormat.NDJSON : fileOutput ? EtlFileOutputContract.format(this.fileOutputSnapshot) : null,
                 EtlWorkerProtocol.cardinalityExpectation(snapshot), sinkNodeIds,
                 snapshot != null && snapshot.path("plan").path("source").has("watermarkMode"),
                 this.dagFileSinkFormats);
@@ -408,16 +409,33 @@ final class EtlRunSession {
         return "ACKNOWLEDGED";
     }
 
-    void interrupted() {
+    /** Trusted control-plane cause, never a worker RESULT or evidence about commit outcome. */
+    enum SupervisorStop { TIMEOUT, WORKER_EXITED }
+
+    void interrupted() { interrupted(null); }
+
+    void interrupted(SupervisorStop stop) {
         if (completed) return;
         Map<String, Object> run = current();
         String status = (String) run.get("status");
         if (TERMINAL.contains(status)) return;
-        if (!writesPossible && PRE_COMMIT.contains(status)) {
-            transition(run, "CANCEL_REQUESTED".equals(status) ? "CANCELLED" : "FAILED",
-                    EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED);
-        } else {
-            transition(run, "COMMIT_OUTCOME_UNKNOWN", EtlFlowStore.OutcomeEvidence.NONE);
+        boolean cancelled = "CANCEL_REQUESTED".equals(status);
+        boolean noWrite = !writesPossible && PRE_COMMIT.contains(status);
+        String next = noWrite ? (cancelled ? "CANCELLED" : "FAILED") : "COMMIT_OUTCOME_UNKNOWN";
+        EtlFlowStore.OutcomeEvidence evidence = noWrite ? EtlFlowStore.OutcomeEvidence.NO_WRITE_ATTEMPT_CONFIRMED
+                : EtlFlowStore.OutcomeEvidence.NONE;
+        if (stop == null || cancelled) {
+            transition(run, next, evidence);
+            return;
+        }
+        try {
+            store.transitionRun(runId, generation, status, next, evidence, snapshotHash, stop);
+        } catch (EtlFlowException conflict) {
+            // A concurrent cancellation wins. Re-read the same generation, never retry the worker.
+            if (!"ETL_STATE_CONFLICT".equals(conflict.getCode())) throw conflict;
+            Map<String, Object> latest = current();
+            if (!"CANCEL_REQUESTED".equals(latest.get("status"))) throw conflict;
+            transition(latest, noWrite ? "CANCELLED" : "COMMIT_OUTCOME_UNKNOWN", evidence);
         }
     }
 

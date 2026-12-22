@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.http.HttpEndpointPolicy;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
+import com.sqlmanager.etl.connector.jdbc.JdbcWatermark;
+import com.sqlmanager.etl.core.ValueType;
 
 import javax.crypto.Cipher;
 import javax.crypto.spec.GCMParameterSpec;
@@ -286,8 +288,13 @@ final class WorkerStart {
             }
             Map<String, String> decryptedSecrets = parseSecrets(payload.get("secrets"));
             if (selected != null) {
-                WorkerJson.array(payload, "connections", 0, 0);
-                return selected;
+                var jdbc = selected.rejectExecutionPlan.jdbc();
+                if (jdbc == null) {
+                    WorkerJson.array(payload, "connections", 0, 0);
+                    return selected;
+                }
+                if (!decryptedSecrets.isEmpty()) throw WorkerJson.invalid();
+                return selected.withRejectConnections(payload);
             }
             ObjectNode internal = frame.deepCopy();
             internal.remove("sealedConnections");
@@ -475,34 +482,76 @@ final class WorkerStart {
                 ? RejectProtocolContext.select(frame, diagnosticsOffered, rejectOffered) : null;
     }
 
+    private static Credentials credentials(JsonNode connection, JdbcDialect dialect) throws IOException {
+        boolean hasDriver = connection.has("driverJarPath") || connection.has("driverClass") || connection.has("driverSha256");
+        if (hasDriver) {
+            WorkerJson.fields(connection, "id", "url", "username", "password", "driverJarPath", "driverClass", "driverSha256");
+        } else {
+            WorkerJson.fields(connection, "id", "url", "username", "password");
+        }
+        long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
+        String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
+        if (!matchesDialectPrefix(dialect, url)) throw WorkerJson.invalid();
+        for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
+        String driverJarPath = hasDriver ? WorkerJson.text(connection, "driverJarPath", 4096, false) : null;
+        String driverClass = hasDriver ? WorkerJson.text(connection, "driverClass", 256, false) : null;
+        String driverSha256 = hasDriver ? WorkerJson.text(connection, "driverSha256", 64, false) : null;
+        if (hasDriver && (driverSha256.length() != 64 || !driverSha256.matches("[0-9a-fA-F]{64}"))) {
+            throw WorkerJson.invalid();
+        }
+        return new Credentials(id, url,
+                WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
+                WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true),
+                dialect, driverJarPath, driverClass, driverSha256);
+    }
+
     /** Pure bootstrap validation: no credentials, source, temp file or permission is opened here. */
     private static WorkerStart parseReject(ObjectNode frame, RejectProtocolContext selection, boolean sealed)
             throws IOException {
-        WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot",
-                "diagnosticsVersion", "rejectArtifactVersion", "file", "output", "rejectOutput",
-                sealed ? "sealedConnections" : "connections");
         RejectFileOutputSnapshotPlan execution = RejectFileOutputSnapshotPlan.parse(WorkerJson.object(frame, "snapshot"));
+        String credentials = sealed ? "sealedConnections" : "connections";
+        if (execution.jdbc() == null) {
+            WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot",
+                    "diagnosticsVersion", "rejectArtifactVersion", "file", "output", "rejectOutput", credentials);
+        } else {
+            WorkerJson.fields(frame, "protocolVersion", "type", "runId", "generation", "snapshotHash", "nonce", "snapshot",
+                    "diagnosticsVersion", "rejectArtifactVersion", "file", "rejectOutput", credentials);
+        }
         RejectArtifactPlan artifact = selection.plan;
-        JsonNode file = WorkerJson.object(frame, "file"), output = WorkerJson.object(frame, "output");
+        JsonNode file = WorkerJson.object(frame, "file");
         String sourceRoot = execution.fileRoot(file);
-        String outputRoot = execution.outputRoot(output,
-                selection.runId, selection.generation, selection.snapshotHash);
-        if (!WorkerJson.same(sourceRoot, WorkerJson.text(file, "root", 4096, false))
-                || !WorkerJson.same(outputRoot, WorkerJson.text(output, "root", 4096, false))) throw WorkerJson.invalid();
+        if (!WorkerJson.same(sourceRoot, WorkerJson.text(file, "root", 4096, false))) throw WorkerJson.invalid();
         JsonNode rejectOutput = WorkerJson.object(frame, "rejectOutput");
         WorkerJson.fields(rejectOutput, "root", "storageIdentity", "artifactId");
         String rejectRoot;
         try { rejectRoot = execution.outputRoot(WorkerJson.text(rejectOutput, "root", 4096, false)); }
         catch (RuntimeException rejected) { throw WorkerJson.invalid(); }
-        if (!WorkerJson.same(outputRoot, rejectRoot)
-                || !WorkerJson.same(artifact.storageIdentity(), WorkerJson.hex(rejectOutput, "storageIdentity"))
+        if (!WorkerJson.same(artifact.storageIdentity(), WorkerJson.hex(rejectOutput, "storageIdentity"))
                 || !WorkerJson.same(artifact.artifactId(), WorkerJson.hex(rejectOutput, "artifactId"))) throw WorkerJson.invalid();
-        if (!sealed) WorkerJson.array(frame, "connections", 0, 0);
+        if (execution.jdbc() == null) {
+            JsonNode output = WorkerJson.object(frame, "output");
+            String outputRoot = execution.outputRoot(output, selection.runId, selection.generation, selection.snapshotHash);
+            if (!WorkerJson.same(outputRoot, WorkerJson.text(output, "root", 4096, false))
+                    || !WorkerJson.same(outputRoot, rejectRoot)) throw WorkerJson.invalid();
+            if (!sealed) WorkerJson.array(frame, "connections", 0, 0);
+        }
         // The private DROP view and legacy executor slots never escape into this selected START.
-        return new WorkerStart(selection.runId, selection.generation, selection.snapshotHash, selection.nonce,
+        WorkerStart checked = new WorkerStart(selection.runId, selection.generation, selection.snapshotHash, selection.nonce,
                 null, null, null, null, null, null, null, null,
                 null, null, null, null, null, null, Map.of(), NodeMetrics.VERSION, selection.metrics(),
-                execution, artifact, sourceRoot, outputRoot, RejectArtifactObservation.VERSION);    }
+                execution, artifact, sourceRoot, rejectRoot, RejectArtifactObservation.VERSION);
+        return !sealed && execution.jdbc() != null ? checked.withRejectConnections(frame) : checked;
+    }
+
+    private WorkerStart withRejectConnections(JsonNode payload) throws IOException {
+        var target = rejectExecutionPlan.jdbc().sink();
+        JsonNode connection = WorkerJson.array(payload, "connections", 1, 1).get(0);
+        Credentials frozen = credentials(connection, target.jdbc.dialect());
+        if (frozen.id != target.connectionId) throw WorkerJson.invalid();
+        return new WorkerStart(runId, generation, snapshotHash, nonce, null, null, null, null, null, null, null, null,
+                null, null, null, null, null, null, Map.of(frozen.id, frozen), diagnosticsVersion, metrics,
+                rejectExecutionPlan, rejectArtifactPlan, rejectFileRoot, rejectOutputRoot, rejectArtifactVersion);
+    }
 
     private static int diagnosticsVersion(ObjectNode frame, boolean offered) throws IOException {
         if (frame == null) throw WorkerJson.invalid();
@@ -511,28 +560,53 @@ final class WorkerStart {
         return NodeMetrics.VERSION;
     }
 
-    /** EXP-13A: START watermark cursor, 1..8 typed values; the snapshot already declared the columns. */
-    private static com.sqlmanager.etl.connector.jdbc.JdbcWatermark parseWatermark(JsonNode node) throws IOException {
+    /** START supplies only the lower bound. The snapshot fixes its columns, order and JDBC types. */
+    private static JdbcWatermark parseWatermark(JsonNode node, SnapshotPlan.FrozenTable source) throws IOException {
         WorkerJson.fields(node, "cols", "typeTags", "values");
-        java.util.List<String> columns = new java.util.ArrayList<>();
-        java.util.List<String> tags = new java.util.ArrayList<>();
-        java.util.List<Object> values = new java.util.ArrayList<>();
-        for (JsonNode column : WorkerJson.array(node, "cols", 1, 8)) {
-            if (!column.isTextual()) throw WorkerJson.invalid();
-            columns.add(column.textValue());
+        if (source == null || source.watermarkMode == null) throw WorkerJson.invalid();
+        int count = source.watermarkColumns.size();
+        JsonNode columns = WorkerJson.array(node, "cols", count, count);
+        JsonNode tags = WorkerJson.array(node, "typeTags", count, count);
+        JsonNode values = WorkerJson.array(node, "values", count, count);
+        var schema = source.jdbc.recordSchema();
+        var types = new java.util.ArrayList<String>(count);
+        var bound = new java.util.ArrayList<Object>(count);
+        for (int i = 0; i < count; i++) {
+            String name = source.watermarkColumns.get(i);
+            ValueType type = schema.field(name).type();
+            if (!name.equals(columns.get(i).textValue()) || !type.name().equals(tags.get(i).textValue())) {
+                throw WorkerJson.invalid();
+            }
+            types.add(type.name());
+            bound.add(cursorValue(type, values.get(i)));
         }
-        for (JsonNode tag : WorkerJson.array(node, "typeTags", 1, 8)) {
-            if (!tag.isTextual()) throw WorkerJson.invalid();
-            tags.add(tag.textValue());
+        return new JdbcWatermark(source.watermarkColumns, types, bound);
+    }
+
+    private static Object cursorValue(ValueType type, JsonNode value) throws IOException {
+        try {
+            if (type == ValueType.INT64 && value.isNumber()) return value.decimalValue().longValueExact();
+            if (type == ValueType.DECIMAL && value.isNumber()) return value.decimalValue();
+            if (type == ValueType.BOOLEAN && value.isBoolean()) return value.booleanValue();
+            if (!value.isTextual()) throw WorkerJson.invalid();
+            String text = value.textValue();
+            return switch (type) {
+                case STRING -> text;
+                case DATE -> java.time.LocalDate.parse(text);
+                case TIME -> java.time.LocalTime.parse(text);
+                case LOCAL_DATETIME -> java.time.LocalDateTime.parse(text);
+                case INSTANT -> java.time.Instant.parse(text);
+                case BINARY -> Base64.getDecoder().decode(text);
+                // The parent persists non-numeric JSON scalars as text.
+                case BOOLEAN -> {
+                    if (!"true".equals(text) && !"false".equals(text)) throw WorkerJson.invalid();
+                    yield Boolean.valueOf(text);
+                }
+                default -> throw WorkerJson.invalid();
+            };
+        } catch (RuntimeException invalid) {
+            throw WorkerJson.invalid();
         }
-        for (JsonNode value : WorkerJson.array(node, "values", 1, 8)) {
-            if (value.isNumber()) values.add(value.decimalValue());
-            else if (value.isTextual()) values.add(value.textValue());
-            else if (value.isBoolean()) values.add(value.booleanValue());
-            else throw WorkerJson.invalid();
-        }
-        if (columns.size() != tags.size() || columns.size() != values.size()) throw WorkerJson.invalid();
-        return new com.sqlmanager.etl.connector.jdbc.JdbcWatermark(columns, tags, values);
     }
 
     private static WorkerStart parseLegacy(ObjectNode frame, int diagnosticsVersion) throws IOException {
@@ -593,7 +667,7 @@ final class WorkerStart {
         HttpSnapshotPlan httpPlan = http ? HttpSnapshotPlan.parse(snapshot) : null;
         JdbcChainSnapshotPlan jdbcChainPlan = jdbcChain ? JdbcChainSnapshotPlan.parse(snapshot) : null;
         if (jdbcChainPlan != null && frame.has("watermark")) {
-            jdbcChainPlan.watermark(parseWatermark(WorkerJson.object(frame, "watermark")));
+            jdbcChainPlan.watermark(parseWatermark(WorkerJson.object(frame, "watermark"), jdbcChainPlan.source));
         }
         FileOutputSnapshotPlan fileOutputPlan = fileOutput ? FileOutputSnapshotPlan.parse(snapshot) : null;
         JdbcFileOutputSnapshotPlan jdbcFileOutputPlan = jdbcFileOutput ? JdbcFileOutputSnapshotPlan.parse(snapshot) : null;
@@ -622,12 +696,6 @@ final class WorkerStart {
         int maximumConnections = fileOutput ? 0 : file || http || jdbcFileOutput ? 1
                 : fileDag ? Math.max(1, fileDagPlan.connectionHashes.size()) : 2;
         for (JsonNode connection : WorkerJson.array(frame, "connections", minimumConnections, maximumConnections)) {
-            boolean hasDriver = connection.has("driverJarPath") || connection.has("driverClass") || connection.has("driverSha256");
-            if (hasDriver) {
-                WorkerJson.fields(connection, "id", "url", "username", "password", "driverJarPath", "driverClass", "driverSha256");
-            } else {
-                WorkerJson.fields(connection, "id", "url", "username", "password");
-            }
             long id = WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE);
             JdbcDialect dialect;
             if (http) {
@@ -649,19 +717,7 @@ final class WorkerStart {
             } else if (id == plan.source.connectionId) dialect = plan.source.jdbc.dialect();
             else if (id == plan.sink.connectionId) dialect = plan.sink.jdbc.dialect();
             else throw WorkerJson.invalid();
-            String url = WorkerJson.text(connection, "url", WorkerJson.START_BYTES, false);
-            if (!matchesDialectPrefix(dialect, url)) throw WorkerJson.invalid();
-            for (int i = 0; i < url.length(); i++) if (Character.isISOControl(url.charAt(i))) throw WorkerJson.invalid();
-            String driverJarPath = hasDriver ? WorkerJson.text(connection, "driverJarPath", 4096, false) : null;
-            String driverClass = hasDriver ? WorkerJson.text(connection, "driverClass", 256, false) : null;
-            String driverSha256 = hasDriver ? WorkerJson.text(connection, "driverSha256", 64, false) : null;
-            if (hasDriver && (driverSha256.length() != 64 || !driverSha256.matches("[0-9a-fA-F]{64}"))) {
-                throw WorkerJson.invalid();
-            }
-            Credentials credentials = new Credentials(id, url,
-                    WorkerJson.text(connection, "username", WorkerJson.START_BYTES, true),
-                    WorkerJson.text(connection, "password", WorkerJson.START_BYTES, true),
-                    dialect, driverJarPath, driverClass, driverSha256);
+            Credentials credentials = credentials(connection, dialect);
             if (connections.put(id, credentials) != null) throw WorkerJson.invalid();
         }
         if (!connections.keySet().equals(connectionHashes.keySet())) throw WorkerJson.invalid();

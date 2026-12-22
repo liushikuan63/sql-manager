@@ -1,7 +1,11 @@
 package com.sqlmanager.etl.runtime;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.sqlmanager.etl.core.FieldDefinition;
 import com.sqlmanager.etl.core.RecordSchema;
 import com.sqlmanager.etl.core.TypedRecord;
@@ -16,6 +20,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /**
  * P5 high-value transform operators: MASK, EXPRESSION, JSON_EXTRACT, and UNNEST.
@@ -82,17 +87,37 @@ public final class TransformOperatorsP5 {
 
     // ---------------------------------------------------------------- JSON_EXTRACT
 
+    // Avoid rounding projected numbers through double without changing scalar or UNNEST reads.
+    private static final ObjectReader PROJECTION_READER = MAPPER.reader()
+            .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .with(JsonNodeFactory.withExactBigDecimals(true));
+    private static final Pattern ARRAY_WILDCARD = Pattern.compile("\\[[\\x00-\\x20]*\\*[\\x00-\\x20]*]");
+    private static final Pattern PROJECTION_STEP = Pattern.compile("[^\\[\\]*]*(?:\\[\\s*(\\*|[0-9]+)\\s*])?");
+
     /**
      * Evaluates a JSONPath-lite expression (e.g. {@code $.a.b[0].c}, {@code data.items[*].id})
      * against a JSON string and returns the extracted value (String/primitive or JSON text).
+     * Each wildcard returns an ordered JSON array. Missing or null suffixes occupy a null slot;
+     * nested wildcards preserve nesting, and onError/default applies to the whole extraction.
      */
     public static String extractJsonPath(String jsonText, String path, String onError, String defaultValue) {
         if (jsonText == null || jsonText.isBlank()) {
             return handleJsonError(onError, defaultValue, "JSON_INPUT_EMPTY");
         }
         try {
-            JsonNode root = MAPPER.readTree(jsonText);
-            JsonNode current = navigate(root, path);
+            return extractCompiledPath(jsonText, compileJsonPath(path), onError, defaultValue);
+        } catch (IllegalArgumentException invalid) {
+            return handleJsonError(onError, defaultValue, "JSON_EXTRACT_ERROR");
+        }
+    }
+
+    static String extractCompiledPath(String jsonText, JsonPath path, String onError, String defaultValue) {
+        if (jsonText == null || jsonText.isBlank()) {
+            return handleJsonError(onError, defaultValue, "JSON_INPUT_EMPTY");
+        }
+        try {
+            JsonNode root = path.wildcard() ? PROJECTION_READER.readTree(jsonText) : MAPPER.readTree(jsonText);
+            JsonNode current = navigate(root, path.steps(), 0);
             if (current == null || current.isMissingNode() || current.isNull()) {
                 return "DEFAULT".equalsIgnoreCase(onError) ? defaultValue : null;
             }
@@ -112,32 +137,50 @@ public final class TransformOperatorsP5 {
         return null;
     }
 
-    private static JsonNode navigate(JsonNode root, String rawPath) {
-        if (rawPath == null || rawPath.isBlank() || "$".equals(rawPath.trim())) return root;
-        String p = rawPath.trim();
-        if (p.startsWith("$.")) p = p.substring(2);
-        else if (p.startsWith("$")) p = p.substring(1);
+    record JsonPath(List<String> steps, boolean wildcard) { }
 
-        String[] segments = p.split("\\.");
-        JsonNode cur = root;
-        for (String seg : segments) {
-            if (cur == null || cur.isMissingNode() || cur.isNull()) return null;
+    // Validate every projection step, even if a missing field or an empty array would skip it.
+    // Keep in sync with EtlP5TransformContract; ordinary scalar paths retain their original onError behavior.
+    static JsonPath compileJsonPath(String rawPath) {
+        String path = rawPath == null ? "" : rawPath.trim();
+        boolean wildcard = ARRAY_WILDCARD.matcher(path).find();
+        if (path.startsWith("$.")) path = path.substring(2);
+        else if (path.startsWith("$")) path = path.substring(1);
+        // Adjacent scalar indices used to reach onError; expand them only in wildcard expressions.
+        if (wildcard) path = path.replace("][", "].[");
+        List<String> steps = List.of(path.split("\\.", -1));
+        if (wildcard) {
+            for (String step : steps) {
+                var matcher = PROJECTION_STEP.matcher(step);
+                if (step.trim().isEmpty() || !matcher.matches()) throw new IllegalArgumentException("JSON_EXTRACT_ERROR");
+                String index = matcher.group(1);
+                if (index != null && !"*".equals(index)) Integer.parseInt(index);
+            }
+        }
+        return new JsonPath(steps, wildcard);
+    }
+
+    private static JsonNode navigate(JsonNode cur, List<String> segments, int start) {
+        for (int i = start; i < segments.size(); i++) {
+            if (cur == null || cur.isNull()) return null;
+            String seg = segments.get(i);
             if (seg.isEmpty()) continue;
             int bracket = seg.indexOf('[');
-            if (bracket >= 0 && seg.endsWith("]")) {
-                String field = seg.substring(0, bracket);
-                String idxStr = seg.substring(bracket + 1, seg.length() - 1).trim();
-                if (!field.isEmpty()) cur = cur.path(field);
-                if ("*".equals(idxStr)) {
-                    // Wildcard: collect remaining path across array elements
-                    if (!cur.isArray()) return null;
-                    return cur;
-                }
-                int idx = Integer.parseInt(idxStr);
-                cur = cur.isArray() && idx >= 0 && idx < cur.size() ? cur.get(idx) : null;
-            } else {
-                cur = cur.path(seg);
+            if (bracket < 0 || !seg.endsWith("]")) {
+                cur = cur.get(seg);
+                continue;
             }
+            if (bracket > 0) cur = cur.get(seg.substring(0, bracket));
+            String index = seg.substring(bracket + 1, seg.length() - 1).trim();
+            if ("*".equals(index)) {
+                if (cur == null || !cur.isArray()) return null;
+                if (i + 1 == segments.size()) return cur;
+                ArrayNode projected = MAPPER.createArrayNode();
+                for (JsonNode element : cur) projected.add(navigate(element, segments, i + 1));
+                return projected;
+            }
+            int idx = Integer.parseInt(index);
+            cur = cur != null && cur.isArray() && idx >= 0 ? cur.get(idx) : null;
         }
         return cur;
     }

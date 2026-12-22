@@ -62,9 +62,17 @@ final class EtlDagContract {
         return false;
     }
 
+    // Only a new, whole graph must wire every declared route. Frozen plans can contain a
+    // single-sink projection. Historical JDBC options may be displayed but never executed.
+    enum Validation { PUBLICATION, REPLAY, HISTORY_READ }
+
     static ObjectNode validate(JsonNode definition) {
+        return validate(definition, Validation.PUBLICATION);
+    }
+
+    static ObjectNode validate(JsonNode definition, Validation validation) {
         boolean routeOutbound = definition != null && EtlRouteOutboundContract.triggersV7(definition.get("nodes"));
-        return validate(definition, false, routeOutbound ? 2 : 4, routeOutbound ? 1 : 3);
+        return validate(definition, false, routeOutbound ? 2 : 4, routeOutbound ? 1 : 3, validation);
     }
 
     /**
@@ -74,10 +82,11 @@ final class EtlDagContract {
      * count follows the node count rather than the outer graph's fixed lower bound.
      */
     static ObjectNode validateExpanded(JsonNode definition) {
-        return validate(definition, true, 3, 2);
+        return validate(definition, true, 3, 2, Validation.PUBLICATION);
     }
 
-    private static ObjectNode validate(JsonNode definition, boolean unionOptional, int minimumNodes, int minimumEdges) {
+    private static ObjectNode validate(JsonNode definition, boolean unionOptional, int minimumNodes, int minimumEdges,
+                                       Validation validation) {
         fields(definition, EtlParameterContract.definitionFields());
         EtlParameterContract.validateSchema(definition);
         integer(definition, "protocolVersion", 2, 2);
@@ -88,6 +97,7 @@ final class EtlDagContract {
         Map<String, Integer> out = new HashMap<>();
         Map<String, Set<String>> ports = new HashMap<String, Set<String>>();
         Map<String, Set<String>> routePorts = new HashMap<String, Set<String>>();
+        Map<String, Set<String>> wiredRoutePorts = new HashMap<>();
         int sources = 0;
         int sinks = 0;
         int jdbcSinks = 0;
@@ -139,11 +149,18 @@ final class EtlDagContract {
                 subflows++;
             } else if (EtlRouteOutboundContract.isRoute(kind)) {
                 routePorts.put(id, EtlRouteOutboundContract.validateRouteConfig(config));
+                wiredRoutePorts.put(id, new HashSet<>());
                 routes++;
             } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
                 EtlRouteOutboundContract.validateOutboundSinkConfig(kind, config);
                 outboundSinks++;
-            } else EtlChainContract.config(kind, config);
+            } else if (routeOutbound && "JDBC_SINK".equals(kind) && validation != Validation.HISTORY_READ) {
+                // The DAG writer is insert-only, unlike the incremental chain writer.
+                EtlGraphContract.config(kind, config);
+            } else {
+                EtlChainContract.config(kind, config);
+                if (routeOutbound && "JDBC_SOURCE".equals(kind)) validateDagSource(config, validation);
+            }
             if (EtlRouteOutboundContract.isAnySource(kind)) sources++;
             if ("JDBC_SINK".equals(kind)) {
                 sinks++;
@@ -177,8 +194,9 @@ final class EtlDagContract {
             String port = text(edge, "targetPort", 16, false);
             String sourceKind = byId.get(from).get("kind").textValue();
             String targetKind = byId.get(to).get("kind").textValue();
-            String edgeSignature = EtlRouteOutboundContract.isRoute(sourceKind)
-                    ? from + ":" + sourcePort + "->" + to
+            // In v7 an output may feed multiple distinct inputs of one merge (e.g. a self join).
+            String edgeSignature = routeOutbound
+                    ? from + ":" + sourcePort + "->" + to + ":" + port
                     : from + ":" + to;
             if (!paths.add(edgeSignature)) throw invalid("ETL_DUPLICATE_EDGE");
             if ((multiSink || routeOutbound) && EtlRouteOutboundContract.isAnySink(sourceKind)) throw invalid("ETL_INVALID_GRAPH");
@@ -188,6 +206,7 @@ final class EtlDagContract {
                         || EtlRouteOutboundContract.isAnySource(targetKind)) {
                     throw invalid("ETL_INVALID_PORT");
                 }
+                wiredRoutePorts.get(from).add(sourcePort);
             } else if (!"out".equals(sourcePort)
                     || EtlRouteOutboundContract.isAnySink(sourceKind) || EtlRouteOutboundContract.isAnySource(targetKind)) {
                 throw invalid("ETL_INVALID_PORT");
@@ -205,6 +224,9 @@ final class EtlDagContract {
             } else if (!"in".equals(port)) throw invalid("ETL_INVALID_PORT");
             out.put(from, out.get(from) + 1);
             in.put(to, in.get(to) + 1);
+        }
+        if (validation == Validation.PUBLICATION && !wiredRoutePorts.equals(routePorts)) {
+            throw invalid("ETL_INVALID_PORT");
         }
         for (Map.Entry<String, JsonNode> entry : byId.entrySet()) {
             String id = entry.getKey();
@@ -232,21 +254,9 @@ final class EtlDagContract {
                 }
             } else if (inputs != 1 || outputs < 1) throw invalid("ETL_INVALID_GRAPH");
         }
-        // Contract section 2.2: the state source must be a FILE_SOURCE with exactly one
-        // outgoing edge, and that edge must be the unique state-port edge itself.
-        for (JsonNode edge : edges) {
-            String targetKind = byId.get(edge.get("target").textValue()).get("kind").textValue();
-            String port = edge.get("targetPort").textValue();
-            boolean lookupState = "LOOKUP".equals(targetKind) && "lookup".equals(port);
-            boolean joinState = "JOIN".equals(targetKind) && "right".equals(port);
-            if (lookupState || joinState) {
-                String code = lookupState ? "ETL_LOOKUP_INVALID" : "ETL_JOIN_INVALID";
-                String from = edge.get("source").textValue();
-                if (!EtlRouteOutboundContract.isAnySource(byId.get(from).get("kind").textValue()) || out.get(from) != 1) {
-                    throw invalid(code);
-                }
-            }
-        }
+        // v1..v6 stream state from a dedicated source. v7 materializes either input from
+        // its upstream output; topological order and per-port schemas still apply to both.
+        if (!routeOutbound) validateLegacyStateInputs(edges, byId, out);
         if (multiSink) multiSinkTargets(nodes, true);
         else if (routeOutbound && jdbcSinks >= 2) multiSinkTargets(nodes, false);
         topological(definition);
@@ -264,6 +274,44 @@ final class EtlDagContract {
             }
         }
         return (ObjectNode) canonical(result);
+    }
+
+    private static void validateDagSource(JsonNode config, Validation validation) {
+        // Only the optional row predicate is frozen in a v7 table scan. Do not silently
+        // run an incremental or delete-marked source as a full scan.
+        if (config.has("sourceMode")) throw invalid("ETL_QUERY_TOPOLOGY_UNSUPPORTED");
+        JsonNode mode = config.get("watermarkMode");
+        JsonNode columns = config.get("watermarkColumns");
+        if (validation == Validation.HISTORY_READ) {
+            // Legacy v7 retained these options independently, not as an executable watermark.
+            if (mode != null) text(config, "watermarkMode", 32, true);
+            if (columns != null) {
+                for (JsonNode column : array(config, "watermarkColumns", 0, 8)) {
+                    if (!column.isTextual() || column.textValue().isEmpty()) throw invalid("ETL_WATERMARK_KEY_UNSUPPORTED");
+                }
+            }
+            return;
+        }
+        if (config.has("deleteFlagColumn")) throw invalid("ETL_WRITE_MODE_UNAVAILABLE");
+        if ((mode != null && !"".equals(mode.textValue()))
+                || (columns != null && (!columns.isArray() || columns.size() != 0))) {
+            throw invalid("ETL_WATERMARK_KEY_UNSUPPORTED");
+        }
+    }
+
+    private static void validateLegacyStateInputs(ArrayNode edges, Map<String, JsonNode> byId, Map<String, Integer> out) {
+        for (JsonNode edge : edges) {
+            String targetKind = byId.get(edge.get("target").textValue()).get("kind").textValue();
+            String port = edge.get("targetPort").textValue();
+            boolean lookupState = "LOOKUP".equals(targetKind) && "lookup".equals(port);
+            boolean joinState = "JOIN".equals(targetKind) && "right".equals(port);
+            if (lookupState || joinState) {
+                String from = edge.get("source").textValue();
+                if (!EtlRouteOutboundContract.isAnySource(byId.get(from).get("kind").textValue()) || out.get(from) != 1) {
+                    throw invalid(lookupState ? "ETL_LOOKUP_INVALID" : "ETL_JOIN_INVALID");
+                }
+            }
+        }
     }
 
     /**

@@ -1928,7 +1928,8 @@ final class TransformChain {
         Map<String, Integer> nameToIdx = new LinkedHashMap<>();
         for (int i = 0; i < outSpecs.size(); i++) nameToIdx.put(outSpecs.get(i).field().name(), i);
 
-        record ExtractRule(int srcIdx, String path, int targetIdx, ValueType type, String onError, String defaultValue) { }
+        record ExtractRule(int srcIdx, TransformOperatorsP5.JsonPath path, int targetIdx, ValueType type,
+                           String onError, String defaultValue) { }
         List<ExtractRule> rules = new ArrayList<>();
         for (JsonNode e : extNode) {
             WorkerJson.allowed(e, "sourceField", "path", "targetField", "type", "onError", "defaultValue", "maxLength");
@@ -1936,7 +1937,7 @@ final class TransformChain {
                     ? WorkerJson.identifier(e, "sourceField", false) : defaultSource;
             if (srcField == null || !nameToIdx.containsKey(srcField)) throw invalid();
             int srcIdx = nameToIdx.get(srcField);
-            String path = WorkerJson.text(e, "path", 256, false);
+            var path = TransformOperatorsP5.compileJsonPath(WorkerJson.text(e, "path", 256, false));
             String target = WorkerJson.identifier(e, "targetField", false);
             ValueType type = e.has("type") && !e.get("type").isNull()
                     ? ValueType.valueOf(WorkerJson.text(e, "type", 32, false).toUpperCase(Locale.ROOT))
@@ -1946,6 +1947,10 @@ final class TransformChain {
             String defaultVal = e.has("defaultValue") && !e.get("defaultValue").isNull()
                     ? WorkerJson.text(e, "defaultValue", 1024, true) : null;
             Integer targetIdx = nameToIdx.get(target);
+            if (path.wildcard() && (type != ValueType.STRING
+                    || (targetIdx != null && outSpecs.get(targetIdx).field().type() != ValueType.STRING))) {
+                throw invalid(); // Wildcards produce JSON array text, never a scalar coercion.
+            }
             if (targetIdx == null) {
                 int maxLen = (int) SnapshotPlan.optionalInteger(e, "maxLength", 1024, 1, 65536);
                 FieldDefinition fd = new FieldDefinition(target, type, true,
@@ -1961,8 +1966,9 @@ final class TransformChain {
             Object[] values = new Object[outSpecs.size()];
             for (int i = 0; i < input.size(); i++) values[i] = row.get(i);
             for (ExtractRule rule : rules) {
-                Object srcVal = row.get(rule.srcIdx);
-                String extracted = TransformOperatorsP5.extractJsonPath(
+                // Existing sources always read the original row; new columns come from earlier rules.
+                Object srcVal = rule.srcIdx < input.size() ? row.get(rule.srcIdx) : values[rule.srcIdx];
+                String extracted = TransformOperatorsP5.extractCompiledPath(
                         srcVal == null ? null : srcVal.toString(), rule.path, rule.onError, rule.defaultValue);
                 values[rule.targetIdx] = TransformOperatorsP5.coerce(extracted, rule.type);
             }

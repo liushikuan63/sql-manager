@@ -16,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-/** EXP-11A bounded 1:1 LOOKUP state, built in read phase 1 and applied in phase 2. */
+/** Immutable 1:1 LOOKUP plan. Every reader owns an independent bounded table. */
 final class LookupOperator {
     private final List<RecordSnapshotSupport.FieldSpec> mainFields;
     private final List<RecordSnapshotSupport.FieldSpec> lookupFields;
@@ -30,9 +30,6 @@ final class LookupOperator {
     private final int maxRows;
     private final long maxBufferBytes;
     private final int maxValueBytes;
-    private final Map<List<Object>, TypedRecord> table = new HashMap<>();
-    private long rows;
-    private long bytes;
 
     private LookupOperator(List<RecordSnapshotSupport.FieldSpec> mainFields, List<RecordSnapshotSupport.FieldSpec> lookupFields,
                            RecordSchema lookupSchema, List<Integer> mainKeyIndexes, List<Integer> lookupKeyIndexes,
@@ -114,39 +111,32 @@ final class LookupOperator {
 
     List<RecordSnapshotSupport.FieldSpec> outputFields() { return List.copyOf(output); }
 
-    /** Phase-1 build: one lookup row enters the table. NULL keys are ignored and never count as duplicates. */
-    void build(TypedRecord row) throws Exception {
-        List<Object> key = DagKeys.key(lookupFields, lookupKeyIndexes, row);
-        if (key == null) return;
-        long size = TransformChain.check(lookupSchema, lookupFields, row, maxValueBytes);
-        if (table.containsKey(key)) throw new DagOperatorFailure(FailureCode.LOOKUP_DUPLICATE_KEY);
-        if (rows == maxRows) throw new DagOperatorFailure(FailureCode.LOOKUP_LIMIT_EXCEEDED);
-        if (bytes + size > maxBufferBytes) throw new DagOperatorFailure(FailureCode.LOOKUP_LIMIT_EXCEEDED);
-        table.put(key, row);
-        rows++;
-        bytes += size;
-    }
+    final class Execution {
+        private final Map<List<Object>, TypedRecord> table = new HashMap<>();
+        private long bytes;
 
-    /** Phase-2 lookup: returns the single output row, or null when onMissing=FAIL did not match. */
-    TypedRecord apply(TypedRecord row) {
-        List<Object> key = DagKeys.key(mainFields, mainKeyIndexes, row);
-        TypedRecord match = key == null ? null : table.get(key);
-        if (match == null) {
-            if (failOnMissing) return null;
+        /** NULL keys never enter the table or count as duplicates. */
+        void build(TypedRecord row) throws Exception {
+            List<Object> key = DagKeys.key(lookupFields, lookupKeyIndexes, row);
+            if (key == null) return;
+            long size = TransformChain.check(lookupSchema, lookupFields, row, maxValueBytes);
+            if (table.containsKey(key)) throw new DagOperatorFailure(FailureCode.LOOKUP_DUPLICATE_KEY);
+            if (table.size() == maxRows || bytes + size > maxBufferBytes) {
+                throw new DagOperatorFailure(FailureCode.LOOKUP_LIMIT_EXCEEDED);
+            }
+            table.put(key, row);
+            bytes += size;
+        }
+
+        /** Returns the single output row, or null when onMissing=FAIL did not match. */
+        TypedRecord apply(TypedRecord row) {
+            List<Object> key = DagKeys.key(mainFields, mainKeyIndexes, row);
+            TypedRecord match = key == null ? null : table.get(key);
+            if (match == null && failOnMissing) return null;
             List<Object> values = new ArrayList<>(row.size() + projectIndexes.size());
             values.addAll(row.values());
-            for (int ignored : projectIndexes) values.add(null);
+            for (int index : projectIndexes) values.add(match == null ? null : match.get(index));
             return new TypedRecord(outputSchema, values);
         }
-        List<Object> values = new ArrayList<>(row.size() + projectIndexes.size());
-        values.addAll(row.values());
-        for (int index : projectIndexes) values.add(match.get(index));
-        return new TypedRecord(outputSchema, values);
-    }
-
-    void release() {
-        table.clear();
-        rows = 0;
-        bytes = 0;
     }
 }

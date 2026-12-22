@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -332,7 +331,6 @@ class R5MultiBranchAndXlsxRuntimeTest {
             snapshot.putArray("targetKeys").add("1".repeat(64)).add("2".repeat(64));
 
             FileDagSnapshotPlan parsed = FileDagSnapshotPlan.parse(snapshot);
-            Map<String, List<TypedRecord>> cache = new ConcurrentHashMap<>();
             AtomicInteger jdbcOpens = new AtomicInteger();
             MultiSinkExecutor.Connections h2Conns = id -> {
                 assertEquals(10L, id);
@@ -352,28 +350,17 @@ class R5MultiBranchAndXlsxRuntimeTest {
             };
             long started = System.nanoTime();
             NodeMetrics metrics = NodeMetrics.fromSnapshot(snapshot);
-            long maxCachedRows = parsed.maxSinkRows();
-            java.util.concurrent.atomic.AtomicReference<Throwable> readErr = new java.util.concurrent.atomic.AtomicReference<>();
-            MultiSinkExecutor.Outcome res = new MultiSinkExecutor().execute(
-                    parsed,
-                    sink -> {
-                        RecordSource inner = sink.source(Map.of(), Map.of(), h2Conns, Map.of(), cache, maxCachedRows, noop, started, metrics);
-                        return new RecordSource() {
-                            @Override public void read(RowConsumer consumer) throws Exception {
-                                try { inner.read(consumer); }
-                                catch (Throwable t) { readErr.compareAndSet(null, t); throw t; }
-                            }
-                            @Override public void close() throws Exception { inner.close(); }
-                        };
-                    },
-                    h2Conns, noop, selection, started, metrics,
-                    Map.of(), null, Map.of());
-
-            assertEquals(ExecutionResult.Status.SUCCEEDED, res.primary.status(),
-                    "primary=" + res.primary + " err=" + readErr.get() + " sinks=" + res.sinks);
-            assertEquals(1, jdbcOpens.get(), "JDBC_SOURCE must be queried once and replayed via sourceCache");
-            assertTrue(cache.containsKey("src_db"));
-            assertEquals(2, cache.get("src_db").size());
+            MultiSinkExecutor.Outcome res;
+            var sources = parsed.replaySources(Map.of(), Map.of(), h2Conns, Map.of(), noop, started, metrics);
+            try (sources) {
+                res = new MultiSinkExecutor().execute(parsed, sources, h2Conns, noop, selection, started, metrics,
+                        Map.of(), null, Map.of());
+                assertEquals(ExecutionResult.Status.SUCCEEDED, res.primary.status(),
+                        "primary=" + res.primary + " sinks=" + res.sinks);
+                assertEquals(1, jdbcOpens.get(), "JDBC_SOURCE must be queried once and replayed via sourceCache");
+                assertEquals(2, sources.cachedRows());
+            }
+            assertEquals(0, sources.cachedRows());
             assertEquals(1, sinkABodies.size());
             assertEquals(1, sinkBBodies.size());
             assertTrue(sinkABodies.get(0).contains("\"vip\""));

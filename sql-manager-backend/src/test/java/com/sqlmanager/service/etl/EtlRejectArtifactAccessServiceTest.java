@@ -76,6 +76,8 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
         Object before = allFacts();
         assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.read(r.run, 99L, "DBA"));
         assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.open(r.run, "ignored", 99L, "DBA"));
+        assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.openPage(r.run, "ignored", 99L, "DBA", 0, 1));
+        assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.openPage(r.run, r.id(), 7L, "VIEWER", -1, 0));
         assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.read(r.run, 7L, "VIEWER"));
         assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.read(r.run, 0L, "ADMIN"));
         assertCode("ETL_SNAPSHOT_CORRUPT", 503, () -> access.read(r.run, 99L, "ADMIN"));
@@ -156,6 +158,7 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
             final String expected = code; final int expectedStatus = status;
             assertCode(expected, expectedStatus, () -> access(newStore(), "").read(r.run, 7L, "DBA"));
             assertCode(expected, expectedStatus, () -> access(newStore(), "").open(r.run, r.id(), 7L, "DBA"));
+            assertCode(expected, expectedStatus, () -> access(newStore(), "").openPage(r.run, r.id(), 7L, "DBA", 0, 1));
             assertEquals(before, allFacts());
         }
     }
@@ -169,8 +172,68 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
             String requested = "CONFIRMED".equals(state) ? r.plan.identity().path("mainArtifactId").asText() : r.id();
             assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409,
                     () -> access(newStore(), "").open(r.run, requested, 7L, "DBA"));
+            assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409,
+                    () -> access(newStore(), "").openPage(r.run, requested, 7L, "DBA", 10000, 1));
             assertEquals(before, allFacts());
         }
+    }
+
+    @Test void pageArgumentsAreCheckedAfterAuthorizationAndBeforeFiles() {
+        RoleRun r = selected();
+        seed(r, roleObservation("CONFIRMED", descriptor(r.plan, "")));
+        EtlRejectArtifactAccessService access = access(newStore(), "");
+        assertCode("ETL_INVALID_ARGUMENT", 400, () -> access.openPage(r.run, r.id(), 7L, "DBA", -1, 10));
+        assertCode("ETL_INVALID_ARGUMENT", 400, () -> access.openPage(r.run, r.id(), 7L, "DBA", 0, 0));
+        assertCode("ETL_INVALID_ARGUMENT", 400, () -> access.openPage(r.run, r.id(), 7L, "DBA", 0, -1));
+        if (!nativeHost()) {
+            assertCode("ETL_FILE_OUTPUT_HOST_UNSUPPORTED", 503, () -> access.openPage(r.run, r.id(), 7L, "DBA", 0, 1));
+        }
+    }
+
+    @Test void confirmedPagesKeepFullMetadataReauthorizeAndRecheckDataAndSidecar() throws Exception {
+        requireNative();
+        NativeCase f = nativeCase(10000);
+        EtlRejectArtifactAccessService access = access(newStore(), f.root.toString());
+        Object before = allFacts();
+        for (int line : new int[]{201, 2001, 10000}) {
+            EtlRejectArtifactAccessService.Download page = access.openPage(f.r.run, f.r.id(), 7L, "DBA", line - 1, 2);
+            assertJson(f.candidate, page.getMetadata());
+            String expected = envelope(f.r.plan, line - 1) + (line == 10000 ? "" : envelope(f.r.plan, line));
+            try (InputStream content = page.getContent()) {
+                assertArrayEquals(expected.getBytes(StandardCharsets.UTF_8), StreamUtils.copyToByteArray(content));
+            }
+        }
+        try (InputStream empty = access.openPage(f.r.run, f.r.id(), 99L, "ADMIN", 10000, 1).getContent()) {
+            assertEquals(-1, empty.read());
+        }
+        assertCode("ETL_ARTIFACT_FORBIDDEN", 403, () -> access.openPage(f.r.run, f.r.id(), 99L, "DBA", 0, 1));
+        Path path = data(f.root, f.candidate);
+        Path moved = temporary.resolve("original-" + UUID.randomUUID() + ".ndjson");
+        Files.move(path, moved);
+        Files.createSymbolicLink(path, moved);
+        assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1));
+        Files.delete(path);
+        Files.createLink(path, moved);
+        assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1));
+        Files.delete(path);
+        Files.move(moved, path);
+        // Warm the restored file before independently modifying its last row.
+        try (InputStream content = access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1).getContent()) {
+            assertArrayEquals(envelope(f.r.plan, 0).getBytes(StandardCharsets.UTF_8), StreamUtils.copyToByteArray(content));
+        }
+        java.nio.file.attribute.FileTime modified = Files.getLastModifiedTime(path);
+        String changed = f.body.replace("\"id\":9999", "\"id\":9998");
+        assertNotEquals(f.body, changed);
+        Files.write(path, changed.getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
+        Files.setLastModifiedTime(path, modified);
+        assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1));
+        Files.write(path, f.body.getBytes(StandardCharsets.UTF_8), StandardOpenOption.WRITE);
+        try (InputStream content = access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1).getContent()) {
+            assertArrayEquals(envelope(f.r.plan, 0).getBytes(StandardCharsets.UTF_8), StreamUtils.copyToByteArray(content));
+        }
+        Files.write(sidecar(f.root, f.candidate), "{}".getBytes(StandardCharsets.UTF_8), StandardOpenOption.TRUNCATE_EXISTING);
+        assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1));
+        assertEquals(before, allFacts());
     }
 
     @Test void malformedOrFutureRejectIsIsolatedFromOrdinaryDetailsAndNeverRepaired() {
@@ -254,6 +317,9 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
         EtlRejectArtifactAccessService access = access(newStore(), f.root.toString());
         EtlRejectArtifactAccessService.Download download = access.open(f.r.run, f.r.id(), 7L, "DBA");
         try (InputStream content = download.getContent()) { assertEquals(-1, content.read()); }
+        try (InputStream content = access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1).getContent()) {
+            assertEquals(-1, content.read());
+        }
         assertEquals(0, download.getMetadata().path("rowCount").longValue());
         assertEquals(0, download.getMetadata().path("sizeBytes").longValue());
         assertEquals(EtlJdbcCompiler.hash(""), download.getMetadata().path("sha256").asText());
@@ -261,6 +327,7 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
         Files.delete(data(f.root, f.candidate));
         assertEquals("CONFIRMED", access.read(f.r.run, 7L, "DBA").path("status").asText());
         assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.open(f.r.run, f.r.id(), 7L, "DBA"));
+        assertCode("ETL_REJECT_ARTIFACT_UNAVAILABLE", 409, () -> access.openPage(f.r.run, f.r.id(), 7L, "DBA", 0, 1));
         assertTrue(Files.exists(sidecar(f.root, f.candidate)));
         assertEquals(before, allFacts());
     }
@@ -384,11 +451,17 @@ class EtlRejectArtifactAccessServiceTest extends EtlResultSummaryFixture {
     }
 
     private NativeCase nativeCase(boolean empty) throws Exception {
+        return nativeCase(empty ? 0 : 1);
+    }
+
+    private NativeCase nativeCase(int rows) throws Exception {
         Path root = privateRoot(temporary);
         RoleRun r = selected(frozen(root));
         EtlRejectArtifactStore files = new EtlRejectArtifactStore(root.toString());
-        String body = empty ? "" : envelope(r.plan, 0);
-        ObjectNode candidate = descriptor(r.plan, body);
+        StringBuilder lines = new StringBuilder();
+        for (int i = 0; i < rows; i++) lines.append(envelope(r.plan, i));
+        String body = lines.toString();
+        ObjectNode candidate = descriptor(r.plan, body).put("rowCount", rows);
         RuntimeExecutionGate gate = TestExecutionGate.ready();
         EtlAdmissionGuard guard = new EtlAdmissionGuard(store, jdbc, gate, new ValidationRepairGuard(jdbc, gate));
         EtlFlowStore.RejectPermit permit = store.permitRejectPublication(r.run, 2L, r.hash, repeat('a', 64), 1L,

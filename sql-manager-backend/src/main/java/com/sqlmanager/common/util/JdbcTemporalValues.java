@@ -18,6 +18,10 @@ public final class JdbcTemporalValues {
         return "MYSQL".equalsIgnoreCase(dbType) && "TIMESTAMP".equals(baseType(nativeType));
     }
 
+    public static boolean isMySqlDateTime(String dbType, String nativeType) {
+        return "MYSQL".equalsIgnoreCase(dbType) && "DATETIME".equals(baseType(nativeType));
+    }
+
     public static Object read(ResultSet rows, int column, String dbType, String nativeType)
             throws SQLException {
         if (isMySqlTimestamp(dbType, nativeType)) {

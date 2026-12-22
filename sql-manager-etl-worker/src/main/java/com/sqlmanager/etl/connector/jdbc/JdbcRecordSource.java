@@ -78,12 +78,14 @@ public final class JdbcRecordSource implements RecordSource {
             try (PreparedStatement probe = connection.prepareStatement("SELECT " + projection
                     + " FROM " + table.qualifiedName() + " WHERE 1=0")) {
                 probe.setQueryTimeout(run.remainingSeconds());
-                try (ResultSet metadata = probe.executeQuery()) { JdbcMetadata.result(metadata.getMetaData(), columns); }
+                try (ResultSet metadata = probe.executeQuery()) {
+                    JdbcMetadata.result(metadata.getMetaData(), columns, table.dialect());
+                }
             }
             if (table.dialect() == JdbcDialect.MYSQL8) JdbcMetadata.mysqlBaseTable(connection, table, run);
             JdbcMetadata.table(connection, table, Set.of(), run);
             String sql = "SELECT " + projection + " FROM " + table.qualifiedName() + " WHERE " + compiled.sql()
-                    + " ORDER BY " + table.primaryKey().stream().map(table.dialect()::quoteIdentifier).collect(Collectors.joining(","));
+                    + " ORDER BY " + readOrder().stream().map(table.dialect()::quoteIdentifier).collect(Collectors.joining(","));
             phase = FailureCode.READ_FAILED;
             try (PreparedStatement statement = table.dialect() == JdbcDialect.POSTGRESQL16
                     ? connection.prepareStatement(sql, ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY, ResultSet.CLOSE_CURSORS_AT_COMMIT)
@@ -96,7 +98,7 @@ public final class JdbcRecordSource implements RecordSource {
                     JdbcValues.bind(statement, index++, parameter.field(), parameter.value(), table.dialect(), column(parameter.field().name()).jdbcType());
                 }
                 try (ResultSet rows = statement.executeQuery()) {
-                    JdbcMetadata.result(rows.getMetaData(), columns);
+                    JdbcMetadata.result(rows.getMetaData(), columns, table.dialect());
                     while (true) {
                         run.checkpoint();
                         if (!rows.next()) break;
@@ -131,6 +133,15 @@ public final class JdbcRecordSource implements RecordSource {
             connection.rollback();
             transactionStarted = false;
         }
+    }
+
+    private List<String> readOrder() {
+        if (watermarkColumns == null || watermarkColumns.isEmpty()) return table.primaryKey();
+        // The last row must have the maximum declared tuple, even for a subset or permutation
+        // of a composite key. The remaining primary-key columns break ties deterministically.
+        Set<String> order = new java.util.LinkedHashSet<>(watermarkColumns);
+        order.addAll(table.primaryKey());
+        return List.copyOf(order);
     }
 
     private void captureWatermark(com.sqlmanager.etl.core.TypedRecord row) {

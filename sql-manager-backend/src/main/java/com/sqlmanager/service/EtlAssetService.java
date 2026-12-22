@@ -54,6 +54,7 @@ public class EtlAssetService {
     private final ProjectAccessService access;
     private final OperationEventService audit;
     private final TransactionTemplate transaction;
+    private final TransactionTemplate flowReads;
 
     public EtlAssetService(JdbcTemplate jdbc, ProjectAccessService access, OperationEventService audit,
                            PlatformTransactionManager manager) {
@@ -62,6 +63,9 @@ public class EtlAssetService {
         this.audit = audit;
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setIsolationLevel(TransactionDefinition.ISOLATION_READ_COMMITTED);
+        this.flowReads = new TransactionTemplate(manager);
+        this.flowReads.setReadOnly(true);
+        this.flowReads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
 
     // ------------------------------------------------------------------ asset lifecycle
@@ -355,6 +359,83 @@ public class EtlAssetService {
             this.mode = mode;
             this.versionNo = versionNo;
         }
+    }
+
+    /** Resolve ownership even for an unpublished draft. Never infer GLOBAL from a missing flow. */
+    public Map<String, Object> flowScope(String flowId, Long actorId, String globalRole) {
+        requireUuid(flowId);
+        return flowReads.execute(status -> {
+            FlowProject project = readableFlowProject(flowId, actorId, globalRole);
+            Map<String, Object> scope = new LinkedHashMap<>();
+            scope.put("flowId", flowId);
+            scope.put("scopeType", project == null ? GLOBAL : PROJECT);
+            scope.put("scopeId", project == null ? 0L : project.projectId);
+            return scope;
+        });
+    }
+
+    private FlowProject readableFlowProject(String flowId, Long actorId, String globalRole) {
+        FlowProject project = jdbc.query("SELECT fp.project_id FROM t_etl_flow f"
+                        + " LEFT JOIN t_etl_flow_project fp ON fp.flow_id=f.id WHERE f.id=?", rows -> {
+                    if (!rows.next()) throw EtlAssetException.notFound();
+                    long id = rows.getLong(1);
+                    return rows.wasNull() ? null : new FlowProject(id);
+                }, flowId);
+        if (project == null) access.requireAdmin(globalRole);
+        else access.requireRead(project.projectId, actorId, globalRole);
+        return project;
+    }
+
+    /** A full replacement needs the head, its exact immutable refs and their visibility at one snapshot. */
+    public Map<String, Object> getFlowRefs(String flowId, long flowVersionNo, Long actorId, String globalRole) {
+        requireUuid(flowId);
+        if (flowVersionNo < 1L) throw EtlAssetException.invalid("ETL_CONSUMER_INVALID_VERSION", "流程版本号无效");
+        return flowReads.execute(status -> {
+            FlowProject project = readableFlowProject(flowId, actorId, globalRole);
+            ConsumerHead head = jdbc.query("SELECT h.revision,h.revision_id,c.id FROM t_etl_consumer_head h"
+                            + " LEFT JOIN t_etl_consumer_revision c ON c.id=h.revision_id"
+                            + " AND c.owner_type=h.owner_type AND c.flow_id=h.flow_id AND c.flow_version_no=h.flow_version_no"
+                            + " WHERE h.owner_type='FLOW' AND h.flow_id=? AND h.flow_version_no=?", rows -> {
+                        ConsumerHead current = new ConsumerHead();
+                        if (!rows.next()) return current; // No head yet: CAS starts at zero.
+                        current.revision = rows.getLong(1);
+                        current.revisionId = rows.getString(2);
+                        if (current.revision < 1L || rows.getString(3) == null) throw revisionConflict();
+                        return current;
+                    }, flowId, flowVersionNo);
+            Map<String, Object> reply = new LinkedHashMap<>();
+            reply.put("flowId", flowId);
+            reply.put("flowVersionNo", flowVersionNo);
+            reply.put("headRevision", head.revision);
+            reply.put("refs", head.revisionId == null ? new ArrayList<>() : readRevisionRefs(head.revisionId, project));
+            return reply;
+        });
+    }
+
+    private List<RefSpec> readRevisionRefs(String revisionId, FlowProject project) {
+        // Never filter inaccessible rows: a partial array would silently delete them on the next PUT.
+        List<RefSpec> refs = jdbc.query("SELECT r.ref_slot,r.asset_id,r.mode,v.version_no,a.scope_type,a.scope_id,"
+                        + " p.id AS shared_source_id FROM t_etl_asset_ref r"
+                        + " LEFT JOIN t_etl_asset a ON a.id=r.asset_id"
+                        + " LEFT JOIN t_etl_asset_version v ON v.asset_id=r.asset_id"
+                        + " AND v.version_no=r.resolved_asset_version_no"
+                        + " LEFT JOIN t_etl_asset_share_head s ON s.asset_id=a.id AND s.source_project_id=a.scope_id"
+                        + " AND s.target_project_id=? AND s.permission='READ' AND s.state='GRANTED'"
+                        + " LEFT JOIN t_migration_project p ON p.id=s.source_project_id AND p.deleted=0"
+                        + " WHERE r.consumer_revision_id=?", (rows, index) -> {
+                    String scope = rows.getString("scope_type");
+                    long owner = rows.getLong("scope_id");
+                    boolean shared = rows.getObject("shared_source_id") != null;
+                    boolean visible = project == null ? GLOBAL.equals(scope) && owner == 0L
+                            : PROJECT.equals(scope) && (owner == project.projectId || shared);
+                    if (!visible) throw EtlAssetException.forbidden();
+                    long resolved = rows.getLong("version_no");
+                    if (resolved < 1L) throw EtlAssetException.notFound();
+                    String mode = rows.getString("mode");
+                    return new RefSpec(rows.getString("ref_slot"), rows.getString("asset_id"), mode,
+                            IMMUTABLE.equals(mode) ? resolved : null);
+                }, project == null ? 0L : project.projectId, revisionId);
+        return normalizeRefs(refs);
     }
 
     /**

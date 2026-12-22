@@ -282,6 +282,7 @@ public class R8B6PatchedRejectReplayTest {
         sink.put("configurationHash", cfgHash);
         sink.put("serverIdentity", serverIdentity);
         sink.put("tableIdentity", tableIdentity);
+        snapshot.putArray("targetKeys").add(tableIdentity);
         com.fasterxml.jackson.databind.node.ArrayNode cols = sink.putArray("columns");
         cols.addObject().put("name", "id");
         cols.addObject().put("name", "amount");
@@ -298,6 +299,8 @@ public class R8B6PatchedRejectReplayTest {
         mgmt.execute("CREATE TABLE t_etl_replay_receipt (id VARCHAR(64) PRIMARY KEY, parent_run_id VARCHAR(128) NOT NULL, actor_id BIGINT NOT NULL, idempotency_key_hash VARCHAR(64) NOT NULL, request_hash VARCHAR(64) NOT NULL, replay_id VARCHAR(128) NOT NULL, state VARCHAR(32) NOT NULL, response_json CLOB NOT NULL, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP NOT NULL, CONSTRAINT uk_etl_replay_identity UNIQUE(actor_id,parent_run_id,idempotency_key_hash))");
         mgmt.execute("CREATE TABLE t_etl_run (id VARCHAR(128) PRIMARY KEY, status VARCHAR(32) NOT NULL)");
         mgmt.update("INSERT INTO t_etl_run (id,status) VALUES ('run-bi-ok','SUCCEEDED'),('run-bi-rb','SUCCEEDED'),('run-bi-ack','SUCCEEDED'),('run-bi-close','SUCCEEDED')");
+        new org.springframework.jdbc.datasource.init.ResourceDatabasePopulator(
+                new org.springframework.core.io.ClassPathResource("sql/schema-h2.sql")).execute(mgmtDs);
 
         DriverManagerDataSource targetDs = new DriverManagerDataSource(
                 "jdbc:h2:mem:r8b6_builtin_target_" + System.nanoTime() + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
@@ -351,6 +354,9 @@ public class R8B6PatchedRejectReplayTest {
 
         EcosystemService service = new EcosystemService(tempDir.toString());
         service.setReplayReceiptStore(new EtlReplayReceiptStore(mgmt, new DataSourceTransactionManager(mgmtDs), om));
+        com.sqlmanager.config.RuntimeExecutionGate ready = com.sqlmanager.config.TestExecutionGate.ready();
+        service.setAdmissionGuard(new com.sqlmanager.service.etl.EtlAdmissionGuard(flowStore, mgmt, ready,
+                new com.sqlmanager.service.validation.ValidationRepairGuard(mgmt, ready)));
         service.setEtlFlowStore(flowStore);
         service.setDataSourceMapper(dsMapper);
         service.setJdbcConnectionFactory(connFactory);

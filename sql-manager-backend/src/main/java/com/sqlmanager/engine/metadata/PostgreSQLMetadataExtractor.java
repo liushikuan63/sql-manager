@@ -2,6 +2,8 @@ package com.sqlmanager.engine.metadata;
 
 import org.springframework.stereotype.Component;
 
+import java.sql.Types;
+
 /**
  * PostgreSQL 通用 JDBC 元数据采集器。
  *
@@ -10,6 +12,13 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class PostgreSQLMetadataExtractor extends GenericJdbcMetadataExtractor {
+
+    // pgjdbc 用 DECIMAL_DIGITS 返回 0–6（未声明为 6）；带时区类型也可能使用普通 JDBC 时间码。
+    @Override
+    protected boolean hasTemporalScale(int jdbcType) {
+        return jdbcType == Types.TIME || jdbcType == Types.TIME_WITH_TIMEZONE
+                || jdbcType == Types.TIMESTAMP || jdbcType == Types.TIMESTAMP_WITH_TIMEZONE;
+    }
 
     @Override
     public String getDbType() {

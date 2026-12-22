@@ -59,14 +59,21 @@ final class EtlRejectContentVerifier {
     }
 
     static void verify(FileChannel input, EtlRejectArtifactContract.Plan plan, JsonNode candidate) {
+        verify(input, plan, candidate, null);
+    }
+
+    /** The line buffer includes LF and is reused. Discard the entire index if verify() fails. */
+    interface LineIndex { void record(int row, byte[] line, int length); }
+
+    static void verify(FileChannel input, EtlRejectArtifactContract.Plan plan, JsonNode candidate, LineIndex index) {
         try {
             if (input == null || plan == null || input.position() != 0) throw invalid();
             ObjectNode descriptor = EtlRejectArtifactContract.descriptor(candidate, plan);
-            new EtlRejectContentVerifier(plan).read(input, descriptor);
+            new EtlRejectContentVerifier(plan).read(input, descriptor, index);
         } catch (IOException | RuntimeException failure) { throw invalid(); }
     }
 
-    private void read(FileChannel input, ObjectNode descriptor) throws IOException {
+    private void read(FileChannel input, ObjectNode descriptor, LineIndex index) throws IOException {
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (java.security.NoSuchAlgorithmException impossible) { throw invalid(); }
@@ -87,6 +94,7 @@ final class EtlRejectContentVerifier {
                 line[length++] = (byte) value;
                 if (value == '\n') {
                     envelope(line, length - 1);
+                    if (index != null) index.record((int) rows, line, length);
                     rows++;
                     length = 0;
                 }

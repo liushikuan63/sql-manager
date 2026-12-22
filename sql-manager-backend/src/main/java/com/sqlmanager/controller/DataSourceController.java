@@ -112,7 +112,8 @@ public class DataSourceController {
         if (dbType != null && !dbType.isEmpty()) {
             wrapper.eq(DataSource::getDbType, dbType);
         }
-        wrapper.orderByDesc(DataSource::getCreateTime);
+        // 同批创建的数据源可能时间相同，跨页查询必须有唯一的次排序键。
+        wrapper.orderByDesc(DataSource::getCreateTime).orderByDesc(DataSource::getId);
         Page<DataSource> result = dataSourceMapper.selectPage(pageObj, wrapper);
         // 密码脱敏
         result.getRecords().forEach(ds -> ds.setPassword("******"));

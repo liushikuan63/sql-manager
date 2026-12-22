@@ -22,7 +22,7 @@ public class EtlArtifactAccessService {
 
     public List<ObjectNode> list(String runId, long actorId, String role) {
         RunArtifactContext context = context(runId, actorId, role);
-        boolean rejectPrimary = EtlRejectSnapshotContract.supports(context.snapshot.path("capabilityVersion").asText());
+        boolean rejectPrimary = EtlRejectSnapshotContract.CAPABILITY.equals(context.snapshot.path("capabilityVersion").asText());
         if (!rejectPrimary && !EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
             return Collections.emptyList();
         }
@@ -37,7 +37,7 @@ public class EtlArtifactAccessService {
 
     public Download open(String runId, String artifactId, long actorId, String role) {
         RunArtifactContext context = context(runId, actorId, role);
-        boolean rejectPrimary = EtlRejectSnapshotContract.supports(context.snapshot.path("capabilityVersion").asText());
+        boolean rejectPrimary = EtlRejectSnapshotContract.CAPABILITY.equals(context.snapshot.path("capabilityVersion").asText());
         if (!rejectPrimary && !EtlFileOutputContract.supports(context.snapshot.path("capabilityVersion").asText())) {
             throw unavailable();
         }

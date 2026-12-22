@@ -53,6 +53,8 @@ public interface ValidationExecutor {
         private String destTable;
         /** 主键列名列表 */
         private List<String> primaryKeyColumns;
+        /** 抽样使用目标元数据的原始单键名；未指定时沿用源键名。 */
+        private String destPrimaryKeyColumn;
         /** 抽样数量（仅抽样校验使用） */
         private int sampleSize;
         /** 分片大小（仅主键哈希校验使用） */

@@ -36,6 +36,14 @@ public final class RecordJdbcExecutor {
 
     public ExecutionResult execute(RecordSource source, Connection target, RecordJdbcPlan plan, ExecutionHooks hooks,
                                    JdbcObservations observations) {
+        return execute(source, target, plan, hooks, observations, null);
+    }
+
+    /** Optional independent artifact fence, after EOF/close and final batch, before COMMITTING. */
+    @FunctionalInterface public interface BeforeCommitCheck { void verify() throws Exception; }
+
+    public ExecutionResult execute(RecordSource source, Connection target, RecordJdbcPlan plan, ExecutionHooks hooks,
+                                   JdbcObservations observations, BeforeCommitCheck check) {
         Objects.requireNonNull(observations);
         if (source == null || target == null || plan == null || hooks == null) {
             if (source != null) try { source.close(); } catch (Exception ignored) { }
@@ -107,6 +115,13 @@ public final class RecordJdbcExecutor {
             if (batch != null) batch.checkFailure();
             run.admit();
             if (target.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
+            if (check != null) {
+                // Failure here is pre-commit. No JDBC intent has been requested, even if an
+                // independent artifact has already been published or its ACK was lost.
+                phase = FailureCode.HOOK_FAILED;
+                check.verify();
+                run.admit();
+            }
             phase = FailureCode.COMMIT_ACK_FAILED;
             commitBoundary = true; // An exception/missing ACK does not prove no durable ACK exists.
             ExecutionHooks.CommitDecision decision = hooks.beforeCommit();
@@ -344,7 +359,7 @@ public final class RecordJdbcExecutor {
                 + " FROM " + table.qualifiedName() + " WHERE 1=0")) {
             probe.setQueryTimeout(run.remainingSeconds());
             try (ResultSet metadata = probe.executeQuery()) {
-                JdbcMetadata.result(metadata.getMetaData(), table.columns());
+                JdbcMetadata.result(metadata.getMetaData(), table.columns(), table.dialect());
                 if (metadata.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
             }
             warnings(probe, target);
@@ -360,6 +375,11 @@ public final class RecordJdbcExecutor {
     private static void warnings(Statement statement, Connection target) throws Exception {
         if (statement.getWarnings() != null || target.getWarnings() != null) throw new JdbcProblem(FailureCode.INVALID_VALUE);
     }
+    /** Same safe classification for shared source preflight, before a target transaction exists. */
+    public static FailureCode readFailureCode(Exception failure) {
+        return code(failure, FailureCode.READ_FAILED);
+    }
+
     private static FailureCode code(Exception failure, FailureCode phase) {
         if (failure instanceof JdbcProblem problem) return problem.code;
         if (failure instanceof RecordSource.LimitExceeded limit) return limit.code();

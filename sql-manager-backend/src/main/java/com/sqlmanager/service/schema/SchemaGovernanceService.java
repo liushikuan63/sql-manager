@@ -23,6 +23,7 @@ import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -35,6 +36,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+import static com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers.quoteActual;
+import static com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers.quoteActualTable;
 
 /**
  * Schema Governance Service (P4-B2):
@@ -124,10 +130,13 @@ public class SchemaGovernanceService {
         DataSource dstDs = requireDataSource(req.getTargetDatasourceId());
 
         List<TableMeta> srcTables = loadFullTables(srcDs, req.getSourceSchema());
-        List<TableMeta> dstTables = loadFullTables(dstDs, req.getTargetSchema());
-
         DDLGenerator generator = safeGenerator(dstDs.getDbType());
-        Map<String, Object> diff = computeSchemaDiff(srcTables, dstTables, dstDs.getDbType(), generator);
+        Map<String, Object> diff;
+        try (Connection target = connectionFactory.getConnection(dstDs)) {
+            List<TableMeta> dstTables = loadFullTables(target, dstDs, req.getTargetSchema());
+            diff = computeSchemaDiff(srcTables, dstTables, dstDs.getDbType(), generator, target,
+                    isPostgres(srcDs.getDbType()));
+        }
         diff.put("sourceDatasourceName", srcDs.getName());
         diff.put("targetDatasourceName", dstDs.getName());
         diff.put("sourceSchema", req.getSourceSchema());
@@ -140,8 +149,16 @@ public class SchemaGovernanceService {
      */
     public Map<String, Object> computeSchemaDiff(List<TableMeta> srcTables, List<TableMeta> dstTables,
                                                  String targetDbType, DDLGenerator generator) {
-        Map<String, TableMeta> srcMap = indexByLowerName(srcTables);
-        Map<String, TableMeta> dstMap = indexByLowerName(dstTables);
+        return computeSchemaDiff(srcTables, dstTables, targetDbType, generator, null, isPostgres(targetDbType));
+    }
+
+    private Map<String, Object> computeSchemaDiff(List<TableMeta> srcTables, List<TableMeta> dstTables,
+                                                   String targetDbType, DDLGenerator generator, Connection target,
+                                                   boolean postgresSource) {
+        boolean blocked = false;
+        boolean isPg = isPostgres(targetDbType);
+        Map<String, TableMeta> srcMap = indexTables(srcTables, isPg);
+        Map<String, TableMeta> dstMap = indexTables(dstTables, isPg);
 
         List<Map<String, Object>> tableDiffs = new ArrayList<>();
         List<String> ddlStatements = new ArrayList<>();
@@ -168,7 +185,7 @@ public class SchemaGovernanceService {
             } else {
                 List<Map<String, Object>> colChanges = new ArrayList<>();
                 List<String> alterDdls = new ArrayList<>();
-                diffColumns(src, dst, targetDbType, generator, colChanges, alterDdls);
+                blocked |= diffColumns(src, dst, isPg, isPg && postgresSource, generator, colChanges, alterDdls, target);
                 if (!colChanges.isEmpty()) {
                     modifiedCount++;
                     ddlStatements.addAll(alterDdls);
@@ -197,7 +214,13 @@ public class SchemaGovernanceService {
             }
         }
 
+        // 不下发残缺的批次，也不让单表预览成为绕开阻断的执行清单。
+        if (blocked) {
+            ddlStatements.clear();
+            for (Map<String, Object> table : tableDiffs) table.put("ddl", Collections.emptyList());
+        }
         Map<String, Object> result = new LinkedHashMap<>();
+        result.put("blocked", blocked);
         result.put("targetDbType", targetDbType);
         result.put("addedTableCount", addedCount);
         result.put("droppedTableCount", droppedCount);
@@ -355,28 +378,31 @@ public class SchemaGovernanceService {
         return graph;
     }
 
-    private void diffColumns(TableMeta src, TableMeta dst, String targetDbType, DDLGenerator generator,
-                             List<Map<String, Object>> colChanges, List<String> alterDdls) {
-        Map<String, ColumnMeta> srcCols = indexColumns(src.getColumns());
-        Map<String, ColumnMeta> dstCols = indexColumns(dst.getColumns());
-        String qTable = quote(generator, src.getTableName());
-        boolean isPg = targetDbType != null && targetDbType.toUpperCase(Locale.ROOT).contains("POSTGRES");
+    private boolean diffColumns(TableMeta src, TableMeta dst, boolean isPg, boolean pgTemporal, DDLGenerator generator,
+                                List<Map<String, Object>> colChanges, List<String> alterDdls, Connection target) {
+        Map<String, ColumnMeta> srcCols = indexColumns(src.getColumns(), isPg);
+        Map<String, ColumnMeta> dstCols = indexColumns(dst.getColumns(), isPg);
+        String qTable = isPg ? quoteActualTable(dst.getSchemaName(), dst.getTableName(), "POSTGRESQL")
+                : quote(generator, src.getTableName());
+        Map<String, Map<String, Object>> toValidate = new LinkedHashMap<>();
 
         for (Map.Entry<String, ColumnMeta> e : srcCols.entrySet()) {
             ColumnMeta sc = e.getValue();
             ColumnMeta dc = dstCols.get(e.getKey());
+            String sType = diffColumnType(sc, pgTemporal);
             if (dc == null) {
                 Map<String, Object> ch = new LinkedHashMap<>();
                 ch.put("columnName", sc.getColumnName());
                 ch.put("changeType", "ADDED");
-                ch.put("afterType", formatColType(sc));
+                ch.put("afterType", sType);
                 colChanges.add(ch);
                 alterDdls.add("ALTER TABLE " + qTable + " ADD COLUMN " + quote(generator, sc.getColumnName())
-                        + " " + formatColType(sc) + (sc.isNullable() ? "" : " NOT NULL") + ";");
+                        + " " + sType + (sc.isNullable() ? "" : " NOT NULL") + ";");
             } else {
-                String sType = formatColType(sc);
-                String dType = formatColType(dc);
-                if (!sType.equalsIgnoreCase(dType) || sc.isNullable() != dc.isNullable()) {
+                String dType = diffColumnType(dc, pgTemporal);
+                boolean typeChanged = !sType.equalsIgnoreCase(dType);
+                boolean nullabilityChanged = sc.isNullable() != dc.isNullable();
+                if (typeChanged || nullabilityChanged) {
                     Map<String, Object> ch = new LinkedHashMap<>();
                     ch.put("columnName", sc.getColumnName());
                     ch.put("changeType", "MODIFIED");
@@ -384,8 +410,19 @@ public class SchemaGovernanceService {
                     ch.put("afterType", sType + (sc.isNullable() ? " NULL" : " NOT NULL"));
                     colChanges.add(ch);
                     if (isPg) {
-                        alterDdls.add("ALTER TABLE " + qTable + " ALTER COLUMN " + quote(generator, sc.getColumnName())
-                                + " TYPE " + sType + ";");
+                        String alter = "ALTER COLUMN " + quoteActual(dc.getColumnName(), "POSTGRESQL");
+                        List<String> actions = new ArrayList<>();
+                        ch.put("lockMode", "ACCESS EXCLUSIVE");
+                        ch.put("columnName", dc.getColumnName());
+                        if (typeChanged) actions.add(alter + " TYPE " + sType);
+                        if (nullabilityChanged) {
+                            String action = sc.isNullable() ? "DROP NOT NULL" : "SET NOT NULL";
+                            ch.put("nullabilityAction", action);
+                            actions.add(alter + " " + action);
+                            if (!sc.isNullable()) toValidate.put(dc.getColumnName(), ch);
+                        }
+                        // 同一列的两种动作分开生成、单语句提交；预检后若出现 NULL，由 PG 原子拒绝。
+                        alterDdls.add("ALTER TABLE " + qTable + " " + String.join(", ", actions) + ";");
                     } else {
                         alterDdls.add("ALTER TABLE " + qTable + " MODIFY COLUMN " + quote(generator, sc.getColumnName())
                                 + " " + sType + (sc.isNullable() ? " NULL" : " NOT NULL") + ";");
@@ -399,28 +436,59 @@ public class SchemaGovernanceService {
                 Map<String, Object> ch = new LinkedHashMap<>();
                 ch.put("columnName", dc.getColumnName());
                 ch.put("changeType", "DROPPED");
-                ch.put("beforeType", formatColType(dc));
+                ch.put("beforeType", diffColumnType(dc, pgTemporal));
                 colChanges.add(ch);
                 alterDdls.add("-- REVIEW BEFORE EXECUTE: ALTER TABLE " + qTable
                         + " DROP COLUMN " + quote(generator, dc.getColumnName()) + ";");
             }
         }
+        return target != null && !toValidate.isEmpty() && hasNullBlockers(target, qTable, toValidate);
+    }
+
+    /** 每张表只扫描一次；数量仅用于预览，执行仍由 SET NOT NULL 校验，不推断默认值或回填。 */
+    private static boolean hasNullBlockers(Connection target, String table, Map<String, Map<String, Object>> columns) {
+        List<String> counts = new ArrayList<>();
+        for (String name : columns.keySet()) counts.add("COUNT(*) - COUNT(" + quoteActual(name, "POSTGRESQL") + ")");
+        try (Statement stmt = target.createStatement()) {
+            stmt.setQueryTimeout(60);
+            try (ResultSet rs = stmt.executeQuery("SELECT " + String.join(", ", counts) + " FROM " + table)) {
+                if (!rs.next()) throw new SQLException("NULL_COUNT_UNAVAILABLE");
+                int i = 0;
+                boolean blocked = false;
+                for (Map<String, Object> change : columns.values()) {
+                    long count = rs.getLong(++i);
+                    if (rs.wasNull()) throw new SQLException("NULL_COUNT_UNAVAILABLE");
+                    change.put("nullCount", count);
+                    if (count > 0) {
+                        change.put("blockedReason", "NULL_BACKFILL_REQUIRED");
+                        blocked = true;
+                    }
+                }
+                return blocked;
+            }
+        } catch (SQLException unavailable) {
+            for (Map<String, Object> change : columns.values()) {
+                change.remove("nullCount");
+                change.put("blockedReason", "NULL_COUNT_UNAVAILABLE");
+            }
+            return true;
+        }
     }
 
     private List<TableMeta> loadFullTables(DataSource ds, String schemaName) throws Exception {
+        try (Connection conn = connectionFactory.getConnection(ds)) {
+            return loadFullTables(conn, ds, schemaName);
+        }
+    }
+
+    private List<TableMeta> loadFullTables(Connection conn, DataSource ds, String schemaName) throws Exception {
         MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
         List<TableMeta> result = new ArrayList<>();
-        try (Connection conn = connectionFactory.getConnection(ds)) {
-            String effectiveSchema = (schemaName == null || schemaName.trim().isEmpty())
-                    ? ds.getDbName()
-                    : schemaName.trim();
-            List<TableMeta> summaries = extractor.extractTables(conn, effectiveSchema);
-            for (TableMeta t : summaries) {
-                TableMeta full = extractor.extractFullTable(conn, effectiveSchema, t.getTableName());
-                if (full != null) {
-                    result.add(full);
-                }
-            }
+        String effectiveSchema = (schemaName == null || schemaName.trim().isEmpty()) ? ds.getDbName() : schemaName.trim();
+        List<TableMeta> summaries = extractor.extractTables(conn, effectiveSchema);
+        for (TableMeta t : summaries) {
+            TableMeta full = extractor.extractFullTable(conn, effectiveSchema, t.getTableName());
+            if (full != null) result.add(full);
         }
         return result;
     }
@@ -435,6 +503,13 @@ public class SchemaGovernanceService {
         }
         String normalizedSchema = schemaName == null ? "" : schemaName.trim();
         Map<String, Object> map = inspectDdlStatements(statements);
+        // 只在风险匹配时查询方言，保留离线预检；未知数据源按可能为 PG 处理。
+        if (Boolean.TRUE.equals(map.get("temporalPrecisionReview")) && datasourceId != null && dataSourceMapper != null) {
+            DataSource target = dataSourceMapper.selectById(datasourceId);
+            if (target != null && target.getDbType() != null && !isPostgres(target.getDbType())) {
+                map = inspectDdlStatements(statements, false);
+            }
+        }
         String statementsHash = sha256Hex(String.valueOf(datasourceId) + "|" + normalizedSchema + "|"
                 + String.join("\n;\n", statements));
         String confirmToken = UUID.randomUUID().toString();
@@ -464,7 +539,8 @@ public class SchemaGovernanceService {
             throw new IllegalArgumentException("statements is required");
         }
         String normalizedSchema = schemaName == null ? "" : schemaName.trim();
-        Map<String, Object> inspection = inspectDdlStatements(statements);
+        DataSource targetDs = requireDataSource(datasourceId);
+        Map<String, Object> inspection = inspectDdlStatements(statements, isPostgres(targetDs.getDbType()));
         boolean destructive = Boolean.TRUE.equals(inspection.get("destructive"));
         if (destructive && !confirmDestructive) {
             throw new IllegalArgumentException("DESTRUCTIVE_DDL_CONFIRM_REQUIRED");
@@ -488,14 +564,12 @@ public class SchemaGovernanceService {
             pendingTokens.remove(confirmToken.trim());
         }
 
-        DataSource targetDs = requireDataSource(datasourceId);
-
         // 1. Capture pre-execution schema baseline snapshot
         List<TableMeta> preSnapshot;
         try {
             preSnapshot = loadFullTables(targetDs, normalizedSchema);
         } catch (Exception ex) {
-            log.warn("Pre-DDL metadata snapshot fell back to empty table list: {}", ex.getMessage());
+            log.warn("Pre-DDL metadata snapshot fell back to empty table list: {}", ex.getClass().getSimpleName());
             preSnapshot = Collections.emptyList();
         }
         String baselineId = UUID.randomUUID().toString();
@@ -523,10 +597,11 @@ public class SchemaGovernanceService {
                     executedCount++;
                     executedStatements.add(sql);
                 } catch (Exception ex) {
+                    String reason = ex instanceof SQLException && "23502".equals(((SQLException) ex).getSQLState())
+                            ? "NULL_BACKFILL_REQUIRED" : "DDL_EXECUTION_FAILED";
                     recordDdlAudit(operatorId, datasourceId, normalizedSchema, baselineId,
-                            executedCount, statements.size(), destructive, "FAILED: " + ex.getMessage());
-                    throw new IllegalStateException("DDL_EXECUTION_FAILED at statement #" + (i + 1)
-                            + " (" + sql + "): " + ex.getMessage(), ex);
+                            executedCount, statements.size(), destructive, "FAILED: " + reason);
+                    throw new IllegalStateException(reason + " at statement #" + (i + 1), ex);
                 }
             }
         }
@@ -599,19 +674,43 @@ public class SchemaGovernanceService {
             "\\b(DROP\\s+(TABLE|DATABASE|SCHEMA|VIEW|INDEX|COLUMN)|TRUNCATE\\s+(TABLE\\s+)?\\S+|ALTER\\s+TABLE\\s+\\S+\\s+DROP\\b|DELETE\\s+FROM\\b)",
             java.util.regex.Pattern.CASE_INSENSITIVE);
 
+    // 预检和执行收到的是 DDL 而非原始列元数据。无法推断原精度，目标小于 6 时一律先核对舍入风险。
+    private static final Pattern PG_TEMPORAL_REVIEW = Pattern.compile(
+            "\\bTYPE\\s+(?:PG_CATALOG\\s*\\.\\s*)?TIME(?:STAMP)?(?:TZ)?\\s*\\(\\s*0*[0-5]\\s*\\)");
+
     public static Map<String, Object> inspectDdlStatements(List<String> statements) {
+        return inspectDdlStatements(statements, true);
+    }
+
+    private static Map<String, Object> inspectDdlStatements(List<String> statements, boolean postgres) {
         List<String> warnings = new ArrayList<>();
-        boolean destructive = false;
+        boolean temporalReview = false;
+        boolean otherDestructive = false;
         for (String sql : statements) {
             String normalized = sql == null ? "" : sql.replaceAll("\\s+", " ").trim();
+            String upper = normalized.toUpperCase(Locale.ROOT);
+            if (upper.contains("ALTER COLUMN ") && upper.contains("SET NOT NULL")) {
+                warnings.add("SET NOT NULL: ACCESS EXCLUSIVE; validate existing NULLs; separate backfill required if present");
+            } else if (upper.contains("ALTER COLUMN ") && upper.contains("DROP NOT NULL")) {
+                warnings.add("DROP NOT NULL: ACCESS EXCLUSIVE; allows future NULLs");
+            }
+            if (postgres && upper.contains("ALTER ") && PG_TEMPORAL_REVIEW.matcher(upper).find()) {
+                temporalReview = true;
+                warnings.add("PG_TEMPORAL_PRECISION_REVIEW: reducing fractional seconds can round existing values; "
+                        + "increasing precision later cannot restore them");
+            }
             if (DESTRUCTIVE_DDL_PATTERN.matcher(normalized).find()) {
-                destructive = true;
+                otherDestructive = true;
                 warnings.add("DESTRUCTIVE_DDL: " + sql);
             }
         }
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("statementCount", statements.size());
-        map.put("destructive", destructive);
+        map.put("destructive", temporalReview || otherDestructive);
+        if (temporalReview) {
+            map.put("temporalPrecisionReview", true);
+            if (otherDestructive) map.put("otherDestructive", true);
+        }
         map.put("warnings", warnings);
         map.put("statements", statements);
         return map;
@@ -688,24 +787,29 @@ public class SchemaGovernanceService {
         }
     }
 
-    private static Map<String, TableMeta> indexByLowerName(List<TableMeta> tables) {
+    // PG 的 JDBC 元数据已是物理名称；再次折叠会让 "Qty" 和 qty 互相覆盖。
+    private static String identifierKey(String name, boolean isPg) {
+        return isPg ? name : name.toLowerCase(Locale.ROOT);
+    }
+
+    private static Map<String, TableMeta> indexTables(List<TableMeta> tables, boolean isPg) {
         Map<String, TableMeta> map = new LinkedHashMap<>();
         if (tables != null) {
             for (TableMeta t : tables) {
                 if (t != null && t.getTableName() != null) {
-                    map.put(t.getTableName().toLowerCase(Locale.ROOT), t);
+                    map.put(identifierKey(t.getTableName(), isPg), t);
                 }
             }
         }
         return map;
     }
 
-    private static Map<String, ColumnMeta> indexColumns(List<ColumnMeta> cols) {
+    private static Map<String, ColumnMeta> indexColumns(List<ColumnMeta> cols, boolean isPg) {
         Map<String, ColumnMeta> map = new LinkedHashMap<>();
         if (cols != null) {
             for (ColumnMeta c : cols) {
                 if (c != null && c.getColumnName() != null) {
-                    map.put(c.getColumnName().toLowerCase(Locale.ROOT), c);
+                    map.put(identifierKey(c.getColumnName(), isPg), c);
                 }
             }
         }
@@ -714,6 +818,29 @@ public class SchemaGovernanceService {
 
     private static String quote(DDLGenerator generator, String ident) {
         return generator != null ? generator.quoteIdentifier(ident) : "\"" + ident + "\"";
+    }
+
+    private static boolean isPostgres(String dbType) {
+        return dbType != null && dbType.toUpperCase(Locale.ROOT).contains("POSTGRES");
+    }
+
+    private static final Pattern PG_TEMPORAL_TYPE = Pattern.compile(
+            "(time(?:stamp)?)(tz)?(?:\\s*\\(\\s*([0-6])\\s*\\))?(?:\\s+(with|without)\\s+time\\s+zone)?",
+            Pattern.CASE_INSENSITIVE);
+
+    /** PG 的默认时间精度为 6；0 是有效声明，不能当作缺失。时区修饰符放在精度之后。 */
+    private static String diffColumnType(ColumnMeta column, boolean pgTemporal) {
+        if (pgTemporal && column.getOriginalTypeName() != null) {
+            Matcher type = PG_TEMPORAL_TYPE.matcher(column.getOriginalTypeName().trim());
+            if (type.matches()) {
+                Integer scale = type.group(3) == null ? column.getScale() : Integer.valueOf(type.group(3));
+                int digits = scale == null ? 6 : scale;
+                if (digits < 0 || digits > 6) throw new IllegalArgumentException("PG_TEMPORAL_PRECISION_OUT_OF_RANGE");
+                boolean zoned = type.group(2) != null || "with".equalsIgnoreCase(type.group(4));
+                return type.group(1).toLowerCase(Locale.ROOT) + "(" + digits + ")" + (zoned ? " with time zone" : "");
+            }
+        }
+        return formatColType(column);
     }
 
     private static String formatColType(ColumnMeta c) {

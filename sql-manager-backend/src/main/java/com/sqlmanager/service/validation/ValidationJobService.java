@@ -266,10 +266,20 @@ public class ValidationJobService {
         }
         context.setPrimaryKeyColumns(new ArrayList<>(source.getPrimaryKey().getColumnNames()));
         if (job.request.checkType == 3) {
+            // Metadata may have resolved an omitted schema, and the two physical key names
+            // need not have identical case. Never infer the target key from the source spelling.
+            if (source.getSchemaName() != null) context.setSrcSchema(source.getSchemaName());
+            if (target.getSchemaName() != null) context.setDestSchema(target.getSchemaName());
+            if (source.getTableName() != null) context.setSrcTable(source.getTableName());
+            if (target.getTableName() != null) context.setDestTable(target.getTableName());
+            context.setDestPrimaryKeyColumn(target.getPrimaryKey().getColumnNames().get(0));
             if (source.getColumns() == null || target.getColumns() == null) throw new ValidationScopeException("validation.unsupportedColumns");
-            for (ColumnMeta column : source.getColumns()) {
-                ColumnMeta destination = target.getColumns().stream().filter(c -> c.getColumnName().equalsIgnoreCase(column.getColumnName())).findFirst().orElse(null);
-                if (destination == null || unsupportedValue(column.getJdbcType()) || unsupportedValue(destination.getJdbcType()))
+            int[] indexes = SamplingValidator.targetColumnIndexes(context,
+                    source.getColumns().stream().map(ColumnMeta::getColumnName).toArray(String[]::new),
+                    target.getColumns().stream().map(ColumnMeta::getColumnName).toArray(String[]::new));
+            for (int i = 0; i < indexes.length; i++) {
+                if (unsupportedValue(source.getColumns().get(i).getJdbcType())
+                        || unsupportedValue(target.getColumns().get(indexes[i]).getJdbcType()))
                     throw new ValidationScopeException("validation.unsupportedColumns");
             }
         }

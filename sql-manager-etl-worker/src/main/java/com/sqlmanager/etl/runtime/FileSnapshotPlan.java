@@ -60,7 +60,7 @@ final class FileSnapshotPlan {
     static FileSnapshotPlan parse(JsonNode snapshot) throws IOException {
         try {
             String capability = WorkerJson.text(snapshot, "capabilityVersion", 64, false);
-            if (ChainSnapshotSupport.fileChain(capability)) return parseChain(snapshot);
+            if (ChainSnapshotSupport.fileChain(capability)) return parseChain(snapshot, null);
             return parseFile(snapshot);
         } catch (IllegalArgumentException | ArithmeticException | NullPointerException failure) {
             throw WorkerJson.invalid();
@@ -88,10 +88,10 @@ final class FileSnapshotPlan {
         ArrayNode mappings = WorkerJson.array(plan, "mappings", 1, 256);
         if (!mappings.equals(nodes.get("MAP").get("config").get("mappings"))) throw WorkerJson.invalid();
         return finish(snapshot, source, fields, fields, sink, mappings, WorkerJson.object(plan, "budgets"),
-                WorkerJson.object(sinkNode, "config"), null);
+                WorkerJson.object(sinkNode, "config"), null, null);
     }
 
-    private static FileSnapshotPlan parseChain(JsonNode snapshot) throws IOException {
+    static FileSnapshotPlan parseChain(JsonNode snapshot, RejectFileOutputSnapshotPlan.AcceptedRows accepted) throws IOException {
         ChainSnapshotSupport.Graph graph = ChainSnapshotSupport.graph(snapshot, "FILE_SOURCE");
         JsonNode fileNode = graph.source();
         JsonNode sinkNode = graph.sink();
@@ -109,15 +109,15 @@ final class FileSnapshotPlan {
         TransformChain transform = ChainSnapshotSupport.transform(graph, plan, WorkerJson.array(source, "fields", 1, 256));
         ArrayNode mappings = WorkerJson.array(plan, "mappings", 1, 256);
         return finish(snapshot, source, sourceFields, transform.outputSpecs(), sink, mappings,
-                WorkerJson.object(plan, "budgets"), sinkConfig, transform);
+                WorkerJson.object(plan, "budgets"), sinkConfig, transform, accepted);
     }
 
     private static FileSnapshotPlan finish(JsonNode snapshot, JsonNode source, List<FieldSpec> sourceFields,
                                            List<FieldSpec> outputFields, SnapshotPlan.FrozenTable sink,
                                            ArrayNode mappings, JsonNode budget, JsonNode sinkConfig,
-                                           TransformChain transform) throws IOException {
-        List<JdbcBatchPlan.Mapping> converted = RecordSnapshotSupport.mappings(outputFields, sink, mappings);
-        JdbcBudgets budgets = RecordSnapshotSupport.budgets(budget, sink, sinkConfig);
+                                           TransformChain transform, RejectFileOutputSnapshotPlan.AcceptedRows accepted) throws IOException {
+        List<JdbcBatchPlan.Mapping> converted = RecordSnapshotSupport.mappings(outputFields, sink, mappings, accepted);
+        JdbcBudgets budgets = RecordSnapshotSupport.budgets(budget, sink, sinkConfig, converted);
         JsonNode connection = WorkerJson.array(snapshot, "connections", 1, 1).get(0);
         WorkerJson.fields(connection, "id", "configurationHash", "credentialRef");
         if (WorkerJson.integer(connection, "id", 1, Long.MAX_VALUE) != sink.connectionId
@@ -260,7 +260,7 @@ final class FileSnapshotPlan {
                     }
                 }
                 case "JDBC_SINK" -> {
-                    WorkerJson.allowed(config, "dataSourceId", "dataSourceRef", "schema", "table", "writeMode", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
+                    JdbcSinkContract.configFields(config, false);
                     WorkerJson.bindingId(config);
                     WorkerJson.identifier(config, "schema", true);
                     WorkerJson.identifier(config, "table", false);

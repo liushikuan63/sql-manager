@@ -229,6 +229,10 @@ public class ManagementDatabaseConfiguration {
                                 observed = ManagementSchemaV8Migrator.SCHEMA_V8;
                             }
                         }
+                    } else if (observed != null && observed >= ManagementSchemaV8Migrator.SCHEMA_V8) {
+                        // A normal restart must verify the installed chain even with all migrations off.
+                        // Only an explicitly enabled migration may create genesis or write migration state.
+                        new ManagementSchemaV8Backfill(dataSource).verifyAuditChainReadOnly();
                     }
                     if ((schema9MigrationEnabled || schema10MigrationEnabled || runV11) && observed != null) {
                         new ManagementSchemaV9Migrator(dataSource, platform).migrate(observed);

@@ -19,6 +19,7 @@ import com.sqlmanager.service.etl.EtlEnvironmentBinding;
 import com.sqlmanager.service.etl.EtlEnvironmentProvider;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.mapper.DataSourceMapper;
+import com.sqlmanager.service.etl.EtlTargetTableService;
 import com.sqlmanager.service.etl.EtlParameterContract;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
@@ -44,6 +45,10 @@ public class EtlFlowController {
     private final RuntimeExecutionGate gate;
     private final EtlEnvironmentProvider environments;
     private final DataSourceMapper dataSources;
+    private EtlTargetTableService targetTables;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTargetTables(EtlTargetTableService targetTables) { this.targetTables = targetTables; }
 
     public EtlFlowController(EtlFlowStore store, EtlJdbcCompiler compiler, RuntimeExecutionGate gate,
                              EtlEnvironmentProvider environments, DataSourceMapper dataSources) {
@@ -172,6 +177,38 @@ public class EtlFlowController {
         response.put("binding", binding);
         response.put("bindingHash", EtlEnvironmentBinding.hash(binding));
         return Result.success(response);
+    }
+
+    @RequireRoles({"ADMIN", "DBA"})
+    @PostMapping(value = "/flows/{flowId}/target-table/preview", consumes = "application/json")
+    public Result<?> previewTargetTable(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode input = body(request);
+        EtlGraphContract.fields(input, "expectedRevision", "environmentCode", "nodeId");
+        String environment = targetEnvironment(input);
+        return Result.success(targetTables.preview(actor(request), flowId, revision(input), environment,
+                EtlGraphContract.text(input, "nodeId", 128, false)));
+    }
+
+    @RequireRoles({"ADMIN", "DBA"})
+    @PostMapping(value = "/flows/{flowId}/target-table/create", consumes = "application/json")
+    public Result<?> createTargetTable(@PathVariable String flowId, HttpServletRequest request) throws IOException {
+        gate.assertReady();
+        ObjectNode input = body(request);
+        EtlGraphContract.fields(input, "expectedRevision", "environmentCode", "nodeId", "planHash", "confirm");
+        String environment = targetEnvironment(input);
+        String plan = EtlGraphContract.text(input, "planHash", 64, false);
+        if (!input.path("confirm").isBoolean() || !input.get("confirm").booleanValue() || !plan.matches("[0-9a-f]{64}")) {
+            throw new EtlFlowException("ETL_TABLE_CREATION_INVALID", 422);
+        }
+        return Result.success(targetTables.create(actor(request), flowId, revision(input), environment,
+                EtlGraphContract.text(input, "nodeId", 128, false), plan, key(request)));
+    }
+
+    private String targetEnvironment(ObjectNode input) {
+        String code = EtlGraphContract.text(input, "environmentCode", 64, false);
+        requireEnvironment(input, environments.current());
+        return code;
     }
 
     @PostMapping(value = "/flows/{flowId}/publish", consumes = "application/json")

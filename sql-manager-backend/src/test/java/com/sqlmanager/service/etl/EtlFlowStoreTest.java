@@ -14,6 +14,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -1293,6 +1294,14 @@ class EtlFlowStoreTest {
             assertEquals("FAILED", summary.path("status").asText());
             assertEquals("WRITE_FAILED", summary.path("code").asText());
             assertEquals("PARTIALLY_COMMITTED", summary.path("targetState").asText());
+            JsonNode receipts = json.valueToTree(store.getRunDetails(run).get("sinkReceipts"));
+            assertEquals(2, receipts.size());
+            assertEquals("COMMITTED", receipts.at("/0/status").asText());
+            assertEquals(1L, receipts.at("/0/batchedRows").asLong(-1L));
+            assertEquals("FAILED", receipts.at("/1/status").asText());
+            assertEquals("ROLLED_BACK", receipts.at("/1/targetState").asText());
+            assertEquals(0L, receipts.at("/1/batchedRows").asLong(-1L));
+            assertFalse(store.getRunFacts(run).containsKey("writtenRows"));
 
             // PARTIALLY_COMMITTED is absorbing: no settlement and no rewrite is available.
             assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "PARTIALLY_COMMITTED", "SUCCEEDED", COMMIT_CONFIRMED));
@@ -1342,8 +1351,148 @@ class EtlFlowStoreTest {
         session.interrupted();
         assertEquals("COMMIT_OUTCOME_UNKNOWN", store.getRun(run).get("status"));
         assertEquals(2, count("t_etl_target_lock"), "An unknown outcome never releases a reservation");
+        JsonNode receipts = json.valueToTree(store.getRunDetails(run).get("sinkReceipts"));
+        assertEquals(2, receipts.size());
+        assertEquals("write_a", receipts.at("/0/nodeId").asText());
+        assertEquals("COMMITTED", receipts.at("/0/status").asText());
+        assertEquals("COMMITTED", receipts.at("/0/targetState").asText());
+        assertEquals("write_b", receipts.at("/1/nodeId").asText());
+        assertEquals("UNKNOWN", receipts.at("/1/status").asText());
+        assertEquals("UNKNOWN", receipts.at("/1/targetState").asText());
+        for (JsonNode receipt : receipts) {
+            assertFalse(receipt.hasNonNull("readRows"));
+            assertFalse(receipt.hasNonNull("batchedRows"));
+            assertFalse(receipt.has("targetKey"));
+            assertFalse(receipt.has("sinkJson"));
+        }
+        assertEquals(0, count("t_etl_run_result"));
+        assertEquals(1, count("t_etl_run_sink_result"));
+        assertEquals(2, count("t_etl_target_lock"));
         // A missing commit prefix can never be described as a partial commit.
         assertCode("ETL_ILLEGAL_TRANSITION", 409, () -> store.transitionRun(run, 2L, "COMMIT_OUTCOME_UNKNOWN", "PARTIALLY_COMMITTED", NONE));
+    }
+
+    @Test
+    void multiSinkDetailsDoNotMixCommitOnlyHeaderAndConcurrentResult() throws Exception {
+        ObjectNode frozen = multiSinkSnapshot();
+        String flow = createMulti();
+        String version = id(store.publish(7L, flow, 1L, "publish-race", ignored -> frozen));
+        String run = id(store.createRun(7L, flow, version, "run-race", () -> { }));
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        store.transitionRun(run, 1, "QUEUED", "STARTING", NONE);
+        store.transitionRun(run, 2, "STARTING", "RUNNING", NONE);
+        store.transitionRun(run, 2, "RUNNING", "COMMITTING", NONE);
+        store.recordSinkCommit(run, 2L, hash, "write_a", 1);
+        store.recordSinkCommit(run, 2L, hash, "write_b", 2);
+        store.transitionRun(run, 2, "COMMITTING", "SUCCEEDED", COMMIT_CONFIRMED);
+        ObjectNode summary = json.createObjectNode().put("status", "SUCCEEDED").put("code", "NONE")
+                .put("targetState", "COMMITTED").put("readRows", 2).put("batchedRows", 2)
+                .put("valueBytes", 16).put("elapsedMillis", 9);
+        ArrayNode section = sinkSection();
+        section.set(1, ((ObjectNode) section.get(0)).deepCopy().put("nodeId", "write_b"));
+        AtomicInteger intercepted = new AtomicInteger();
+        JdbcTemplate delayed = new JdbcTemplate(jdbc.getDataSource()) {
+            @Override public <T> List<T> query(String sql, RowMapper<T> mapper, Object... args) {
+                if (sql.contains("sink_json FROM t_etl_run_sink_result ") && intercepted.getAndIncrement() == 0) {
+                    // REQUIRES_NEW suspends the reader and commits the entire RESULT on a separate connection.
+                    store.recordMultiSinkResultObservation(run, 2L, hash, summary, null, section);
+                }
+                return super.query(sql, mapper, args);
+            }
+        };
+        EtlFlowStore reading = new EtlFlowStore(delayed, new DataSourceTransactionManager(jdbc.getDataSource()), json);
+        JsonNode before = json.valueToTree(reading.getRunDetails(run));
+        assertEquals(1, intercepted.get());
+        assertFalse(before.hasNonNull("resultSummary"));
+        JsonNode after = json.valueToTree(store.getRunDetails(run));
+        assertEquals(2, after.at("/resultSummary/batchedRows").asInt(-1));
+        for (int i = 0; i < 2; i++) {
+            String path = "/sinkReceipts/" + i;
+            assertEquals("COMMITTED", before.at(path + "/status").asText());
+            assertFalse(before.at(path).hasNonNull("readRows"));
+            assertFalse(before.at(path).hasNonNull("batchedRows"));
+            assertEquals("COMMITTED", after.at(path + "/status").asText());
+            assertEquals(1L, after.at(path + "/readRows").asLong(-1L));
+            assertEquals(1L, after.at(path + "/batchedRows").asLong(-1L));
+        }
+        // A damaged frozen plan is not evidence that multiple endpoints made comparison inapplicable.
+        assertEquals(hash, jdbc.queryForObject("SELECT snapshot_hash FROM t_etl_flow_version WHERE id=?", String.class, version));
+        assertEquals(1, jdbc.update("UPDATE t_etl_flow_version SET snapshot_json=? WHERE id=? AND snapshot_hash=?",
+                "{}", version, hash));
+        assertCode("ETL_SNAPSHOT_CORRUPT", 503, () -> store.getRunDetails(run));
+        assertCode("ETL_SNAPSHOT_CORRUPT", 503, () -> new EtlReconcileService(jdbc, null, null, store, json).reconcileRun(run));
+        assertEquals("SUCCEEDED", store.getRun(run).get("status"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"targetKey", "generation", "hash", "nodeId", "order", "status", "code", "targetState",
+            "read", "batched", "bytes", "elapsed", "raw", "duplicateField", "aggregate", "orphan"})
+    void multiSinkReceiptsDiscardUntrustedFactsWithoutTouchingCoordination(String bad) throws Exception {
+        ObjectNode frozen = multiSinkSnapshot();
+        String flow = createMulti();
+        String version = id(store.publish(7L, flow, 1L, "publish-corrupt", ignored -> frozen));
+        String run = id(store.createRun(7L, flow, version, "run-corrupt", () -> { }));
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        store.transitionRun(run, 1L, "QUEUED", "STARTING", NONE);
+        store.transitionRun(run, 2L, "STARTING", "RUNNING", NONE);
+        store.transitionRun(run, 2L, "RUNNING", "COMMITTING", NONE);
+        store.recordSinkCommit(run, 2L, hash, "write_a", 1);
+        store.recordSinkCommit(run, 2L, hash, "write_b", 2);
+        store.transitionRun(run, 2L, "COMMITTING", "SUCCEEDED", COMMIT_CONFIRMED);
+        ObjectNode summary = json.createObjectNode().put("status", "SUCCEEDED").put("code", "NONE")
+                .put("targetState", "COMMITTED").put("readRows", 2).put("batchedRows", 2)
+                .put("valueBytes", 16).put("elapsedMillis", 9);
+        ArrayNode section = sinkSection();
+        section.set(1, ((ObjectNode) section.get(0)).deepCopy().put("nodeId", "write_b"));
+        store.recordMultiSinkResultObservation(run, 2L, hash, summary, null, section);
+        assertEquals(2L, store.getRunFacts(run).get("writtenRows"));
+        assertEquals(2, count("t_etl_run_sink_result"));
+        assertEquals("write_b", jdbc.queryForObject("SELECT node_id FROM t_etl_run_sink_result WHERE run_id=? AND commit_order=2", String.class, run));
+        String change;
+        Object value;
+        switch (bad) {
+            case "targetKey": change = "target_key"; value = TARGET; break;
+            case "generation": change = "execution_generation"; value = 1; break;
+            case "hash": change = "snapshot_hash"; value = repeat('f', 64); break;
+            case "nodeId": change = "node_id"; value = "intruder"; break;
+            case "order": change = "commit_order"; value = 1; break;
+            case "status": change = "status"; value = "FAILED"; break;
+            case "code": change = "code"; value = "WRITE_FAILED"; break;
+            case "targetState": change = "target_state"; value = "UNKNOWN"; break;
+            case "read": change = "read_rows"; value = null; break;
+            case "batched": change = "batched_rows"; value = -1; break;
+            case "bytes": change = "value_bytes"; value = 9; break;
+            case "elapsed": change = "elapsed_millis"; value = 99; break;
+            case "raw": change = "sink_json"; value = "{not a receipt"; break;
+            case "duplicateField": change = "sink_json"; value = "{\"readRows\":2," + section.get(1).toString().substring(1); break;
+            case "aggregate":
+                change = null;
+                value = summary.put("readRows", 3).put("batchedRows", 3).toString();
+                assertEquals(1, jdbc.update("UPDATE t_etl_run_result SET summary_json=? WHERE id=?", value, run));
+                break;
+            case "orphan":
+                change = null;
+                value = null;
+                assertEquals(1, jdbc.update("DELETE FROM t_etl_run_result WHERE id=?", run));
+                break;
+            default: throw new AssertionError(bad);
+        }
+        if (change != null) assertEquals(1, jdbc.update("UPDATE t_etl_run_sink_result SET " + change
+                + "=? WHERE run_id=? AND node_id='write_b'", value, run));
+        JsonNode view = json.valueToTree(store.getRunDetails(run).get("sinkReceipts"));
+        assertEquals(2, view.size());
+        assertEquals("write_b", view.at("/1/nodeId").asText());
+        assertEquals(2, view.at("/1/commitOrder").asInt());
+        assertEquals("UNKNOWN", view.at("/1/status").asText());
+        assertEquals("UNKNOWN", view.at("/1/targetState").asText());
+        assertFalse(view.get(1).hasNonNull("readRows"));
+        assertFalse(view.get(1).hasNonNull("batchedRows"));
+        assertFalse(view.toString().contains("intruder"));
+        assertFalse(store.getRunFacts(run).containsKey("writtenRows"));
+        assertFalse(store.getRun(run).containsKey("sinkReceipts"));
+        assertEquals("SUCCEEDED", store.getRun(run).get("status"));
+        assertEquals(2, count("t_etl_run_sink_result"));
+        assertEquals(0, count("t_etl_target_lock"));
     }
 
     private ObjectNode frame(String run, String hash, String type, long sequence, String sinkNodeId) {
