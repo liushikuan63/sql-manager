@@ -22,6 +22,13 @@ map $http_upgrade $connection_upgrade {
     ''      close;
 }
 
+# Only raw binary POSTs and bodyless CORS preflights may use the upload location.
+map "$request_method:$http_content_type:$content_length:$http_transfer_encoding" $etl_upload_allowed {
+    default 0;
+    ~*^POST:application/octet-stream:[0-9]*:(?:chunked)?$ 1;
+    ~^OPTIONS::0?:$ 1;
+}
+
 server {
     listen 443 ssl http2;
     server_name sql.example.internal;
@@ -35,6 +42,40 @@ server {
 
     location /sql-manager/ {
         try_files $uri $uri/ /sql-manager/index.html;
+    }
+
+    location = /sql-manager/api/etl/files {
+        if ($etl_upload_allowed = 0) { return 415; }
+        client_max_body_size 64m;
+        client_body_timeout 120s;
+        # Buffer before dispatch so slow or truncated uploads never start a partial write.
+        proxy_request_buffering on;
+        proxy_send_timeout 120s;
+        proxy_read_timeout 150s;
+        proxy_next_upstream off;
+        proxy_intercept_errors off;
+        error_page 413 = @etl_too_large;
+        error_page 408 = @etl_read_timeout;
+        error_page 504 = @etl_upstream_timeout;
+        proxy_pass http://127.0.0.1:9080;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+
+    # Application errors (including 413/408) pass through unchanged.
+    location @etl_too_large {
+        default_type application/json;
+        return 413 '{"code":413,"messageKey":"dfDeploy.proxyTooLarge"}';
+    }
+    location @etl_read_timeout {
+        default_type application/json;
+        return 408 '{"code":408,"messageKey":"dfDeploy.proxyReadTimeout"}';
+    }
+    location @etl_upstream_timeout {
+        default_type application/json;
+        return 504 '{"code":504,"messageKey":"dfDeploy.proxyUpstreamTimeout"}';
     }
 
     location /sql-manager/api/ {
@@ -55,6 +96,15 @@ server {
 ```
 
 示例没有提供可直接用于互联网的完整安全策略。生产部署至少应使用 HTTPS/WSS、限制入口网络、设置合理请求体限制和超时、记录脱敏日志，并将后端端口限制在反向代理或可信网络可达范围内。若 Nginx 与后端不在同一宿主机或使用容器网络，必须显式设置 `SERVER_ADDRESS`，同时用安全组、NetworkPolicy 或主机防火墙拒绝任何绕过受信代理直接访问后端端口的流量；仅改变监听地址不是安全边界。
+
+## 二进制上传与故障定位
+
+镜像使用 `sql-manager-frontend/nginx.conf`，上例针对独立边缘改用本机 upstream。多层代理每一层都要检查相同的精确路径，不能全站调大，也不能只改最内层。`POST /sql-manager/api/etl/files` 仅接收 `application/octet-stream` 原始字节，不是 multipart；透传 `Authorization`、`Idempotency-Key`、`X-File-Size`（十进制字节数）、`X-File-SHA256`（64 位小写十六进制）。查询使用 `GET /sql-manager/api/etl/files/upload` 和同一键，其他 API、SSE、WebSocket 不获得 64 MiB 上传配额。
+
+- 入口先缓存请求，给临时目录按并发数乘 64 MiB 预留受限磁盘并限制并发。`client_body_timeout 120s` 约束相邻读间隔，不是整体时长；上游写/读空闲分别 120/150 秒。应用读取另有 120 秒期限；前端只给二进制 POST 300 秒总预算。禁止代理自动重放 POST。
+- 网关本地产生的 413、408、504 分别使用 `dfDeploy.proxyTooLarge`、`dfDeploy.proxyReadTimeout`、`dfDeploy.proxyUpstreamTimeout`；断连时可能没有响应体。上游 413 `ETL_FILE_SIZE_INVALID`、408 `ETL_FILE_UPLOAD_TIMEOUT`、422 长度/摘要不符原样透传。收到 504、客户端超时或连接中断不意味着未提交；先查同一键，404 也不能证明原请求永远不会成功。只有显式重试才能重发原文件和原键。
+- 在隔离环境用授权身份从前端端口发包（不是直连后端），每个样本用新键和匹配摘要：1,048,576、1,048,577、67,108,864 字节均应 201，同键查询返回一致的资产、长度、摘要；67,108,865 字节应为网关 413，不能只用会提前拒绝超限文件的页面模拟。再用小请求谎报超长、错误摘要，分别应为应用 413、422。对比请求前后资产目录、临时文件及同键查询，超限或校验失败不得新增文件；不要删除未知文件来让检查通过。
+- 保持连续发送、总用时超过 30 秒但在预算内应成功；另测中途停发超过 120 秒、响应超时和主动取消，区分未到上游与结果未知。负对照：同路径非二进制 POST 被拒，普通 API 的 1 MiB + 1 请求仍受默认限制，伪造 API 路径不得返回成功业务 JSON。
 
 ## 登录限速的可信代理边界
 
