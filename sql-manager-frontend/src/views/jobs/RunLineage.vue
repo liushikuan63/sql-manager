@@ -1,18 +1,25 @@
 <template>
   <section class="run-lineage" data-testid="run-lineage" :aria-label="t('jobs.lineage.title')" :aria-busy="loading">
-    <h3>{{ t('jobs.lineage.title') }}</h3>
+    <header class="lineage-heading">
+      <h3>{{ t('jobs.lineage.title') }}</h3>
+      <button type="button" class="lineage-refresh" :disabled="loading" data-testid="run-lineage-refresh" @click="load">
+        {{ t('jobs.lineage.refresh') }}
+      </button>
+    </header>
     <p v-if="loading" role="status" class="field-hint" data-testid="run-lineage-loading">{{ t('jobs.lineage.loading') }}</p>
     <p v-else-if="error" role="alert" class="inline-error" data-testid="run-lineage-error">{{ error }}</p>
     <template v-else-if="observation.state === 'STATIC_DERIVED'">
       <p class="field-hint">{{ t('jobs.lineage.hint') }}</p>
-      <p class="lineage-meta" data-testid="run-lineage-count">{{ t('jobs.lineage.count', { total: observation.total }) }}</p>
-      <p v-if="observation.runStatus" class="lineage-meta" data-testid="run-lineage-run-status">
-        {{ t('jobs.lineage.runStatus') }}: <span>{{ runStatusLabel }}</span>
-      </p>
+      <div class="lineage-meta">
+        <p data-testid="run-lineage-count">{{ t('jobs.lineage.count', { total: observation.total }) }}</p>
+        <p v-if="observation.runStatus" data-testid="run-lineage-run-status">
+          {{ t('jobs.lineage.runStatus') }}: <strong>{{ runStatusLabel }}</strong>
+        </p>
+      </div>
       <p v-if="observation.truncated" role="status" class="field-hint" data-testid="run-lineage-truncated">{{ t('jobs.lineage.truncated') }}</p>
       <p v-if="observation.committed === false" class="field-hint" data-testid="run-lineage-not-committed">{{ t('jobs.lineage.notCommitEvidence') }}</p>
       <div v-if="observation.records.length" class="lineage-scroll" role="region" :aria-label="t('jobs.lineage.title')" tabindex="0">
-        <table>
+        <table :aria-label="t('jobs.lineage.title')">
           <thead>
             <tr>
               <th scope="col">{{ t('jobs.lineage.fromNode') }}</th>
@@ -36,7 +43,6 @@
       <p v-else class="field-hint" data-testid="run-lineage-empty">{{ t('jobs.lineage.empty') }}</p>
     </template>
     <p v-else role="status" class="field-hint" data-testid="run-lineage-unavailable">{{ unavailableText }}</p>
-    <button type="button" class="lineage-refresh" :disabled="loading" data-testid="run-lineage-refresh" @click="load">{{ t('jobs.lineage.refresh') }}</button>
   </section>
 </template>
 
@@ -151,20 +157,78 @@ onBeforeUnmount(() => { disposed = true; ++readSeq })
 </script>
 
 <style scoped>
-.run-lineage { display: grid; justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: 20px; }
-h3, p { margin: 0; }
-h3 { font-size: var(--workbench-font-section); }
-p { line-height: 1.6; overflow-wrap: anywhere; }
+.run-lineage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  margin-block: var(--workbench-space-2);
+  padding-top: var(--workbench-space-2);
+  border-top: 1px solid var(--workbench-border);
+  overflow-wrap: anywhere;
+}
+h3 { margin: 0; font-size: var(--workbench-font-section); font-weight: 650; }
+p { margin: 0; font-size: 13px; line-height: 1.6; }
 .field-hint { color: var(--workbench-text-muted); }
+.lineage-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
+}
 .inline-error { color: var(--el-color-danger); }
-.lineage-meta { color: var(--workbench-text-muted); }
-.lineage-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--workbench-border); border-radius: 4px; scroll-margin-block-start: 200px; }
-.lineage-scroll:focus-visible, .lineage-refresh:focus-visible { outline: 2px solid var(--workbench-accent); outline-offset: 2px; }
-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px; }
-th, td { padding: 10px 12px; text-align: start; border-bottom: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
-thead th { font-weight: 500; color: var(--workbench-text-muted); background: var(--workbench-panel-muted); }
-tbody tr:last-child td { border-bottom: 0; }
-code { overflow-wrap: anywhere; }
-.lineage-refresh { max-width: 100%; min-height: var(--workbench-control-height, 32px); padding: 4px 12px; border: 1px solid var(--workbench-border); border-radius: 4px; background: transparent; color: inherit; font: inherit; cursor: pointer; white-space: normal; }
-.lineage-refresh:disabled { cursor: not-allowed; opacity: 0.6; }
+.lineage-refresh {
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: 7px;
+  background: var(--workbench-panel);
+  color: var(--workbench-text-regular);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  scroll-margin-block-start: 200px;
+}
+.lineage-refresh:hover:enabled {
+  border-color: var(--workbench-accent);
+  background: var(--workbench-accent-soft);
+  color: var(--workbench-accent);
+}
+.lineage-refresh:disabled { cursor: not-allowed; opacity: .6; }
+.lineage-meta {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px var(--workbench-space-2);
+  font-variant-numeric: tabular-nums;
+}
+.lineage-meta p:first-child { font-weight: 600; color: var(--workbench-accent); }
+.lineage-scroll {
+  overflow: auto;
+  max-height: clamp(144px, 46vh, 400px);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  scroll-margin-block: 200px 16px;
+}
+.lineage-scroll:focus-visible, .lineage-refresh:focus-visible {
+  outline: 2px solid var(--workbench-focus);
+  outline-offset: 2px;
+}
+table { width: 100%; min-width: 620px; table-layout: fixed; border-spacing: 0; text-align: start; font-size: 13px; }
+th, td { padding: 9px 10px; border-bottom: 1px solid var(--workbench-border); text-align: start; vertical-align: top; }
+thead th {
+  position: sticky;
+  top: 0;
+  color: var(--workbench-text-regular);
+  background: var(--workbench-panel-muted);
+  font-weight: 600;
+}
+tbody tr:last-child > * { border-bottom: 0; }
+tbody tr:hover { background: var(--workbench-accent-soft); }
+@media (max-width: 1024px) {
+  .lineage-scroll, .lineage-refresh { scroll-margin-block-start: 16px; }
+}
+tr > :nth-child(3) { border-inline-start: 1px solid var(--workbench-border); }
+tbody td:last-child { color: var(--workbench-text-regular); font-weight: 550; }
 </style>

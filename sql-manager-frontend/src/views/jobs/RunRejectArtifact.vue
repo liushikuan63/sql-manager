@@ -1,22 +1,34 @@
 <template>
   <section class="reject-artifact" data-testid="reject-artifact" :aria-label="t('jobs.rejectArtifact.title')" :aria-busy="loading || downloading">
-    <h3>{{ t('jobs.rejectArtifact.title') }}</h3>
+    <div class="artifact-heading">
+      <h3>{{ t('jobs.rejectArtifact.title') }}</h3>
+      <el-button native-type="button" :disabled="!scopeKey || downloading" :loading="loading" data-testid="load-reject-artifact" @click="loadObservation">
+        {{ t(loaded ? 'jobs.rejectArtifact.refresh' : 'jobs.rejectArtifact.load') }}
+      </el-button>
+    </div>
     <p class="field-hint">{{ t('jobs.rejectArtifact.hint') }}</p>
-    <el-button native-type="button" :disabled="!scopeKey || downloading" :loading="loading" data-testid="load-reject-artifact" @click="loadObservation">{{ t(loaded ? 'jobs.rejectArtifact.refresh' : 'jobs.rejectArtifact.load') }}</el-button>
     <p v-if="loading" role="status" class="field-hint">{{ t('jobs.rejectArtifact.loading') }}</p>
     <p v-if="readError" role="alert" class="inline-error">{{ readError }}</p>
     <p v-if="!loaded && !loading && !readError" class="field-hint">{{ t('jobs.rejectArtifact.notLoaded') }}</p>
     <p v-if="loaded && observation.state !== 'available'" role="status" class="field-hint">{{ t(observation.state === 'unavailable' ? 'jobs.rejectArtifact.unavailable' : 'jobs.rejectArtifact.unsupported') }}</p>
     <template v-if="loaded && observation.state === 'available'">
-      <p role="status" class="reject-status" data-testid="reject-status">{{ statusLabel }}</p>
+      <div class="artifact-summary">
+        <p role="status" class="reject-status" :data-status="observation.status" data-testid="reject-status">{{ statusLabel }}</p>
+        <p v-if="observation.status === 'CONFIRMED'" data-testid="reject-count">
+          {{ t('jobs.rejectArtifact.size', { rows: observation.artifact.rowCount, size: observation.artifact.sizeBytes }) }}
+        </p>
+      </div>
       <template v-if="observation.status === 'CONFIRMED'">
-        <code class="artifact-id">{{ observation.artifact.artifactId }}</code>
-        <p data-testid="reject-count">{{ t('jobs.rejectArtifact.size', { rows: observation.artifact.rowCount, size: observation.artifact.sizeBytes }) }}</p>
+        <code class="artifact-id" dir="ltr">{{ observation.artifact.artifactId }}</code>
         <p v-if="observation.artifact.rowCount === 0" class="field-hint">{{ t('jobs.rejectArtifact.empty') }}</p>
-        <el-button native-type="button" :disabled="!scopeKey || loading" :loading="downloading" data-testid="download-reject-artifact" @click="downloadArtifact">{{ t('jobs.rejectArtifact.download') }}</el-button>
-        <el-button ref="drawerOpener" native-type="button" type="primary" plain :disabled="!scopeKey || loading"
-          aria-haspopup="dialog" :aria-expanded="replayDrawerVisible" data-testid="open-reject-replay-drawer"
-          @click="replayDrawerVisible = true">{{ t('dfDrawer.open') }}</el-button>
+        <div class="artifact-actions">
+          <el-button native-type="button" :disabled="!scopeKey || loading" :loading="downloading" data-testid="download-reject-artifact" @click="downloadArtifact">
+            {{ t('jobs.rejectArtifact.download') }}
+          </el-button>
+          <el-button ref="drawerOpener" native-type="button" type="primary" plain :disabled="!scopeKey || loading"
+            aria-haspopup="dialog" :aria-expanded="replayDrawerVisible" data-testid="open-reject-replay-drawer"
+            @click="replayDrawerVisible = true">{{ t('dfDrawer.open') }}</el-button>
+        </div>
       </template>
       <p v-else class="field-hint">{{ t(observation.status === 'UNKNOWN' ? 'jobs.rejectArtifact.unknownHint' : 'jobs.rejectArtifact.notPublishedHint') }}</p>
     </template>
@@ -201,15 +213,58 @@ onBeforeUnmount(() => { disposed = true; reset(); window.removeEventListener('st
 </script>
 
 <style scoped>
-.reject-artifact { display: grid; justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
+.reject-artifact {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  min-width: 0;
+  margin-block: var(--workbench-space-2);
+  padding-block-start: var(--workbench-space-2);
+  border-top: 1px solid var(--workbench-border);
+  color: var(--workbench-text);
+  overflow-wrap: anywhere;
+}
+.artifact-heading, .artifact-summary, .artifact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--workbench-space-1);
+}
+.artifact-heading { justify-content: space-between; }
 h3, p { margin: 0; }
-h3 { font-size: var(--workbench-font-section); }
-p { line-height: 1.6; overflow-wrap: anywhere; }
+h3 { font-size: var(--workbench-font-section); font-weight: 650; line-height: 1.4; }
+p { line-height: 1.6; }
 .field-hint { color: var(--workbench-text-muted); }
 .inline-error { color: var(--el-color-danger); }
-.reject-status { font-weight: 600; }
-.artifact-id { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
-.reject-artifact :deep(.el-button) { max-width: 100%; height: auto; min-height: var(--workbench-control-height, 32px); white-space: normal; text-align: start; }
-.reject-artifact :deep(.el-button > span) { overflow-wrap: anywhere; white-space: normal; }
-.reject-artifact :deep(button:focus-visible) { outline: 2px solid var(--workbench-focus); outline-offset: 2px; scroll-margin-block-start: 200px; }
+.artifact-summary { font-variant-numeric: tabular-nums; font-weight: 600; }
+.reject-status {
+  padding: 2px 8px;
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-regular);
+  border-radius: var(--el-border-radius-small);
+  background: var(--workbench-panel-muted);
+}
+.reject-status[data-status="CONFIRMED"] { color: var(--el-color-success); background: var(--el-color-success-light-9); }
+.reject-status[data-status="UNKNOWN"] { color: var(--el-color-warning); background: var(--el-color-warning-light-9); }
+.artifact-id {
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 8px;
+  background: var(--workbench-panel-muted);
+  border-radius: var(--el-border-radius-small);
+  font-size: 13px;
+  line-height: 1.5;
+  user-select: all;
+}
+.reject-artifact .el-button {
+  max-width: 100%;
+  height: auto;
+  min-height: 34px;
+  margin: 0;
+  white-space: normal;
+  line-height: 1.4;
+}
+.reject-artifact .el-button :deep(span) { min-width: 0; }
+.reject-artifact .el-button:focus-visible { scroll-margin-block-start: min(200px, 35vh); }
 </style>

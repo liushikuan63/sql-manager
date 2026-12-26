@@ -1,37 +1,33 @@
 <template>
-  <div class="page-container">
-    <div class="page-header">
+  <section class="page-container inventory-page" aria-labelledby="secrets-title">
+    <div class="page-header workbench-heading">
       <div>
-        <h2>{{ t('secrets.title') }}</h2>
-        <p class="page-subtitle">{{ t('secrets.subtitle') }}</p>
+        <h1 id="secrets-title">{{ t('secrets.title') }}</h1>
+        <p>{{ t('secrets.subtitle') }}</p>
       </div>
-      <el-button v-if="userStore.isAdmin" type="primary" @click="openCreateDialog">
-        <el-icon><Plus /></el-icon>
+      <el-button v-if="userStore.isAdmin" type="primary" :icon="Plus" @click="openCreateDialog">
         {{ t('secrets.create') }}
       </el-button>
     </div>
 
-    <el-card shadow="never" class="search-card">
-      <el-form :inline="true" :model="query" class="search-form">
-        <el-form-item :label="t('secrets.scopeType')">
-          <el-select v-model="query.scopeType" style="width: 150px" @change="handleScopeChange">
-            <el-option :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
-            <el-option :label="t('secrets.scopes.PROJECT')" value="PROJECT" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="query.scopeType === 'PROJECT'" :label="t('secrets.project')">
-          <el-select v-model="query.scopeId" style="width: 220px" :placeholder="t('secrets.selectProject')" @change="loadSecrets">
-            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="loadSecrets">{{ t('common.refresh') }}</el-button>
-        </el-form-item>
-      </el-form>
-    </el-card>
-
     <el-card shadow="never" class="table-card">
-      <el-table v-loading="loading" :data="secrets" stripe>
+      <template #header>
+        <el-form :model="query" class="search-form" label-position="top">
+          <el-form-item :label="t('secrets.scopeType')">
+            <el-select v-model="query.scopeType" @change="handleScopeChange">
+              <el-option :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
+              <el-option :label="t('secrets.scopes.PROJECT')" value="PROJECT" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="query.scopeType === 'PROJECT'" class="project-filter" :label="t('secrets.project')">
+            <el-select v-model="query.scopeId" fit-input-width :placeholder="t('secrets.selectProject')" @change="loadSecrets">
+              <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" :title="project.name" />
+            </el-select>
+          </el-form-item>
+          <el-button :icon="Refresh" @click="loadSecrets">{{ t('common.refresh') }}</el-button>
+        </el-form>
+      </template>
+      <el-table v-table-scroll="t('secrets.title')" v-loading="loading" :data="secrets" stripe>
         <el-table-column prop="name" :label="t('secrets.name')" min-width="160" />
         <el-table-column :label="t('secrets.reference')" min-width="240">
           <template #default="{ row }">
@@ -55,12 +51,12 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="activeVersionNo" :label="t('secrets.currentVersion')" width="110" />
+        <el-table-column prop="activeVersionNo" :label="t('secrets.currentVersion')" width="140" />
         <el-table-column prop="revision" :label="t('secrets.revision')" width="95" />
         <el-table-column prop="updatedAt" :label="t('common.updatedAt')" width="180">
           <template #default="{ row }">{{ formatTime(row.updatedAt) }}</template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="260" fixed="right">
+        <el-table-column :label="t('common.actions')" class-name="inventory-actions" width="260" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openVersions(row)">{{ t('secrets.versions') }}</el-button>
             <el-button v-if="userStore.isAdmin && row.lifecycleState === 'ACTIVE'" link type="primary" @click="openRotateDialog(row)">
@@ -83,8 +79,8 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="createVisible" :title="t('secrets.createTitle')" width="480px" @closed="createForm.value = ''">
-      <el-form :model="createForm" label-width="100px">
+    <el-dialog class="workbench-form-dialog" v-model="createVisible" :title="t('secrets.createTitle')" width="480px" @closed="createForm.value = ''">
+      <el-form :model="createForm" label-position="top">
         <el-form-item :label="t('secrets.scopeType')">
           <el-select v-model="createForm.scopeType" style="width: 100%">
             <el-option :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
@@ -92,8 +88,8 @@
           </el-select>
         </el-form-item>
         <el-form-item v-if="createForm.scopeType === 'PROJECT'" :label="t('secrets.project')">
-          <el-select v-model="createForm.scopeId" style="width: 100%" :placeholder="t('secrets.selectProject')">
-            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
+          <el-select v-model="createForm.scopeId" fit-input-width :placeholder="t('secrets.selectProject')">
+            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" :title="project.name" />
           </el-select>
         </el-form-item>
         <el-form-item :label="t('secrets.name')">
@@ -109,7 +105,7 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="rotateVisible" :title="t('secrets.rotateTitle')" width="460px" @closed="rotateForm.value = ''">
+    <el-dialog class="workbench-form-dialog" v-model="rotateVisible" :title="t('secrets.rotateTitle')" width="460px" @closed="rotateForm.value = ''">
       <el-form :model="rotateForm" label-width="100px">
         <el-form-item :label="t('secrets.name')">
           <el-input :model-value="rotateTarget?.name || ''" disabled />
@@ -125,7 +121,7 @@
     </el-dialog>
 
     <el-drawer v-model="versionsVisible" :title="t('secrets.versionsTitle')" size="460px">
-      <el-table v-loading="versionsLoading" :data="versions" size="small" stripe>
+      <el-table v-table-scroll="t('secrets.versionsTitle')" v-loading="versionsLoading" :data="versions" size="small" stripe>
         <el-table-column prop="versionNo" :label="t('secrets.version')" width="90" />
         <el-table-column prop="createdAt" :label="t('common.createdAt')">
           <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
@@ -135,14 +131,14 @@
         </template>
       </el-table>
     </el-drawer>
-  </div>
+  </section>
 </template>
 
 <script setup>
 import { onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
+import { Plus, Refresh } from '@element-plus/icons-vue'
 import { secretApi } from '@/api/secret'
 import { getProjectList } from '@/api/project'
 import { useUserStore } from '@/stores/user'
@@ -348,12 +344,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.page-container { padding: 0; }
-.page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
-.page-header h2 { margin: 0; font-size: 20px; font-weight: 600; color: var(--workbench-text-strong); }
-.page-subtitle { margin: 4px 0 0; font-size: 13px; color: var(--workbench-text-muted); }
-.search-card { margin-bottom: 16px; }
-.search-form { margin-bottom: -18px; }
 .secret-ref-cell { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.secret-ref-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--workbench-text-strong); background: var(--workbench-panel-muted); padding: 2px 6px; border-radius: 4px; word-break: break-all; }
+.secret-ref-code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--workbench-text); background: var(--workbench-panel-muted); padding: 2px 6px; border-radius: 4px; word-break: break-all; }
 </style>

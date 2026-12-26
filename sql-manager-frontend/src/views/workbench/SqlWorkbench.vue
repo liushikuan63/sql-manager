@@ -1,8 +1,8 @@
 <template>
-  <div class="sql-workbench">
+  <section class="sql-workbench" aria-labelledby="sql-workbench-title">
     <div class="workbench-header">
       <div class="workbench-title">
-        <h2>{{ t('workbench.title') }}</h2>
+        <h1 id="sql-workbench-title">{{ t('workbench.title') }}</h1>
         <el-tag :type="allowWrite ? 'danger' : 'success'" size="small">
           {{ allowWrite ? t('workbench.writeMode') : t('workbench.readOnlyMode') }}
         </el-tag>
@@ -11,7 +11,7 @@
         <el-select
           v-model="selectedDatasourceId"
           :placeholder="t('workbench.selectDatasource')"
-          style="width: 220px"
+          class="source-selector"
           :aria-label="t('workbench.selectDatasource')"
         >
           <el-option
@@ -26,25 +26,26 @@
           :aria-label="t('workbench.schemaPlaceholder')"
           :placeholder="t('workbench.schemaPlaceholder')"
           @change="loadSchema"
-          style="width: 150px"
+          class="schema-input"
           clearable
         />
-        <span>{{ t('dfWorkbench.queryLimit') }}</span>
-        <el-input-number
-          v-model="maxRows"
-          :aria-label="t('dfWorkbench.queryLimit')"
-          :min="1"
-          :max="5000"
-          :step="100"
-          size="small"
-          controls-position="right"
-          style="width: 115px"
-        />
+        <div class="query-limit">
+          <span>{{ t('dfWorkbench.queryLimit') }}</span>
+          <el-input-number
+            v-model="maxRows"
+            :aria-label="t('dfWorkbench.queryLimit')"
+            :min="1"
+            :max="5000"
+            :step="100"
+            size="small"
+            controls-position="right"
+            style="width: 115px"
+          />
+        </div>
         <el-switch
-          v-if="userStore.canOperate"
           v-model="allowWrite"
+          :aria-label="t('workbench.allowWrite')"
           :active-text="t('workbench.allowWrite')"
-          inline-prompt
         />
       </div>
     </div>
@@ -77,6 +78,10 @@
           </el-tab-pane>
           <el-tab-pane :label="t('workbench.snippets')" name="snippets">
             <div class="side-list">
+              <span v-if="snippetsLoading" role="status">{{ t('dfWorkbench.loading') }}</span>
+              <el-alert v-else-if="snippetsError" :title="snippetsError" type="error" :closable="false">
+                <el-button size="small" @click="loadSnippets">{{ t('common.reload') }}</el-button>
+              </el-alert>
               <div
                 v-for="item in snippets"
                 :key="item.id"
@@ -86,7 +91,7 @@
                 <div class="side-item-title">{{ item.title }}</div>
                 <div class="side-item-sub">{{ (item.sql_text || item.sqlText || '').slice(0, 60) }}</div>
               </div>
-              <el-empty v-if="snippets.length === 0" :image-size="48" :description="t('workbench.emptySnippets')" />
+              <el-empty v-if="!snippetsLoading && !snippetsError && !snippets.length" :image-size="48" :description="t('workbench.emptySnippets')" />
             </div>
           </el-tab-pane>
           <el-tab-pane :label="t('workbench.history')" name="history">
@@ -115,7 +120,7 @@
         </el-tabs>
       </aside>
 
-      <main class="workbench-main">
+      <div class="workbench-main">
         <el-checkbox v-if="retentionDays" v-model="saveHistory" :disabled="running" data-testid="workbench-history-opt-in">
           {{ t('dfWorkbench.saveHistory', { days: retentionDays }) }}
         </el-checkbox>
@@ -128,7 +133,7 @@
             {{ t('workbench.explain') }}
           </el-button>
           <el-button @click="openSaveSnippet">{{ t('workbench.saveSnippet') }}</el-button>
-          <el-button v-if="userStore.canOperate" type="success" plain @click="convertToEtl">
+          <el-button v-if="userStore.canOperate" type="success" plain :loading="converting" @click="convertToEtl">
             {{ t('workbench.toEtlDraft') }}
           </el-button>
         </div>
@@ -196,6 +201,7 @@
           </div>
           <div v-if="mappingText(result.columns)" class="mapping">{{ mappingText(result.columns) }}</div>
           <el-table
+            v-table-scroll="t('workbench.queryResults')"
             v-if="result.columns && result.columns.length > 0"
             :data="result.rows || []"
             border
@@ -215,24 +221,33 @@
             </el-table-column>
           </el-table>
         </div>
-      </main>
+      </div>
     </div>
 
-    <el-dialog v-model="snippetDialogVisible" :title="t('workbench.saveSnippet')" width="420px">
-      <el-form label-position="top">
-        <el-form-item :label="t('workbench.snippetTitle')">
-          <el-input v-model="snippetTitle" />
+    <el-dialog
+      v-model="snippetDialogVisible"
+      class="workbench-form-dialog"
+      :title="t('workbench.saveSnippet')"
+      width="min(420px, 94vw)"
+      :show-close="!savingSnippet"
+      :close-on-press-escape="!savingSnippet"
+      :close-on-click-modal="false"
+    >
+      <el-form label-position="top" :disabled="savingSnippet" @submit.prevent="confirmSaveSnippet">
+        <el-form-item :label="t('workbench.snippetTitle')" required :error="snippetTitleInvalid ? t('common.required') : ''">
+          <el-input ref="snippetTitleInput" v-model="snippetTitle" :aria-invalid="snippetTitleInvalid" @input="snippetTitleInvalid = false" />
         </el-form-item>
         <el-form-item :label="t('workbench.snippetDescription')">
           <el-input v-model="snippetDescription" />
         </el-form-item>
       </el-form>
+      <el-alert v-if="snippetSaveError" :title="snippetSaveError" type="error" :closable="false" show-icon />
       <template #footer>
-        <el-button @click="snippetDialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="primary" @click="confirmSaveSnippet">{{ t('common.confirm') }}</el-button>
+        <el-button :disabled="savingSnippet" @click="snippetDialogVisible = false">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="savingSnippet" @click="confirmSaveSnippet">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -244,6 +259,7 @@ import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { loadSourceOptions } from '@/utils/sourceOptions'
+import { importWorkbenchQuery } from '@/views/jobs/flowDefinition'
 import {
   convertWorkbenchSqlToEtlDraft,
   executeWorkbenchSql,
@@ -267,8 +283,11 @@ const allowWrite = ref(false)
 const sideTab = ref('schema')
 const schemaTables = ref([])
 const snippets = ref([])
+const snippetsLoading = ref(false)
+const snippetsError = ref('')
 const history = ref([])
 const running = ref(false)
+const converting = ref(false)
 const errorMessage = ref('')
 const result = shallowRef(null)
 const formats = ['CSV', 'JSON']
@@ -295,8 +314,12 @@ let tabCounter = 1
 const activeTab = computed(() => tabs.value.find(item => item.name === activeTabName.value) || tabs.value[0])
 
 const snippetDialogVisible = ref(false)
+const snippetTitleInput = ref(null)
 const snippetTitle = ref('')
 const snippetDescription = ref('')
+const snippetTitleInvalid = ref(false)
+const snippetSaveError = ref('')
+const savingSnippet = ref(false)
 
 function handleTabsEdit(targetName, action) {
   if (action === 'add') {
@@ -364,6 +387,7 @@ function unwrap(res) {
 
 let session = 0
 let sourceRevision = 0
+let snippetsRevision = 0
 let queryRevision = 0
 let historyRevision = 0
 let schemaRevision = 0
@@ -371,7 +395,8 @@ let schemaRevision = 0
 function safeError(error) {
   const id = error?.messageArgs?.[0]
   if (typeof id === 'string' && /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
-    const keys = ['dfWorkbench.invalid', 'dfWorkbench.failed', 'dfWorkbench.namespaceFailed', 'dfWorkbench.forbidden']
+    const keys = ['dfWorkbench.invalid', 'dfWorkbench.failed', 'dfWorkbench.namespaceFailed', 'dfWorkbench.forbidden',
+      'dfWorkbench.etlNamespace', 'dfWorkbench.etlQuery', 'dfWorkbench.etlDialect']
     return t(keys.includes(error.messageKey) ? error.messageKey : 'dfWorkbench.failed', [id])
   }
   return error?.code === 403 || error?.response?.status === 403 ? t('dfWorkbench.denied') : t('dfWorkbench.unavailable')
@@ -398,12 +423,17 @@ async function loadDatasources() {
 }
 
 async function loadSnippets() {
-  const version = sourceRevision
+  if (!userStore.canOperate || !selectedSource.value) return
+  const version = ++snippetsRevision
+  snippetsLoading.value = true
+  snippetsError.value = ''
   try {
     const data = unwrap(await listWorkbenchSnippets({ datasourceId: selectedDatasourceId.value }))
-    if (version === sourceRevision) snippets.value = Array.isArray(data) ? data : []
-  } catch {
-    if (version === sourceRevision) snippets.value = []
+    if (version === snippetsRevision) snippets.value = Array.isArray(data) ? data : []
+  } catch (error) {
+    if (version === snippetsRevision) snippetsError.value = safeError(error)
+  } finally {
+    if (version === snippetsRevision) snippetsLoading.value = false
   }
 }
 
@@ -444,9 +474,18 @@ async function loadSchema() {
 
 function invalidateRequests() {
   ++sourceRevision
+  ++snippetsRevision
   ++historyRevision
   ++schemaRevision
   ++queryRevision
+  snippetsLoading.value = false
+  snippetsError.value = ''
+  snippetDialogVisible.value = false
+  savingSnippet.value = false
+  snippetTitle.value = ''
+  snippetDescription.value = ''
+  snippetSaveError.value = ''
+  snippetTitleInvalid.value = false
 }
 
 watch([schemaName, activeTabName], () => {
@@ -487,7 +526,6 @@ watch(() => userStore.sessionRevision, () => {
   selectedDatasourceId.value = null
   datasources.value = []
   tabs.value.forEach(tab => { tab.sql = '' })
-  snippetDialogVisible.value = false
   sourcesLoading.value = false
 }, { flush: 'sync' })
 
@@ -555,40 +593,76 @@ async function exportResult(format, snapshot) {
 }
 
 function openSaveSnippet() {
+  if (snippetDialogVisible.value || savingSnippet.value || !userStore.canOperate || !selectedSource.value) return
   snippetTitle.value = activeTab.value?.title || t('workbench.defaultSnippetTitle')
   snippetDescription.value = ''
+  snippetTitleInvalid.value = false
+  snippetSaveError.value = ''
   snippetDialogVisible.value = true
 }
 
 async function confirmSaveSnippet() {
-  if (!snippetTitle.value.trim()) return
-  await saveWorkbenchSnippet({
-    datasourceId: selectedDatasourceId.value,
-    title: snippetTitle.value.trim(),
-    description: snippetDescription.value,
-    sqlText: activeTab.value?.sql || '',
-    shared: false
-  })
+  if (!snippetDialogVisible.value || savingSnippet.value || !userStore.canOperate || !selectedSource.value) return
+  const title = snippetTitle.value.trim()
+  snippetSaveError.value = ''
+  snippetTitleInvalid.value = !title
+  if (!title) {
+    snippetTitleInput.value?.focus()
+    return
+  }
+  const version = sourceRevision
+  savingSnippet.value = true
+  try {
+    await saveWorkbenchSnippet({
+      datasourceId: selectedDatasourceId.value,
+      title,
+      description: snippetDescription.value,
+      sqlText: activeTab.value?.sql || '',
+      shared: false
+    })
+  } catch (error) {
+    if (version === sourceRevision) snippetSaveError.value = safeError(error)
+    return
+  } finally {
+    if (version === sourceRevision) savingSnippet.value = false
+  }
+  if (version !== sourceRevision) return
   snippetDialogVisible.value = false
   ElMessage.success(t('workbench.snippetSaved'))
   await loadSnippets()
 }
 
 async function convertToEtl() {
+  if (converting.value) return
   if (!selectedDatasourceId.value) {
     ElMessage.warning(t('workbench.selectDatasource'))
     return
   }
-  const res = await convertWorkbenchSqlToEtlDraft({
-    datasourceId: selectedDatasourceId.value,
-    schemaName: schemaName.value,
-    sql: activeTab.value?.sql || ''
-  })
-  const payload = unwrap(res)
-  if (payload && typeof payload === 'object') {
-    sessionStorage.setItem('workbench_etl_draft', JSON.stringify(payload))
+  const version = queryRevision
+  const query = currentQuery()
+  const current = () => version === queryRevision && query.sql === activeTab.value?.sql
+  const key = 'workbench_etl_draft'
+  let pendingDraft
+  converting.value = true
+  errorMessage.value = ''
+  try {
+    const payload = unwrap(await convertWorkbenchSqlToEtlDraft(query))
+    if (!current()) return
+    const draft = importWorkbenchQuery(payload)
+    if (draft.source.dataSourceId !== Number(query.datasourceId)) throw new TypeError('Unexpected Workbench datasource')
+    const serialized = JSON.stringify(payload)
+    sessionStorage.setItem(key, serialized)
+    pendingDraft = serialized
+    const failure = await router.push('/jobs/new')
+    if (failure || router.currentRoute.value.name !== 'FlowCreate') {
+      throw new Error('Workbench navigation failed')
+    }
     ElMessage.success(t('workbench.draftReady'))
-    router.push('/jobs/new')
+  } catch (error) {
+    if (pendingDraft && sessionStorage.getItem(key) === pendingDraft) sessionStorage.removeItem(key)
+    if (current()) errorMessage.value = error instanceof TypeError ? t('jobs.query.importInvalid') : safeError(error)
+  } finally {
+    converting.value = false
   }
 }
 
@@ -625,8 +699,7 @@ onMounted(loadDatasources)
 .sql-workbench {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 16px;
+  gap: var(--workbench-space-2);
 }
 .workbench-header {
   display: flex;
@@ -639,12 +712,25 @@ onMounted(loadDatasources)
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-wrap: wrap;
 }
-.workbench-controls {
+.workbench-title h1 {
+  font-size: var(--workbench-font-title);
+  font-weight: 650;
+  line-height: 1.35;
+}
+.workbench-controls, .query-limit {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.workbench-controls { gap: 10px 14px; }
+.workbench-controls .source-selector { width: 220px; }
+.workbench-controls .schema-input { width: 150px; }
+@media (max-width: 640px) {
+  .workbench-controls { width: 100%; }
+  .workbench-controls .source-selector, .workbench-controls .schema-input { flex: 1 1 100%; }
 }
 .sql-highlight-preview {
   margin-top: 8px;
@@ -674,26 +760,33 @@ onMounted(loadDatasources)
 }
 .workbench-body {
   display: grid;
-  grid-template-columns: 260px 1fr;
+  grid-template-columns: 260px minmax(0, 1fr);
   gap: 14px;
 }
 @media (max-width: 960px) {
   .workbench-body {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
-.workbench-sidebar {
-  border: 1px solid var(--el-border-color-light);
-  border-radius: 8px;
-  padding: 8px;
-  background: var(--el-bg-color);
+.workbench-sidebar, .workbench-main {
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel);
+  padding: var(--workbench-space-2);
 }
+.workbench-sidebar { padding: 0 12px 12px; }
+.workbench-sidebar :deep(.el-tabs__item) { padding: 0 12px; }
 .side-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 520px;
+  max-height: min(60vh, 520px);
   overflow-y: auto;
+}
+@media (max-width: 960px) {
+  .side-list { max-height: 185px; }
+  .side-list :deep(.el-empty) { padding-block: 12px; }
+  .workbench-main { padding: 12px; }
 }
 .side-item {
   padding: 8px;
@@ -728,6 +821,9 @@ onMounted(loadDatasources)
   gap: 8px;
   flex-wrap: wrap;
 }
+.editor-toolbar .el-button + .el-button, .export-controls .el-button + .el-button {
+  margin-inline-start: 0;
+}
 .sql-textarea :deep(textarea) {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
@@ -736,10 +832,11 @@ onMounted(loadDatasources)
   color: inherit;
   background: transparent;
   text-align: start;
-  color: inherit;
   overflow-wrap: anywhere;
 }
 .export-controls {
+  border-top: 1px solid var(--workbench-border);
+  padding-top: 12px;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;

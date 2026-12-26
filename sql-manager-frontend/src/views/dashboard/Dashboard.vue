@@ -1,13 +1,11 @@
 <!--
   Dashboard.vue - 工作台首页
-  对标阿里云 DTS 控制台首页：任务总览统计卡 + 异常项目速览 + 最近项目列表，
-  让 DBA 打开系统即可掌握全局迁移态势，异常一键直达项目详情。
+  迁移任务概览与最近项目使用同一份项目快照，ETL 运行态独立加载。
 -->
 <template>
-  <main class="dashboard">
-    <section class="dash-hero" aria-labelledby="dashboard-title">
+  <section class="dashboard" aria-labelledby="dashboard-title">
+    <header class="dash-hero">
       <div class="dash-title">
-        <span class="dash-kicker"><span class="dash-kicker-dot"></span>{{ t('app.name') }}</span>
         <h1 id="dashboard-title">{{ t('dashboard.title') }}</h1>
         <p class="dash-subtitle">{{ t('dashboard.greeting', { greeting, username: userStore.userInfo.username || t('common.administrator') }) }}</p>
       </div>
@@ -15,181 +13,121 @@
         <el-button :icon="Refresh" :loading="loading" @click="loadAll()">{{ t('common.refresh') }}</el-button>
         <el-button v-if="userStore.canOperate" type="primary" :icon="Plus" @click="router.push('/project/create')">{{ t('dashboard.createProject') }}</el-button>
       </div>
-      <div class="hero-grid" aria-hidden="true"></div>
-      <span class="hero-orbit hero-orbit--outer" aria-hidden="true"></span>
-      <span class="hero-orbit hero-orbit--inner" aria-hidden="true"></span>
-    </section>
+      <div class="hero-mesh" aria-hidden="true">
+        <span class="layer-stack"><i></i><i></i><i></i></span>
+      </div>
+    </header>
 
     <el-alert v-if="projectRefreshFailed" type="warning" :closable="false" :title="t('dashboard.refreshFailed')" data-testid="project-refresh-error" />
+    <p v-if="statsTruncated" class="truncated-hint">{{ t('dashboard.truncated', { limit: projects.length }) }}</p>
 
-    <!-- 统计卡片 -->
-    <el-row :gutter="16" class="stat-row">
-      <el-col :xs="12" :sm="6">
-        <el-card
-          shadow="never"
-          class="stat-card stat-card--action"
-          role="link"
-          tabindex="0"
-          :aria-label="t('dashboard.projectCount')"
-          @click="router.push('/project')"
-          @keyup.enter.space.prevent="router.push('/project')"
-        >
-          <div class="stat-inner">
-            <div class="stat-icon stat-icon--blue"><el-icon :size="26"><FolderOpened /></el-icon></div>
-            <div class="stat-meta">
-              <div class="stat-value">{{ stats.projectCount }}</div>
-              <div class="stat-label">{{ t('dashboard.projectCount') }}</div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :xs="12" :sm="6">
-        <el-card
-          shadow="never"
-          class="stat-card stat-card--action"
-          role="link"
-          tabindex="0"
-          :aria-label="t('dashboard.runningTasks')"
-          @click="router.push('/operations')"
-          @keyup.enter.space.prevent="router.push('/operations')"
-        >
-          <div class="stat-inner">
-            <div class="stat-icon stat-icon--primary"><el-icon :size="26"><VideoPlay /></el-icon></div>
-            <div class="stat-meta">
-              <div class="stat-value">
-                {{ stats.runningCount }}
-                <span v-if="stats.queuedCount > 0" class="stat-extra">+{{ stats.queuedCount }} {{ t('dashboard.queued') }}</span>
-              </div>
-              <div class="stat-label">{{ t('dashboard.runningTasks') }}</div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :xs="12" :sm="6">
-        <el-card
-          shadow="never"
-          class="stat-card stat-card--action"
-          :class="{ 'stat-card--alert': stats.failedCount > 0 }"
-          role="link"
-          tabindex="0"
-          :aria-label="t('dashboard.failedTasks')"
-          @click="router.push('/operations')"
-          @keyup.enter.space.prevent="router.push('/operations')"
-        >
-          <div class="stat-inner">
-            <div class="stat-icon stat-icon--danger"><el-icon :size="26"><CircleCloseFilled /></el-icon></div>
-            <div class="stat-meta">
-              <div class="stat-value">{{ stats.failedCount }}</div>
-              <div class="stat-label">{{ t('dashboard.failedTasks') }}</div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :xs="12" :sm="6">
-        <el-card
-          shadow="never"
-          class="stat-card stat-card--action"
-          role="link"
-          tabindex="0"
-          :aria-label="t('dashboard.completedTasks')"
-          @click="router.push('/operations')"
-          @keyup.enter.space.prevent="router.push('/operations')"
-        >
-          <div class="stat-inner">
-            <div class="stat-icon stat-icon--success"><el-icon :size="26"><CircleCheckFilled /></el-icon></div>
-            <div class="stat-meta">
-              <div class="stat-value">{{ stats.completedCount }}<span class="stat-extra">/{{ stats.taskTotalCount }}</span></div>
-              <div class="stat-label">{{ t('dashboard.completedTasks') }}</div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
+    <div class="stat-row">
+      <el-card
+        v-for="metric in metrics"
+        :key="metric.key"
+        shadow="never"
+        class="stat-card"
+        role="link"
+        tabindex="0"
+        @click="router.push('/project')"
+        @keydown.enter.space.prevent="router.push('/project')"
+      >
+        <div class="stat-heading">
+          <span>{{ metric.label }}</span>
+          <el-icon :class="['stat-icon', metric.tone]" aria-hidden="true"><component :is="metric.icon" /></el-icon>
+        </div>
+        <div class="stat-value">
+          {{ hasSnapshot ? metric.value : '—' }}
+          <span v-if="hasSnapshot && metric.detail" class="stat-extra">{{ metric.detail }}</span>
+        </div>
+      </el-card>
+    </div>
 
     <!-- B08: ETL 引擎运行态健康栏 -->
     <el-card v-if="runtimeMetrics || runtimeUnavailable" shadow="never" class="runtime-health-card" data-testid="etl-runtime-metrics">
       <div class="runtime-health-bar">
         <div class="runtime-health-title">
-          <span class="section-marker" aria-hidden="true"></span>
           <strong>{{ t('jobs.runtime.title') }}</strong>
-          <el-tag v-if="!runtimeMetrics" type="warning" size="small" role="status">{{ t('jobs.runtime.unavailable') }}</el-tag>
+          <el-tag v-if="runtimeMetrics?.runtimeReady == null" type="warning" size="small" role="status">{{ t('jobs.runtime.unavailable') }}</el-tag>
           <el-tag v-else :type="runtimeMetrics.runtimeReady ? 'success' : 'danger'" size="small" effect="light">
             {{ runtimeMetrics.runtimeReady ? t('jobs.runtime.ready') : t('jobs.runtime.notReady') }}
           </el-tag>
         </div>
-        <div v-if="runtimeMetrics" class="runtime-health-items">
-          <span>{{ t('jobs.runtime.schema') }}: <strong>v{{ runtimeMetrics.schemaVersion ?? '-' }}</strong></span>
-          <span>{{ t('jobs.runtime.workerPool') }}: <strong>{{ runtimeMetrics.worker?.workerActiveThreads ?? 0 }}/{{ runtimeMetrics.worker?.workerMaxConcurrency ?? '-' }} ({{ runtimeMetrics.worker?.workerQueuedTasks ?? 0 }}/{{ runtimeMetrics.worker?.workerQueueCapacity ?? '-' }})</strong></span>
-          <span>{{ t('jobs.runtime.workerHeap') }}: <strong>{{ runtimeMetrics.worker?.workerXms ?? '-' }} ~ {{ runtimeMetrics.worker?.workerXmx ?? '-' }}</strong></span>
-          <span>{{ t('jobs.runtime.notifyChannel') }}: <strong>{{ notifyChannelLabel(runtimeMetrics.notifyChannel) }}</strong></span>
-        </div>
+        <dl v-if="runtimeMetrics" class="runtime-health-items">
+          <div>
+            <dt>{{ t('jobs.runtime.schema') }}</dt>
+            <dd>{{ runtimeMetrics.schemaVersion != null ? 'v' + runtimeMetrics.schemaVersion : '—' }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('jobs.runtime.workerPool') }}</dt>
+            <dd>{{ workerPool }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('jobs.runtime.workerHeap') }}</dt>
+            <dd>{{ workerHeap }}</dd>
+          </div>
+          <div>
+            <dt>{{ t('jobs.runtime.notifyChannel') }}</dt>
+            <dd>{{ notifyChannelLabel(runtimeMetrics.notifyChannel) }}</dd>
+          </div>
+        </dl>
       </div>
     </el-card>
 
-    <div class="dashboard-main-grid">
+    <div v-if="hasSnapshot" class="dashboard-main-grid">
       <el-card shadow="never" class="recent-card">
-      <template #header>
-        <div class="recent-header">
-          <div class="recent-title">
-            <span class="section-marker" aria-hidden="true"></span>
-            <span>{{ t('dashboard.recentProjects') }}</span>
+        <template #header>
+          <div class="recent-header">
+            <h2 class="recent-title">{{ t('dashboard.recentProjects') }}</h2>
+            <el-button link type="primary" @click="router.push('/project')">{{ t('dashboard.viewAll') }}<el-icon><Right /></el-icon></el-button>
           </div>
-          <el-button link type="primary" @click="router.push('/project')">{{ t('dashboard.viewAll') }}</el-button>
-        </div>
-      </template>
-      <el-table :data="recentProjects" v-loading="loading" stripe size="small">
-        <el-table-column prop="name" :label="t('dashboard.projectName')" min-width="150" show-overflow-tooltip />
-        <el-table-column v-if="userStore.canOperate" :label="t('dashboard.sourceToTarget')" min-width="180">
-          <template #default="{ row }">
-            <span>{{ sourceName(row.srcSourceId) }}</span>
-            <el-icon style="margin: 0 4px; color: var(--el-color-primary); vertical-align: -2px"><Right /></el-icon>
-            <span>{{ sourceName(row.destSourceId) }}</span>
-          </template>
-        </el-table-column>
-        <el-table-column :label="t('common.status')" width="90" align="center">
-          <template #default="{ row }">
-            <el-tag :type="taskStatusTagType(row.status)" size="small">{{ taskStatusLabel(row.status) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column :label="t('dashboard.taskProgress')" min-width="200">
-          <template #default="{ row }">
-            <template v-if="row.taskTotal > 0">
-              <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">{{ t('dashboard.runningCount', { count: row.taskRunning }) }}</el-tag>
-              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">{{ t('dashboard.failedCount', { count: row.taskFailed }) }}</el-tag>
-              <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">{{ t('dashboard.completedCount', { completed: row.taskCompleted, total: row.taskTotal }) }}</el-tag>
-            </template>
-            <span v-else style="color: var(--el-text-color-secondary)">-</span>
-          </template>
-        </el-table-column>
-        <el-table-column prop="createTime" :label="t('dashboard.createdAt')" width="170" show-overflow-tooltip>
-          <template #default="{ row }">{{ formatTime(row.createTime) }}</template>
-        </el-table-column>
-        <el-table-column :label="t('common.operation')" width="90" fixed="right">
-          <template #default="{ row }">
-            <el-button link type="primary" @click="router.push(`/project/${row.id}`)">{{ t('common.details') }}</el-button>
-          </template>
-        </el-table-column>
-        <template #empty>
-          <el-empty :description="t('dashboard.emptyProjects')" :image-size="64">
-            <el-button v-if="userStore.canOperate" type="primary" size="small" @click="router.push('/project/create')">
-              {{ t('dashboard.createProject') }}
-            </el-button>
-          </el-empty>
         </template>
-      </el-table>
-      <div v-if="statsTruncated" class="truncated-hint">
-        {{ t('dashboard.truncated', { limit: STAT_FETCH_SIZE }) }}
-      </div>
+        <template v-if="recentProjects.length">
+          <div class="project-fields" aria-hidden="true">
+            <span>{{ t('dashboard.projectName') }}</span>
+            <span>{{ t('common.status') }}</span>
+            <span>{{ t('dashboard.taskProgress') }}</span>
+            <span>{{ t('dashboard.createdAt') }}</span>
+          </div>
+          <ul class="project-list">
+            <li v-for="row in recentProjects" :key="row.id" class="project-row">
+              <div class="project-info">
+                <button type="button" :title="row.name" @click="router.push(`/project/${row.id}`)">{{ row.name }}</button>
+                <span v-if="userStore.canOperate" class="source-route" :title="sourceRoute(row)">
+                  <span>{{ sourceName(row.srcSourceId) }}</span>
+                  <el-icon :aria-label="t('dashboard.sourceToTarget')"><Right /></el-icon>
+                  <span>{{ sourceName(row.destSourceId) }}</span>
+                </span>
+              </div>
+              <el-tag class="project-state" :type="taskStatusTagType(row.status)" size="small">{{ taskStatusLabel(row.status) }}</el-tag>
+              <div v-if="row.taskTotal > 0" class="project-progress">
+                <div class="progress-values">
+                  <span :aria-label="t('dashboard.completedCount', { completed: row.taskCompleted ?? 0, total: row.taskTotal })">{{ row.taskCompleted ?? 0 }}/{{ row.taskTotal }}</span>
+                  <span v-if="row.taskRunning > 0" class="running">{{ t('dashboard.runningCount', { count: row.taskRunning }) }}</span>
+                  <span v-if="row.taskFailed > 0" class="failed">{{ t('dashboard.failedCount', { count: row.taskFailed }) }}</span>
+                </div>
+                <progress :aria-label="t('dashboard.taskProgress')" :max="row.taskTotal" :value="row.taskCompleted ?? 0"></progress>
+              </div>
+              <span v-else class="project-progress">—</span>
+              <span class="project-date" :title="formatTime(row.createTime)">{{ formatDate(row.createTime) }}</span>
+              <el-button link type="primary" class="project-action" :aria-label="`${t('common.details')} ${row.name}`" @click="router.push(`/project/${row.id}`)">
+                <el-icon><Right /></el-icon>
+              </el-button>
+            </li>
+          </ul>
+        </template>
+        <el-empty v-else :description="userStore.canOperate ? t('dashboard.emptyProjects') : t('project.empty')" :image-size="64">
+          <el-button v-if="userStore.canOperate" type="primary" size="small" @click="router.push('/project/create')">
+            {{ t('dashboard.createProject') }}
+          </el-button>
+        </el-empty>
       </el-card>
 
       <aside class="dashboard-insights">
         <el-card shadow="never" class="execution-card">
           <template #header>
             <div class="insight-heading">
-              <div class="recent-title">
-                <span class="section-marker" aria-hidden="true"></span>
-                <span>{{ t('dashboard.executionOverview') }}</span>
-              </div>
+              <h2 class="recent-title">{{ t('dashboard.executionOverview') }}</h2>
               <span class="insight-total">{{ stats.taskTotalCount }}</span>
             </div>
           </template>
@@ -229,15 +167,12 @@
         <el-card v-if="alertProjects.length" shadow="never" class="attention-card">
           <template #header>
             <div class="insight-heading">
-              <div class="recent-title">
-                <span class="section-marker section-marker--warning" aria-hidden="true"></span>
-                <span>{{ t('dashboard.needsAttention') }}</span>
-              </div>
+              <h2 class="recent-title">{{ t('dashboard.needsAttention') }}</h2>
               <span class="attention-total">{{ alertProjects.length }}</span>
             </div>
           </template>
           <div class="attention-list">
-            <div v-for="p in alertProjects" :key="p.id" class="attention-item">
+            <div v-for="p in alertProjects.slice(0, 5)" :key="p.id" class="attention-item">
               <div class="attention-copy">
                 <strong>{{ p.name }}</strong>
                 <span>{{ t('dashboard.failedCount', { count: p.taskFailed }) }}</span>
@@ -256,7 +191,7 @@
         </el-card>
       </aside>
     </div>
-  </main>
+  </section>
 </template>
 
 <script setup>
@@ -283,11 +218,12 @@ const STAT_FETCH_SIZE = 500
 
 const router = useRouter()
 const userStore = useUserStore()
-const { t } = useI18n()
+const { t, te, locale } = useI18n()
 
 const loading = ref(false)
 const projects = ref([])
-const projectTotal = ref(0)
+const projectTotal = ref(null)
+const hasSnapshot = computed(() => projectTotal.value !== null)
 const projectRefreshFailed = ref(false)
 const sourceMap = ref({})
 const runtimeMetrics = ref(null)
@@ -308,15 +244,35 @@ const completionRate = computed(() => stats.taskTotalCount > 0
   ? Math.round((stats.completedCount / stats.taskTotalCount) * 100)
   : 0)
 
-/** 存在失败任务的项目速览（最多展示 5 条避免刷屏） */
-const alertProjects = computed(() =>
-  projects.value.filter(p => p.taskFailed > 0).slice(0, 5)
-)
+// The API sorts by creation time. IDs can be out of order after imports.
+const recentProjects = computed(() => projects.value.slice(0, 6))
+const alertProjects = computed(() => projects.value.filter(project => project.taskFailed > 0))
 
-/** 最近创建的项目：按 id 倒序取前 8 条 */
-const recentProjects = computed(() =>
-  [...projects.value].sort((a, b) => b.id - a.id).slice(0, 8)
-)
+const metrics = computed(() => [
+  { key: 'projects', label: t('dashboard.projectCount'), value: stats.projectCount, icon: 'FolderOpened', tone: 'projects' },
+  {
+    key: 'running', label: t('dashboard.runningTasks'), value: stats.runningCount, icon: 'VideoPlay', tone: 'running',
+    detail: stats.queuedCount > 0 ? `+${stats.queuedCount} ${t('dashboard.queued')}` : ''
+  },
+  { key: 'failed', label: t('dashboard.failedTasks'), value: stats.failedCount, icon: 'CircleCloseFilled', tone: 'failed' },
+  {
+    key: 'completed', label: t('dashboard.completedTasks'), value: stats.completedCount, icon: 'CircleCheckFilled', tone: 'completed',
+    detail: `/ ${stats.taskTotalCount}`
+  }
+])
+
+const workerPool = computed(() => {
+  const worker = runtimeMetrics.value?.worker
+  if (!worker) return '—'
+  const { workerActiveThreads: active, workerMaxConcurrency: max, workerQueuedTasks: queued, workerQueueCapacity: capacity } = worker
+  if ([active, max, queued, capacity].every(value => value == null)) return '—'
+  return `${active ?? '—'}/${max ?? '—'} (${queued ?? '—'}/${capacity ?? '—'})`
+})
+const workerHeap = computed(() => {
+  const { workerXms, workerXmx } = runtimeMetrics.value?.worker ?? {}
+  if (workerXms == null && workerXmx == null) return '—'
+  return `${workerXms ?? '—'} ~ ${workerXmx ?? '—'}`
+})
 
 const greeting = computed(() => {
   const h = new Date().getHours()
@@ -332,15 +288,26 @@ function taskStatusLabel(status) {
 }
 
 function notifyChannelLabel(channel) {
-  const code = (channel || 'LOG').toUpperCase()
+  if (!channel) return '—'
+  const code = channel.toUpperCase()
   const key = `jobs.runtime.channels.${code}`
-  return t(key) === key ? code : t(key)
+  return te(key) ? t(key) : code
 }
 
 function formatTime(value) {
   if (!value) return '-'
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString()
+}
+
+function formatDate(value) {
+  if (!value) return '—'
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleDateString(locale.value)
+}
+
+function sourceRoute(row) {
+  return `${sourceName(row.srcSourceId)} → ${sourceName(row.destSourceId)}`
 }
 
 function sourceName(sourceId) {
@@ -371,7 +338,7 @@ async function loadAll(realtime = false) {
   loading.value = true
   try {
     const [projectResult, sourceResult, metricsResult] = await Promise.allSettled([
-      getProjectList({ page: 1, size: STAT_FETCH_SIZE }),
+      getProjectList({ page: 1, size: STAT_FETCH_SIZE }, { silent: true }),
       userStore.canOperate ? getSourceList({ page: 1, size: 100 }, { silent: true }) : null,
       getEtlRuntimeMetrics()
     ])
@@ -383,7 +350,7 @@ async function loadAll(realtime = false) {
     projectRefreshFailed.value = !Array.isArray(page?.records)
     if (!projectRefreshFailed.value) {
       projects.value = page.records
-      projectTotal.value = page.total || 0
+      projectTotal.value = page.total ?? page.records.length
       aggregate()
     }
     if (!userStore.canOperate) sourceMap.value = {}
@@ -399,7 +366,7 @@ async function loadAll(realtime = false) {
   }
 }
 
-// 只补查最近八个项目缺失的名称，不在每次轮询时加载整个数据源目录。
+// 只补查最近六个项目缺失的名称，不在每次轮询时加载整个数据源目录。
 const sourceNameCache = new Map()
 async function updateSourceNames(page, revision) {
   const rows = page.records || []
@@ -487,79 +454,147 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
-.dashboard { display: grid; gap: clamp(18px, 2vw, 26px); min-width: 0; }
+.dashboard {
+  container: dashboard / inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-2);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
 .dash-hero {
   position: relative;
   isolation: isolate;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
-  gap: 24px;
-  min-height: 186px;
+  justify-content: space-between;
+  gap: 16px;
   overflow: hidden;
-  padding: clamp(26px, 3vw, 40px);
-  color: #ffffff;
-  border: 1px solid color-mix(in srgb, var(--workbench-hero-detail) 18%, transparent);
-  border-radius: calc(var(--workbench-radius) + 4px);
-  background:
-    radial-gradient(circle at 86% 16%, color-mix(in srgb, var(--workbench-hero-detail) 16%, transparent), transparent 36%),
-    linear-gradient(118deg, var(--workbench-hero-from) 0%, color-mix(in srgb, var(--workbench-hero-from) 52%, var(--workbench-hero-to)) 54%, var(--workbench-hero-to) 100%);
-  box-shadow: 0 18px 46px color-mix(in srgb, var(--workbench-hero-from) 22%, transparent);
-  animation: dashboard-arrive 560ms cubic-bezier(0.2, 0.75, 0.25, 1) both;
+  padding: 24px 28px;
+  color: #fff;
+  border-radius: calc(var(--workbench-radius) + 2px);
+  background: linear-gradient(108deg, var(--workbench-hero-from), var(--workbench-hero-to));
 }
-.dash-title { position: relative; z-index: 2; max-width: 720px; min-width: 0; }
-.dash-kicker { display: inline-flex; align-items: center; gap: 9px; margin-bottom: 12px; color: var(--workbench-hero-detail); font-size: 11px; font-weight: 700; letter-spacing: 0.16em; text-transform: uppercase; }
-.dash-kicker-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--workbench-hero-detail); box-shadow: 0 0 0 5px color-mix(in srgb, var(--workbench-hero-detail) 16%, transparent), 0 0 18px color-mix(in srgb, var(--workbench-hero-detail) 72%, transparent); }
-.dash-title h1 { margin: 0; font-size: clamp(28px, 3.2vw, 38px); font-weight: 650; letter-spacing: -0.04em; line-height: 1.16; }
-.dash-subtitle { max-width: 68ch; margin-top: 10px; color: color-mix(in srgb, #ffffff 82%, var(--workbench-hero-detail)); font-size: clamp(13px, 1.1vw, 15px); line-height: 1.65; }
-.dash-actions { position: relative; z-index: 2; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; }
-.dash-actions .el-button + .el-button { margin-left: 0; }
-.dash-actions .el-button:not(.el-button--primary) { color: #ffffff; border-color: color-mix(in srgb, #ffffff 28%, transparent); background: color-mix(in srgb, #ffffff 9%, transparent); backdrop-filter: blur(10px); }
-.dash-actions .el-button:not(.el-button--primary):hover { color: #ffffff; border-color: color-mix(in srgb, #ffffff 46%, transparent); background: color-mix(in srgb, #ffffff 17%, transparent); }
-.hero-grid { position: absolute; z-index: -1; inset: 0; background-image: linear-gradient(color-mix(in srgb, var(--workbench-hero-detail) 7%, transparent) 1px, transparent 1px), linear-gradient(90deg, color-mix(in srgb, var(--workbench-hero-detail) 7%, transparent) 1px, transparent 1px); background-size: 38px 38px; mask-image: linear-gradient(90deg, transparent 5%, #000 58%, #000 100%); }
-.hero-orbit { position: absolute; z-index: -1; top: 50%; right: 10%; aspect-ratio: 1; border: 1px solid color-mix(in srgb, var(--workbench-hero-detail) 22%, transparent); border-radius: 50%; pointer-events: none; transform: translateY(-50%); }
-.hero-orbit--outer { width: 360px; box-shadow: 0 0 0 34px color-mix(in srgb, var(--workbench-hero-detail) 5%, transparent), 0 0 0 80px color-mix(in srgb, var(--workbench-hero-detail) 3%, transparent); animation: orbit-drift 16s ease-in-out infinite alternate; }
-.hero-orbit--inner { right: calc(10% + 65px); width: 230px; border-color: color-mix(in srgb, var(--workbench-hero-detail) 31%, transparent); box-shadow: inset 0 0 36px color-mix(in srgb, var(--workbench-hero-detail) 13%, transparent); }
-.stat-row { row-gap: 16px; }
-.stat-card { position: relative; height: 100%; min-height: 112px; overflow: hidden; cursor: default; animation: dashboard-arrive 460ms cubic-bezier(0.2, 0.75, 0.25, 1) both; }
-.stat-row > :nth-child(1) .stat-card { animation-delay: 70ms; }
-.stat-row > :nth-child(2) .stat-card { animation-delay: 120ms; }
-.stat-row > :nth-child(3) .stat-card { animation-delay: 170ms; }
-.stat-row > :nth-child(4) .stat-card { animation-delay: 220ms; }
-.stat-card :deep(.el-card__body) { height: 100%; display: flex; align-items: center; padding: 22px; }
-.stat-card::after { position: absolute; inset: auto 0 0; height: 3px; background: var(--el-color-primary); opacity: 0.72; transform: scaleX(0.28); transform-origin: left; transition: transform 220ms ease, opacity 220ms ease; content: ''; }
-.stat-card:hover { border-color: color-mix(in srgb, var(--workbench-accent) 42%, var(--workbench-border)); box-shadow: var(--workbench-shadow); }
-.stat-card:hover::after { opacity: 1; transform: scaleX(1); }
-.stat-card--action { cursor: pointer; }
-.stat-card--action:focus-visible { outline: 3px solid var(--workbench-focus); outline-offset: 3px; }
-.stat-card--alert { border-color: color-mix(in srgb, var(--el-color-danger) 46%, var(--workbench-border)); }
-.stat-card--alert::after { background: var(--el-color-danger); }
-.stat-inner { display: flex; align-items: center; gap: 16px; width: 100%; min-width: 0; }
-.stat-icon { display: grid; width: 48px; height: 48px; flex: 0 0 48px; place-items: center; border: 1px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: 15px; font-size: 21px; }
-.stat-icon--blue, .stat-icon--primary { color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
-.stat-icon--danger { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
-.stat-icon--success { color: var(--el-color-success); background: var(--el-color-success-light-9); }
-.stat-meta { min-width: 0; }
-.stat-value { color: var(--workbench-text); font-size: clamp(26px, 2.4vw, 32px); font-weight: 680; letter-spacing: -0.035em; line-height: 1.18; font-variant-numeric: tabular-nums; }
-.stat-extra { margin-left: 4px; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); font-weight: 500; letter-spacing: 0; }
-.stat-label { margin-top: 5px; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); font-weight: 550; }
-.dashboard-main-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(275px, 0.75fr); align-items: start; gap: 20px; min-width: 0; animation: dashboard-arrive 520ms 120ms cubic-bezier(0.2, 0.75, 0.25, 1) both; }
-.recent-card, .dashboard-insights { min-width: 0; }
-.recent-card :deep(.el-card__body) { padding: 0 20px 16px; }
-.recent-header, .insight-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.recent-header { font-weight: 650; }
-.recent-title { display: inline-flex; align-items: center; gap: 10px; min-width: 0; }
-.section-marker { width: 4px; height: 20px; flex: 0 0 4px; border-radius: 4px; background: var(--workbench-accent); box-shadow: 0 0 14px color-mix(in srgb, var(--workbench-accent) 38%, transparent); }
-.section-marker--warning { background: var(--el-color-warning); box-shadow: 0 0 14px color-mix(in srgb, var(--el-color-warning) 28%, transparent); }
+.dash-title { max-width: 47%; overflow-wrap: anywhere; }
+.dash-title h1 { font-size: clamp(24px, 2.1vw, 30px); font-weight: 650; line-height: 1.25; }
+.dash-subtitle { margin-top: 6px; color: color-mix(in srgb, var(--workbench-hero-detail) 55%, white); }
+.dash-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.dash-actions .el-button {
+  height: 36px;
+  margin: 0;
+  background: #ffffff0f;
+  color: white;
+  border-color: #ffffff70;
+}
+.dash-actions .el-button:hover { background: #ffffff24; }
+.dash-actions .el-button--primary { background: white; border-color: white; color: var(--workbench-hero-to); }
+.dash-actions .el-button--primary:hover { background: var(--workbench-hero-detail); }
+.dash-actions .el-button:focus-visible { outline-color: white; }
+
+/* The three data layers sit on the same projected grid in every palette. */
+.hero-mesh {
+  position: absolute;
+  z-index: -1;
+  top: 50%;
+  left: 58%;
+  width: 580px;
+  height: 300px;
+  transform: translate(-50%, -50%);
+  background: radial-gradient(ellipse closest-side, color-mix(in srgb, var(--workbench-nav-marker) 33%, transparent), transparent);
+  mask-image: linear-gradient(90deg, transparent, black 36% 64%, transparent);
+  pointer-events: none;
+}
+.hero-mesh::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(30deg, #ffffff21 0 1px, transparent 1px 32px),
+    repeating-linear-gradient(-30deg, #ffffff21 0 1px, transparent 1px 32px);
+}
+.layer-stack { position: absolute; left: 50%; top: 50%; }
+.layer-stack i {
+  position: absolute;
+  inset: -41px auto auto -41px;
+  width: 82px;
+  aspect-ratio: 1;
+  border: 1.5px solid var(--workbench-hero-detail);
+  background: linear-gradient(135deg, var(--workbench-nav-marker), var(--workbench-hero-to));
+  border-radius: 12px;
+  transform: translateY(16px) scaleY(.577) rotate(45deg);
+  box-shadow: 5px 5px 0 var(--workbench-hero-to), 6px 6px 0 var(--workbench-nav-marker), 6px 6px 22px var(--workbench-nav-marker);
+}
+.layer-stack i:nth-child(2) { transform: scaleY(.577) rotate(45deg); }
+.layer-stack i:last-child {
+  transform: translateY(-16px) scaleY(.577) rotate(45deg);
+  background: linear-gradient(135deg, var(--workbench-hero-detail), var(--workbench-nav-marker) 62%, var(--workbench-hero-to));
+}
+.layer-stack i:last-child::after { content: ''; position: absolute; inset: 24%; border-radius: 7px; border: 2px solid #ffffffce; }
+
+.stat-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--workbench-space-2); }
+.stat-card { cursor: pointer; }
+.stat-card :deep(.el-card__body) { padding: 14px 18px; }
+.stat-card:hover { border-color: var(--workbench-accent); box-shadow: var(--workbench-shadow); }
+.stat-card:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
+.stat-heading, .recent-header, .insight-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.stat-heading { color: var(--workbench-text-regular); font-weight: 550; }
+.stat-icon { flex: none; width: 32px; height: 32px; border-radius: 9px; font-size: 20px; }
+.stat-icon.projects { background: var(--workbench-accent-soft); color: var(--workbench-accent); }
+.stat-icon.running { background: var(--el-color-info-light-9); color: var(--el-color-info); }
+.stat-icon.failed { background: var(--el-color-danger-light-9); }
+.failed { color: var(--el-color-danger); }
+.stat-icon.completed { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+.stat-value { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 3px; font-size: 30px; font-weight: 680; line-height: 1.2; overflow-wrap: anywhere; }
+.stat-extra { color: var(--workbench-text-muted); font-size: 13px; font-weight: 500; }
+
+.dashboard-main-grid { display: grid; grid-template-columns: minmax(0, 1fr) clamp(315px, 29%, 420px); gap: var(--workbench-space-2); }
+.recent-card { display: flex; flex-direction: column; min-width: 0; container-type: inline-size; }
+.recent-card :deep(.el-card__body) { display: flex; flex: auto; flex-direction: column; padding: 0; }
+.project-list { display: grid; }
+.project-list:has(> :nth-child(4)) { flex: auto; }
+.recent-title { font: inherit; }
+.recent-header, .insight-heading { min-height: 26px; }
+.recent-header .el-icon { margin-inline-start: 6px; }
+.project-fields, .project-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 100px minmax(122px, .55fr) 88px 26px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 16px;
+}
+.project-row { padding-block: 7px; }
+.project-fields { background: var(--workbench-panel-muted); color: var(--workbench-text-muted); font-size: 13px; font-weight: 550; }
+.project-row + .project-row { border-top: 1px solid var(--workbench-border); }
+.project-row:hover { background: var(--workbench-accent-soft); }
+.project-info { min-width: 0; }
+.project-info button, .source-route span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.project-info button { display: block; max-width: 100%; border: 0; background: none; color: var(--workbench-text); font-weight: 600; cursor: pointer; }
+.project-info button:hover { color: var(--workbench-accent); text-decoration: underline; }
+.source-route { display: flex; gap: 5px; align-items: center; margin-top: 3px; color: var(--workbench-text-muted); font-size: 12px; }
+.source-route .el-icon { flex: none; }
+.project-state { justify-self: start; max-width: 100%; white-space: normal; height: auto; min-height: 22px; padding-block: 3px; line-height: 1.4; }
+.progress-values { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px; font-size: 12px; }
+.progress-values .running { color: var(--workbench-accent); }
+.project-progress progress { display: block; width: 100%; height: 5px; margin-top: 6px; border: none; border-radius: 4px; overflow: hidden; accent-color: var(--el-color-success); }
+.project-progress progress::-webkit-progress-bar { background-color: var(--workbench-panel-hover); }
+.project-progress progress::-webkit-progress-value { background-color: var(--el-color-success); }
+.project-date { font-size: 13px; color: var(--workbench-text-muted); overflow-wrap: anywhere; }
+.project-action { min-height: 32px; font-size: 16px; }
+@container (max-width: 639px) {
+  .project-fields, .project-action { display: none; }
+  .project-row { grid-template-columns: minmax(0, 1fr) auto; gap: 10px; padding: 8px 12px; }
+  .project-state { justify-self: end; max-width: 100px; }
+  .project-date { text-align: right; }
+}
 .insight-total, .attention-total { min-width: 34px; padding: 4px 9px; border-radius: 10px; background: var(--workbench-panel-muted); color: var(--workbench-text-regular); text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
 .attention-total { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
-.dashboard-insights { display: grid; gap: 16px; align-content: start; }
-.execution-card :deep(.el-card__body) { padding: 18px 20px 20px; }
-.execution-summary { display: grid; grid-template-columns: minmax(108px, 0.9fr) minmax(0, 1.1fr); align-items: center; gap: 16px; }
+.dashboard-insights { display: grid; gap: var(--workbench-space-2); }
+.execution-card { display: flex; flex-direction: column; }
+.execution-card :deep(.el-card__body) { display: grid; flex: auto; grid-template-rows: 1fr auto; padding: 18px 20px 20px; }
+.execution-summary { display: grid; grid-template-columns: minmax(116px, 0.9fr) minmax(0, 1.1fr); align-items: center; gap: 16px; }
 .completion-ring { display: grid; width: min(100%, 146px); aspect-ratio: 1; place-items: center; justify-self: center; border-radius: 50%; background: conic-gradient(var(--el-color-success) var(--completion), var(--workbench-panel-muted) 0); filter: drop-shadow(0 8px 15px color-mix(in srgb, var(--el-color-success) 12%, transparent)); transition: filter 220ms ease; }
 .completion-ring-center { display: flex; width: calc(100% - 18px); height: calc(100% - 18px); flex-direction: column; align-items: center; justify-content: center; gap: 2px; border: 1px solid var(--workbench-border); border-radius: 50%; background: var(--workbench-panel); }
 .completion-ring-center strong { color: var(--workbench-text); font-size: clamp(25px, 2.4vw, 32px); font-weight: 700; letter-spacing: -0.04em; line-height: 1.1; font-variant-numeric: tabular-nums; }
-.completion-ring-center span { color: var(--workbench-text-muted); font-size: 11px; }
+.completion-ring-center span { color: var(--workbench-text-muted); font-size: 12px; text-align: center; }
 .execution-counts { display: grid; min-width: 0; }
 .execution-count { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--workbench-border); }
 .execution-count:last-child { border-bottom: 0; }
@@ -577,48 +612,74 @@ onUnmounted(() => {
 .attention-item:last-child { border-bottom: 0; }
 .attention-copy { display: grid; gap: 3px; min-width: 0; }
 .attention-copy strong { overflow: hidden; color: var(--workbench-text); font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.attention-copy span { color: var(--el-color-danger); font-size: 11px; }
+.attention-copy span { color: var(--el-color-danger); font-size: 12px; }
 .attention-action { flex: 0 0 auto; }
-.truncated-hint { margin-top: 12px; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); text-align: right; }
-.runtime-health-card { margin-bottom: 16px; border-radius: 12px; border: 1px solid var(--el-border-color-lighter); }
-.runtime-health-bar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 13px; }
-.runtime-health-title { display: flex; align-items: center; gap: 8px; }
-.runtime-health-items { display: flex; align-items: center; flex-wrap: wrap; gap: 18px; color: var(--el-text-color-regular); }
-.runtime-health-items strong { color: var(--el-text-color-primary); font-family: ui-monospace, monospace; }
-@keyframes dashboard-arrive {
-  from { opacity: 0; transform: translateY(10px); }
-  to { opacity: 1; transform: translateY(0); }
+.truncated-hint { color: var(--workbench-text-muted); font-size: 13px; }
+.runtime-health-bar, .runtime-health-title { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.runtime-health-bar { gap: 14px 28px; }
+.runtime-health-items { flex: 1 1 560px; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; font-size: 13px; }
+.runtime-health-items > div { min-width: 0; padding-inline-start: 16px; border-inline-start: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
+.runtime-health-items dt { color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); }
+.runtime-health-items dd { margin-top: 3px; font-weight: 600; }
+/* Target the whole dashboard, including rows inside the nested recent-card container. */
+@media (max-height: 884px) and (min-width: 1100px) {
+  .dashboard { gap: 12px; }
+  @container dashboard (min-width: 981px) {
+    .dash-hero { padding-block: 16px; }
+    .layer-stack { scale: .84; }
+    .stat-card :deep(.el-card__body) { padding-block: 10px; }
+    .runtime-health-card :deep(.el-card__body) { padding-block: 12px; }
+  }
 }
-@keyframes orbit-drift {
-  from { transform: translate3d(0, -50%, 0) rotate(-8deg); }
-  to { transform: translate3d(12px, calc(-50% - 7px), 0) rotate(8deg); }
+@media (max-height: 840px) and (min-width: 1100px) {
+  .dashboard { gap: 10px; }
+  @container dashboard (min-width: 981px) {
+    .dash-hero { padding-block: 12px; }
+    .dash-title h1 { font-size: 24px; }
+    .dash-subtitle { margin-top: 4px; line-height: 1.4; }
+    .layer-stack { scale: .68; }
+    .stat-card :deep(.el-card__body), .runtime-health-card :deep(.el-card__body) { padding-block: 8px; }
+    .stat-icon { width: 26px; height: 26px; font-size: 16px; }
+    .stat-value { font-size: 26px; }
+    .dashboard-main-grid :deep(.el-card__header) { padding-block: 8px; }
+    .project-fields { padding-block: 7px; }
+    .project-row { padding-block: 5px; }
+    .dashboard-insights { gap: 12px; }
+    .execution-card :deep(.el-card__body) { padding: 12px 16px; }
+    .completion-ring { max-width: 120px; }
+    .completion-total { margin-top: 12px; padding-block: 8px; }
+    .attention-card :deep(.el-card__body) { padding: 4px 16px 8px; }
+    .attention-item { padding-block: 8px; }
+  }
 }
-@media (max-width: 1360px) {
+@container (max-width: 980px) {
   .dashboard-main-grid { grid-template-columns: minmax(0, 1fr); }
   .dashboard-insights { grid-template-columns: repeat(auto-fit, minmax(min(100%, 310px), 1fr)); }
+  .hero-mesh { left: 53%; opacity: .6; }
+  .dash-title { max-width: 44%; }
 }
-@media (max-width: 767px) {
-  .dash-hero { grid-template-columns: minmax(0, 1fr); gap: 20px; min-height: 0; padding: 24px; }
-  .dash-actions { justify-content: flex-start; }
-  .hero-orbit--outer { right: -96px; width: 300px; }
-  .hero-orbit--inner { right: -28px; width: 180px; }
-  .stat-card { min-height: 102px; }
-  .stat-card :deep(.el-card__body) { padding: 16px; }
-  .stat-inner { gap: 12px; }
-  .stat-icon { width: 42px; height: 42px; flex-basis: 42px; border-radius: 13px; }
-  .recent-card :deep(.el-card__body) { padding-inline: 14px; }
+@container (max-width: 820px) {
+  .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .dash-hero { padding: 20px; }
+  .hero-mesh { width: 450px; left: 85%; opacity: .4; }
+  .dash-title { max-width: 52%; }
+  .runtime-health-items > div { padding: 0; border: none; }
+}
+@container (max-width: 620px) {
+  .dash-hero { align-items: flex-start; flex-direction: column; gap: 14px; }
+  .dash-title { max-width: 100%; }
+  .dash-subtitle { font-size: 13px; }
+  .hero-mesh { top: 14%; left: 87%; opacity: .25; }
+  .dash-actions .el-button { padding-inline: 10px; }
+  .stat-card :deep(.el-card__body) { padding: 12px; }
+  .stat-value { font-size: 25px; }
+  .stat-heading { font-size: 13px; gap: 4px; }
+  .stat-icon { width: 26px; height: 26px; font-size: 16px; }
+  .runtime-health-items { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .execution-summary { gap: 12px; }
 }
-@media (max-width: 400px) {
-  .dash-hero { padding: 20px; }
-  .dash-title h1 { font-size: 28px; }
-  .stat-inner { align-items: flex-start; flex-direction: column; gap: 8px; }
-  .stat-card { min-height: 138px; }
-  .stat-card :deep(.el-card__body) { align-items: flex-start; }
+@container (max-width: 339px) {
+  .stat-icon { display: none; }
   .execution-summary { grid-template-columns: minmax(0, 1fr); }
-  .completion-ring { width: 128px; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .dash-hero, .stat-card, .dashboard-main-grid, .hero-orbit--outer { animation: none; }
 }
 </style>

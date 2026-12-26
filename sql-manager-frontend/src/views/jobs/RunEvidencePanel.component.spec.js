@@ -202,7 +202,17 @@ describe.each(['zh-CN', 'en-US'])('target evidence panel (%s)', locale => {
     expect(api.observe).not.toHaveBeenCalled()
   })
 
-  it.each(['RUNNING', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN'])('keeps RECHECK but not reconciliation for %s', async status => {
+  it.each(['RUNNING', 'COMMITTING'])('blocks premature rechecks for %s', async status => {
+    api.read.mockResolvedValue(payload([]))
+    render(locale, { run: { ...run, status } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="recheck-evidence"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="trigger-reconciliation"]').exists()).toBe(false)
+    expect(api.observe).not.toHaveBeenCalled()
+  })
+
+  it('keeps RECHECK but not reconciliation for an unknown commit', async () => {
+    const status = 'COMMIT_OUTCOME_UNKNOWN'
     api.read.mockResolvedValue(payload([]))
     api.observe.mockResolvedValue({ phase: 'RECHECK' })
     render(locale, { run: { ...run, status } })

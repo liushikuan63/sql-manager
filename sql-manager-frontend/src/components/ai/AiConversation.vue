@@ -20,21 +20,25 @@
           </select>
         </label>
         <p v-if="tasks.some(item => !supported(item))" role="status">{{ t('dfAi.errors.AI_UNSUPPORTED') }}</p>
-        <label>{{ t('dfAi.question') }}
-          <textarea ref="input" v-model="question" maxlength="2000" rows="4" data-testid="ai-question" spellcheck="false"
-            autocomplete="off" aria-describedby="ai-question-help" :placeholder="suggestion" />
-        </label>
-        <small id="ai-question-help">{{ t('dfAi.questionHint') }} · {{ question.length }} / 2000</small>
-        <div class="ai-group">
-          <span>{{ suggestion }}</span>
-          <div class="ai-actions">
-            <button type="button" :disabled="!!question.trim()" data-testid="ai-example" @click="example">{{ t('dfAi.example') }}</button>
+        <div class="ai-field">
+          <div class="ai-question-label">
+            <label for="ai-question">{{ t('dfAi.question') }}</label>
+            <small id="ai-question-length">{{ question.length }} / 2000</small>
           </div>
+          <textarea id="ai-question" ref="input" v-model="question" maxlength="2000" rows="4" data-testid="ai-question" spellcheck="false"
+            autocomplete="off" aria-describedby="ai-question-help ai-question-length" />
+          <small id="ai-question-help">{{ t('dfAi.questionHint') }}</small>
         </div>
-        <label v-if="allowContext" class="ai-check">
-          <input v-model="includeContext" type="checkbox" data-testid="ai-context" />{{ t('dfAi.includeContext') }}
-        </label>
-        <small>{{ t(allowContext ? 'dfAi.contextHint' : 'dfAi.noContext') }}</small>
+        <div v-if="!question.trim()" class="ai-group ai-example">
+          <span>{{ suggestion }}</span>
+          <button type="button" data-testid="ai-example" @click="example">{{ t('dfAi.example') }}</button>
+        </div>
+        <div class="ai-field">
+          <label v-if="allowContext" class="ai-check">
+            <input v-model="includeContext" type="checkbox" data-testid="ai-context" aria-describedby="ai-context-hint" />{{ t('dfAi.includeContext') }}
+          </label>
+          <small id="ai-context-hint">{{ t(allowContext ? 'dfAi.contextHint' : 'dfAi.noContext') }}</small>
+        </div>
         <button type="button" class="ai-primary" data-testid="ai-preview" :disabled="!canPreview" @click="prepare">{{ t('dfAi.preview') }}</button>
       </fieldset>
       <template v-else-if="preview">
@@ -47,7 +51,7 @@
       <template v-else>
         <h3 ref="heading" tabindex="-1">{{ t(protectedReply ? 'dfAi.protected' : 'dfAi.answer') }}</h3>
         <p class="ai-help">{{ t(protectedReply ? 'dfAi.protectedHint' : 'dfAi.untrusted') }}</p>
-        <pre dir="auto" data-testid="ai-answer">{{ answer.answer }}</pre>
+        <pre class="ai-answer" dir="auto" data-testid="ai-answer">{{ answer.answer }}</pre>
         <small>{{ answer.model }} · {{ t('dfAi.requestId') }}: {{ answer.requestId }}</small>
         <small v-if="!protectedReply">{{ tokenUsage }}</small>
       </template>
@@ -60,7 +64,7 @@
             <small>{{ t('dfAi.source') }}: {{ fact.source }}</small>
           </div>
         </div>
-        <ul v-if="evidence.warnings.length" role="status">
+        <ul v-if="evidence.warnings.length" class="ai-warnings" role="status">
           <li v-for="(warning, i) in evidence.warnings" :key="i">{{ warning }}</li>
         </ul>
       </template>

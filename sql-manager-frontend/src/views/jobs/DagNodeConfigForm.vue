@@ -1,9 +1,12 @@
 <template>
   <div class="dag-structured-form" data-testid="dag-structured-form">
     <div class="dsf-header">
-      <span class="dsf-title">{{ t('jobs.dag.structuredEditor') }} · <code>{{ node.kind }}</code></span>
-      <el-button size="small" text type="primary" data-testid="dag-toggle-json-mode" @click="jsonMode = !jsonMode">
-        {{ jsonMode ? t('jobs.dag.switchToForm') : t('jobs.dag.switchToJson') }}
+      <span class="dsf-title">
+        {{ showingJson ? 'JSON' : t('jobs.dag.structuredEditor') }}
+        <code>{{ node.kind }}</code>
+      </span>
+      <el-button v-if="supportsStructured" size="small" text type="primary" :disabled="forceJson" data-testid="dag-toggle-json-mode" @click="jsonMode = !jsonMode">
+        {{ showingJson ? t('jobs.dag.switchToForm') : t('jobs.dag.switchToJson') }}
       </el-button>
     </div>
 
@@ -11,7 +14,7 @@
       <option v-for="refItem in secretRefs" :key="refItem.uri" :value="refItem.uri">{{ refItem.label }}</option>
     </datalist>
 
-    <template v-if="!jsonMode && !forceJson && supportsStructured">
+    <template v-if="!showingJson">
       <datalist v-if="inputNames.length" :id="inputListId">
         <option v-for="name in inputNames" :key="name" :value="name" />
       </datalist>
@@ -19,54 +22,83 @@
         <div class="dsf-grid">
           <label>{{ t('jobs.http.url') }}<input :value="node.config?.url || ''" :disabled="disabled" data-testid="dag-http-url" placeholder="https://api.example.com/v1/events" @input="updateField('url', $event.target.value)"></label>
           <label>{{ t('jobs.file.format') }}
-            <select :value="node.config?.format || 'JSON_ARRAY'" :disabled="disabled" data-testid="dag-http-format" @change="updateField('format', $event.target.value)">
+            <select :value="node.config?.format || 'JSON_ARRAY'" :disabled="disabled || httpJsonRequired" data-testid="dag-http-format" @change="updateField('format', $event.target.value)">
               <option v-for="fmt in httpSourceFormats" :key="fmt" :value="fmt">{{ fmt }}</option>
             </select>
           </label>
-          <label>{{ t('jobs.http.maxBytes') }}<input type="number" min="1" max="67108864" :value="node.config?.maxBytes ?? 67108864" :disabled="disabled" @input="updateNumericField('maxBytes', $event.target.value)"></label>
-          <label>{{ t('jobs.http.maxPages') }}<input type="number" min="1" max="100" :value="node.config?.maxPages ?? 1" :disabled="disabled" @input="updateNumericField('maxPages', $event.target.value)"></label>
+          <label>{{ t('jobs.http.maxBytes') }}<input type="number" min="1" max="67108864" required data-testid="dag-http-max-bytes" :value="node.config?.maxBytes ?? ''" :disabled="disabled" @input="updateOptionalNumber('maxBytes', $event.target.value)"></label>
+          <label>{{ t('jobs.http.maxPages') }}<input type="number" min="1" max="100" data-testid="dag-http-max-pages" :value="node.config?.maxPages ?? 1" :disabled="disabled" @input="updateOptionalNumber('maxPages', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="dag-http-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
           <label>{{ t('jobs.dag.authType') }}
-            <select :value="node.config?.authType || ''" :disabled="disabled" data-testid="dag-http-auth-type" @change="updateOptionalText('authType', $event.target.value)">
+            <select :value="httpAuth" :disabled="disabled" data-testid="dag-http-auth-type" @change="changeHttpAuth($event.target.value)">
               <option value="">—</option>
               <option value="BEARER">BEARER</option>
               <option value="API_KEY">API_KEY</option>
-              <option value="API_KEY_QUERY">API_KEY_QUERY</option>
               <option value="BASIC">BASIC</option>
-              <option value="OAUTH2">OAUTH2</option>
+              <option value="OAUTH2" :disabled="httpJsonDisabled">OAUTH2</option>
             </select>
           </label>
-          <label v-if="node.config?.authType === 'API_KEY' || node.config?.authType === 'API_KEY_QUERY'">{{ t('jobs.dag.authHeader') }}<input :value="node.config?.authHeader || 'X-API-Key'" :disabled="disabled" placeholder="X-API-Key" @input="updateOptionalText('authHeader', $event.target.value)"></label>
-          <label v-if="node.config?.authType === 'OAUTH2'">OAuth2 Token URL<input :value="node.config?.oauthTokenUrl || ''" :disabled="disabled" data-testid="dag-http-oauth-token-url" placeholder="https://auth.example.com/oauth/token" @input="updateOptionalText('oauthTokenUrl', $event.target.value)"></label>
-          <label>HTTP Method
-            <select :value="node.config?.method || 'GET'" :disabled="disabled" data-testid="dag-http-method" @change="updateOptionalText('method', $event.target.value)">
+          <label v-if="httpAuth === 'API_KEY'">{{ t('jobs.dag.authHeader') }}
+            <input :value="node.config?.authHeader || ''" :disabled="disabled" data-testid="dag-http-auth-header" placeholder="X-API-Key" @input="updateOptionalText('authHeader', $event.target.value)">
+          </label>
+          <label v-if="httpAuth === 'OAUTH2'">{{ t('jobs.dag.httpOAuthTokenUrl') }}
+            <input :value="node.config?.oauthTokenUrl || ''" :disabled="disabled" data-testid="dag-http-oauth-token-url" placeholder="https://auth.example.com/oauth/token" @input="updateOptionalText('oauthTokenUrl', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.dag.httpMethod') }}
+            <select :value="httpMethod" :disabled="disabled || httpJsonDisabled" data-testid="dag-http-method" @change="changeHttpMethod($event.target.value)">
               <option value="GET">GET</option>
               <option value="POST">POST</option>
             </select>
           </label>
-          <label v-if="node.config?.method === 'POST'">Request Body<input :value="node.config?.requestBody || ''" :disabled="disabled" data-testid="dag-http-request-body" placeholder="{}" @input="updateOptionalText('requestBody', $event.target.value)"></label>
-          <label>Pagination
-            <select :value="node.config?.paginationMode || 'NONE'" :disabled="disabled" data-testid="dag-http-pagination-mode" @change="updateOptionalText('paginationMode', $event.target.value)">
+          <label v-if="httpMethod === 'POST'">{{ t('jobs.dag.httpRequestBody') }}
+            <textarea :value="node.config?.requestBody || ''" :disabled="disabled" rows="3" maxlength="4096" spellcheck="false" data-testid="dag-http-request-body" placeholder="{}" @input="updateHttpBody($event.target.value)" />
+          </label>
+          <label>{{ t('jobs.dag.httpPagination') }}
+            <select :value="httpPagination" :disabled="disabled || httpJsonDisabled" data-testid="dag-http-pagination-mode" @change="changeHttpPagination($event.target.value)">
               <option value="NONE">NONE</option>
               <option value="PAGE_NUMBER">PAGE_NUMBER</option>
               <option value="OFFSET">OFFSET</option>
               <option value="CURSOR">CURSOR</option>
             </select>
           </label>
-          <label v-if="node.config?.paginationMode === 'PAGE_NUMBER' || node.config?.paginationMode === 'OFFSET'">Page/Offset Param<input :value="node.config?.pageParam || ''" :disabled="disabled" placeholder="page" @input="updateOptionalText('pageParam', $event.target.value)"></label>
-          <label v-if="node.config?.paginationMode === 'PAGE_NUMBER' || node.config?.paginationMode === 'OFFSET'">Size Param<input :value="node.config?.sizeParam || ''" :disabled="disabled" placeholder="pageSize" @input="updateOptionalText('sizeParam', $event.target.value)"></label>
-          <label v-if="node.config?.paginationMode === 'CURSOR'">Cursor Param<input :value="node.config?.cursorParam || ''" :disabled="disabled" placeholder="cursor" @input="updateOptionalText('cursorParam', $event.target.value)"></label>
-          <label v-if="node.config?.paginationMode === 'CURSOR'">Next Cursor Path<input :value="node.config?.nextCursorPath || ''" :disabled="disabled" placeholder="meta.nextCursor" @input="updateOptionalText('nextCursorPath', $event.target.value)"></label>
-          <label>Records JSON Path<input :value="node.config?.recordsPath || ''" :disabled="disabled" data-testid="dag-http-records-path" placeholder="data.items" @input="updateOptionalText('recordsPath', $event.target.value)"></label>
+          <template v-if="httpPagination === 'PAGE_NUMBER' || httpPagination === 'OFFSET'">
+            <label>{{ t('jobs.dag.httpPageParam') }}
+              <input :value="node.config?.pageParam || ''" :disabled="disabled" :placeholder="httpOffset ? 'offset' : 'page'" data-testid="dag-http-page-param" @input="updateOptionalText('pageParam', $event.target.value)">
+            </label>
+            <label>{{ t(httpOffset ? 'jobs.dag.httpStartOffset' : 'jobs.dag.httpStartPage') }}
+              <input type="number" min="0" max="100000" :value="node.config?.startPage ?? ''" :placeholder="httpOffset ? '0' : '1'" :disabled="disabled" data-testid="dag-http-start-page" @input="updateOptionalNumber('startPage', $event.target.value)">
+            </label>
+            <label>{{ t('jobs.dag.httpPageSize') }}
+              <input type="number" min="1" max="10000" :value="node.config?.pageSize ?? ''" :disabled="disabled" data-testid="dag-http-page-size" @input="updateOptionalNumber('pageSize', $event.target.value)">
+            </label>
+            <label>{{ t('jobs.dag.httpSizeParam') }}
+              <input :value="node.config?.sizeParam || ''" :disabled="disabled || !node.config?.pageSize" :placeholder="httpOffset ? 'limit' : 'size'" data-testid="dag-http-size-param" @input="updateOptionalText('sizeParam', $event.target.value)">
+            </label>
+          </template>
+          <template v-if="httpPagination === 'CURSOR'">
+            <label>{{ t('jobs.dag.httpCursorParam') }}
+              <input :value="node.config?.cursorParam || ''" :disabled="disabled" placeholder="cursor" data-testid="dag-http-cursor-param" @input="updateOptionalText('cursorParam', $event.target.value)">
+            </label>
+            <label>{{ t('jobs.dag.httpNextCursorPath') }}
+              <input :value="node.config?.nextCursorPath || ''" :disabled="disabled" placeholder="meta.nextCursor" data-testid="dag-http-next-cursor-path" @input="updateOptionalText('nextCursorPath', $event.target.value)">
+            </label>
+          </template>
+          <label>{{ t('jobs.dag.httpRecordsPath') }}
+            <input :value="node.config?.recordsPath || ''" :disabled="disabled || httpJsonDisabled" data-testid="dag-http-records-path" placeholder="data.items" @input="updateOptionalText('recordsPath', $event.target.value)">
+          </label>
         </div>
         <div class="dsf-subblock">
           <div class="dsf-subtitle">{{ t('jobs.file.fields') }}</div>
-          <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row dsf-row-3">
-            <input :value="item.name || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
-            <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateTypedField('fields', idx, $event.target.value)">
-              <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
-            </select>
-            <el-button size="small" :disabled="disabled || listOf('fields').length <= 1" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+          <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-rule">
+            <label>{{ t('jobs.chain.field') }}
+              <input :value="item.name || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+            </label>
+            <label>{{ t('jobs.file.schema.type') }}
+              <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateTypedField('fields', idx, $event.target.value)">
+                <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+              </select>
+            </label>
+            <el-button size="small" :disabled="disabled || listOf('fields').length <= 1" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
           </div>
           <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', type: 'STRING', nullable: true, maxLength: 255 })">{{ t('jobs.chain.addRule') }}</el-button>
         </div>
@@ -111,7 +143,7 @@
           <p v-if="available.size > remaining" role="status" class="dsf-hint">{{ t('dfDagNodes.limit', { count: remaining }) }}</p>
         </fieldset>
         <p v-else class="dsf-hint">{{ t('dfDagNodes.manual') }}</p>
-        <div v-for="(item, idx) in mappings" :key="idx" class="dsf-subblock">
+        <div v-for="(item, idx) in mappings" :key="idx" class="dsf-subblock dsf-mapping">
           <div class="dsf-grid dsf-compact">
             <label>{{ t('jobs.chain.sourceField') }} {{ idx + 1 }}
               <input :value="item.source || ''" :list="inputListId" :disabled="disabled" autocomplete="off"
@@ -132,60 +164,82 @@
       </template>
 
       <template v-else-if="node.kind === 'TYPE_CAST'">
-        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
-          <input :list="inputListId" :aria-label="t('jobs.chain.castField')" :value="item.name || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
-          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateTypedField('fields', idx, $event.target.value)">
-            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
-          </select>
-          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.chain.castField') }}
+            <input :list="inputListId" :aria-label="t('jobs.chain.castField')" :value="item.name || ''" :placeholder="t('jobs.chain.field')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.castType') }}
+            <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateTypedField('fields', idx, $event.target.value)">
+              <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+            </select>
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', type: 'STRING', nullable: true, maxLength: 255 })">{{ t('jobs.chain.addRule') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'STRING' || node.kind === 'TEXT'">
-        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row">
-          <input :list="inputListId" :aria-label="t('jobs.chain.stringField')" :value="item.name || ''" :placeholder="t('jobs.chain.stringField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
-          <select :value="item.action || 'TRIM'" :disabled="disabled" @change="updateListItem('fields', idx, 'action', $event.target.value)">
-            <option v-for="act in (node.kind === 'TEXT' ? textActions : stringActions)" :key="act" :value="act">{{ act }}</option>
-          </select>
-          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.chain.stringField') }}
+            <input :list="inputListId" :aria-label="t('jobs.chain.stringField')" :value="item.name || ''" :placeholder="t('jobs.chain.stringField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.stringAction') }}
+            <select :value="item.action || 'TRIM'" :disabled="disabled" @change="updateListItem('fields', idx, 'action', $event.target.value)">
+              <option v-for="act in (node.kind === 'TEXT' ? textActions : stringActions)" :key="act" :value="act">{{ act }}</option>
+            </select>
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', action: 'TRIM' })">{{ t('jobs.chain.addRule') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'NULL_POLICY'">
-        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-row dsf-row-3">
-          <input :list="inputListId" :aria-label="t('jobs.chain.nullField')" :value="item.name || ''" :placeholder="t('jobs.chain.nullField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
-          <select :value="item.action || 'FAIL'" :disabled="disabled" @change="updateNullPolicyAction(idx, $event.target.value)">
-            <option value="FAIL">FAIL</option>
-            <option value="DEFAULT">DEFAULT</option>
-          </select>
-          <input v-if="item.action === 'DEFAULT'" :value="item.value ?? ''" :placeholder="t('jobs.chain.nullValue')" :disabled="disabled" @input="updateListItem('fields', idx, 'value', $event.target.value)">
-          <el-button size="small" :disabled="disabled" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('fields')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.chain.nullField') }}
+            <input :list="inputListId" :aria-label="t('jobs.chain.nullField')" :value="item.name || ''" :placeholder="t('jobs.chain.nullField')" :disabled="disabled" @input="updateListItem('fields', idx, 'name', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.nullPolicy') }}
+            <select :value="item.action || 'FAIL'" :disabled="disabled" @change="updateNullPolicyAction(idx, $event.target.value)">
+              <option value="FAIL">FAIL</option>
+              <option value="DEFAULT">DEFAULT</option>
+            </select>
+          </label>
+          <label v-if="item.action === 'DEFAULT'">{{ t('jobs.chain.nullValue') }}
+            <input :value="item.value ?? ''" :placeholder="t('jobs.chain.nullValue')" :disabled="disabled" @input="updateListItem('fields', idx, 'value', $event.target.value)">
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('fields', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('fields', { name: '', action: 'FAIL' })">{{ t('jobs.chain.addRule') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'SORT'">
-        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-row dsf-row-3">
-          <input :list="inputListId" :aria-label="t('jobs.chain.sortKeyField')" :value="item.field || ''" :placeholder="t('jobs.chain.sortKeyField')" :disabled="disabled" @input="updateListItem('keys', idx, 'field', $event.target.value)">
-          <select :value="item.direction || 'ASC'" :disabled="disabled" @change="updateListItem('keys', idx, 'direction', $event.target.value)">
-            <option value="ASC">ASC</option>
-            <option value="DESC">DESC</option>
-          </select>
-          <select :value="item.nulls || 'LAST'" :disabled="disabled" @change="updateListItem('keys', idx, 'nulls', $event.target.value)">
-            <option value="LAST">NULLS LAST</option>
-            <option value="FIRST">NULLS FIRST</option>
-          </select>
-          <el-button size="small" :disabled="disabled" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.chain.sortKeyField') }}
+            <input :list="inputListId" :aria-label="t('jobs.chain.sortKeyField')" :value="item.field || ''" :placeholder="t('jobs.chain.sortKeyField')" :disabled="disabled" @input="updateListItem('keys', idx, 'field', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.sortDirection') }}
+            <select :value="item.direction || 'ASC'" :disabled="disabled" @change="updateListItem('keys', idx, 'direction', $event.target.value)">
+              <option value="ASC">ASC</option>
+              <option value="DESC">DESC</option>
+            </select>
+          </label>
+          <label>{{ t('jobs.chain.sortNulls') }}
+            <select :value="item.nulls || 'LAST'" :disabled="disabled" @change="updateListItem('keys', idx, 'nulls', $event.target.value)">
+              <option value="LAST">NULLS LAST</option>
+              <option value="FIRST">NULLS FIRST</option>
+            </select>
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('keys', { field: '', direction: 'ASC', nulls: 'LAST' })">{{ t('jobs.chain.addSortKey') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'DEDUP'">
-        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-row">
-          <input :list="inputListId" :aria-label="t('jobs.chain.dedupKeyField')" :value="typeof item === 'string' ? item : ''" :placeholder="t('jobs.chain.dedupKeyField')" :disabled="disabled" @input="updateStringListItem('keys', idx, $event.target.value)">
-          <el-button size="small" :disabled="disabled" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('keys')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.chain.dedupKeyField') }}
+            <input :list="inputListId" :aria-label="t('jobs.chain.dedupKeyField')" :value="typeof item === 'string' ? item : ''" :placeholder="t('jobs.chain.dedupKeyField')" :disabled="disabled" @input="updateStringListItem('keys', idx, $event.target.value)">
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('keys', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('keys', '')">{{ t('jobs.chain.addDedupKey') }}</el-button>
       </template>
@@ -255,33 +309,26 @@
           <label>{{ t('jobs.outbound.bootstrapServers') }}<input :value="node.config?.bootstrapServers || ''" :disabled="disabled" data-testid="kafka-bootstrap" @input="updateField('bootstrapServers', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.topic') }}<input :value="node.config?.topic || ''" :disabled="disabled" data-testid="kafka-topic" @input="updateField('topic', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.keyField') }}<input :list="inputListId" :value="node.config?.keyField || ''" :disabled="disabled" @input="updateField('keyField', $event.target.value)"></label>
-          <label>{{ t('jobs.outbound.acks') }}<select :value="node.config?.acks || 'all'" :disabled="disabled" @change="updateField('acks', $event.target.value)"><option value="all">all</option><option value="1">1</option><option value="0">0</option></select></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="kafka-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="500" :value="node.config?.batchSize ?? 100" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
       <template v-else-if="node.kind === 'RABBITMQ_SINK'">
         <div class="dsf-grid">
-          <label>{{ t('jobs.outbound.host') }}<input :value="node.config?.host || ''" :disabled="disabled" data-testid="rabbit-host" @input="updateField('host', $event.target.value)"></label>
-          <label>{{ t('jobs.outbound.port') }}<input type="number" min="1" max="65535" :value="node.config?.port ?? 5672" :disabled="disabled" @input="updateField('port', Number($event.target.value))"></label>
+          <label>{{ t('jobs.outbound.rabbitGateway') }}<input :value="node.config?.host || ''" :disabled="disabled" data-testid="rabbit-host" @input="updateField('host', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.virtualHost') }}<input :value="node.config?.virtualHost || '/'" :disabled="disabled" @input="updateField('virtualHost', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.exchange') }}<input :value="node.config?.exchange || ''" :disabled="disabled" data-testid="rabbit-exchange" @input="updateField('exchange', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.routingKey') }}<input :value="node.config?.routingKey || ''" :disabled="disabled" @input="updateField('routingKey', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="rabbit-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
       <template v-else-if="node.kind === 'ROCKETMQ_SINK'">
         <div class="dsf-grid">
           <label>{{ t('jobs.outbound.namesrvAddr') }}<input :value="node.config?.namesrvAddr || ''" :disabled="disabled" data-testid="rocket-namesrv" @input="updateField('namesrvAddr', $event.target.value)"></label>
-          <label>{{ t('jobs.outbound.producerGroup') }}<input :value="node.config?.producerGroup || ''" :disabled="disabled" data-testid="rocket-group" @input="updateField('producerGroup', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.topic') }}<input :value="node.config?.topic || ''" :disabled="disabled" data-testid="rocket-topic" @input="updateField('topic', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.tag') }}<input :value="node.config?.tag || ''" :disabled="disabled" @input="updateField('tag', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="rocket-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
@@ -290,51 +337,74 @@
           <label>{{ t('jobs.outbound.url') }}<input :value="node.config?.url || ''" :disabled="disabled" data-testid="http-sink-url" @input="updateField('url', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.method') }}<select :value="node.config?.method || 'POST'" :disabled="disabled" @change="updateField('method', $event.target.value)"><option value="POST">POST</option><option value="PUT">PUT</option><option value="PATCH">PATCH</option></select></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="http-sink-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="500" :value="node.config?.batchSize ?? 50" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
+          <label>{{ t('jobs.outbound.batchMode') }}
+            <select data-testid="http-sink-batch-mode" :value="httpSinkMode" :disabled="disabled" @change="updateField('batchMode', $event.target.value)">
+              <option v-for="mode in httpSinkModes" :key="mode" :value="mode">{{ mode }}</option>
+            </select>
+          </label>
           <label>{{ t('jobs.outbound.retryCount') }}<input type="number" min="0" max="5" :value="node.config?.retryCount ?? 2" :disabled="disabled" @input="updateField('retryCount', Number($event.target.value))"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="300" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
       <template v-else-if="node.kind === 'MASK'">
-        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-row">
-          <input :list="inputListId" :aria-label="t('jobs.p5.fieldName')" :value="item.field || ''" :disabled="disabled" :placeholder="t('jobs.p5.fieldName')" @input="updateListItem('rules', idx, 'field', $event.target.value)">
-          <select :value="item.strategy || 'PHONE'" :disabled="disabled" @change="updateListItem('rules', idx, 'strategy', $event.target.value)">
-            <option v-for="s in maskStrategies" :key="s" :value="s">{{ s }}</option>
-          </select>
-          <el-button size="small" :disabled="disabled" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.p5.fieldName') }}
+            <input :list="inputListId" :aria-label="t('jobs.p5.fieldName')" :value="item.field || ''" :disabled="disabled" :placeholder="t('jobs.p5.fieldName')" @input="updateListItem('rules', idx, 'field', $event.target.value)">
+          </label>
+          <label>{{ t('dfNodeKinds.MASK') }}
+            <select :value="item.strategy || 'PHONE'" :disabled="disabled" @change="updateListItem('rules', idx, 'strategy', $event.target.value)">
+              <option v-for="s in maskStrategies" :key="s" :value="s">{{ s }}</option>
+            </select>
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('rules', { field: '', strategy: 'PHONE' })">+ {{ t('jobs.p5.addMaskField') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'EXPRESSION'">
-        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-row">
-          <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('rules', idx, 'targetField', $event.target.value)">
-          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('rules', idx, 'type', $event.target.value)">
-            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
-          </select>
-          <input :value="item.expression || ''" :disabled="disabled" :placeholder="t('jobs.p5.expressionPlaceholder')" @input="updateListItem('rules', idx, 'expression', $event.target.value)">
-          <el-button size="small" :disabled="disabled" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('rules')" :key="idx" class="dsf-rule">
+          <label>{{ t('jobs.p5.targetField') }}
+            <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('rules', idx, 'targetField', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.castType') }}
+            <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('rules', idx, 'type', $event.target.value)">
+              <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+            </select>
+          </label>
+          <label>{{ t('dfNodeKinds.EXPRESSION') }}
+            <input :value="item.expression || ''" :disabled="disabled" :placeholder="t('jobs.p5.expressionPlaceholder')" @input="updateListItem('rules', idx, 'expression', $event.target.value)">
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('rules', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('rules', { targetField: '', type: 'STRING', expression: '' })">+ {{ t('jobs.p5.addExpression') }}</el-button>
       </template>
 
       <template v-else-if="node.kind === 'JSON_EXTRACT'">
-        <div class="dsf-row">
-          <input :list="inputListId" :aria-label="t('jobs.p5.sourceField')" :value="node.config?.sourceField || ''" :disabled="disabled" :placeholder="t('jobs.p5.sourceJsonField')" @input="updateField('sourceField', $event.target.value)">
-          <select :value="node.config?.onError || 'NULL'" :disabled="disabled" @change="updateField('onError', $event.target.value)">
-            <option value="NULL">NULL</option>
-            <option value="DEFAULT">DEFAULT</option>
-            <option value="REJECT">REJECT</option>
-          </select>
+        <div class="dsf-rule">
+          <label>{{ t('jobs.p5.sourceField') }}
+            <input :list="inputListId" :aria-label="t('jobs.p5.sourceField')" :value="node.config?.sourceField || ''" :disabled="disabled" :placeholder="t('jobs.p5.sourceJsonField')" @input="updateField('sourceField', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.nullAction') }}
+            <select :value="node.config?.onError || 'NULL'" :disabled="disabled" @change="updateField('onError', $event.target.value)">
+              <option value="NULL">NULL</option>
+              <option value="DEFAULT">DEFAULT</option>
+              <option value="REJECT">REJECT</option>
+            </select>
+          </label>
         </div>
-        <div v-for="(item, idx) in listOf('extractions')" :key="idx" class="dsf-row">
-          <input :value="item.path || ''" :disabled="disabled" placeholder="$.user.name" @input="updateListItem('extractions', idx, 'path', $event.target.value)">
-          <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('extractions', idx, 'targetField', $event.target.value)">
-          <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('extractions', idx, 'type', $event.target.value)">
-            <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
-          </select>
-          <el-button size="small" :disabled="disabled" @click="removeListItem('extractions', idx)">{{ t('common.delete') }}</el-button>
+        <div v-for="(item, idx) in listOf('extractions')" :key="idx" class="dsf-rule">
+          <label>JSON · {{ t('jobs.lifecycle.path') }}
+            <input :value="item.path || ''" :disabled="disabled" placeholder="$.user.name" @input="updateListItem('extractions', idx, 'path', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.p5.targetField') }}
+            <input :value="item.targetField || ''" :disabled="disabled" :placeholder="t('jobs.p5.targetField')" @input="updateListItem('extractions', idx, 'targetField', $event.target.value)">
+          </label>
+          <label>{{ t('jobs.chain.castType') }}
+            <select :value="item.type || 'STRING'" :disabled="disabled" @change="updateListItem('extractions', idx, 'type', $event.target.value)">
+              <option v-for="ft in fieldTypes" :key="ft" :value="ft">{{ ft }}</option>
+            </select>
+          </label>
+          <el-button size="small" :disabled="disabled" :aria-label="`${t('common.delete')} ${idx + 1}`" @click="removeListItem('extractions', idx)">{{ t('common.delete') }}</el-button>
         </div>
         <el-button size="small" :disabled="disabled" @click="addListItem('extractions', { path: '$.', targetField: '', type: 'STRING' })">+ {{ t('jobs.p5.addExtraction') }}</el-button>
       </template>
@@ -354,8 +424,6 @@
           <label>{{ t('jobs.outbound.indexName') }}<input :value="node.config?.indexName || ''" :disabled="disabled" placeholder="dataforge_idx" @input="updateField('indexName', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.idField') }}<input :list="inputListId" :value="node.config?.idField || ''" :disabled="disabled" placeholder="id" @input="updateField('idField', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="es-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="1000" :value="node.config?.batchSize ?? 100" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 15" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
@@ -367,7 +435,6 @@
           <label>{{ t('jobs.outbound.keyField') }}<input :list="inputListId" :value="node.config?.keyField || ''" :disabled="disabled" placeholder="id" @input="updateField('keyField', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.ttlSeconds') }}<input type="number" min="0" max="2592000" :value="node.config?.ttlSeconds ?? 0" :disabled="disabled" @input="updateField('ttlSeconds', Number($event.target.value))"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="redis-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 15" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
 
@@ -375,13 +442,25 @@
         <div class="dsf-grid">
           <label>{{ t('jobs.outbound.storageUri') }}<input :value="node.config?.uri || ''" :disabled="disabled" placeholder="https://storage.example.com/exports/batch-{batch}.ndjson" @input="updateField('uri', $event.target.value)"></label>
           <label>{{ t('jobs.outbound.secretRef') }}<input :value="node.config?.secretRef || ''" :list="secretRefs.length ? secretDatalistId : undefined" :disabled="disabled" data-testid="obj-secret-ref" placeholder="secret://name@1" @input="updateOptionalText('secretRef', $event.target.value)"></label>
-          <label>{{ t('jobs.budget.batchSize') }}<input type="number" min="1" max="1000" :value="node.config?.batchSize ?? 500" :disabled="disabled" @input="updateField('batchSize', Number($event.target.value))"></label>
-          <label>{{ t('jobs.budget.timeoutSeconds') }}<input type="number" min="1" max="600" :value="node.config?.timeoutSeconds ?? 30" :disabled="disabled" @input="updateField('timeoutSeconds', Number($event.target.value))"></label>
         </div>
       </template>
+
+      <div v-if="outboundSinkKinds.includes(node.kind)" class="dsf-grid">
+        <label v-if="node.kind !== 'HTTP_SINK' || httpSinkMode !== 'SINGLE_RECORD' || node.config?.batchSize > outboundBudgetLimits.batchSize">{{ t('jobs.budget.batchSize') }}
+          <input type="number" min="1" :max="outboundBudgetLimits.batchSize" :disabled="disabled"
+                 :data-testid="node.kind === 'HTTP_SINK' ? 'http-sink-batch-size' : 'outbound-batch-size'"
+                 :value="node.config?.batchSize ?? (node.kind === 'HTTP_SINK' ? 50 : 100)"
+                 @input="updateOptionalNumber('batchSize', $event.target.value)">
+        </label>
+        <label>{{ t('jobs.budget.timeoutSeconds') }}
+          <input type="number" min="1" :max="outboundBudgetLimits.timeoutSeconds" :disabled="disabled"
+                 data-testid="outbound-timeout-seconds" :value="node.config?.timeoutSeconds ?? (node.kind === 'HTTP_SINK' ? 30 : 60)"
+                 @input="updateOptionalNumber('timeoutSeconds', $event.target.value)">
+        </label>
+      </div>
     </template>
 
-    <div v-show="jsonMode || forceJson || !supportsStructured" class="dsf-json-panel">
+    <div v-show="showingJson" class="dsf-json-panel">
       <slot name="json-fallback" />
     </div>
   </div>
@@ -390,7 +469,7 @@
 <script setup>
 import { computed, getCurrentInstance, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { cloneJson, fieldTypeDefaults, fieldTypes, filterOperators, httpSourceFormats, maskStrategies, parseFileDagJson } from './flowDefinition'
+import { cloneJson, fieldTypeDefaults, fieldTypes, filterOperators, httpSinkModes, httpSourceFormats, maskStrategies, outboundBudgetLimits, outboundSinkKinds, parseFileDagJson } from './flowDefinition'
 
 const props = defineProps({
   node: { type: Object, required: true },
@@ -406,18 +485,19 @@ const secretDatalistId = `dsf-secrets-${uid}`
 const inputListId = `dsf-in-${uid}`
 const targetListId = `dsf-target-${uid}`
 const inputNames = computed(() => props.fieldInfo?.inputs?.in || [])
+const httpSinkMode = computed(() => props.node.config?.batchMode ?? (props.node.config?.batchSize === 1 ? 'SINGLE_RECORD' : 'JSON_ARRAY'))
 
 const jsonMode = ref(false)
 const structuredKinds = [
   'HTTP_SOURCE', 'FILE_SINK', 'MAP', 'FILTER', 'ASSERT', 'TYPE_CAST', 'STRING', 'TEXT',
-  'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', 'KAFKA_SINK', 'RABBITMQ_SINK',
-  'ROCKETMQ_SINK', 'HTTP_SINK', 'ELASTICSEARCH_SINK', 'REDIS_SINK',
-  'OBJECT_STORAGE_SINK', 'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST'
+  'NULL_POLICY', 'SORT', 'DEDUP', 'ROUTE', ...outboundSinkKinds,
+  'MASK', 'EXPRESSION', 'JSON_EXTRACT', 'UNNEST'
 ]
 const stringActions = ['TRIM', 'UPPER', 'LOWER']
 const textActions = ['TRIM', 'UPPER', 'LOWER', 'REPLACE', 'SUBSTRING']
 
 const supportsStructured = computed(() => structuredKinds.includes(props.node?.kind))
+const showingJson = computed(() => jsonMode.value || props.forceJson || !supportsStructured.value)
 const picked = ref([])
 const mappings = computed(() => listOf('mappings'))
 const blankMapping = row => row && !row.source && !row.target
@@ -593,6 +673,67 @@ function updateOptionalText(key, value) {
   })
 }
 
+const httpMethod = computed(() => String(props.node.config?.method || 'GET').toUpperCase())
+const httpPagination = computed(() => String(props.node.config?.paginationMode || 'NONE').toUpperCase())
+const httpOffset = computed(() => httpPagination.value === 'OFFSET')
+const httpAuth = computed(() => {
+  const cfg = props.node.config || {}
+  const auth = String(cfg.authType || '').toUpperCase()
+  if (auth) return auth === 'NONE' ? '' : auth
+  if (cfg.authHeader) return 'API_KEY'
+  return cfg.secretRef ? 'BEARER' : ''
+})
+const httpJsonRequired = computed(() => httpMethod.value === 'POST' || httpPagination.value !== 'NONE'
+  || httpAuth.value === 'OAUTH2' || !!props.node.config?.recordsPath)
+const httpJsonDisabled = computed(() => props.node.config?.format !== 'JSON_ARRAY' || !!props.node.config?.retry)
+
+function changeHttpAuth(auth) {
+  patchConfig(cfg => {
+    if (auth) cfg.authType = auth
+    else {
+      delete cfg.authType
+      delete cfg.secretRef
+    }
+    if (auth !== 'OAUTH2') delete cfg.oauthTokenUrl
+    if (auth !== 'API_KEY') delete cfg.authHeader
+  })
+}
+
+function changeHttpMethod(method) {
+  patchConfig(cfg => {
+    if (method === 'POST') cfg.method = method
+    else {
+      delete cfg.method
+      delete cfg.requestBody
+    }
+  })
+}
+
+function changeHttpPagination(mode) {
+  patchConfig(cfg => {
+    if (mode === 'NONE') delete cfg.paginationMode
+    else cfg.paginationMode = mode
+    for (const key of ['pageParam', 'sizeParam', 'startPage', 'pageSize', 'cursorParam', 'nextCursorPath']) delete cfg[key]
+  })
+}
+
+function updateOptionalNumber(key, value) {
+  patchConfig(cfg => {
+    if (value !== '') cfg[key] = Number(value)
+    else {
+      delete cfg[key]
+      if (key === 'pageSize') delete cfg.sizeParam
+    }
+  })
+}
+
+function updateHttpBody(value) {
+  patchConfig(cfg => {
+    if (value) cfg.requestBody = value
+    else delete cfg.requestBody
+  })
+}
+
 function updateRouteCase(index, field, value) {
   patchConfig(cfg => {
     if (!Array.isArray(cfg.cases) || !cfg.cases[index]) return
@@ -651,13 +792,13 @@ function updateStringListItem(key, index, value) {
 .dag-structured-form {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
   overflow-wrap: anywhere;
-  padding: 12px;
+  padding: var(--workbench-space-2);
   border: 1px solid var(--workbench-border, var(--el-border-color-lighter, #ebeef5));
   border-radius: 8px;
-  background: var(--workbench-panel-muted, #f8fafc);
+  background: var(--workbench-panel, #fff);
   color: var(--workbench-text, #1e293b);
 }
 .dsf-header {
@@ -666,51 +807,68 @@ function updateStringListItem(key, index, value) {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--workbench-border);
 }
 .dsf-title {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--workbench-text-regular, #334155);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--workbench-font-body);
+  font-weight: 650;
 }
 .dsf-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
-  gap: 10px 12px;
+  align-items: end;
+  gap: 12px;
 }
-.dsf-grid label {
+.dsf-grid label, .dsf-rule label {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--workbench-text-regular, #334155);
   min-width: 0;
 }
-.dsf-subblock {
-  display: flex;
-  flex-direction: column;
+.dsf-subblock, .dsf-rule {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--workbench-border, #e2e8f0);
+  padding: 12px;
+  border-radius: 6px;
+  background: var(--workbench-panel-muted, #f1f5f9);
 }
+.dsf-rule {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+}
+.dsf-rule label { flex: 1 1 150px; }
+.dsf-subblock .dsf-rule { padding: 0; }
+.dsf-mapping {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+.dsf-mapping .dsf-grid { flex: 1 1 360px; min-width: 0; }
 .dsf-subtitle {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
-  color: var(--workbench-text-muted, #64748b);
+  color: var(--workbench-text-regular, #334155);
 }
 .dsf-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
-}
-.dsf-row-3,
-.dsf-choices {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 100px), 1fr));
+  min-width: 0;
 }
 .dsf-compact {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 142px), 1fr));
-  align-items: end;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
 }
 .dsf-pick {
   min-inline-size: 0;
@@ -721,11 +879,16 @@ function updateStringListItem(key, index, value) {
   font-size: 13px;
 }
 .dsf-choices {
-  gap: 4px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 4px 8px;
   max-height: 180px;
+  padding: 4px;
+  scroll-padding: 6px;
   overflow: auto;
 }
-.dsf-choices label { display: flex; align-items: center; gap: 6px; min-height: 28px; }
+.dsf-choices label { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 32px; }
+.dsf-choices label:focus-within { background: var(--workbench-accent-soft); }
 .dsf-choices input { flex: none; accent-color: var(--workbench-accent, #4338ca); }
 .dsf-hint {
   margin: 6px 0;
@@ -734,42 +897,63 @@ function updateStringListItem(key, index, value) {
   color: var(--workbench-text-regular, #334155);
 }
 .dsf-invalid { color: var(--el-color-danger-dark-2, #b91c1c); }
-.dsf-row :deep(.el-button + .el-button) { margin-left: 0; }
-.dag-structured-form :is(input, select, button):focus-visible {
-  outline: 2px solid var(--workbench-accent, #4338ca);
-  outline-offset: 1px;
+.dag-structured-form :deep(.el-button) {
+  max-width: 100%;
+  min-height: 34px;
+  height: auto;
+  margin-inline-start: 0;
+  white-space: normal;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
-.dsf-port-tag {
+.dag-structured-form > :deep(.el-button), .dsf-subblock > :deep(.el-button) { justify-self: start; align-self: start; }
+.dag-structured-form :is(input, select, button):focus-visible,
+.dsf-json-panel :deep(textarea:focus-visible) {
+  outline: 2px solid var(--workbench-focus, #4338ca);
+  outline-offset: 2px;
+}
+.dsf-title code, .dsf-port-tag {
+  box-sizing: border-box;
+  max-width: 100%;
   padding: 2px 6px;
   border-radius: 4px;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   background: var(--workbench-accent-soft, #eef2ff);
   color: var(--workbench-accent, #4338ca);
   border: 1px solid var(--workbench-border, #cbd5e1);
-  white-space: nowrap;
+  white-space: normal;
 }
-.dsf-grid input,
-.dsf-grid select,
-.dsf-row input,
-.dsf-row select {
+:is(.dsf-grid, .dsf-rule, .dsf-row) :is(input, select) {
   box-sizing: border-box;
   width: 100%;
-  min-width: 80px;
-  padding: 6px 8px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
   border: 1px solid var(--workbench-control-border, #cbd5e1);
   border-radius: 6px;
-  font-size: 13px;
+  font-family: inherit;
+  font-size: var(--workbench-font-body);
   color: var(--workbench-text, #0f172a);
   background: var(--workbench-panel, #ffffff);
 }
-.dsf-row input,
-.dsf-row select {
-  flex: 1;
+.dsf-row input { flex: 1 1 160px; }
+.dag-structured-form :is(input, select):disabled {
+  cursor: not-allowed;
+  color: var(--workbench-text-muted);
+  border-color: var(--workbench-border);
+  background: var(--workbench-panel-muted);
 }
-@media (max-width: 720px) {
-  .dsf-row-3 {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.dag-structured-form input[aria-invalid="true"], .dsf-json-panel :deep(textarea[aria-invalid="true"]) {
+  border-color: var(--el-color-danger);
+  background: var(--el-color-danger-light-9);
+}
+@media (max-width: 600px) {
+  .dag-structured-form, .dsf-rule, .dsf-subblock { padding: 10px; }
+  .dsf-rule { display: grid; }
+  .dsf-compact { grid-template-columns: minmax(0, 1fr); }
+  .dsf-rule > :deep(.el-button) { justify-self: end; }
+  .dsf-mapping .dsf-row { width: 100%; }
+  .dag-structured-form :deep(.el-button) { min-height: 38px; }
 }
 </style>

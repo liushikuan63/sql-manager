@@ -51,10 +51,23 @@ describe('P1 jobs navigation preserves identity and quick migration routes', () 
     await router.push('/jobs/new')
     expect(router.currentRoute.value.name).toBe('FlowCreate')
     expect(router.currentRoute.value.meta.titleKey).toBe('routes.jobCreate')
-    for (const [path, name] of [['/project', 'ProjectList'], ['/project/create', 'ProjectWizard'], ['/project/23', 'ProjectDetail'], ['/validation/23', 'ValidationReport']]) {
+    for (const [path, name] of [['/project', 'ProjectList'], ['/project/create', 'ProjectWizard'], ['/project/23', 'ProjectDetail'], ['/validation', 'ValidationStandalone'], ['/validation/23', 'ValidationReport']]) {
       await router.push(path)
       expect(router.currentRoute.value.name).toBe(name)
     }
+  })
+
+  it('restricts standalone comparison but keeps report links readable', async () => {
+    getUserInfo.mockResolvedValue(profile('VIEWER'))
+    useUserStore().setToken('reader')
+    await router.push('/validation?reportId=7')
+    expect(router.currentRoute.value.fullPath).toBe('/validation?reportId=7')
+    await router.push('/validation/23')
+    expect(router.currentRoute.value.name).toBe('ValidationReport')
+    await router.push('/validation')
+    expect(router.currentRoute.value.path).toBe('/dashboard')
+    await router.push('/validation?reportId=0')
+    expect(router.currentRoute.value.path).toBe('/dashboard')
   })
 
   it('retains jobs deep links through identity failure and login redirects', async () => {

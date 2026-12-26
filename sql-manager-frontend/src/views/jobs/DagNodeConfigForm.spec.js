@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
 import DagNodeConfigForm from './DagNodeConfigForm.vue'
-import { parseFileDagJson, validFileDagConfig, validPredicate } from './flowDefinition'
+import { emptyFileDagConfig, outboundSinkKinds, parseFileDagJson, validFileDagConfig, validPredicate } from './flowDefinition'
 
 const info = { inputs: { in: ['id', 'sku', 'qty'] }, output: [], targets: ['key', 'product', 'quantity'], issues: [] }
 const stubs = { ElButton: { template: '<button type="button"><slot /></button>' } }
@@ -25,6 +25,30 @@ function render(kind, config, props = {}, locale = 'zh-CN') {
 }
 
 describe('DAG node form with real port fields', () => {
+  it.each(outboundSinkKinds)('shows publisher limits and preserves omitted and explicit %s budgets', async kind => {
+    const config = emptyFileDagConfig(kind)
+    delete config.batchSize
+    delete config.timeoutSeconds
+    const { get, saved } = render(kind, config)
+    const batch = get(kind === 'HTTP_SINK' ? 'http-sink-batch-size' : 'outbound-batch-size')
+    const timeout = get('outbound-timeout-seconds')
+    expect(batch.element.value).toBe(kind === 'HTTP_SINK' ? '50' : '100')
+    expect(timeout.element.value).toBe(kind === 'HTTP_SINK' ? '30' : '60')
+    expect(batch.attributes('max')).toBe('500')
+    expect(timeout.attributes('max')).toBe('300')
+    expect(saved()).toEqual(config)
+    await batch.setValue('0')
+    await timeout.setValue('301')
+    expect(saved()).toMatchObject({ batchSize: 0, timeoutSeconds: 301 })
+    expect(validFileDagConfig(kind, saved(), true)).toBe(false)
+    await batch.setValue('500')
+    await timeout.setValue('300')
+    expect(validFileDagConfig(kind, saved(), true)).toBe(true)
+    await batch.setValue('')
+    await timeout.setValue('')
+    expect(saved()).toEqual(config)
+  })
+
   it('appends checked columns as one undoable update, reuses blank rows and keeps renames and order', async () => {
     const original = { mappings: [{ source: 'id', target: 'key' }, { source: '', target: '' }] }
     const { get, options, saved, wrapper } = render('MAP', original)

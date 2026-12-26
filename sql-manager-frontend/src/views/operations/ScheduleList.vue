@@ -1,66 +1,72 @@
 <template>
   <section class="schedule-list" aria-labelledby="schedule-title">
-    <header class="schedule-heading">
+    <header class="workbench-heading schedule-heading">
       <h1 id="schedule-title">{{ t('schedules.title') }}</h1>
       <div class="schedule-actions">
-        <el-button native-type="button" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
-        <el-button v-if="canOperate" type="primary" @click="openCreate">{{ t('schedules.create') }}</el-button>
+        <el-button native-type="button" :icon="Refresh" :loading="loading" @click="load">{{ t('common.refresh') }}</el-button>
+        <el-button v-if="canOperate" type="primary" :icon="Plus" @click="openCreate">{{ t('schedules.create') }}</el-button>
       </div>
     </header>
 
     <form class="schedule-filters" role="search" :aria-label="t('schedules.filters')" @submit.prevent="applyFilters">
       <label for="schedule-query">{{ t('schedules.query') }}</label>
       <input id="schedule-query" v-model="query" type="search" maxlength="120" :placeholder="t('schedules.queryPlaceholder')" />
-      <el-button native-type="submit" type="primary" :loading="loading">{{ t('common.search') }}</el-button>
+      <el-button native-type="submit" type="primary" :icon="Search" :loading="loading">{{ t('common.search') }}</el-button>
     </form>
 
     <el-alert v-if="error" :title="error" type="error" :closable="false" role="alert" />
-    <p v-if="dependencyDecision" role="status" data-testid="deps-result">{{ t('dfSchedule.result', dependencyDecision) }}</p>
+    <p v-if="dependencyDecision" class="schedule-result" role="status" data-testid="deps-result">{{ t('dfSchedule.result', dependencyDecision) }}</p>
     <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" role="alert" />
 
     <div v-if="canOperate && selectedSchedules.length > 0" class="batch-action-bar" data-testid="schedule-batch-bar">
-      <span>{{ t('batch.selectedCount', { count: selectedSchedules.length }) }}</span>
-      <el-button size="small" type="success" :loading="batchRunning" data-testid="schedule-batch-enable-btn" @click="batchSetScheduleEnabled(true)">
+      <span role="status">{{ t('batch.selectedCount', { count: selectedSchedules.length }) }}</span>
+      <el-button type="success" plain :loading="batchRunning" data-testid="schedule-batch-enable-btn" @click="batchSetScheduleEnabled(true)">
         {{ t('batch.enableSelected') }}
       </el-button>
-      <el-button size="small" type="warning" :loading="batchRunning" data-testid="schedule-batch-disable-btn" @click="batchSetScheduleEnabled(false)">
+      <el-button type="warning" plain :loading="batchRunning" data-testid="schedule-batch-disable-btn" @click="batchSetScheduleEnabled(false)">
         {{ t('batch.disableSelected') }}
       </el-button>
-      <el-button size="small" text @click="clearScheduleSelection">{{ t('batch.clearSelection') }}</el-button>
+      <el-button text @click="clearScheduleSelection">{{ t('batch.clearSelection') }}</el-button>
     </div>
 
-    <el-table ref="scheduleTableRef" v-loading="loading" :data="records" :empty-text="t('schedules.empty')" class="schedule-table" @selection-change="onScheduleSelectionChange">
+    <el-table v-table-scroll="t('schedules.title')" ref="scheduleTableRef" v-loading="loading" :data="records" :empty-text="t('schedules.empty')" class="schedule-table" @selection-change="onScheduleSelectionChange">
       <el-table-column v-if="canOperate" type="selection" width="44" />
-      <el-table-column prop="name" :label="t('schedules.name')" min-width="160" />
-      <el-table-column :label="t('schedules.flow')" min-width="170">
-        <template #default="{ row }">{{ row.flowName || row.flowId }}</template>
-      </el-table-column>
-      <el-table-column :label="t('schedules.version')" width="100">
-        <template #default="{ row }">v{{ row.versionNo }}</template>
-      </el-table-column>
-      <el-table-column prop="cronExpr" :label="t('schedules.cron')" min-width="140" />
-      <el-table-column prop="timezone" :label="t('schedules.timezone')" width="150" />
-      <el-table-column :label="t('schedules.misfirePolicy')" width="140">
-        <template #default="{ row }">{{ policyLabel(row.misfirePolicy) }}</template>
-      </el-table-column>
-      <el-table-column :label="t('schedules.overlapPolicy')" width="140">
-        <template #default="{ row }">{{ policyLabel(row.overlapPolicy) }}</template>
+      <el-table-column prop="name" :label="t('schedules.name')" min-width="180" show-overflow-tooltip>
+        <template #default="{ row }"><strong class="schedule-name">{{ row.name }}</strong></template>
       </el-table-column>
       <el-table-column :label="t('schedules.enabled')" width="110">
         <template #default="{ row }">
-          <el-tag size="small" :type="row.enabled ? 'success' : 'info'">
+          <el-tag :type="row.enabled ? 'success' : 'info'">
             {{ row.enabled ? t('schedules.enabledYes') : t('schedules.enabledNo') }}
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="updateTime" :label="t('schedules.updatedAt')" min-width="180">
+      <el-table-column :label="t('schedules.flow')" min-width="170" show-overflow-tooltip>
+        <template #default="{ row }">{{ row.flowName || row.flowId }}</template>
+      </el-table-column>
+      <el-table-column :label="t('schedules.version')" width="120">
+        <template #default="{ row }">v{{ row.versionNo }}</template>
+      </el-table-column>
+      <el-table-column prop="cronExpr" :label="t('schedules.cron')" min-width="160" show-overflow-tooltip>
+        <template #default="{ row }"><code>{{ row.cronExpr }}</code></template>
+      </el-table-column>
+      <el-table-column prop="timezone" :label="t('schedules.timezone')" width="170" show-overflow-tooltip />
+      <el-table-column :label="t('schedules.misfirePolicy')" width="170" show-overflow-tooltip>
+        <template #default="{ row }">{{ policyLabel(row.misfirePolicy) }}</template>
+      </el-table-column>
+      <el-table-column :label="t('schedules.overlapPolicy')" width="150" show-overflow-tooltip>
+        <template #default="{ row }">{{ policyLabel(row.overlapPolicy) }}</template>
+      </el-table-column>
+      <el-table-column prop="updateTime" :label="t('schedules.updatedAt')" min-width="200">
         <template #default="{ row }">{{ formatTime(row.updateTime) }}</template>
       </el-table-column>
-      <el-table-column v-if="canOperate" :label="t('schedules.actions')" width="280">
+      <el-table-column v-if="canOperate" :label="t('schedules.actions')" width="276" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" @click="toggle(row)">{{ row.enabled ? t('schedules.disable') : t('schedules.enable') }}</el-button>
-          <el-button link type="primary" data-testid="schedule-deps-btn" @click="openDependencies(row)">{{ t('schedules.dependencies.action') }}</el-button>
-          <el-button link type="warning" data-testid="schedule-backfill-btn" @click="openBackfill(row)">{{ t('schedules.backfill.action') }}</el-button>
+          <div class="row-actions" role="group" :aria-label="row.name">
+            <el-button link :type="row.enabled ? 'warning' : 'success'" @click="toggle(row)">{{ row.enabled ? t('schedules.disable') : t('schedules.enable') }}</el-button>
+            <el-button link type="primary" data-testid="schedule-deps-btn" @click="openDependencies(row)">{{ t('schedules.dependencies.action') }}</el-button>
+            <el-button link type="primary" data-testid="schedule-backfill-btn" @click="openBackfill(row)">{{ t('schedules.backfill.action') }}</el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
@@ -71,10 +77,10 @@
                      :pager-count="5" :disabled="loading" @current-change="changePage" />
     </footer>
 
-    <el-dialog v-model="dialogVisible" :title="t('schedules.createTitle')" width="min(640px, 94vw)">
-      <el-alert v-if="actionError" :title="actionError" type="error" :closable="false" style="margin-bottom: 12px" />
-      <el-form label-position="top" @submit.prevent>
-        <el-form-item :label="t('schedules.form.name')">
+    <el-dialog v-model="dialogVisible" class="workbench-form-dialog" :title="t('schedules.createTitle')" width="min(720px, 94vw)">
+      <el-alert v-if="actionError" class="dialog-error" :title="actionError" type="error" :closable="false" />
+      <el-form class="schedule-form" label-position="top" @submit.prevent>
+        <el-form-item class="full-row" :label="t('schedules.form.name')">
           <el-input v-model="form.name" maxlength="120" />
         </el-form-item>
         <el-form-item :label="t('schedules.form.flowId')">
@@ -118,11 +124,12 @@
             <el-option v-for="value in overlapPolicies" :key="value" :label="policyLabel(value)" :value="value" />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('schedules.form.retryMaxRetries')">
-          <el-input-number v-model="form.retryMaxRetries" :min="0" :max="10" />
+        <el-form-item class="full-row retry-field" :label="t('schedules.form.retryMaxRetries')">
+          <el-input-number v-model="form.retryMaxRetries" :min="0" :max="10" :precision="0" aria-describedby="schedule-retry-scope" />
+          <p id="schedule-retry-scope" class="retry-scope">{{ t('schedules.form.retryScope') }}</p>
         </el-form-item>
         <template v-if="form.retryMaxRetries > 0">
-          <el-form-item :label="t('schedules.form.retryBackoffMode')">
+          <el-form-item class="full-row" :label="t('schedules.form.retryBackoffMode')">
             <el-select v-model="form.retryBackoffMode">
               <el-option value="EXPONENTIAL" :label="t('schedules.backoff.EXPONENTIAL')" />
               <el-option value="LINEAR" :label="t('schedules.backoff.LINEAR')" />
@@ -130,13 +137,13 @@
             </el-select>
           </el-form-item>
           <el-form-item :label="t('schedules.form.retryInitialDelayMs')">
-            <el-input-number v-model="form.retryInitialDelayMs" :min="1000" :max="3600000" :step="1000" />
+            <el-input-number v-model="form.retryInitialDelayMs" :min="1000" :max="3600000" :step="1000" :precision="0" />
           </el-form-item>
           <el-form-item :label="t('schedules.form.retryMaxDelayMs')">
-            <el-input-number v-model="form.retryMaxDelayMs" :min="1000" :max="86400000" :step="5000" />
+            <el-input-number v-model="form.retryMaxDelayMs" data-testid="retry-max-delay" :min="form.retryInitialDelayMs || 1000" :max="86400000" :step="5000" :precision="0" />
           </el-form-item>
         </template>
-        <el-form-item :label="t('schedules.form.parameters')">
+        <el-form-item class="full-row json-field" :label="t('schedules.form.parameters')">
           <el-input v-model="form.parametersText" type="textarea" :rows="4" :placeholder="t('schedules.form.parametersPlaceholder')" />
         </el-form-item>
       </el-form>
@@ -148,10 +155,13 @@
 
     <ScheduleDependencyDialog v-if="canOperate" ref="dependencies" :schedules="records" @saved="dependenciesSaved" />
 
-    <el-dialog v-model="backfillDialogVisible" :title="t('schedules.backfill.title')" width="min(640px, 94vw)">
-      <el-alert v-if="backfillError" :title="backfillError" type="error" :closable="false" style="margin-bottom: 12px" />
-      <p v-if="activeSchedule" class="dialog-hint">{{ activeSchedule.name }} ({{ activeSchedule.cronExpr }} · {{ activeSchedule.timezone }})</p>
-      <el-form label-position="top">
+    <el-dialog v-model="backfillDialogVisible" class="workbench-form-dialog" :title="t('schedules.backfill.title')" width="min(640px, 94vw)">
+      <el-alert v-if="backfillError" class="dialog-error" :title="backfillError" type="error" :closable="false" />
+      <p v-if="activeSchedule" class="dialog-hint">
+        <strong>{{ activeSchedule.name }}</strong>
+        <span><code>{{ activeSchedule.cronExpr }}</code> · {{ activeSchedule.timezone }}</span>
+      </p>
+      <el-form class="schedule-form" label-position="top">
         <el-form-item :label="t('schedules.backfill.from')">
           <el-input v-model="backfillForm.from" placeholder="2026-12-01T00:00:00Z" />
         </el-form-item>
@@ -167,16 +177,18 @@
             ? t('schedules.backfill.previewSummary', { considered: backfillPreview.considered, wouldCreate: backfillPreview.wouldCreate ?? backfillPreview.considered, skippedGap: backfillPreview.skippedGap ?? 0 })
             : t('schedules.backfill.executedSummary', { created: backfillPreview.created, existing: backfillPreview.existing, skippedGap: backfillPreview.skippedGap ?? 0 })"
         />
-        <el-table v-if="Array.isArray(backfillPreview.slots) && backfillPreview.slots.length" :data="backfillPreview.slots" size="small" max-height="200" style="margin-top: 8px">
+        <el-table v-if="Array.isArray(backfillPreview.slots) && backfillPreview.slots.length" v-table-scroll="t('schedules.backfill.title')" :data="backfillPreview.slots" size="small" max-height="200" style="margin-top: 8px">
           <el-table-column prop="plannedAt" :label="t('schedules.backfill.plannedAt')" min-width="180" />
           <el-table-column prop="localPlannedAt" :label="t('schedules.backfill.localPlannedAt')" min-width="160" />
           <el-table-column prop="status" :label="t('common.status')" width="130" />
         </el-table>
       </div>
       <template #footer>
-        <el-button @click="backfillDialogVisible = false">{{ t('common.close') }}</el-button>
-        <el-button :loading="backfillRunning" data-testid="backfill-dryrun-btn" @click="runBackfill(true)">{{ t('schedules.backfill.dryRun') }}</el-button>
-        <el-button type="primary" :loading="backfillRunning" data-testid="backfill-confirm-btn" @click="runBackfill(false)">{{ t('schedules.backfill.execute') }}</el-button>
+        <div class="backfill-actions">
+          <el-button @click="backfillDialogVisible = false">{{ t('common.close') }}</el-button>
+          <el-button type="primary" plain :loading="backfillRunning" data-testid="backfill-dryrun-btn" @click="runBackfill(true)">{{ t('schedules.backfill.dryRun') }}</el-button>
+          <el-button type="warning" :loading="backfillRunning" data-testid="backfill-confirm-btn" @click="runBackfill(false)">{{ t('schedules.backfill.execute') }}</el-button>
+        </div>
       </template>
     </el-dialog>
   </section>
@@ -185,6 +197,7 @@
 <script setup>
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { Plus, Refresh, Search } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
 import {
   backfillSchedule,
@@ -422,22 +435,22 @@ async function submitCreate() {
   if (form.parametersText.trim()) {
     try {
       parameters = JSON.parse(form.parametersText)
+      if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) {
+        actionError.value = t('schedules.invalidParameters')
+        return
+      }
     } catch {
       actionError.value = t('schedules.invalidParameters')
       return
     }
   }
-  if (form.retryMaxRetries > 0) {
-    parameters = {
-      ...(parameters && typeof parameters === 'object' && !Array.isArray(parameters) ? parameters : {}),
-      retryPolicy: {
-        maxRetries: form.retryMaxRetries,
-        backoffMode: form.retryBackoffMode,
-        initialDelayMs: form.retryInitialDelayMs,
-        maxDelayMs: form.retryMaxDelayMs
-      }
-    }
-  }
+  // Omitting retryPolicy selects the legacy scheduler's uncapped retries.
+  const retryPolicy = form.retryMaxRetries > 0 ? {
+    maxRetries: form.retryMaxRetries,
+    backoffMode: form.retryBackoffMode,
+    initialDelayMs: form.retryInitialDelayMs,
+    maxDelayMs: form.retryMaxDelayMs
+  } : { maxRetries: 0 }
   saving.value = true
   try {
     await createSchedule({
@@ -450,6 +463,7 @@ async function submitCreate() {
       maxCatchupSlots: form.maxCatchupSlots,
       misfireGraceSeconds: form.misfireGraceSeconds,
       overlapPolicy: form.overlapPolicy,
+      retryPolicy,
       ...(parameters === undefined ? {} : { parameters })
     })
     dialogVisible.value = false
@@ -473,6 +487,7 @@ async function toggle(row) {
 }
 
 function policyLabel(value) {
+  if (!value) return '—'
   const key = `schedules.policies.${value}`
   return t(key)
 }
@@ -502,18 +517,90 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.schedule-list { display: grid; gap: 16px; min-width: 0; color: var(--workbench-text); }
-.schedule-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.schedule-heading h1 { margin: 0; font-size: var(--workbench-font-title); line-height: 1.4; }
-.schedule-actions { display: flex; gap: 8px; }
-.schedule-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
-.schedule-filters label { color: var(--workbench-text-regular); font-size: var(--workbench-font-meta); font-weight: 600; }
-.schedule-filters input { box-sizing: border-box; min-width: 260px; height: 32px; padding: 5px 10px; border: 1px solid var(--workbench-control-border); border-radius: 4px; color: var(--workbench-text); background: var(--workbench-panel); font: inherit; }
-.schedule-filters input:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
-.schedule-table { width: 100%; }
-.schedule-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); }
-@media (max-width: 600px) {
-  .schedule-heading { align-items: flex-start; flex-direction: column; }
-  .schedule-filters input { min-width: 0; width: 100%; }
+.schedule-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-2);
+  color: var(--workbench-text);
+  overflow-wrap: anywhere;
+}
+.schedule-heading { margin-bottom: 0; }
+.schedule-heading .schedule-actions { flex: 0 1 auto; }
+.schedule-actions, .row-actions, .backfill-actions, .batch-action-bar, .schedule-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--workbench-space-1);
+}
+.schedule-actions .el-button, .row-actions .el-button, .backfill-actions .el-button,
+.batch-action-bar .el-button { margin: 0; }
+.row-actions .el-button { min-height: 30px; }
+.backfill-actions { justify-content: flex-end; }
+.schedule-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 420px) max-content;
+  gap: var(--workbench-space-1);
+  padding: var(--workbench-space-2);
+  background: var(--workbench-panel);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
+.schedule-filters label {
+  grid-column: 1 / -1;
+  color: var(--workbench-text-regular);
+  font-size: var(--workbench-font-meta);
+  font-weight: 600;
+}
+.schedule-filters input {
+  min-width: 0;
+  height: 32px;
+  padding: 5px 10px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: var(--el-border-radius-base);
+  color: var(--workbench-text);
+  background: var(--workbench-panel);
+  text-overflow: ellipsis;
+}
+.schedule-filters input::placeholder { color: var(--workbench-text-muted); }
+.schedule-filters input:hover { border-color: var(--workbench-accent); }
+.batch-action-bar { margin: 0; }
+.batch-action-bar [role="status"], .schedule-name { font-weight: 600; color: var(--workbench-text); }
+.schedule-table { border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); }
+.schedule-pagination {
+  justify-content: space-between;
+  color: var(--workbench-text-muted);
+  font-size: var(--workbench-font-meta);
+}
+.schedule-result, .dialog-hint {
+  padding: 12px var(--workbench-space-2);
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-accent-soft);
+  color: var(--workbench-text-regular);
+  overflow-wrap: anywhere;
+}
+.dialog-hint strong { display: block; color: var(--workbench-text); }
+.dialog-hint, .dialog-error { margin-bottom: var(--workbench-space-2); }
+.schedule-form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 246px), 1fr));
+  align-items: end;
+  gap: var(--workbench-space-2);
+}
+.schedule-form .el-form-item { margin: 0; min-width: 0; }
+.schedule-form :deep(.el-form-item__label) { height: auto; line-height: 1.5; }
+.schedule-form .el-input-number { width: 100%; }
+.schedule-form .full-row { grid-column: 1 / -1; }
+.retry-field :deep(.el-form-item__content) { gap: var(--workbench-space-1) var(--workbench-space-2); }
+.retry-field .el-input-number { flex: 0 1 164px; }
+.retry-scope { flex: 1 1 280px; font-size: 13px; line-height: 1.5; color: var(--workbench-text-muted); }
+.json-field :deep(textarea), code {
+  font-family: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace;
+  font-size: 13px;
+}
+.backfill-result { margin-top: var(--workbench-space-2); }
+@media (max-width: 480px) {
+  .schedule-filters { grid-template-columns: minmax(0, 1fr); padding: 12px; }
+  .schedule-actions, .backfill-actions { width: 100%; }
+  .schedule-actions .el-button, .backfill-actions .el-button { flex: 1 0 auto; }
 }
 </style>

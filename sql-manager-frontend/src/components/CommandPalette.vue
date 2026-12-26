@@ -1,36 +1,53 @@
 <template>
   <teleport to="body">
-    <div
+    <dialog
       v-if="visible"
+      ref="dialogRef"
       class="cmd-palette-backdrop"
-      role="dialog"
+      @cancel.prevent="close"
       aria-modal="true"
       :aria-label="t('commandPalette.title')"
       data-testid="command-palette-dialog"
       @click.self="close"
     >
-      <div class="cmd-palette-box" @keydown="onKeydown">
+      <div class="cmd-palette-box" @keydown.tab.prevent="cycleFocus">
         <div class="cmd-palette-input-row">
+          <Search class="cmd-palette-search" aria-hidden="true" />
           <input
             ref="inputRef"
+            autofocus
+            @keydown="onKeydown"
             v-model="keyword"
             type="search"
             class="cmd-palette-input"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-controls="cmd-palette-results"
+            :aria-expanded="filteredItems.length > 0"
+            :aria-activedescendant="filteredItems.length ? `cmd-option-${activeIndex}` : undefined"
             :placeholder="t('commandPalette.placeholder')"
             :aria-label="t('commandPalette.placeholder')"
             data-testid="command-palette-input"
           />
-          <kbd class="cmd-palette-kbd">ESC</kbd>
+          <button ref="closeRef" type="button" class="cmd-palette-kbd" :aria-label="t('common.close')" @click="close">Esc</button>
         </div>
-        <ul class="cmd-palette-list" role="listbox">
+        <ul
+          v-show="filteredItems.length"
+          id="cmd-palette-results"
+          ref="listRef"
+          class="cmd-palette-list"
+          role="listbox"
+          :aria-label="t('commandPalette.title')"
+        >
           <li
             v-for="(item, idx) in filteredItems"
             :key="item.id"
+            :id="`cmd-option-${idx}`"
             role="option"
             :aria-selected="idx === activeIndex"
             :class="['cmd-palette-item', { 'is-active': idx === activeIndex }]"
             :data-testid="`cmd-item-${item.id}`"
-            @mouseenter="activeIndex = idx"
+            @mousemove="activeIndex = idx"
             @click="execute(item)"
           >
             <div class="cmd-palette-item-main">
@@ -39,12 +56,12 @@
             </div>
             <span class="cmd-palette-item-group">{{ item.group }}</span>
           </li>
-          <li v-if="filteredItems.length === 0" class="cmd-palette-empty">
-            {{ t('commandPalette.empty') }}
-          </li>
         </ul>
+        <p v-if="!filteredItems.length" class="cmd-palette-empty" role="status">
+          {{ t('commandPalette.empty') }}
+        </p>
       </div>
-    </div>
+    </dialog>
   </teleport>
 </template>
 
@@ -52,6 +69,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { Search } from '@element-plus/icons-vue'
 
 const props = defineProps({
   modelValue: { type: Boolean, default: false },
@@ -66,7 +84,10 @@ const { t } = useI18n()
 
 const keyword = ref('')
 const activeIndex = ref(0)
+const dialogRef = ref(null)
+const closeRef = ref(null)
 const inputRef = ref(null)
+const listRef = ref(null)
 
 const visible = computed({
   get: () => props.modelValue,
@@ -138,15 +159,30 @@ watch(visible, async isOpen => {
     keyword.value = ''
     activeIndex.value = 0
     await nextTick()
-    inputRef.value?.focus()
+    dialogRef.value?.showModal()
+  } else {
+    // Close before v-if removes the dialog so the browser can restore the opener.
+    dialogRef.value?.close()
   }
-})
+}, { immediate: true })
+
+function cycleFocus() {
+  // The options use aria-activedescendant. Only the input and close button are Tab stops.
+  const next = document.activeElement === inputRef.value ? closeRef : inputRef
+  next.value?.focus()
+}
 
 watch(filteredItems, list => {
   if (activeIndex.value >= list.length) {
     activeIndex.value = Math.max(0, list.length - 1)
   }
+  nextTick(revealActiveItem)
 })
+
+// Keep keyboard focus in the search field while revealing the active option.
+function revealActiveItem() {
+  listRef.value?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+}
 
 function close() {
   visible.value = false
@@ -159,23 +195,19 @@ function execute(item) {
 }
 
 function onKeydown(event) {
+  if (event.isComposing) return
   if (event.key === 'Escape') {
     event.preventDefault()
     close()
     return
   }
-  if (event.key === 'ArrowDown') {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
-    if (filteredItems.value.length > 0) {
-      activeIndex.value = (activeIndex.value + 1) % filteredItems.value.length
-    }
-    return
-  }
-  if (event.key === 'ArrowUp') {
-    event.preventDefault()
-    if (filteredItems.value.length > 0) {
-      activeIndex.value = (activeIndex.value - 1 + filteredItems.value.length) % filteredItems.value.length
-    }
+    const count = filteredItems.value.length
+    if (!count) return
+    const step = event.key === 'ArrowDown' ? 1 : -1
+    activeIndex.value = (activeIndex.value + step + count) % count
+    nextTick(revealActiveItem)
     return
   }
   if (event.key === 'Enter') {
@@ -204,90 +236,142 @@ onUnmounted(() => {
 .cmd-palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 3000;
-  background: rgba(15, 23, 42, 0.52);
-  display: flex;
+  margin: 0;
+  border: 0;
+  width: 100%;
+  max-width: none;
+  max-height: none;
+  color: var(--workbench-text);
+  background: transparent;
+  overscroll-behavior: contain;
   justify-content: center;
   align-items: flex-start;
-  padding-top: 12vh;
-  backdrop-filter: blur(2px);
+  padding: 12vh var(--workbench-space-2) var(--workbench-space-2);
+  height: 100vh;
+  height: 100dvh;
+}
+.cmd-palette-backdrop[open] { display: flex; }
+.cmd-palette-backdrop::backdrop {
+  background: color-mix(in srgb, var(--workbench-nav) 52%, transparent);
+  backdrop-filter: blur(4px);
 }
 .cmd-palette-box {
-  width: min(560px, 92vw);
-  background: var(--el-bg-color-overlay, #ffffff);
-  color: var(--el-text-color-primary, #1e293b);
-  border: 1px solid var(--el-border-color, #e2e8f0);
-  border-radius: 12px;
-  box-shadow: 0 24px 48px rgba(15, 23, 42, 0.24);
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 100%);
+  max-height: 100%;
+  background: var(--workbench-panel);
+  color: var(--workbench-text);
+  border: 1px solid var(--workbench-border);
+  border-radius: calc(var(--workbench-radius) + 6px);
+  box-shadow: var(--workbench-shadow);
   overflow: hidden;
 }
 .cmd-palette-input-row {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--el-border-color-lighter, #e2e8f0);
+  gap: var(--workbench-space-1);
+  padding: var(--workbench-space-2);
+  border-bottom: 1px solid var(--workbench-border);
+}
+.cmd-palette-input-row:focus-within {
+  border-color: var(--workbench-focus);
+  box-shadow: inset 0 -1px var(--workbench-focus);
+}
+.cmd-palette-search {
+  flex: 0 0 20px;
+  height: 20px;
+  color: var(--workbench-accent);
 }
 .cmd-palette-input {
   flex: 1;
+  min-width: 0;
   border: none;
   outline: none;
   background: transparent;
   color: inherit;
-  font-size: 15px;
+  caret-color: var(--workbench-accent);
+  font-size: var(--workbench-font-section);
+  text-overflow: ellipsis;
+}
+.cmd-palette-input::placeholder {
+  color: var(--workbench-text-muted);
 }
 .cmd-palette-kbd {
-  font-size: 11px;
+  min-height: 30px;
+  cursor: pointer;
+  font-size: var(--workbench-font-meta);
   padding: 2px 6px;
   border-radius: 4px;
-  border: 1px solid var(--el-border-color, #cbd5e1);
-  color: var(--el-text-color-secondary, #64748b);
+  border: 1px solid var(--workbench-border);
+  border-bottom-width: 2px;
+  color: var(--workbench-text-regular);
+  background: var(--workbench-panel-muted);
 }
 .cmd-palette-list {
   list-style: none;
   margin: 0;
-  padding: 6px;
-  max-height: 360px;
+  min-height: 0;
+  max-height: 400px;
+  padding: var(--workbench-space-1);
+  scroll-padding-block: var(--workbench-space-1);
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .cmd-palette-item {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 12px;
-  padding: 9px 12px;
-  border-radius: 8px;
+  gap: var(--workbench-space-1);
+  padding: var(--workbench-space-1) 12px;
+  border-radius: var(--workbench-radius);
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 .cmd-palette-item.is-active {
-  background: var(--el-color-primary-light-9, #eff6ff);
-  color: var(--el-color-primary, #2563eb);
+  background: var(--workbench-accent-soft);
+  color: var(--workbench-accent);
+  box-shadow: inset 3px 0 var(--workbench-accent);
 }
 .cmd-palette-item-main {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  min-width: 0;
 }
 .cmd-palette-item-title {
-  font-size: 14px;
-  font-weight: 500;
+  font-size: var(--workbench-font-body);
+  font-weight: 600;
 }
 .cmd-palette-item-hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary, #64748b);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-muted);
 }
 .cmd-palette-item-group {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--el-fill-color-light, #f1f5f9);
-  color: var(--el-text-color-secondary, #475569);
-  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 42%;
+  font-size: var(--workbench-font-meta);
+  text-align: right;
+  color: var(--workbench-text-muted);
+}
+.is-active .cmd-palette-item-hint,
+.is-active .cmd-palette-item-group {
+  color: var(--workbench-text-regular);
 }
 .cmd-palette-empty {
-  padding: 20px;
+  padding: var(--workbench-space-3) var(--workbench-space-2);
+  overflow-wrap: anywhere;
+  overflow-y: auto;
   text-align: center;
-  color: var(--el-text-color-secondary, #64748b);
-  font-size: 13px;
+  color: var(--workbench-text-muted);
+  font-size: var(--workbench-font-body);
+}
+@media (max-height: 480px), (max-width: 480px) {
+  .cmd-palette-backdrop { padding: var(--workbench-space-1); }
+  .cmd-palette-input-row { padding-block: 12px; }
+}
+@media (forced-colors: active) {
+  .cmd-palette-item.is-active { outline: 2px solid Highlight; }
 }
 </style>

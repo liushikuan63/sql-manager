@@ -5,51 +5,62 @@
         <h1 id="jobs-title">{{ t('jobs.title') }}</h1>
         <p>{{ t('jobs.listHint') }}</p>
       </div>
-      <div class="jobs-actions">
-        <el-button :loading="loading" @click="loadFlows">{{ t('common.refresh') }}</el-button>
-        <el-button v-if="userStore.canOperate" :disabled="!!pending" @click="openImport">{{ t('jobs.lifecycle.import') }}</el-button>
-        <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/jobs/new')">{{ t('jobs.create') }}</el-button>
+      <div v-if="userStore.canOperate" class="jobs-actions">
+        <el-button :icon="Upload" :disabled="!!pending" @click="openImport">{{ t('jobs.lifecycle.import') }}</el-button>
+        <el-button type="primary" :icon="Plus" @click="router.push('/jobs/new')">{{ t('jobs.create') }}</el-button>
       </div>
     </header>
     <el-alert v-if="!userStore.canOperate" :title="t('jobs.readOnly')" type="info" :closable="false" show-icon />
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon role="alert" />
-    <form class="jobs-search" role="search" @submit.prevent="searchFlows">
-      <el-input v-model="query" maxlength="120" clearable :aria-label="t('jobs.lifecycle.search')" :placeholder="t('jobs.lifecycle.search')" />
-      <el-button native-type="submit" :loading="loading">{{ t('common.search') }}</el-button>
-    </form>
-    <div v-if="selectedFlows.length > 0" class="batch-action-bar" data-testid="flow-batch-bar">
-      <span>{{ t('batch.selectedCount', { count: selectedFlows.length }) }}</span>
-      <el-button size="small" :loading="batchRunning" data-testid="flow-batch-export-btn" @click="batchExportFlows">
-        {{ t('batch.exportFlows') }}
-      </el-button>
-      <el-button size="small" text @click="clearFlowSelection">{{ t('batch.clearSelection') }}</el-button>
-    </div>
-    <el-card shadow="never" v-loading="loading" :aria-busy="loading">
-      <div class="jobs-table-scroll" role="region" :aria-label="t('jobs.title')" tabindex="0">
-        <el-table ref="flowTableRef" :data="records" row-key="id" :empty-text="error ? t('common.loadingFailed') : t('jobs.noFlows')" @selection-change="onFlowSelectionChange">
+    <el-card shadow="never">
+      <form class="jobs-search" role="search" @submit.prevent="searchFlows">
+        <el-input v-model="query" maxlength="120" clearable :aria-label="t('jobs.lifecycle.search')" :placeholder="t('jobs.lifecycle.search')" @clear="searchFlows" />
+        <el-button native-type="submit" :icon="Search" :disabled="loading">{{ t('common.search') }}</el-button>
+        <el-button :icon="Refresh" :disabled="loading" @click="loadFlows">{{ t('common.refresh') }}</el-button>
+      </form>
+      <div v-if="selectedFlows.length > 0" class="batch-action-bar" data-testid="flow-batch-bar">
+        <span>{{ t('batch.selectedCount', { count: selectedFlows.length }) }}</span>
+        <el-button size="small" :loading="batchRunning" data-testid="flow-batch-export-btn" @click="batchExportFlows">
+          {{ t('batch.exportFlows') }}
+        </el-button>
+        <el-button size="small" text @click="clearFlowSelection">{{ t('batch.clearSelection') }}</el-button>
+      </div>
+      <div v-loading="loading" class="jobs-table-scroll" :aria-busy="loading">
+        <el-table v-table-scroll="t('jobs.title')" ref="flowTableRef" :data="records" row-key="id" @selection-change="onFlowSelectionChange">
+          <template #empty>
+            <span v-if="error">{{ t('common.loadingFailed') }}</span>
+            <span v-else-if="!loading">{{ appliedQuery ? t('common.noData') : t('jobs.noFlows') }}</span>
+          </template>
           <el-table-column type="selection" width="44" />
           <el-table-column :label="t('common.name')" min-width="210">
-            <template #default="{ row }"><div class="job-object"><router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ row.name }}</router-link><span v-if="row.description" :title="row.description">{{ row.description }}</span></div></template>
+            <template #default="{ row }">
+              <div class="job-object">
+                <router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ row.name }}</router-link>
+                <span v-if="row.description" :title="row.description">{{ row.description }}</span>
+              </div>
+            </template>
           </el-table-column>
-          <el-table-column prop="revision" :label="t('jobs.revision')" width="100" />
-          <el-table-column prop="updateTime" :label="t('jobs.updateTime')" min-width="180">
+          <el-table-column prop="revision" :label="t('jobs.revision')" width="128" align="center" />
+          <el-table-column prop="updateTime" :label="t('jobs.updateTime')" width="200">
             <template #default="{ row }">{{ formatTime(row.updateTime) }}</template>
           </el-table-column>
-          <el-table-column :label="t('common.operation')" min-width="250">
+          <el-table-column :label="t('common.operation')" :width="userStore.canOperate ? 332 : 232">
             <template #default="{ row }">
-              <router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ t('jobs.workspace.open') }}</router-link>
-              <el-button link :disabled="!!exporting" @click="download(row)">{{ t('jobs.lifecycle.export') }}</el-button>
-              <el-button v-if="userStore.canOperate" link :disabled="!!pending" @click="openClone(row)">{{ t('jobs.lifecycle.clone') }}</el-button>
+              <div class="job-row-actions">
+                <router-link :to="{ name: 'FlowDesigner', params: { id: row.id } }">{{ t('jobs.workspace.open') }}</router-link>
+                <el-button link :disabled="!!exporting" @click="download(row)">{{ t('jobs.lifecycle.export') }}</el-button>
+                <el-button v-if="userStore.canOperate" link :disabled="!!pending" @click="openClone(row)">{{ t('jobs.lifecycle.clone') }}</el-button>
+              </div>
             </template>
           </el-table-column>
         </el-table>
       </div>
-      <div class="jobs-pagination">
+      <div v-if="total > 0" class="jobs-pagination">
         <el-pagination :current-page="page" :page-size="pageSize" :total="total" layout="prev, pager, next" :pager-count="5" :disabled="loading" @current-change="changePage" />
         <span>{{ t('jobs.total', { total }) }}</span>
       </div>
     </el-card>
-    <el-dialog v-model="dialog" :title="t(mode === 'clone' ? 'jobs.lifecycle.clone' : 'jobs.lifecycle.import')" width="min(540px, 92vw)" :close-on-click-modal="!pending" :close-on-press-escape="!pending" :show-close="!pending" :before-close="closeDialog">
+    <el-dialog class="workbench-form-dialog" v-model="dialog" :title="t(mode === 'clone' ? 'jobs.lifecycle.clone' : 'jobs.lifecycle.import')" width="min(540px, 92vw)" :close-on-click-modal="!pending" :close-on-press-escape="!pending" :show-close="!pending" :before-close="closeDialog">
       <el-form label-position="top" @submit.prevent="submit">
         <el-form-item v-if="mode === 'import'" :label="t('jobs.lifecycle.definitionFile')" for="flow-import-file">
           <input id="flow-import-file" type="file" accept="application/json,.json" :disabled="!!pending || submitting" @change="selectImport" />
@@ -73,6 +84,7 @@
 import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import { ElMessageBox } from 'element-plus'
+import { Plus, Refresh, Search, Upload } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { cloneFlow, exportFlow, getFlows, importFlow } from '@/api/etl'
@@ -254,33 +266,44 @@ onBeforeUnmount(() => { disposed = true; request++; importRequest++; window.remo
 </script>
 
 <style scoped>
-.job-object { display: grid; gap: 3px; min-width: 0; }
-.job-object a { font-weight: 600; }
-.job-object span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--workbench-text-muted); font-size: 12px; }
-.flow-list { display: grid; gap: var(--workbench-space-3); min-width: 0; }
-.jobs-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--workbench-space-2); flex-wrap: wrap; padding: 8px 0 20px; border-bottom: 1px solid var(--workbench-border); }
-.jobs-heading > div:first-child { min-width: 0; padding-inline-start: 16px; border-inline-start: 4px solid var(--workbench-accent); }
-.jobs-heading h1 { margin: 0; font-size: clamp(var(--workbench-font-title), 2vw, 26px); line-height: 1.35; letter-spacing: -.02em; }
-.jobs-heading p { max-width: 68ch; color: var(--workbench-text-muted); margin-top: var(--workbench-space-1); line-height: 1.7; }
-.jobs-actions { display: flex; flex-wrap: wrap; gap: var(--workbench-space-1); }
-.jobs-actions :deep(.el-button + .el-button) { margin-left: 0; }
-.jobs-search { display: flex; gap: var(--workbench-space-1); max-width: 600px; }
-.lifecycle-hint { color: var(--workbench-text-muted); line-height: 1.7; }
-.flow-list > :deep(.el-card) { border-radius: var(--workbench-radius); }
-.flow-list > :deep(.el-card > .el-card__body) { padding: 0; }
-.jobs-table-scroll { overflow-x: auto; }
-.jobs-table-scroll:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: -2px; }
-.jobs-table-scroll :deep(.el-table) { min-width: 740px; --el-table-header-bg-color: var(--workbench-panel-muted); }
-.jobs-table-scroll :deep(th.el-table__cell) { height: 48px; color: var(--workbench-text-muted); font-weight: 600; }
-.jobs-table-scroll :deep(td.el-table__cell) { height: 60px; }
-.jobs-table-scroll :deep(.cell) { padding-inline: 20px; }
-.jobs-table-scroll :deep(td:first-child a) { font-weight: 600; }
-a { color: var(--workbench-accent); text-underline-offset: 3px; overflow-wrap: anywhere; }
-.jobs-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--workbench-space-2); padding: 16px 20px; border-top: 1px solid var(--workbench-border); }
+.flow-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-2); min-width: 0; }
+.jobs-heading, .jobs-actions, .job-row-actions, .jobs-pagination {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
+}
+.jobs-heading { justify-content: space-between; gap: var(--workbench-space-2); }
+.jobs-heading > div:first-child { flex: 1 1 320px; }
+.jobs-heading h1 { font-size: var(--workbench-font-title); font-weight: 650; line-height: 1.4; }
+.jobs-heading p { margin-top: 4px; font-size: var(--workbench-font-body); color: var(--workbench-text-muted); }
+.jobs-search {
+  display: grid;
+  grid-template-columns: minmax(0, 440px) auto 1fr;
+  gap: var(--workbench-space-1);
+  margin-bottom: var(--workbench-space-2);
+}
+.jobs-search :deep(.el-input) { min-width: 0; }
+.jobs-search :deep(.el-button:last-child) { justify-self: end; }
+.batch-action-bar { margin-bottom: var(--workbench-space-2); }
+:is(.jobs-actions, .jobs-search, .batch-action-bar, .job-row-actions) :deep(.el-button + .el-button) { margin-left: 0; }
+.lifecycle-hint { color: var(--workbench-text-muted); line-height: 1.7; margin-bottom: var(--workbench-space-2); }
+#flow-import-file { max-width: 100%; }
+.jobs-table-scroll :deep(.el-table__empty-block) { min-height: 144px; }
+.jobs-table-scroll :deep(.el-table__empty-text) { width: 100%; padding: var(--workbench-space-2); line-height: 1.6; }
+.job-object { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.job-object > a { justify-self: start; font-weight: 600; overflow-wrap: anywhere; word-break: normal; }
+.job-object > span { overflow: hidden; color: var(--workbench-text-muted); text-overflow: ellipsis; white-space: nowrap; font-size: var(--workbench-font-meta); line-height: 1.5; }
+.job-row-actions > a { white-space: nowrap; }
+a { color: var(--workbench-accent); text-underline-offset: 3px; }
+.jobs-pagination { margin-top: var(--workbench-space-2); justify-content: flex-end; }
 .jobs-pagination span { color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); font-variant-numeric: tabular-nums; }
-@media (max-width: 767px) {
-  .jobs-heading { align-items: flex-start; }
-  .jobs-actions { width: 100%; padding-inline-start: 20px; }
-  .jobs-pagination { justify-content: flex-start; padding: 16px; }
+@media (max-width: 600px) {
+  .jobs-actions { width: 100%; }
+  .jobs-actions :deep(.el-button) { flex-grow: 1; }
+  .jobs-search { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jobs-search :deep(.el-input) { grid-column: 1 / -1; }
+  .jobs-search :deep(.el-button:last-child) { justify-self: stretch; }
+  .jobs-pagination { justify-content: flex-start; }
 }
 </style>

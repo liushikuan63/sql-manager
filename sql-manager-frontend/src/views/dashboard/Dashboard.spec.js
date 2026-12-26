@@ -11,7 +11,8 @@ import { subscribeRealtime } from '@/utils/realtime'
 import { useUserStore } from '@/stores/user'
 import Dashboard from './Dashboard.vue'
 
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
+const push = vi.hoisted(() => vi.fn())
+vi.mock('vue-router', () => ({ useRouter: () => ({ push }) }))
 vi.mock('@/api/project', () => ({ getProjectList: vi.fn() }))
 vi.mock('@/api/datasource', () => ({ getSourceList: vi.fn(), getSourceDetail: vi.fn() }))
 vi.mock('@/api/etl', () => ({ getEtlRuntimeMetrics: vi.fn() }))
@@ -76,7 +77,7 @@ describe('Dashboard refresh coordination', () => {
   it('loads one group on mount, coalesces pending events with the next poll and adapts the interval', async () => {
     await mountDashboard()
     expectRounds(1)
-    expect(getProjectList).toHaveBeenCalledWith({ page: 1, size: 500 })
+    expect(getProjectList).toHaveBeenCalledWith({ page: 1, size: 500 }, { silent: true })
     expect(wrapper.get('.stat-value').text()).toBe('1')
     getProjectList.mockResolvedValue(page(2, 1))
     await vi.advanceTimersByTimeAsync(29500)
@@ -88,6 +89,51 @@ describe('Dashboard refresh coordination', () => {
     expect(wrapper.get('.stat-value').text()).toBe('2')
     await vi.advanceTimersByTimeAsync(4500)
     expectRounds(3)
+  })
+
+  it('opens migration projects for every metric, including keyboard activation', async () => {
+    await mountDashboard()
+    const cards = wrapper.findAll('.stat-card')
+    expect(cards).toHaveLength(4)
+    for (const card of cards) {
+      await card.trigger('click')
+      await card.trigger('keydown', { key: 'Enter' })
+    }
+    expect(push.mock.calls).toEqual(Array(8).fill(['/project']))
+  })
+
+  it('keeps server creation order, counts all affected projects and shows zero progress', async () => {
+    const records = Array.from({ length: 9 }, (_, index) => ({
+      ...page(index + 1).records[0], taskFailed: index ? 1 : 0, taskQueued: index ? 0 : 1, taskCompleted: 0
+    }))
+    getProjectList.mockResolvedValue({ records, total: 12 })
+    await mountDashboard()
+    const recent = wrapper.get('.recent-card').text()
+    expect(wrapper.findAll('.project-info button').map(button => button.text())).toEqual(records.slice(0, 6).map(record => record.name))
+    expect(wrapper.get('.recent-header').text()).toContain(i18n.global.t('dashboard.viewAll'))
+    await wrapper.get('.recent-header button').trigger('click')
+    expect(push).toHaveBeenCalledWith('/project')
+    expect(recent).toContain('0/1')
+    expect(wrapper.get('.attention-total').text()).toBe('8')
+    expect(wrapper.findAll('.attention-item')).toHaveLength(5)
+    expect(wrapper.text()).toContain(i18n.global.t('dashboard.truncated', { limit: 9 }))
+  })
+
+  it('distinguishes missing data from an empty viewer snapshot and real zero worker counts', async () => {
+    getProjectList.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ records: [], total: 0 })
+    getEtlRuntimeMetrics.mockResolvedValueOnce({ runtimeReady: true }).mockResolvedValue({
+      runtimeReady: true, worker: { workerActiveThreads: 0, workerMaxConcurrency: 8, workerQueuedTasks: 0, workerQueueCapacity: 16 }
+    })
+    await mountDashboard('VIEWER')
+    expect(wrapper.get('.stat-value').text()).toBe('—')
+    expect(wrapper.find('.completion-ring').exists()).toBe(false)
+    expect(wrapper.find('.el-empty').exists()).toBe(false)
+    expect(wrapper.get('.runtime-health-card').text()).not.toMatch(/v-|0\/-/)
+    await wrapper.get('.dash-actions button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.stat-value').text()).toBe('0')
+    expect(wrapper.get('.el-empty').text()).toContain(i18n.global.t('project.empty'))
+    expect(wrapper.get('.runtime-health-card').text()).toContain('0/8 (0/16)')
   })
 
   it('only resolves off-page sources used by the visible projects', async () => {
@@ -108,6 +154,7 @@ describe('Dashboard refresh coordination', () => {
     getEtlRuntimeMetrics.mockResolvedValue({ runtimeReady: true, schemaVersion: 12 })
     await wrapper.get('.dash-actions button').trigger('click')
     await flushPromises()
+    expect(wrapper.get('.stat-value').text()).toBe('1')
     expect(wrapper.get('.runtime-health-card').text()).toContain('v12')
     expect(wrapper.get('[data-testid="project-refresh-error"]').text()).toContain(i18n.global.t('dashboard.refreshFailed'))
     await wrapper.get('.dash-actions button').trigger('click')

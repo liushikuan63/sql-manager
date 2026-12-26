@@ -1,11 +1,16 @@
 <template>
-  <section class="run-evidence" data-testid="run-evidence" :aria-label="t('jobs.evidence.title')" :aria-busy="loading || checking || reconciling">
-    <h3>{{ t(hasSinks ? 'dfFacts.sinkReceipts' : 'jobs.evidence.title') }}</h3>
+  <section class="run-evidence" data-testid="run-evidence"
+           :aria-label="t(hasSinks ? 'dfFacts.sinkReceipts' : 'jobs.evidence.title')" :aria-busy="loading || checking || reconciling">
+    <header class="evidence-heading">
+      <h3>{{ t(hasSinks ? 'dfFacts.sinkReceipts' : 'jobs.evidence.title') }}</h3>
+      <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="recheck-evidence"
+              :disabled="loading || checking || reconciling" @click="recheck">{{ t('jobs.evidence.recheck') }}</button>
+    </header>
     <template v-if="hasSinks">
       <p class="field-hint">{{ t('dfFacts.receiptHint') }}</p>
       <div v-if="receipts.length" class="evidence-scroll sink-receipts" data-testid="sink-receipts"
            role="region" :aria-label="t('dfFacts.sinkReceipts')" tabindex="0">
-        <table>
+        <table :aria-label="t('dfFacts.sinkReceipts')">
           <thead><tr>
             <th scope="col">{{ t('dfFacts.sinkOrder') }}</th>
             <th scope="col">{{ t('jobs.workspace.node') }}</th>
@@ -24,16 +29,15 @@
       </div>
       <p v-else role="alert" class="inline-error">{{ t('dfFacts.invalidReceipts') }}</p>
     </template>
+    <p v-else-if="loading || checking" role="status" class="field-hint">{{ t('jobs.evidence.loading') }}</p>
     <p v-else-if="observation.state === 'unavailable'" role="status" class="field-hint">{{ t('jobs.evidence.unavailable') }}</p>
     <p v-else-if="observation.state === 'empty'" class="field-hint" data-testid="evidence-empty">{{ t('jobs.evidence.empty') }}</p>
     <p v-else class="field-hint">{{ t('jobs.evidence.hint') }}</p>
-    <button v-if="canRecheck" type="button" class="evidence-recheck-btn" data-testid="recheck-evidence"
-            :disabled="loading || checking || reconciling" @click="recheck">{{ t('jobs.evidence.recheck') }}</button>
     <p v-if="recheckMessage" role="status" class="field-hint" data-testid="evidence-recheck-message">{{ t('jobs.evidence.recheckDone') }}</p>
     <p v-if="actionError" role="alert" class="inline-error" data-testid="evidence-action-error">{{ actionError }}</p>
     <div v-if="observation.state === 'available' && observation.rows.length" class="evidence-scroll"
          role="region" :aria-label="t('jobs.evidence.title')" tabindex="0">
-      <table>
+      <table :aria-label="t('jobs.evidence.title')">
         <thead><tr>
           <th scope="col">{{ t('jobs.evidence.phase') }}</th>
           <th scope="col">{{ t('jobs.evidence.verdict') }}</th>
@@ -42,7 +46,7 @@
           <th scope="col">{{ t('jobs.evidence.sampledAt') }}</th>
         </tr></thead>
         <tbody>
-          <tr v-for="row in observation.rows" :key="row.phase">
+          <tr v-for="(row, index) in observation.rows" :key="index">
             <td>{{ t(`jobs.evidence.phases.${row.phase}`) }}</td>
             <td>{{ t(`jobs.evidence.verdicts.${row.verdictClass}`) }}</td>
             <td class="numeric">{{ row.count === null ? '—' : row.count }}</td>
@@ -65,27 +69,27 @@
         {{ t('dfFacts.legacyMultiEndpoint') }}
       </div>
       <div v-else-if="multiEndpoint" class="reconcile-summary">
-        <span>{{ t('dfFacts.multiEndpoint') }}</span>
-        <span>{{ t('dfFacts.committedRows') }}: {{ count(report.target) }}</span>
+        <span class="reconcile-note">{{ t('dfFacts.multiEndpoint') }}</span>
+        <span>{{ t('dfFacts.committedRows') }}: <strong>{{ count(report.target) }}</strong></span>
       </div>
       <div v-else class="reconcile-summary">
         <span>{{ t('common.status') }}: <strong>{{ reconciliation.status }}</strong></span>
-        <span data-testid="reconciliation-coverage">{{ t('jobs.evidence.coverageMode') }}: {{ reconciliation.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</span>
-        <span>{{ t('jobs.evidence.sourceRows') }}: {{ count(report.source) }}</span>
-        <span>{{ t('jobs.evidence.targetRows') }}: {{ count(report.target) }}</span>
-        <span>{{ t('jobs.evidence.rejectRows') }}: {{ count(report.rejected) }}</span>
+        <span data-testid="reconciliation-coverage">{{ t('jobs.evidence.coverageMode') }}: <strong>{{ reconciliation.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</strong></span>
+        <span>{{ t('jobs.evidence.sourceRows') }}: <strong>{{ count(report.source) }}</strong></span>
+        <span>{{ t('jobs.evidence.targetRows') }}: <strong>{{ count(report.target) }}</strong></span>
+        <span>{{ t('jobs.evidence.rejectRows') }}: <strong>{{ count(report.rejected) }}</strong></span>
         <template v-if="report.counters">
-          <span>{{ t('dfFacts.counterGap') }}: {{ count(report.gap) }}</span>
-          <span v-if="reconciliation.detail?.counterApplicable === false">{{ t('dfFacts.counterNotApplicable') }}</span>
-          <span v-else-if="reconciliation.detail?.metricsPresent !== true">{{ t('dfFacts.incompleteCounters') }}</span>
-          <span v-if="report.rejected > 0" class="field-hint">{{ t('dfFacts.runOnly') }}</span>
+          <span>{{ t('dfFacts.counterGap') }}: <strong>{{ count(report.gap) }}</strong></span>
+          <span v-if="reconciliation.detail?.counterApplicable === false" class="reconcile-note">{{ t('dfFacts.counterNotApplicable') }}</span>
+          <span v-else-if="reconciliation.detail?.metricsPresent !== true" class="reconcile-note">{{ t('dfFacts.incompleteCounters') }}</span>
+          <span v-if="report.rejected > 0" class="reconcile-note">{{ t('dfFacts.runOnly') }}</span>
         </template>
         <template v-else>
-          <span>{{ t('dfFacts.rowCountDelta') }}: {{ count(report.delta) }}</span>
-          <span v-if="reconciliation.detail?.schemaCompatible === false">{{ t('dfFacts.schemaMismatch') }}</span>
-          <span>{{ t('dfFacts.checksum') }}: {{ t(report.checksumLabel) }}</span>
-          <span>{{ t('dfFacts.exactDiffCount') }}: {{ count(report.exact) }}</span>
-          <span v-if="report.sample != null">{{ t('dfFacts.sampleDiffCount') }}: {{ count(report.sample) }}</span>
+          <span>{{ t('dfFacts.rowCountDelta') }}: <strong>{{ count(report.delta) }}</strong></span>
+          <span v-if="reconciliation.detail?.schemaCompatible === false" class="inline-error">{{ t('dfFacts.schemaMismatch') }}</span>
+          <span>{{ t('dfFacts.checksum') }}: <strong>{{ t(report.checksumLabel) }}</strong></span>
+          <span>{{ t('dfFacts.exactDiffCount') }}: <strong>{{ count(report.exact) }}</strong></span>
+          <span v-if="report.sample != null">{{ t('dfFacts.sampleDiffCount') }}: <strong>{{ count(report.sample) }}</strong></span>
         </template>
       </div>
     </div>
@@ -141,7 +145,7 @@ const report = computed(() => {
     checksumLabel: checksum === true ? 'dfFacts.checksumMatch' : checksum === false ? 'dfFacts.checksumMismatch' : 'dfFacts.unknown'
   }
 })
-const canRecheck = computed(() => !hasSinks.value && ['RUNNING', 'COMMITTING', 'COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
+const canRecheck = computed(() => !hasSinks.value && ['COMMIT_OUTCOME_UNKNOWN', 'SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
 // An observation is safe during an unresolved commit; a new reconciliation scan is not.
 const canReconcile = computed(() => ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(props.run?.status))
 let disposed = false
@@ -265,26 +269,88 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.run-evidence { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
-h3 { margin: 0 0 8px; font-size: var(--workbench-font-section); }
-p { margin: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.run-evidence {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  margin-block: var(--workbench-space-2);
+  padding-top: var(--workbench-space-2);
+  border-top: 1px solid var(--workbench-border);
+  overflow-wrap: anywhere;
+}
+h3 { margin: 0; font-size: var(--workbench-font-section); font-weight: 650; }
+p { margin: 0; font-size: 13px; line-height: 1.6; }
 .field-hint { color: var(--workbench-text-muted); }
+.evidence-heading, .reconcile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
+}
 .inline-error { color: var(--el-color-danger); }
-.evidence-recheck-btn { padding: 6px 12px; border: 1px solid var(--workbench-control-border, var(--el-border-color)); border-radius: 4px; background: var(--workbench-panel, var(--el-bg-color)); color: var(--workbench-text-strong, var(--el-text-color-primary)); font-size: 13px; cursor: pointer; transition: border-color 0.15s, color 0.15s; }
-.evidence-recheck-btn:hover:not(:disabled) { border-color: var(--el-color-primary); color: var(--el-color-primary); }
-.evidence-recheck-btn:disabled { opacity: 0.55; cursor: not-allowed; }
-.evidence-scroll { max-width: 100%; overflow-x: auto; border: 1px solid var(--workbench-border); border-radius: 4px; }
-.sink-receipts { width: 100%; }
-.sink-receipts table { min-width: 480px; }
-.sink-receipts tbody th { font-weight: 500; }
-.evidence-scroll:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: -2px; }
-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 12px; }
-th, td { padding: 10px 12px; text-align: start; border-bottom: 1px solid var(--workbench-border); overflow-wrap: anywhere; }
-thead th { font-weight: 500; color: var(--workbench-text-muted); background: var(--workbench-panel-muted); }
-tbody tr:last-child td { border-bottom: 0; }
+.evidence-recheck-btn {
+  max-width: 100%;
+  min-height: 34px;
+  padding: 5px 12px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: 7px;
+  background: var(--workbench-panel);
+  color: var(--workbench-text-regular);
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  scroll-margin-block-start: 200px;
+}
+.evidence-recheck-btn:hover:enabled {
+  border-color: var(--workbench-accent);
+  background: var(--workbench-accent-soft);
+  color: var(--workbench-accent);
+}
+.evidence-recheck-btn:disabled { cursor: not-allowed; opacity: .6; }
+.evidence-scroll {
+  overflow: auto;
+  max-height: clamp(144px, 46vh, 400px);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  scroll-margin-block: 200px 16px;
+}
+.evidence-scroll:focus-visible, .evidence-recheck-btn:focus-visible {
+  outline: 2px solid var(--workbench-focus);
+  outline-offset: 2px;
+}
+table { width: 100%; min-width: 600px; border-spacing: 0; text-align: start; font-size: 13px; }
+th, td { padding: 9px 10px; border-bottom: 1px solid var(--workbench-border); text-align: start; vertical-align: top; }
+thead th {
+  position: sticky;
+  top: 0;
+  color: var(--workbench-text-regular);
+  background: var(--workbench-panel-muted);
+  font-weight: 600;
+}
+tbody tr:last-child > * { border-bottom: 0; }
+tbody tr:hover { background: var(--workbench-accent-soft); }
+@media (max-width: 1024px) {
+  .evidence-scroll, .evidence-recheck-btn { scroll-margin-block-start: 16px; }
+}
+.sink-receipts table { min-width: 530px; }
+.sink-receipts tbody th { min-width: 130px; max-width: 220px; font-weight: 550; }
 .numeric { text-align: end; font-variant-numeric: tabular-nums; }
-.reconcile-block { width: 100%; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--workbench-border); }
-.reconcile-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px; }
-.reconcile-header h4 { margin: 0; font-size: 13px; }
-.reconcile-summary { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; font-variant-numeric: tabular-nums; }
+td.numeric { white-space: nowrap; }
+.reconcile-block { margin-top: var(--workbench-space-1); }
+.reconcile-header { margin-bottom: var(--workbench-space-1); }
+h4 { margin: 0; font-size: var(--workbench-font-body); font-weight: 650; }
+.reconcile-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: 10px var(--workbench-space-2);
+  padding: 12px;
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel-muted);
+  font-size: 13px;
+  color: var(--workbench-text-regular);
+  font-variant-numeric: tabular-nums;
+}
+.reconcile-summary strong { font-weight: 650; color: var(--workbench-text); }
+.reconcile-note { grid-column: 1 / -1; }
 </style>

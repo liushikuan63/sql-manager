@@ -6,6 +6,7 @@ import SelectPlugin, { ElSelect, ElOption } from 'element-plus/es/components/sel
 import ProjectWizard from './ProjectWizard.vue'
 
 const api = vi.hoisted(() => ({
+  getConfigList: vi.fn(),
   getSourceList: vi.fn(),
   getSourceSchemas: vi.fn(),
   getSourceTables: vi.fn(),
@@ -21,6 +22,7 @@ const api = vi.hoisted(() => ({
   confirm: vi.fn()
 }))
 
+vi.mock('@/api/config', () => ({ getConfigList: api.getConfigList }))
 vi.mock('@/api/datasource', () => ({
   getSourceList: api.getSourceList,
   getSourceSchemas: api.getSourceSchemas,
@@ -86,7 +88,7 @@ async function mountWizard({ realSelects = false } = {}) {
       plugins: realSelects ? [SelectPlugin] : [],
       stubs: {
         ElCard: SlotStub, ElForm: FormStub, ElFormItem: SlotStub, ElSelect: realSelects ? false : SelectStub,
-        ElSteps: true, ElStep: true, ElInput: true, ElOption: !realSelects,
+        ElSteps: true, ElStep: true, ElInput: true, ElInputNumber: true, ElOption: !realSelects,
         ElRadioGroup: true, ElRadio: true, ElAlert: true, ElTag: true,
         ElBadge: true, ElButton: true, ElTable: TableStub, ElTableColumn: true,
         ElEmpty: true, ElDescriptions: true, ElDescriptionsItem: true,
@@ -118,6 +120,7 @@ async function readyWizard(rows = [order], mountOptions) {
 describe('ProjectWizard selection identity', () => {
   beforeEach(() => {
     Object.values(api).forEach(mock => mock.mockReset())
+    api.getConfigList.mockResolvedValue([])
     api.getSourceList.mockResolvedValue({ records: [
       { id: 1, name: 'source A', dbName: 'public', dbType: 'POSTGRESQL' },
       { id: 2, name: 'source B', dbName: 'public', dbType: 'POSTGRESQL' },
@@ -139,6 +142,160 @@ describe('ProjectWizard selection identity', () => {
   })
 
   afterEach(() => wrapper?.unmount())
+
+  it('uses safe system defaults in every task, template, preflight and checked creation', async () => {
+    api.getConfigList.mockResolvedValue([
+      { configKey: 'default_batch_size', configValue: '5000' },
+      { configKey: 'default_conflict_strategy', configValue: '3' },
+      { configKey: 'error_tolerance', configValue: '1000' }
+    ])
+    const vm = await readyWizard([order, customer])
+    const { configuration } = vm.buildTemplate()
+    expect(configuration.project.conflictStrategy).toBe(3)
+    expect(configuration.tasks.map(task => task.batchSize)).toEqual([5000, 5000])
+    expect(configuration.tasks[0]).not.toHaveProperty('errorTolerance')
+    expect(await vm.runPreflight()).toBe(true)
+    await vm.submitProject()
+    expect(api.preflightMigration.mock.calls[0][0]).toEqual(configuration)
+    expect(api.createCheckedProject.mock.calls[0][0].configuration).toEqual(configuration)
+    vm.form.batchSize = 20000
+    expect(vm.preflightReport).toBeNull()
+  })
+
+  it.each([
+    [20000, 2, 20000, 1], ['0', '3', 10000, 3], ['1000001', '0', 10000, 1],
+    ['1.5', 'unknown', 10000, 1], ['5e3', true, 10000, 1], [[5000], [3], 10000, 1]
+  ])('accepts independent safe values without inheriting destructive defaults (%s, %s)', async (batch, conflict, expectedBatch, expectedConflict) => {
+    api.getConfigList.mockResolvedValue([
+      { configKey: 'default_batch_size', configValue: batch },
+      { configKey: 'default_conflict_strategy', configValue: conflict }
+    ])
+    const vm = await mountWizard()
+    expect(vm.form).toMatchObject({ batchSize: expectedBatch, conflictStrategy: expectedConflict, createTableStrategy: 1 })
+  })
+
+  it('keeps the wizard usable when system settings cannot be read', async () => {
+    api.getConfigList.mockRejectedValue(new Error('unavailable'))
+    const vm = await readyWizard()
+    expect(vm.sourcesError).toBe('')
+    expect(vm.form).toMatchObject({ batchSize: 10000, conflictStrategy: 1 })
+    expect(await vm.runPreflight()).toBe(true)
+  })
+
+  it('preserves explicit choices even after a change back to the initial value', async () => {
+    const response = deferred()
+    api.getConfigList.mockReturnValue(response.promise)
+    const vm = await mountWizard()
+    vm.form.batchSize = 1234
+    vm.form.conflictStrategy = 3
+    vm.form.conflictStrategy = 1
+    response.resolve([
+      { configKey: 'default_batch_size', configValue: '5000' },
+      { configKey: 'default_conflict_strategy', configValue: '3' }
+    ])
+    await flushPromises()
+    expect(vm.form).toMatchObject({ batchSize: 1234, conflictStrategy: 1 })
+  })
+
+  it('keeps the old template defaults after returning to step one and changing sources', async () => {
+    const response = deferred()
+    api.getConfigList.mockReturnValue(response.promise)
+    const vm = await readyWizard()
+    expect(await vm.importTemplate(JSON.stringify(vm.buildTemplate()))).toBe(true)
+    vm.currentStep = 0
+    vm.form.srcSourceId = 2
+    await vm.onSrcSourceChange()
+    response.resolve([
+      { configKey: 'default_batch_size', configValue: '5000' },
+      { configKey: 'default_conflict_strategy', configValue: '3' }
+    ])
+    await flushPromises()
+    expect(vm.form).toMatchObject({ batchSize: 10000, conflictStrategy: 1 })
+  })
+
+  it('keeps uniform template settings and its preflight when defaults return late', async () => {
+    const response = deferred()
+    api.getConfigList.mockReturnValue(response.promise)
+    const vm = await readyWizard([order, customer])
+    const template = vm.buildTemplate()
+    template.configuration.tasks.forEach(task => { task.batchSize = 1234 })
+    template.configuration.project.conflictStrategy = 2
+    expect(await vm.importTemplate(JSON.stringify(template))).toBe(true)
+    expect(await vm.runPreflight()).toBe(true)
+    response.resolve([
+      { configKey: 'default_batch_size', configValue: '5000' },
+      { configKey: 'default_conflict_strategy', configValue: '3' }
+    ])
+    await flushPromises()
+    expect(vm.buildTemplate()).toEqual(template)
+    expect(vm.preflightReport.configuration).toEqual(template.configuration)
+  })
+
+  it('round-trips distinct per-table intervals and invalidates preflight on edits or source changes', async () => {
+    const vm = await readyWizard([order, customer])
+    // Element Plus emits selection-change([]) when clearing the previously checked rows.
+    vi.spyOn(vm.tableSelRef, 'clearSelection').mockImplementation(() => vm.onTableSelect([]))
+    vm.setBatchInterval(order, 125)
+    vm.setBatchInterval(customer, 2147483647)
+    const template = vm.buildTemplate()
+    expect(template.configuration.tasks.map(task => task.batchIntervalMs)).toEqual([125, 2147483647])
+    vm.setBatchInterval(customer, 0)
+    expect(await vm.importTemplate(JSON.stringify(template))).toBe(true)
+    expect(vm.buildTemplate()).toEqual(template)
+    expect(await vm.runPreflight()).toBe(true)
+    await vm.submitProject()
+    expect(api.preflightMigration.mock.calls[0][0]).toEqual(template.configuration)
+    expect(api.createCheckedProject.mock.calls[0][0].configuration).toEqual(template.configuration)
+    vm.setBatchInterval(order, 0)
+    expect(vm.preflightReport).toBeNull()
+    expect(vm.buildTemplate().configuration.tasks.map(task => task.batchIntervalMs)).toEqual([0, 2147483647])
+    vm.form.srcSourceId = 2
+    vm.form.srcSourceId = 1
+    expect(vm.getBatchInterval(customer)).toBe(0)
+  })
+
+  it('imports missing or explicit zero task intervals without retaining a previous value', async () => {
+    const vm = await readyWizard([order, customer])
+    const template = vm.buildTemplate()
+    delete template.configuration.tasks[0].batchIntervalMs
+    template.configuration.tasks[1].batchIntervalMs = 0
+    vm.setBatchInterval(order, 210)
+    vm.setBatchInterval(customer, 300)
+    expect(await vm.importTemplate(JSON.stringify(template))).toBe(true)
+    expect(vm.buildTemplate().configuration.tasks.map(task => task.batchIntervalMs)).toEqual([0, 0])
+  })
+
+  it.each([null, false, -1, 0.5, '20', 2147483648])('rejects an invalid interval %j before replacing the selection', async value => {
+    const vm = await readyWizard()
+    vm.setBatchInterval(order, 120)
+    const template = vm.buildTemplate()
+    template.configuration.tasks[0].batchIntervalMs = value
+    expect(await vm.importTemplate(JSON.stringify(template))).toBe(false)
+    expect(vm.getBatchInterval(order)).toBe(120)
+  })
+
+  it('accepts a zero omitted by normalization but refuses a preflight that dropped a requested delay', async () => {
+    const vm = await readyWizard()
+    const { configuration } = vm.buildTemplate()
+    delete configuration.tasks[0].batchIntervalMs
+    api.preflightMigration.mockResolvedValue({
+      version: 1, valid: true, planHash: 'a'.repeat(64), configuration, checks: [], tables: []
+    })
+    expect(await vm.runPreflight()).toBe(true)
+    vm.setBatchInterval(order, 20)
+    expect(await vm.runPreflight()).toBe(false)
+    expect(vm.preflightError).toContain('wizard.m3.invalidReport')
+    await vm.submitProject()
+    expect(api.createCheckedProject).not.toHaveBeenCalled()
+  })
+
+  it('rejects mixed batch sizes without changing the current defaults', async () => {
+    const vm = await readyWizard([order, customer])
+    const template = vm.buildTemplate()
+    template.configuration.tasks[1].batchSize = 5000
+    expect(await vm.importTemplate(JSON.stringify(template))).toBe(false)
+    expect(vm.form.batchSize).toBe(10000)
+  })
 
   it('does not present an incomplete list when pages overlap', async () => {
     api.getSourceList.mockImplementation(async ({ page }) => ({ total: 101, records: page === 1
@@ -351,6 +508,57 @@ describe('ProjectWizard selection identity', () => {
     oldResponse.resolve(['ordered_at'])
     await flushPromises()
     expect(vm.timeDialog.fieldOptions).toEqual(['signed_up_at'])
+  })
+
+  it.each([
+    [{ timeField: 'bad-name' }, 'timeFieldInvalid'],
+    [{ timeField: '', timeStart: '2026-01-01 00:00:00' }, 'timeFieldMissing'],
+    [{ timeStart: '2026-01-02 00:00:00', timeEnd: '2026-01-01 00:00:00' }, 'timeRangeInvalid']
+  ])('keeps all old windows when a later row fails validation (%s)', async (invalid, error) => {
+    const archived = { schema: 'archive', tableName: 'orders' }
+    const vm = await readyWizard([order, archived])
+    vm.openTimeDialog(order)
+    vm.timeDialog.timeField = 'placed_at'
+    vm.applyTimeDialog()
+    expect(api.success).toHaveBeenCalledWith(expect.stringContaining('public.orders'))
+    expect(api.getSourceTimeFields).toHaveBeenCalledWith(1, 'public', 'orders')
+
+    await vm.openBatchTimeDialog()
+    vm.batchDialog.rows[0].timeField = ''
+    Object.assign(vm.batchDialog.rows[1], invalid)
+    vm.applyBatchTimeDialog()
+    expect(vm.batchDialog.visible).toBe(true)
+    expect(api.warning).toHaveBeenCalledWith('wizard.' + error + ' {"table":"archive.orders"}')
+    vm.batchDialog.visible = false
+    expect(vm.getTimeConfig(order)?.timeField).toBe('placed_at')
+    expect(vm.getTimeConfig(archived)).toBeNull()
+
+    await vm.openBatchTimeDialog()
+    expect(vm.batchDialog.rows[0].timeField).toBe('placed_at')
+    vm.batchDialog.rows[0].timeField = ''
+    vm.batchDialog.rows[1].timeField = ' archived_at '
+    vm.applyBatchTimeDialog()
+    expect(vm.batchDialog.visible).toBe(false)
+    expect(vm.getTimeConfig(order)).toBeNull()
+    expect(vm.getTimeConfig(archived)?.timeField).toBe('archived_at')
+  })
+
+  it('waits for detected fields and rejects a changed selection before applying batch ranges', async () => {
+    const vm = await readyWizard([order, customer])
+    vm.onTableSelect([order])
+    const fields = deferred()
+    api.getSourceTimeFields.mockReturnValueOnce(fields.promise)
+    const opening = vm.openBatchTimeDialog()
+    vm.applyBatchTimeDialog()
+    expect(vm.batchDialog.visible).toBe(true)
+    fields.resolve(['created_at'])
+    await opening
+    expect(vm.batchDialog.rows[0].timeField).toBe('created_at')
+    vm.onTableSelect([order, customer])
+    vm.applyBatchTimeDialog()
+    expect(api.warning).toHaveBeenCalledWith('wizard.selectionChanged')
+    expect(vm.getTimeConfig(order)).toBeNull()
+    expect(vm.getTimeConfig(customer)).toBeNull()
   })
 
   it('uses the same default target schema in preview, preflight and checked creation', async () => {

@@ -12,11 +12,17 @@ let wrapper
 afterEach(() => {
   wrapper?.unmount()
   wrapper = null
+  delete window.HTMLDialogElement.prototype.showModal
+  delete window.HTMLDialogElement.prototype.close
+  vi.restoreAllMocks()
   document.body.innerHTML = ''
 })
 
 describe('CommandPalette (R8-B14)', () => {
   it('opens on Ctrl+K, filters navigation items, and navigates on Enter', async () => {
+    const opener = document.createElement('button')
+    document.body.append(opener)
+    opener.focus()
     const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zh, 'en-US': en } })
     const router = createRouter({
       history: createMemoryHistory(),
@@ -46,20 +52,38 @@ describe('CommandPalette (R8-B14)', () => {
     await nextTick()
     expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([true])
 
+    // jsdom has no modal focus management. The browser check uses the native methods.
+    const prototype = window.HTMLDialogElement.prototype
+    const show = vi.fn(function () { this.querySelector('[autofocus]').focus() })
+    const close = vi.fn(() => opener.focus())
+    Object.defineProperties(prototype, {
+      showModal: { configurable: true, value: show },
+      close: { configurable: true, value: close }
+    })
     await wrapper.setProps({ modelValue: true })
     await nextTick()
 
     const input = document.body.querySelector('[data-testid="command-palette-input"]')
-    expect(input).toBeTruthy()
+    expect(show).toHaveBeenCalledTimes(1)
+    expect(document.activeElement).toBe(input)
+    const closeButton = document.querySelector('.cmd-palette-kbd')
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true }))
+    expect(document.activeElement).toBe(closeButton)
+    closeButton.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true }))
+    expect(document.activeElement).toBe(input)
     input.value = 'workbench'
     input.dispatchEvent(new Event('input'))
     await nextTick()
 
     const item = document.body.querySelector('[data-testid="cmd-item-nav-sqlWorkbench"]')
     expect(item).toBeTruthy()
-    item.click()
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, isComposing: true }))
+    expect(pushSpy).not.toHaveBeenCalled()
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
     await nextTick()
 
+    await wrapper.setProps({ modelValue: false })
+    expect(close).toHaveBeenCalledTimes(1)
     expect(pushSpy).toHaveBeenCalledWith('/workbench')
     expect(wrapper.emitted('update:modelValue')?.slice(-1)[0]).toEqual([false])
   })

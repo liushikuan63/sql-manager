@@ -21,12 +21,16 @@ describe('Query source', () => {
     expect(draftPayload(readDraft(payload))).toEqual(payload)
   })
   it('initializes the Workbench chain explicitly and never puts SQL into a description', () => {
-    const draft = importWorkbenchQuery({ name: 'draft', nodes: [{ kind: 'JDBC_SOURCE', config: { datasourceId: '7', schemaName: 'x', sourceMode: 'QUERY', querySql: sql } }] })
+    const draft = importWorkbenchQuery({ name: 'draft', nodes: [{ kind: 'JDBC_SOURCE', config: { datasourceId: '7', schemaName: '', sourceMode: 'QUERY', querySql: sql } }] })
     expect(draft.source).toMatchObject({ sourceMode: 'QUERY', dataSourceId: 7, querySql: sql, table: '', whereCondition: '' })
     expect(draft.description).toBe('')
     expect(draft.chain.enabled).toBe(true)
     expect(draft.chain.steps[0].kind).toBe('MAP')
     expect(() => importWorkbenchQuery({ nodes: [] })).toThrow()
+  })
+  it.each([{ schemaName: 'Sales' }, { schemaName: ' ' }, { dbType: 'ORACLE' }])('refuses a legacy workbench binding it would lose %o', patch => {
+    const config = { datasourceId: 7, sourceMode: 'QUERY', querySql: 'SELECT id FROM orders', ...patch }
+    expect(() => importWorkbenchQuery({ nodes: [{ kind: 'JDBC_SOURCE', config }] })).toThrow()
   })
   it.each([{ querySql: '   ' }, { table: 'src' }, { whereCondition: 'id>2' }, { watermarkColumns: ['id'] }, { deleteFlagColumn: 'd' }, { sourceMode: 'OTHER' }])('rejects mixed inputs %o', patch => {
     const draft = sample()

@@ -3,77 +3,94 @@
   功能：分页列表、搜索、新增/编辑/删除、测试连接
 -->
 <template>
-  <div class="source-list">
-    <el-card shadow="never" class="search-card">
-      <el-row :gutter="16" align="middle">
-        <el-col :span="5">
-          <el-input v-model="searchParams.name" :placeholder="t('datasource.namePlaceholder')" clearable @clear="loadData" />
-        </el-col>
-        <el-col :span="5">
-          <el-select v-model="searchParams.dbType" :placeholder="t('datasource.type')" clearable filterable style="width: 100%" @change="handleSearch">
-            <el-option-group v-for="group in groupedDbTypeOptions" :key="group.label" :label="group.label">
-              <el-option v-for="opt in group.options" :key="opt.value" :label="opt.label" :value="opt.value">
-                <div class="db-type-option">
-                  <span>{{ opt.label }}</span>
-                  <el-tag
-                    v-if="capabilityOf(opt.value)"
-                    size="small"
-                    :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
-                    effect="plain"
-                  >
-                    {{ capabilityOf(opt.value).level }}
-                  </el-tag>
-                </div>
-              </el-option>
-            </el-option-group>
-          </el-select>
-        </el-col>
-        <el-col :span="4">
-          <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
-        </el-col>
-        <el-col :span="10" style="text-align: right">
-          <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('datasource.add') }}</el-button>
-        </el-col>
-      </el-row>
-    </el-card>
+  <section class="source-list" aria-labelledby="sources-title">
+    <header class="page-header">
+      <h1 id="sources-title">{{ t('datasource.title') }}</h1>
+      <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()">
+        <el-icon aria-hidden="true"><Plus /></el-icon>{{ t('datasource.add') }}
+      </el-button>
+    </header>
 
     <el-card shadow="never" class="table-card">
-      <el-table :data="tableData" v-loading="loading" stripe>
-        <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="name" :label="t('datasource.name')" min-width="120" />
-        <el-table-column prop="dbType" :label="t('datasource.type')" width="200">
+      <form class="search-card" role="search" :aria-label="t('datasource.title')" @submit.prevent="handleSearch">
+        <el-input
+          v-model="searchParams.name"
+          :aria-label="t('datasource.namePlaceholder')"
+          :placeholder="t('datasource.namePlaceholder')"
+          clearable
+          @clear="handleSearch"
+        />
+        <el-select
+          v-model="searchParams.dbType"
+          :aria-label="t('datasource.type')"
+          :placeholder="t('datasource.type')"
+          clearable
+          filterable
+          @change="handleSearch"
+        >
+          <el-option-group v-for="group in groupedDbTypeOptions" :key="group.label" :label="group.label">
+            <el-option v-for="opt in group.options" :key="opt.value" :label="opt.label" :value="opt.value">
+              <div class="db-type-option">
+                <span>{{ opt.label }}</span>
+                <el-tag
+                  v-if="capabilityOf(opt.value)"
+                  size="small"
+                  :type="capabilityOf(opt.value).status === 'VERIFIED' ? (capabilityOf(opt.value).level === 'L2' ? 'success' : 'primary') : 'info'"
+                  effect="plain"
+                >
+                  {{ capabilityOf(opt.value).level }}
+                </el-tag>
+              </div>
+            </el-option>
+          </el-option-group>
+        </el-select>
+        <el-button native-type="submit"><el-icon aria-hidden="true"><Search /></el-icon>{{ t('common.search') }}</el-button>
+      </form>
+      <el-table v-table-scroll="t('datasource.title')" :data="tableData" v-loading="loading" stripe>
+        <el-table-column prop="id" label="ID" width="60" />
+        <el-table-column prop="name" :label="t('datasource.name')" min-width="120">
+          <template #default="{ row }"><strong class="source-name">{{ row.name }}</strong></template>
+        </el-table-column>
+        <el-table-column prop="dbType" :label="t('datasource.type')" width="160">
           <template #default="{ row }">
-            <el-tag size="small">{{ dbTypeLabel(row.dbType) }}</el-tag>
-            <el-tag
-              v-if="capabilityOf(row.dbType)"
-              size="small"
-              :type="capabilityOf(row.dbType).status === 'VERIFIED' ? 'success' : 'info'"
-              class="capability-tag"
-            >
-              {{ capabilityOf(row.dbType).level }} ·
-              {{ capabilityOf(row.dbType).status === 'VERIFIED'
-                ? t('database.capability.verified')
-                : t('database.capability.researched') }}
-            </el-tag>
+            <div class="source-type">
+              <el-tag size="small">{{ dbTypeLabel(row.dbType) }}</el-tag>
+              <el-tag
+                v-if="capabilityOf(row.dbType)"
+                size="small"
+                :type="capabilityOf(row.dbType).status === 'VERIFIED' ? 'success' : 'info'"
+              >
+                {{ capabilityOf(row.dbType).level }} ·
+                {{ capabilityOf(row.dbType).status === 'VERIFIED'
+                  ? t('database.capability.verified')
+                  : t('database.capability.researched') }}
+              </el-tag>
+            </div>
           </template>
         </el-table-column>
-        <el-table-column :label="t('datasource.connection')" min-width="200">
+        <el-table-column :label="t('datasource.connection')" min-width="164">
           <template #default="{ row }">
-            {{ row.host }}:{{ row.port }}/{{ row.dbName }}
+            <span class="source-connection">{{ row.host }}:<wbr>{{ row.port }}/<wbr>{{ row.dbName }}</span>
           </template>
         </el-table-column>
-        <el-table-column prop="username" :label="t('datasource.username')" width="120" />
-        <el-table-column prop="createTime" :label="t('datasource.createdAt')" width="180" />
-        <el-table-column v-if="userStore.canOperate" :label="t('common.operation')" width="310" fixed="right">
+        <el-table-column prop="username" :label="t('datasource.username')" width="96" />
+        <el-table-column prop="createTime" :label="t('datasource.createdAt')" width="118">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" :loading="testingId === row.id" @click="testConn(row)">{{ t('datasource.test') }}</el-button>
-            <el-button link type="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</el-button>
-            <el-button link type="primary" size="small" :loading="copyingId === row.id" @click="handleCopy(row)">{{ t('datasource.copy') }}</el-button>
-            <el-button link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
+            <span class="source-created">{{ String(row.createTime ?? '').replace('T', ' ') }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column v-if="userStore.canOperate" :label="t('common.operation')" width="248" fixed="right">
+          <template #default="{ row }">
+            <div class="row-actions">
+              <el-button link type="primary" size="small" :loading="testingId === row.id" @click="testConn(row)">{{ t('datasource.test') }}</el-button>
+              <el-button link type="primary" size="small" @click="openDialog(row)">{{ t('common.edit') }}</el-button>
+              <el-button link type="primary" size="small" :loading="copyingId === row.id" @click="handleCopy(row)">{{ t('datasource.copy') }}</el-button>
+              <el-button link type="danger" size="small" @click="handleDelete(row)">{{ t('common.delete') }}</el-button>
+            </div>
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty v-if="!loadError" :description="t('datasource.empty')" :image-size="72" />
+          <el-empty v-if="!loading && !loadError" :description="t('datasource.empty')" :image-size="72" />
         </template>
       </el-table>
       <el-pagination
@@ -82,8 +99,9 @@
         v-model:page-size="searchParams.size"
         :total="total"
         :page-sizes="[10, 20, 50]"
+        :pager-count="isMobile ? 5 : 7"
         layout="total, sizes, prev, pager, next"
-        style="margin-top: 16px; justify-content: flex-end"
+        style="margin-top: var(--workbench-space-2)"
         @size-change="loadData"
         @current-change="loadData"
       />
@@ -93,19 +111,19 @@
         show-icon
         :closable="false"
         :title="t('datasource.loadFailed')"
-        :description="loadError"
         style="margin-top: 12px"
       >
         <template #default>
+          <span class="load-error-detail">{{ loadError }}</span>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
     </el-card>
 
     <!-- 新增/编辑对话框 -->
-    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="min(520px, 94vw)" destroy-on-close>
-      <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
-        <el-form-item v-if="!isEdit" :label="t('datasource.quickParse')">
+    <el-dialog class="workbench-form-dialog" v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('datasource.edit') : t('datasource.add')" width="min(520px, 94vw)" destroy-on-close>
+      <el-form ref="formRef" class="source-form" :model="editForm" :rules="formRules" label-position="top">
+        <el-form-item v-if="!isEdit" class="full-field" :label="t('datasource.quickParse')">
           <div class="quick-parse-row">
             <el-input
               v-model="connectionUrlInput"
@@ -153,17 +171,19 @@
         <el-form-item :label="t('datasource.username')" prop="username">
           <el-input v-model="editForm.username" :placeholder="t('datasource.usernamePlaceholder')" />
         </el-form-item>
-        <el-form-item :label="t('datasource.password')" prop="password">
+        <el-form-item class="full-field" :label="t('datasource.password')" prop="password">
           <el-input v-model="editForm.password" type="password" show-password :placeholder="isEdit ? t('datasource.passwordUnchanged') : t('datasource.passwordPlaceholder')" />
         </el-form-item>
       </el-form>
       <template #footer>
-        <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="warning" :loading="dialogTesting" @click="handleTestConnection">{{ t('datasource.test') }}</el-button>
-        <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
+        <div class="dialog-actions">
+          <el-button @click="dialogVisible = false">{{ t('common.cancel') }}</el-button>
+          <el-button type="warning" plain :loading="dialogTesting" @click="handleTestConnection">{{ t('datasource.test') }}</el-button>
+          <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
+        </div>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -171,7 +191,7 @@
  * 数据源管理页
  * 支持 CRUD + 测试连接 + 表单校验
  */
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, inject, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
@@ -184,6 +204,7 @@ import { getErrorMessage } from '@/utils/error'
 const loading = ref(false)
 const userStore = useUserStore()
 const { t } = useI18n()
+const isMobile = inject('isMobile', false)
 const groupedDbTypeOptions = computed(() => getGroupedDbTypeOptions(t))
 const connectionUrlInput = ref('')
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
@@ -399,8 +420,53 @@ onMounted(() => { loadData() })
 </script>
 
 <style scoped>
-.source-list { display: flex; flex-direction: column; gap: 16px; }
-.capability-tag { margin-left: 4px; }
-.db-type-option { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; }
-.quick-parse-row { display: flex; gap: 8px; width: 100%; }
+.source-list { display: flex; flex-direction: column; gap: var(--workbench-space-2); min-width: 0; }
+.page-header, .source-type, .row-actions, .dialog-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
+}
+.page-header { justify-content: space-between; }
+.page-header h1 {
+  margin: 0;
+  color: var(--workbench-text);
+  font-size: var(--workbench-font-title);
+  font-weight: 650;
+  line-height: 1.35;
+}
+.page-header .el-icon, .search-card .el-icon { margin-inline-end: 6px; }
+.table-card { container-type: inline-size; }
+.search-card {
+  display: grid;
+  grid-template-columns: minmax(0, 276px) minmax(0, 220px) max-content;
+  gap: var(--workbench-space-1);
+  margin-bottom: var(--workbench-space-2);
+}
+.source-name { color: var(--workbench-text); font-weight: 600; }
+.source-connection { color: var(--workbench-text-regular); overflow-wrap: anywhere; }
+.source-created { color: var(--workbench-text-muted); font-variant-numeric: tabular-nums; word-break: normal; overflow-wrap: anywhere; }
+.source-type { gap: 4px; }
+.row-actions { gap: 0 6px; }
+.row-actions .el-button, .dialog-actions .el-button { margin: 0; }
+.row-actions .el-button { min-height: 32px; }
+.db-type-option { display: flex; align-items: center; justify-content: space-between; gap: var(--workbench-space-1); width: 100%; }
+.source-form, .quick-parse-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--workbench-space-2);
+}
+.source-form .el-form-item { min-width: 0; }
+.full-field { grid-column: 1 / -1; }
+.quick-parse-row { grid-template-columns: minmax(0, 1fr) auto; width: 100%; gap: var(--workbench-space-1); }
+.dialog-actions { justify-content: flex-end; }
+
+@container (max-width: 575px) {
+  .search-card { grid-template-columns: minmax(0, 1fr) max-content; }
+  .search-card .el-input { grid-column: 1 / -1; }
+}
+@media (max-width: 520px) {
+  .source-form { grid-template-columns: minmax(0, 1fr); }
+  .dialog-actions .el-button { flex: 1 0 auto; padding-inline: var(--workbench-space-1); }
+}
 </style>

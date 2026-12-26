@@ -3,20 +3,22 @@
   展示校验结论、差异统计、不一致明细
 -->
 <template>
-  <div class="validation-report">
-    <el-card shadow="never">
-      <template #header>
-        <div class="card-header">
-          <span>{{ t('validation.title') }}</span>
-          <div>
-            <el-button data-testid="open-standalone-validation" @click="standaloneDialog = true">{{ t('validation.standalone.title') }}</el-button>
-            <el-button :loading="loading || historyLoading" @click="refreshReport">{{ t('common.refresh') }}</el-button>
-            <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
-          </div>
-        </div>
-      </template>
-
-      <div v-if="canOperate" class="validation-actions">
+  <section class="validation-report" aria-labelledby="validation-title">
+    <header class="workbench-heading">
+      <h1 id="validation-title">{{ standaloneEntry ? t('nav.validation') : t('validation.title') }}</h1>
+      <div v-if="!standaloneEntry" class="report-controls">
+        <el-button v-if="canOperate" :type="taskId ? 'default' : 'primary'" data-testid="open-standalone-validation" @click="standaloneDialog = true">
+          {{ t('validation.standalone.title') }}
+        </el-button>
+        <el-button v-if="taskId || selectedReportId" :loading="loading || historyLoading" @click="refreshReport">{{ t('common.refresh') }}</el-button>
+        <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
+      </div>
+    </header>
+    <el-card v-if="standaloneEntry" shadow="never">
+      <StandaloneValidation />
+    </el-card>
+    <el-card v-else shadow="never">
+      <div v-if="taskId && canOperate" class="validation-actions">
         <el-select v-model="checkType" :disabled="submitting" :aria-label="t('validation.checkType')">
           <el-option :value="1" :label="t('validation.rowCount')" />
           <el-option :value="2" :label="t('validation.primaryKeySet')" />
@@ -32,7 +34,7 @@
         <p class="strategy-note">{{ selectedStrategyHint }}</p>
       </div>
 
-      <div class="report-history">
+      <div v-if="taskId" class="report-history">
         <label>{{ t('validation.history') }}</label>
         <el-select v-model="selectedReportId" :loading="historyLoading" @change="selectReport"
           :aria-label="t('validation.history')" class="history-select">
@@ -40,6 +42,7 @@
             :label="historyLabel(entry)" />
         </el-select>
         <el-pagination v-if="historyTotal > historySize" v-model:current-page="historyPage"
+          :pager-count="isMobile ? 5 : 7"
           :page-size="historySize" :total="historyTotal" layout="prev, pager, next" @current-change="loadHistory" />
       </div>
 
@@ -58,7 +61,7 @@
         />
 
         <!-- 差异统计 -->
-        <el-descriptions :column="3" border style="margin-top: 20px">
+        <el-descriptions :column="isMobile ? 1 : 3" border style="margin-top: 20px">
           <el-descriptions-item :label="t('validation.checkType')">{{ checkTypeLabel }}</el-descriptions-item>
           <el-descriptions-item :label="t('validation.sourceCount')">{{ comparisonCount(report.srcCount) }}</el-descriptions-item>
           <el-descriptions-item :label="t('validation.targetCount')">{{ comparisonCount(report.destCount) }}</el-descriptions-item>
@@ -68,7 +71,7 @@
         </el-descriptions>
 
         <section class="scope-section">
-          <h4>{{ t('validation.scope') }}</h4>
+          <h2>{{ t('validation.scope') }}</h2>
           <el-alert v-if="isLegacyScope" :title="t('validation.legacyScopeHint')" type="warning" show-icon :closable="false" />
           <el-descriptions v-else :column="1" border>
             <el-descriptions-item :label="t('validation.sourceScope')">{{ qualifiedObject(report.scope?.source) }}</el-descriptions-item>
@@ -91,8 +94,8 @@
 
         <!-- 差异明细 -->
         <div v-if="hasComparisonResult && report.result === 2 && detailState.rows.length > 0" style="margin-top: 20px">
-          <h4>{{ t('validation.diffDetails') }}</h4>
-          <el-table :data="detailState.rows" stripe>
+          <h2>{{ t('validation.diffDetails') }}</h2>
+          <el-table v-table-scroll="t('validation.diffDetails')" :data="detailState.rows" stripe>
             <el-table-column prop="pkValue" :label="t('validation.primaryKey')" />
             <el-table-column :label="t('validation.diffType')">
               <template #default="{ row }">{{ diffTypeLabel(row.diffType) }}</template>
@@ -106,8 +109,8 @@
         <el-alert v-if="hasComparisonResult && report.result === 2 && detailState.error" :title="t('validation.detailsUnavailable')"
           type="warning" show-icon :closable="false" style="margin-top: 20px" />
 
-        <section v-if="canOperate && hasComparisonResult && report.result === 2" class="repair-section">
-          <h4>{{ t('validation.repair') }}</h4>
+        <section v-if="taskId && canOperate && hasComparisonResult && report.result === 2" class="repair-section">
+          <h2>{{ t('validation.repair') }}</h2>
           <el-alert :title="t(isLegacyScope ? 'validation.repairFlow.legacyHint' : 'validation.repairFlow.boundary')"
             type="info" show-icon :closable="false" />
           <el-alert v-if="repairLoadFailed" :title="t('validation.repairFlow.loadFailed')" type="warning" show-icon :closable="false" />
@@ -131,68 +134,58 @@
       </div>
     </el-card>
 
-    <el-dialog v-model="repairDialog" :title="t('validation.repairFlow.previewTitle')" width="min(1000px, 95vw)"
+    <el-dialog v-model="repairDialog" class="workbench-form-dialog" :title="t('validation.repairFlow.previewTitle')" width="min(1000px, 95vw)"
       :close-on-click-modal="!repairBusy" :close-on-press-escape="!repairBusy" :show-close="!repairBusy" @closed="closeRepair">
-      <template v-if="repair">
-        <el-alert :title="t('validation.repairFlow.boundary')" type="info" show-icon :closable="false" />
-        <p>{{ t('validation.repairFlow.previewSummary', { source: repair.sourceRows, target: repair.targetRows, changes: repair.changes?.length ?? 0 }) }}</p>
+      <div v-if="repair" class="repair-preview">
+        <p class="repair-summary">{{ t('validation.repairFlow.previewSummary', { source: repair.sourceRows, target: repair.targetRows, changes: repair.changes?.length ?? 0 }) }}</p>
         <p>{{ t('validation.repairFlow.record', { id: repair.id }) }} · {{ repairStatusLabel(repair.status) }}</p>
+        <el-alert :title="t('validation.repairFlow.boundary')" type="info" show-icon :closable="false" />
         <el-alert v-if="repairProtected" :title="t('validation.repairFlow.outcomeUnknown')" type="warning" show-icon :closable="false" />
         <el-alert v-if="repair.result?.errorKey" :title="t(repair.result.errorKey)" type="warning" show-icon :closable="false" />
-        <el-table :data="repair.changes || []" max-height="400" stripe class="repair-table">
+        <template v-if="isMobile && repair.changes?.length">
+          <dl v-for="change in repair.changes" :key="change.key" class="repair-change">
+            <dt>{{ t('validation.primaryKey') }}</dt>
+            <dd>{{ change.key }}</dd>
+            <dt>{{ t('validation.diffType') }}</dt>
+            <dd>{{ repairOperationLabel(change.operation) }}</dd>
+            <dt>{{ t('validation.targetValue') }}</dt>
+            <dd><pre>{{ formatRepairRow(change.before) }}</pre></dd>
+            <dt>{{ t('validation.sourceValue') }}</dt>
+            <dd><pre>{{ formatRepairRow(change.after) }}</pre></dd>
+          </dl>
+        </template>
+        <el-table v-else v-table-scroll="t('validation.repairTitle')" :data="repair.changes || []" max-height="400" stripe class="repair-table">
           <el-table-column prop="key" :label="t('validation.primaryKey')" width="160" />
           <el-table-column :label="t('validation.diffType')" width="120"><template #default="{ row }">{{ repairOperationLabel(row.operation) }}</template></el-table-column>
           <el-table-column :label="t('validation.targetValue')"><template #default="{ row }"><pre>{{ formatRepairRow(row.before) }}</pre></template></el-table-column>
           <el-table-column :label="t('validation.sourceValue')"><template #default="{ row }"><pre>{{ formatRepairRow(row.after) }}</pre></template></el-table-column>
         </el-table>
-        <el-checkbox v-if="repair.status === 'PREVIEWED'" v-model="repairConfirmed" :disabled="repairBusy">{{ t('validation.repairFlow.confirm') }}</el-checkbox>
+        <el-checkbox v-if="repair.status === 'PREVIEWED'" v-model="repairConfirmed" class="repair-authorization" :disabled="repairBusy">
+          {{ t('validation.repairFlow.confirm') }}
+        </el-checkbox>
         <p v-if="repair.status === 'SUCCEEDED'">{{ t('validation.repairFlow.originalReport') }}</p>
-      </template>
+      </div>
       <template #footer>
-        <el-button :disabled="repairBusy" @click="repairDialog = false">{{ t('common.close') }}</el-button>
-        <el-button v-if="repair?.status === 'PREVIEWED'" type="danger" :loading="repairBusy"
-          :disabled="!repairConfirmed || !canOperate || repairLoading || repairLoadFailed" @click="applyRepair">{{ t('validation.repairFlow.apply') }}</el-button>
+        <div class="repair-footer">
+          <p v-if="repairLoadFailed" role="alert">{{ t('validation.repairFlow.loadFailed') }}</p>
+          <p v-else-if="repair?.status === 'PREVIEWED' && !repairConfirmed && !repairBusy" role="status">
+            {{ t('validation.repairFlow.confirmationRequired') }}
+          </p>
+          <el-button :disabled="repairBusy" @click="repairDialog = false">{{ t('common.close') }}</el-button>
+          <el-button v-if="repair?.status === 'PREVIEWED'" type="danger" :loading="repairBusy"
+            :disabled="!repairConfirmed || !canOperate || repairLoading || repairLoadFailed" @click="applyRepair">{{ t('validation.repairFlow.apply') }}</el-button>
+        </div>
       </template>
     </el-dialog>
 
-    <el-dialog v-model="standaloneDialog" :title="t('validation.standalone.title')" width="min(880px, 95vw)" data-testid="standalone-validation-panel">
-      <el-alert :title="t('validation.standalone.readOnlyHint')" type="info" show-icon :closable="false" style="margin-bottom: 12px" />
-      <el-form label-width="130px" size="small">
-        <el-form-item :label="t('validation.standalone.sourceDs')">
-          <el-input-number v-model="standaloneForm.sourceDataSourceId" :min="1" />
-        </el-form-item>
-        <el-form-item :label="t('validation.standalone.sourceTable')">
-          <el-input v-model="standaloneForm.sourceTable" placeholder="schema.table or table" />
-        </el-form-item>
-        <el-form-item :label="t('validation.standalone.targetDs')">
-          <el-input-number v-model="standaloneForm.targetDataSourceId" :min="1" />
-        </el-form-item>
-        <el-form-item :label="t('validation.standalone.targetTable')">
-          <el-input v-model="standaloneForm.targetTable" placeholder="schema.table or table" />
-        </el-form-item>
-        <el-form-item :label="t('validation.standalone.primaryKey')">
-          <el-input v-model="standaloneForm.primaryKey" placeholder="id (optional)" />
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" :loading="standaloneBusy" data-testid="run-standalone-btn" @click="executeStandalone">{{ t('validation.standalone.run') }}</el-button>
-          <el-button v-if="standaloneResult?.jobId" :loading="sqlExportBusy" data-testid="export-repair-sql-btn" @click="exportStandaloneSql">{{ t('validation.standalone.exportSql') }}</el-button>
-        </el-form-item>
-      </el-form>
-      <div v-if="standaloneResult" class="standalone-result" data-testid="standalone-result">
-        <el-descriptions :column="4" border size="small">
-          <el-descriptions-item :label="t('common.status')">{{ standaloneResult.status }}</el-descriptions-item>
-      <el-descriptions-item :label="t('validation.coverageMode')">{{ standaloneResult.detail?.coverageMode || 'LEGACY_UNKNOWN' }}</el-descriptions-item>
-          <el-descriptions-item :label="t('validation.sourceCount')">{{ standaloneResult.sourceCount }}</el-descriptions-item>
-          <el-descriptions-item :label="t('validation.targetCount')">{{ standaloneResult.targetCount }}</el-descriptions-item>
-          <el-descriptions-item :label="t('validation.diffCount')">{{ standaloneResult.diffCount }}</el-descriptions-item>
-        </el-descriptions>
-        <pre v-if="standaloneRepairSql" class="standalone-sql-box" data-testid="standalone-repair-sql">{{ standaloneRepairSql }}</pre>
-      </div>
+    <el-dialog v-if="canOperate && !standaloneEntry" v-model="standaloneDialog" class="workbench-form-dialog"
+      :title="t('validation.standalone.title')" width="680px" data-testid="standalone-validation-panel">
+      <StandaloneValidation :key="taskId" />
       <template #footer>
         <el-button @click="standaloneDialog = false">{{ t('common.close') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -202,15 +195,16 @@
  * 报告按 ID 固定选择，分页历史和后台查询不得用“最新报告”覆盖用户选中的历史结果。
  * 修复使用服务端持久化的 typed manifest 和固定 UUID，晚到响应必须仍属于当前身份、任务和报告。
  */
-import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, computed, inject, onMounted, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import StandaloneValidation from './StandaloneValidation.vue'
 import { useRoute } from 'vue-router'
 import { getValidationReports, getValidationReportById, startValidation, cancelValidationReport,
-  previewValidationRepair, applyValidationRepair, getValidationRepairs, getValidationRepair,
-  runStandaloneValidation, getValidationRepairSql } from '@/api/validation'
+  previewValidationRepair, applyValidationRepair, getValidationRepairs, getValidationRepair } from '@/api/validation'
 import { useUserStore } from '@/stores/user'
 import { usePolling } from '@/composables/usePolling'
 
+const isMobile = inject('isMobile', false)
 const route = useRoute()
 const { t } = useI18n()
 const taskId = computed(() => route.params.taskId)
@@ -243,67 +237,15 @@ const repairConfirmed = ref(false)
 const repairBusy = ref(false)
 const repairLoading = ref(false)
 const repairLoadFailed = ref(false)
+const standaloneEntry = computed(() => !taskId.value && !selectedReportId.value && canOperate.value)
 const standaloneDialog = ref(false)
-const standaloneBusy = ref(false)
-const sqlExportBusy = ref(false)
-const standaloneResult = ref(null)
-const standaloneRepairSql = ref('')
-const standaloneForm = ref({
-  sourceDataSourceId: 1,
-  sourceTable: '',
-  targetDataSourceId: 1,
-  targetTable: '',
-  primaryKey: ''
+watch([taskId, standaloneEntry, canOperate, () => userStore.sessionRevision], () => {
+  standaloneDialog.value = false
 })
-
-function splitTableInput(raw) {
-  const value = String(raw || '').trim()
-  const dot = value.indexOf('.')
-  if (dot > 0 && dot < value.length - 1) {
-    return { schema: value.slice(0, dot), table: value.slice(dot + 1) }
-  }
-  return { schema: '', table: value }
-}
-
-async function executeStandalone() {
-  if (standaloneBusy.value) return
-  standaloneBusy.value = true
-  standaloneRepairSql.value = ''
-  try {
-    const src = splitTableInput(standaloneForm.value.sourceTable)
-    const dst = splitTableInput(standaloneForm.value.targetTable)
-    standaloneResult.value = await runStandaloneValidation({
-      sourceDataSourceId: standaloneForm.value.sourceDataSourceId,
-      sourceSchema: src.schema || undefined,
-      sourceTable: src.table,
-      targetDataSourceId: standaloneForm.value.targetDataSourceId,
-      targetSchema: dst.schema || undefined,
-      targetTable: dst.table,
-      primaryKey: standaloneForm.value.primaryKey.trim() || undefined
-    })
-  } catch {
-    // Error handled by request interceptor
-  } finally {
-    standaloneBusy.value = false
-  }
-}
-
-async function exportStandaloneSql() {
-  if (!standaloneResult.value?.jobId || sqlExportBusy.value) return
-  sqlExportBusy.value = true
-  try {
-    const artifact = await getValidationRepairSql(standaloneResult.value.jobId)
-    standaloneRepairSql.value = artifact?.sql || ''
-  } catch {
-    // Error handled by request interceptor
-  } finally {
-    sqlExportBusy.value = false
-  }
-}
 let repairGeneration = 0
 const unprotectedRepairStates = new Set(['PREVIEWED', 'SUCCEEDED', 'FAILED', 'INVALIDATED'])
 const repairProtected = computed(() => repair.value != null && !unprotectedRepairStates.has(repair.value.status))
-const canPreviewRepair = computed(() => canOperate.value && hasComparisonResult.value && report.value?.result === 2
+const canPreviewRepair = computed(() => !!taskId.value && canOperate.value && hasComparisonResult.value && report.value?.result === 2
   && !isLegacyScope.value && !repairBusy.value && !repairLoading.value && !repairLoadFailed.value && !repairProtected.value)
 
 function repairStatusLabel(value) {
@@ -345,7 +287,7 @@ function repairMatches(value) {
 }
 
 async function loadRepairs() {
-  if (!canOperate.value || selectedReportId.value == null || disposed) return
+  if (!taskId.value || !canOperate.value || selectedReportId.value == null || disposed) return
   const current = repairRequestScope()
   repairLoading.value = true
   try {
@@ -438,6 +380,19 @@ const statusKeys = {
 
 function reportId(value) {
   return value?.reportId ?? value?.id ?? value?.jobId ?? null
+}
+
+// A report can be linked by ID alone. Task-scoped links must also match the task
+// before the page exposes cancellation or repair actions.
+function matchesReport(value, id) {
+  const actual = reportId(value)
+  return actual != null && String(actual) === String(id)
+    && (!taskId.value || String(value.taskId) === String(taskId.value))
+}
+
+function displayReport(value, id) {
+  reportFailed.value = !matchesReport(value, id)
+  report.value = reportFailed.value ? null : value
 }
 
 function effectiveStatus(value) {
@@ -540,7 +495,11 @@ async function loadHistory() {
   try {
     const response = await getValidationReports(requestedTask, { page, size: historySize }, { silent: true })
     if (!isCurrent()) return
-    history.value = response.records || []
+    if (!Array.isArray(response?.records) || response.records.some(row => !matchesReport(row, reportId(row)))) {
+      historyFailed.value = true
+      return
+    }
+    history.value = response.records
     historyTotal.value = response.total || 0
     historyFailed.value = false
     // Only choose a default once; refreshing history never replaces a pinned report.
@@ -569,8 +528,7 @@ async function runDetailRequest() {
     try {
       const response = await getValidationReportById(id, { silent: true })
       if (!isCurrent()) continue
-      report.value = response
-      reportFailed.value = false
+      displayReport(response, id)
     } catch {
       if (isCurrent()) reportFailed.value = true
     } finally {
@@ -607,7 +565,7 @@ async function refreshReport() {
 }
 
 async function startJob() {
-  if (!canOperate.value || submitting.value || disposed || isActive.value || !validSampleSize.value
+  if (!taskId.value || !canOperate.value || submitting.value || disposed || isActive.value || !validSampleSize.value
     || repairBusy.value || repairProtected.value || repairLoading.value || repairLoadFailed.value) return
   submitting.value = true
   const requestedTask = taskId.value
@@ -618,9 +576,9 @@ async function startJob() {
     if (disposed || requestedTask !== taskId.value) return
     detailGeneration++
     loading.value = false
+    displayReport(response, reportId(response))
+    if (reportFailed.value) return
     selectedReportId.value = reportId(response)
-    report.value = response
-    reportFailed.value = false
     historyPage.value = 1
     loadHistory()
   } catch {
@@ -631,7 +589,7 @@ async function startJob() {
 }
 
 async function cancelJob() {
-  if (!canOperate.value || cancelling.value || disposed || !isActive.value || status.value === 'CANCELLING') return
+  if (!taskId.value || !canOperate.value || cancelling.value || disposed || !isActive.value || status.value === 'CANCELLING') return
   const id = selectedReportId.value
   const requestedTask = taskId.value
   // A pre-cancel GET must not overwrite the returned cancellation state.
@@ -640,7 +598,7 @@ async function cancelJob() {
   cancelling.value = true
   try {
     const response = await cancelValidationReport(id)
-    if (!disposed && requestedTask === taskId.value && id === selectedReportId.value) report.value = response
+    if (!disposed && requestedTask === taskId.value && id === selectedReportId.value) displayReport(response, id)
   } catch {
     // The request interceptor displays the localized cancellation failure.
   } finally {
@@ -651,6 +609,7 @@ async function cancelJob() {
 function initialise() {
   historyGeneration++
   detailGeneration++
+  loading.value = false
   report.value = null
   history.value = []
   historyTotal.value = 0
@@ -679,19 +638,78 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.validation-report { padding: 0; }
-.card-header { display: flex; justify-content: space-between; align-items: center; font-size: 16px; font-weight: 600; }
+.validation-report { min-width: 0; overflow-wrap: anywhere; }
+.validation-report h2 { margin-bottom: 12px; font-size: var(--workbench-font-section); font-weight: 650; }
+.workbench-heading .report-controls { flex: 0 1 auto; display: flex; flex-wrap: wrap; gap: 8px; }
+.report-controls, .validation-actions, .repair-footer { min-width: 0; }
+:is(.report-controls, .validation-actions, .repair-footer) .el-button + .el-button { margin-left: 0; }
+:is(.report-controls, .validation-actions, .repair-section, .repair-footer) .el-button {
+  max-width: 100%;
+  height: auto;
+  min-height: 34px;
+  white-space: normal;
+  line-height: 1.4;
+}
+.validation-actions > .el-select { width: min(100%, 300px); }
 .validation-actions, .report-history { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 16px; }
 .strategy-note { width: 100%; margin: 0; color: var(--el-text-color-secondary); }
-.sample-input { display: flex; align-items: center; gap: 8px; }
-.history-select { min-width: 280px; max-width: 100%; }
+.sample-input { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.sample-input .el-input-number { max-width: 100%; }
+.history-select { width: min(100%, 440px); }
 .scope-section { margin-top: 20px; }
 .scope-section :deep(.el-alert) { margin-top: 12px; }
 .repair-section { margin-top: 24px; }
-.repair-section :deep(.el-alert), .repair-evidence { margin-bottom: 12px; }
-.repair-evidence p { overflow-wrap: anywhere; }
-.repair-table { margin: 16px 0; }
-.repair-table pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
-.standalone-result { margin-top: 16px; }
-.standalone-sql-box { margin-top: 12px; padding: 12px; background: var(--el-fill-color-light); border: 1px solid var(--el-border-color); border-radius: 4px; font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 260px; overflow: auto; }
+.repair-section > .el-alert, .repair-evidence { margin-bottom: 12px; }
+.repair-evidence, .repair-preview {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+.repair-evidence {
+  justify-items: start;
+  padding: var(--workbench-space-2);
+  background: var(--workbench-panel-muted);
+  border-radius: var(--workbench-radius);
+}
+.repair-evidence .el-tag { max-width: 100%; height: auto; padding-block: 4px; white-space: normal; line-height: 1.4; }
+.repair-summary { color: var(--workbench-text); font-weight: 600; }
+.repair-change {
+  padding: 12px;
+  background: var(--workbench-panel-muted);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
+.repair-change dt { color: var(--workbench-text-muted); font-size: 13px; }
+.repair-change dd + dt { margin-top: var(--workbench-space-1); }
+.repair-preview pre {
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: anywhere;
+  font: 13px/1.6 ui-monospace, Consolas, monospace;
+}
+.repair-authorization.el-checkbox {
+  display: flex;
+  align-items: flex-start;
+  height: auto;
+  min-height: 44px;
+  margin: var(--workbench-space-1) 0 0;
+  padding: 12px;
+  white-space: normal;
+  background: var(--workbench-panel-muted);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
+.repair-authorization :deep(.el-checkbox__input) { flex: none; margin-top: 4px; }
+.repair-authorization :deep(.el-checkbox__label) { min-width: 0; line-height: 1.6; overflow-wrap: anywhere; }
+.repair-authorization:focus-within { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.repair-authorization.is-checked { background: var(--workbench-accent-soft); border-color: var(--workbench-accent); }
+.repair-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: var(--workbench-space-1); }
+.repair-footer p { flex: 1 1 260px; color: var(--el-color-warning); text-align: start; line-height: 1.5; overflow-wrap: anywhere; }
+@media (max-width: 420px) {
+  .repair-footer p { flex-basis: 100%; }
+  .repair-footer .el-button { min-height: 40px; }
+  .repair-footer .el-button--danger { flex: 1 1 124px; }
+}
 </style>

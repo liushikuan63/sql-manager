@@ -3,16 +3,16 @@
     <dialog v-if="session" ref="drawer" class="df-ai" aria-labelledby="df-ai-title" data-testid="ai-drawer"
       @cancel.prevent="close" @keydown.esc.prevent.stop="close" @keydown.stop="protectShortcut">
       <header>
-        <div class="ai-actions">
-          <h2 id="df-ai-title">{{ t('dfAi.title') }}</h2>
-          <button type="button" data-testid="ai-close" autofocus :aria-label="t('dfAi.close')" @click="close">×</button>
-        </div>
-        <div class="ai-actions" role="group" :aria-label="t('dfAi.section')">
-          <button v-for="item in sections" :key="item" type="button" :aria-pressed="section === item"
+        <h2 id="df-ai-title"><ChatDotSquare aria-hidden="true" />{{ t('dfAi.title') }}</h2>
+        <button class="ai-close" type="button" data-testid="ai-close" autofocus :aria-label="t('dfAi.close')" @click="close">
+          <Close aria-hidden="true" />
+        </button>
+        <div class="ai-sections" role="group" :aria-label="t('dfAi.section')">
+          <button v-for="item in sections" :id="`ai-section-${item}`" :key="item" type="button" :aria-pressed="section === item"
             :data-testid="`ai-${item}`" @click="switchTo(item)">{{ t(`dfAi.${item}`) }}</button>
         </div>
       </header>
-      <div ref="scroll" class="ai-scroll">
+      <div ref="scroll" class="ai-scroll" tabindex="0" role="region" :aria-labelledby="`ai-section-${section}`">
         <p v-if="notice" role="status" class="ai-note">{{ t(notice) }}</p>
         <p v-if="busy" role="status">{{ t('dfAi.loading') }}</p>
         <div v-else-if="error" class="ai-stack">
@@ -41,6 +41,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { ChatDotSquare, Close } from '@element-plus/icons-vue'
 import { useUserStore } from '@/stores/user'
 import { getAiCapabilities, getAiPolicy } from '@/api/ai'
 import { aiTasks, captureAiPage, connectAiAssistant } from './aiBridge'
@@ -157,54 +158,189 @@ onBeforeUnmount(() => { disconnect?.(); close() })
 </script>
 
 <style>
-/* The native modal owns focus containment, inertness and stacking even above the canvas. */
+/* Native dialog owns the focus trap. Keep long answers and keyboard scrolling inside its body. */
 .df-ai {
-  position: fixed; inset: 0 0 0 auto; box-sizing: border-box; margin: 0; padding: 0;
-  width: min(534px, 100%); max-width: 100%; height: 100%; max-height: 100%;
-  background: var(--workbench-panel); color: var(--workbench-text); border: 0;
-  border-inline-start: 1px solid var(--workbench-border); box-shadow: -8px 0 42px rgb(0 0 0 / 12%);
-  font: inherit; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere;
+  --ai-inset: 20px;
+  position: fixed;
+  inset: 0 0 0 auto;
+  margin: 0;
+  padding: 0;
+  width: min(534px, 100%);
+  max-width: 100%;
+  height: 100%;
+  height: 100dvh;
+  max-height: 100%;
+  overflow: hidden;
+  border: 0;
+  border-inline-start: 1px solid var(--workbench-border);
+  background: var(--workbench-panel);
+  color: var(--workbench-text);
+  box-shadow: var(--workbench-shadow);
+  font: inherit;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
 }
 .df-ai[open] { display: flex; flex-direction: column; }
-.df-ai::backdrop { background: rgb(12 22 40 / 42%); }
-.df-ai * { box-sizing: border-box; min-width: 0; }
-.df-ai header { padding: 16px 22px; border-bottom: 1px solid var(--workbench-border); display: grid; gap: 12px; }
-.df-ai .ai-scroll { overflow-y: auto; overscroll-behavior: contain; flex: 1; padding: 20px 22px max(20px, env(safe-area-inset-bottom)); }
-.df-ai h2, .df-ai h3, .df-ai p, .df-ai pre, .df-ai ul { margin: 0; }
-.df-ai h2 { font-size: 19px; margin-inline-end: auto; }
-.df-ai h3 { font-size: 16px; }
-.df-ai ul { padding-inline-start: 20px; }
-.df-ai pre { font-size: 13px; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
-.df-ai .ai-stack, .df-ai label, .df-ai fieldset { display: grid; gap: 14px; }
-.df-ai .ai-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.df-ai .ai-summary, .df-ai .ai-group { display: grid; gap: 7px; padding: 12px; border-radius: 8px; background: var(--workbench-panel-muted); }
-.df-ai .ai-summary { margin-bottom: 18px; font-size: 13px; gap: 2px; }
-.df-ai .ai-help, .df-ai .ai-summary span, .df-ai small { font-size: 13px; color: var(--workbench-text-regular); }
-.df-ai .ai-note, .df-ai [role=alert] { padding: 10px 14px; border-inline-start: 3px solid var(--workbench-accent); background: var(--workbench-accent-soft); }
-.df-ai .ai-note { margin-bottom: 12px; }
-.df-ai [role=alert] { border-color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
-.df-ai fieldset { margin: 0; padding: 0; border: 0; }
-.df-ai legend { font-weight: 600; padding: 0; margin-bottom: 6px; }
-.df-ai label { gap: 5px; font-weight: 500; }
-.df-ai label.ai-check { display: flex; align-items: center; gap: 8px; min-height: 32px; }
-.df-ai input[type=checkbox] { flex-shrink: 0; width: 17px; height: 17px; margin: 0; accent-color: var(--workbench-accent); }
-.df-ai button, .df-ai input:not([type=checkbox]), .df-ai select, .df-ai textarea {
-  font: inherit; background: var(--workbench-panel); color: inherit; border: 1px solid var(--workbench-border);
-  border-radius: 6px; padding: 7px 10px; min-height: 38px; width: 100%; max-width: 100%;
+.df-ai::backdrop { background: color-mix(in srgb, var(--workbench-nav) 44%, transparent); }
+.df-ai * { min-width: 0; }
+.df-ai header {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--workbench-space-1);
+  padding: max(12px, env(safe-area-inset-top)) var(--ai-inset) 12px;
+  border-bottom: 1px solid var(--workbench-border);
 }
+.df-ai h2 {
+  display: flex;
+  align-items: center;
+  gap: var(--workbench-space-1);
+  font-size: 19px;
+  font-weight: 650;
+}
+.df-ai h2 svg { width: 23px; height: 23px; flex-shrink: 0; color: var(--workbench-accent); }
+.df-ai h3 { font-size: var(--workbench-font-section); font-weight: 650; }
+.df-ai .ai-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: var(--workbench-space-2);
+  padding: var(--workbench-space-2) var(--ai-inset) max(20px, env(safe-area-inset-bottom));
+}
+.df-ai ul { padding-inline-start: 20px; }
+.df-ai pre {
+  font: 13px/1.65 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  tab-size: 2;
+}
+.df-ai .ai-answer { font: inherit; line-height: 1.75; }
+.df-ai .ai-stack, .df-ai fieldset { display: grid; gap: var(--workbench-space-2); }
+.df-ai .ai-actions { display: flex; align-items: stretch; flex-wrap: wrap; gap: var(--workbench-space-1); }
+.df-ai .ai-summary, .df-ai .ai-group {
+  display: grid;
+  gap: var(--workbench-space-1);
+  padding: 12px;
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel-muted);
+}
+.df-ai .ai-summary {
+  margin-bottom: var(--workbench-space-2);
+  gap: 3px;
+  font-size: 13px;
+  border-inline-start: 3px solid var(--workbench-accent);
+}
+.df-ai .ai-help, .df-ai .ai-summary span, .df-ai small, .df-ai .ai-example {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--workbench-text-regular);
+}
+.df-ai .ai-note, .df-ai [role=alert], .df-ai .ai-warnings {
+  padding: 10px 14px;
+  border-radius: 6px;
+  background: var(--workbench-accent-soft);
+}
+.df-ai .ai-note { margin-bottom: 12px; }
+.df-ai [role=alert] { color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
+.df-ai .ai-warnings { padding-inline-start: 30px; color: var(--el-color-warning); background: var(--el-color-warning-light-9); }
+.df-ai fieldset { padding: 0; border: 0; }
+.df-ai legend { font-weight: 650; margin-bottom: 8px; }
+.df-ai .ai-field, .df-ai label { display: grid; gap: 5px; }
+.df-ai label { font-weight: 550; }
+.df-ai .ai-question-label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.df-ai .ai-example { grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.df-ai label.ai-check { display: flex; align-items: center; gap: var(--workbench-space-1); min-height: 32px; }
+.df-ai input[type=checkbox] { flex-shrink: 0; width: 17px; height: 17px; accent-color: var(--workbench-accent); }
+.df-ai button, .df-ai input:not([type=checkbox]), .df-ai select, .df-ai textarea {
+  width: 100%;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 7px 10px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: 7px;
+  font: inherit;
+  font-weight: 400;
+  background: var(--workbench-panel);
+  color: var(--workbench-text);
+}
+.df-ai select { text-overflow: ellipsis; }
 .df-ai textarea { resize: vertical; min-height: 96px; }
-.df-ai button { width: auto; cursor: pointer; white-space: normal; }
-.df-ai [data-testid=ai-close] { font-size: 23px; line-height: 1; min-width: 38px; }
-.df-ai button:hover:enabled, .df-ai button[aria-pressed=true] { border-color: var(--workbench-accent); background: var(--workbench-accent-soft); }
+.df-ai button { width: auto; cursor: pointer; white-space: normal; font-weight: 550; }
+.df-ai .ai-actions button { flex: 1 1 132px; }
+.df-ai .ai-settings-actions button { flex-basis: calc(50% - 4px); }
+.df-ai button.ai-close {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  padding: 0;
+  border-color: transparent;
+  color: var(--workbench-text-regular);
+}
+.df-ai .ai-close svg { width: 20px; height: 20px; }
+.df-ai .ai-sections {
+  display: flex;
+  grid-column: 1 / -1;
+  gap: 4px;
+  padding: 4px;
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel-muted);
+}
+.df-ai .ai-sections button {
+  flex: 1 1 auto;
+  min-height: 36px;
+  padding: 5px 6px;
+  font-size: 13px;
+  color: var(--workbench-text-regular);
+  border-color: transparent;
+  background: transparent;
+}
+.df-ai button:hover:enabled { border-color: var(--workbench-accent); background: var(--workbench-accent-soft); }
+.df-ai button[aria-pressed=true] {
+  font-weight: 650;
+  border-color: var(--workbench-border);
+  color: var(--workbench-accent);
+  background: var(--workbench-panel);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 8%);
+}
 .df-ai button.ai-primary:enabled { background: var(--workbench-accent); color: var(--workbench-on-accent); border-color: transparent; }
-.df-ai :focus-visible { outline: 2px solid var(--workbench-accent); outline-offset: 2px; }
+.df-ai button.ai-primary:hover:enabled { box-shadow: inset 0 0 0 2px var(--workbench-on-accent); border-color: var(--workbench-accent); }
+.df-ai button.ai-revoke { color: var(--el-color-danger); }
+.df-ai button.ai-revoke:hover:enabled { background: var(--el-color-danger-light-9); border-color: currentColor; }
+.df-ai :focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.df-ai .ai-scroll:focus-visible { outline-offset: -2px; }
 .df-ai :is(button,input,select,textarea):disabled { cursor: not-allowed; opacity: .6; }
-.df-ai .ai-limits { grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr)); gap: 10px; align-items: end; }
+.df-ai .ai-limits { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; align-items: end; }
+.df-ai .ai-limits input[aria-invalid=true] { border-color: var(--el-color-danger); }
+.df-ai .ai-limits input[aria-invalid=true] + small { color: var(--el-color-danger); }
 @media (max-width: 480px) {
-  .df-ai header, .df-ai .ai-scroll { padding-inline: 14px; }
-  .df-ai header { padding-block: 10px; gap: 8px; }
+  .df-ai { --ai-inset: 14px; }
   .df-ai .ai-actions { gap: 6px; }
   .df-ai button { padding-inline: 8px; }
-  .df-ai :is(input,textarea,select) { font-size: 16px; }
+  .df-ai input:not([type=checkbox]), .df-ai textarea, .df-ai select { font-size: 16px; }
+}
+@media (max-width: 420px) {
+  .df-ai .ai-limits { grid-template-columns: minmax(0, 1fr); }
+  .df-ai .ai-limits .ai-field { grid-template-columns: 1fr minmax(100px, 42%); gap: 0 8px; }
+  .df-ai .ai-limits input { grid-area: 1 / 2 / 3 / 3; align-self: center; }
+}
+@media (max-height: 480px) {
+  .df-ai header { padding-block: 6px; gap: 4px; }
+  .df-ai .ai-scroll { padding-block-start: 10px; }
+  .df-ai .ai-stack, .df-ai fieldset { gap: 12px; }
+}
+@media (max-height: 480px) and (min-width: 500px) {
+  .df-ai header { grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; }
+  .df-ai .ai-close { grid-column: 3; }
+  .df-ai .ai-sections { grid-area: 1 / 2; }
+}
+/* A soft keyboard or high zoom can leave less room than the two-row header. */
+@media (max-height: 240px) {
+  .df-ai[open] { display: block; overflow-y: auto; overscroll-behavior: contain; }
+  .df-ai .ai-scroll { overflow: visible; }
+}
+@media (forced-colors: active) {
+  .df-ai button[aria-pressed=true] { border-color: Highlight; }
 }
 </style>

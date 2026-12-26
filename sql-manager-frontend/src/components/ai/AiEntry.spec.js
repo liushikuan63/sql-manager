@@ -19,7 +19,7 @@ const shell = {
   ElConfigProvider: Slot, ElContainer: Slot, ElAside: Slot, ElHeader: Slot, ElMain: Slot,
   ElMenu: Slot, ElMenuItem: Slot, ElMenuItemGroup: Slot, ElIcon: Slot, ElDropdown: Slot, ElDropdownItem: true,
   ElDropdownMenu: true, RouterView: true, IdentityRecovery: true, ElDrawer: true, ElButton: true,
-  ElBreadcrumb: true, ElBreadcrumbItem: true, ElSelect: true, ElOption: true,
+  RouterLink: true, ElSelect: true, ElOption: true,
   Coin: true, Odometer: true, Connection: true, FolderOpened: true, Position: true, Switch: true, Setting: true,
   Document: true, User: true, ArrowDown: true, Fold: true, Expand: true, Sunny: true, Moon: true,
   ElCard: Slot, ElTable: true, ElTableColumn: true, ElDialog: true, ElForm: true, ElFormItem: true, ElInput: true,

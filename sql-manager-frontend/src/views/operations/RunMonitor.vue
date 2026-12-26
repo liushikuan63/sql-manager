@@ -2,7 +2,7 @@
   <section class="run-monitor" aria-labelledby="run-monitor-title">
     <header class="monitor-heading">
       <h1 id="run-monitor-title">{{ t('operations.title') }}</h1>
-      <el-button native-type="button" :loading="loading" :disabled="batchRunning" @click="refreshMonitor">{{ t('common.refresh') }}</el-button>
+      <el-button native-type="button" :icon="Refresh" :loading="loading" :disabled="batchRunning" @click="refreshMonitor">{{ t('common.refresh') }}</el-button>
     </header>
 
     <form class="monitor-filters" role="search" :aria-label="t('operations.filters')" @submit.prevent="applyFilters">
@@ -12,12 +12,12 @@
       </div>
       <div class="monitor-field monitor-status-field">
         <label for="monitor-status">{{ t('common.status') }}</label>
-        <select id="monitor-status" v-model="status" :disabled="batchRunning" @change="applyFilters">
+        <select id="monitor-status" v-model="status" :title="status ? statusLabel(status) : t('common.all')" :disabled="batchRunning" @change="applyFilters">
           <option value="">{{ t('common.all') }}</option>
           <option v-for="value in runStatuses" :key="value" :value="value">{{ statusLabel(value) }}</option>
         </select>
       </div>
-      <el-button native-type="submit" type="primary" :loading="loading" :disabled="batchRunning">{{ t('common.search') }}</el-button>
+      <el-button native-type="submit" type="primary" :icon="Search" :loading="loading" :disabled="batchRunning">{{ t('common.search') }}</el-button>
     </form>
 
     <p v-if="error" class="monitor-error" role="alert">{{ error }}</p>
@@ -81,33 +81,37 @@
           <tbody>
             <tr v-for="row in records" :key="row.id">
               <td class="monitor-job-cell">
-                <input
-                  v-if="userStore.canOperate"
-                  type="checkbox"
-                  class="monitor-row-check"
-                  :checked="selectedRunIds.includes(row.id)"
-                  :disabled="batchRunning || loading || !selectable(row)"
-                  :aria-label="t('dfMonitor.select', { name: row.flowName || row.flowId, id: row.id })"
-                  @change="toggleRunSelection(row.id, $event.target.checked)"
-                />
-                <router-link :to="runLocation(row)" :aria-label="t('operations.openRun', { name: row.flowName || row.flowId })" :title="row.flowName || row.flowId">{{ row.flowName || row.flowId }}</router-link>
+                <div class="monitor-job-heading">
+                  <input
+                    v-if="userStore.canOperate"
+                    type="checkbox"
+                    class="monitor-row-check"
+                    :checked="selectedRunIds.includes(row.id)"
+                    :disabled="batchRunning || loading || !selectable(row)"
+                    :aria-label="t('dfMonitor.select', { name: row.flowName || row.flowId, id: row.id })"
+                    @change="toggleRunSelection(row.id, $event.target.checked)"
+                  />
+                  <router-link :to="runLocation(row)" :aria-label="t('operations.openRun', { name: row.flowName || row.flowId })" :title="row.flowName || row.flowId">{{ row.flowName || row.flowId }}</router-link>
+                </div>
                 <code class="monitor-run-id">{{ row.id }}</code>
                 <button v-if="userStore.canOperate && Number.isSafeInteger(row.executionGeneration) && row.executionGeneration > 0"
                   type="button" class="monitor-diagnose" data-testid="ai-diagnose-run" :disabled="loading || confirming || batchRunning"
                   :aria-label="`${t('dfAi.tasks.DIAGNOSE')} · ${row.id}`" @click="diagnose(row)">{{ t('dfAi.tasks.DIAGNOSE') }}</button>
               </td>
-              <td>
+              <td class="monitor-status-cell">
                 <el-tag size="small" :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag>
                 <router-link v-if="needsReview(row.status)" class="monitor-review" :to="runLocation(row)">{{ t('dfMonitor.review') }}</router-link>
               </td>
-              <td class="monitor-number">{{ row.versionNo == null ? '—' : `v${row.versionNo}` }}</td>
-              <td class="monitor-number">{{ row.createBy ?? '—' }}</td>
-              <td><time v-if="validTime(row.createTime)" :datetime="row.createTime" :title="row.createTime">{{ timeLabel(row.createTime) }}</time><span v-else>—</span></td>
+              <td class="monitor-number" :data-label="t('jobs.versionNo')">{{ row.versionNo == null ? '—' : `v${row.versionNo}` }}</td>
+              <td class="monitor-number" :data-label="t('operations.submittedBy')">{{ row.createBy ?? '—' }}</td>
+              <td class="monitor-submitted" :data-label="t('operations.submittedAt')">
+                <time v-if="validTime(row.createTime)" :datetime="row.createTime" :title="row.createTime">{{ timeLabel(row.createTime) }}</time><span v-else>—</span>
+              </td>
               <td class="monitor-run-times">
                 <div><span>{{ t('operations.started') }}</span><time v-if="validTime(row.startTime)" :datetime="row.startTime" :title="row.startTime">{{ timeLabel(row.startTime) }}</time><span v-else>—</span></div>
                 <div v-if="validTime(row.endTime)"><span>{{ t('operations.ended') }}</span><time :datetime="row.endTime" :title="row.endTime">{{ timeLabel(row.endTime) }}</time></div>
               </td>
-              <td class="monitor-number monitor-duration">{{ durationLabel(row) }}</td>
+              <td class="monitor-number monitor-duration" :data-label="t('operations.duration')">{{ durationLabel(row) }}</td>
             </tr>
             <tr v-if="records.length === 0">
               <td colspan="7" class="monitor-empty" role="status">{{ loading ? t('operations.loading') : error ? t('common.loadingFailed') : t('operations.empty') }}</td>
@@ -125,6 +129,7 @@
 
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Refresh, Search } from '@element-plus/icons-vue'
 import { registerAiPage, openAiAssistant } from '@/components/ai/aiBridge'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
@@ -426,6 +431,7 @@ function statusLabel(value) {
 }
 
 function statusType(value) {
+  if (value === 'RUNNING' || value === 'STARTING') return 'primary'
   if (value === 'SUCCEEDED') return 'success'
   if (value === 'FAILED') return 'danger'
   if (value === 'COMMITTING' || needsReview(value) || value === 'CANCEL_REQUESTED') return 'warning'
@@ -508,53 +514,108 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.monitor-diagnose { padding: 2px 0; border: 0; background: transparent; font: inherit; color: var(--el-color-primary); cursor: pointer; }
+.monitor-diagnose { min-height: 28px; padding: 0; border: 0; background: transparent; font: inherit; color: var(--workbench-accent); cursor: pointer; }
 .monitor-diagnose:disabled { opacity: .55; cursor: default; }
 .monitor-diagnose:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
-.run-monitor { display: grid; gap: 16px; min-width: 0; color: var(--workbench-text); }
+.run-monitor {
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  color: var(--workbench-text);
+  font-size: var(--workbench-font-body);
+  line-height: 1.5;
+}
 .monitor-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
-.monitor-heading h1 { margin: 0; font-size: var(--workbench-font-title); line-height: 1.4; }
-.monitor-filters { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; }
+.monitor-heading h1 { margin: 0; font-size: var(--workbench-font-title); font-weight: 650; line-height: 1.4; }
+.monitor-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 40%) auto;
+  align-items: end;
+  gap: 16px;
+  padding: 16px;
+  background: var(--workbench-panel);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
 .monitor-field { display: grid; gap: 6px; min-width: 0; }
 .monitor-field label { color: var(--workbench-text-regular); font-size: var(--workbench-font-meta); font-weight: 600; }
-.monitor-search-field { flex: 1 1 260px; max-width: 440px; }
-.monitor-status-field { flex: 0 1 280px; }
-.monitor-field input, .monitor-field select { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; padding: 5px 10px; border: 1px solid var(--workbench-control-border); border-radius: 4px; color: var(--workbench-text); background: var(--workbench-panel); font: inherit; font-size: var(--workbench-font-body); }
+.monitor-field input, .monitor-field select { box-sizing: border-box; width: 100%; min-width: 0; height: 32px; padding: 5px 10px; border: 1px solid var(--workbench-control-border); border-radius: var(--el-border-radius-base); color: var(--workbench-text); background: var(--workbench-panel); font: inherit; text-overflow: ellipsis; }
+.monitor-field :is(input, select):enabled:hover { border-color: var(--workbench-accent); }
+.monitor-field :is(input, select):disabled { cursor: not-allowed; background: var(--workbench-panel-muted); }
 .monitor-field input::placeholder { color: var(--workbench-text-muted); }
 .monitor-field input:focus-visible, .monitor-field select:focus-visible, .monitor-table-scroll:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.batch-action-bar { margin: 0; gap: 8px; overflow-wrap: anywhere; }
+.batch-action-bar > [role="status"] { font-weight: 600; }
+.batch-action-bar :deep(.el-button) { margin: 0; max-width: 100%; height: auto; min-height: 32px; white-space: normal; }
 .monitor-error { margin: 0; padding: 10px 12px; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--el-color-danger); border-radius: 4px; color: var(--el-color-danger); background: var(--workbench-panel); }
 .monitor-note { margin: 0; font-size: var(--workbench-font-meta); color: var(--workbench-text-regular); }
 .monitor-results { min-width: 0; padding: 12px 14px; border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); background: var(--workbench-panel); }
 .monitor-results h2 { margin: 0 0 6px; font-size: var(--workbench-font-body); }
 .monitor-results ul { padding: 0; margin: 8px 0 0; list-style: none; }
 .monitor-results li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 8px 0; border-top: 1px solid var(--workbench-border); font-size: var(--workbench-font-body); overflow-wrap: anywhere; }
-.monitor-results li > a:first-child { flex: 1 1 240px; }
+.monitor-results li > * { min-width: 0; }
+.monitor-results li > a:first-child { flex: 1 1 240px; font-weight: 600; }
 .monitor-results a, .monitor-review { color: var(--workbench-accent); text-underline-offset: 3px; }
 .monitor-table .monitor-review { display: block; margin-top: 6px; }
-.monitor-results :deep(.el-tag), .monitor-table :deep(.el-tag) { white-space: normal; height: auto; line-height: 1.5; padding-block: 2px; }
+.monitor-results :deep(.el-tag), .monitor-table :deep(.el-tag) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; line-height: 1.5; padding: 3px 8px; font-weight: 600; }
 .monitor-row-check:focus-visible, .monitor-results :focus-visible, .monitor-review:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
 .monitor-table-panel { min-width: 0; overflow: hidden; border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); background: var(--workbench-panel); }
 .monitor-table-scroll { max-height: min(65vh, 720px); overflow: auto; }
 .monitor-table-scroll:focus-visible { outline-offset: -2px; }
-.monitor-table { width: 100%; min-width: 1160px; border-collapse: separate; border-spacing: 0; text-align: start; font-size: var(--workbench-font-body); }
-.monitor-table th { position: sticky; top: 0; z-index: 1; padding: 11px 14px; border-bottom: 1px solid var(--workbench-border); color: var(--workbench-text-muted); background: var(--workbench-panel-muted); font-size: var(--workbench-font-meta); font-weight: 600; white-space: nowrap; }
-.monitor-table td { padding: 10px 14px; border-bottom: 1px solid var(--workbench-border); vertical-align: middle; }
+.monitor-table { width: 100%; border-collapse: separate; border-spacing: 0; text-align: start; font-size: var(--workbench-font-body); }
+.monitor-table th { position: sticky; top: 0; z-index: 1; padding: 12px; text-align: start; border-bottom: 1px solid var(--workbench-border); color: var(--workbench-text-muted); background: var(--workbench-panel-muted); font-size: var(--workbench-font-meta); font-weight: 600; }
+.monitor-table td { padding: 12px; overflow-wrap: anywhere; border-bottom: 1px solid var(--workbench-border); vertical-align: middle; }
 .monitor-table tbody tr:last-child td { border-bottom: 0; }
-.monitor-table tbody tr:hover { background: var(--workbench-panel-hover); }
-.monitor-job-cell { max-width: 300px; min-width: 220px; }
+.monitor-table tbody tr:is(:hover, :focus-within) { background: var(--workbench-panel-hover); }
+.monitor-table tbody tr:has(.monitor-row-check:checked) { background: var(--workbench-accent-soft); }
+.monitor-job-cell { width: 26%; }
+.monitor-job-heading { display: flex; align-items: center; gap: 8px; }
+.monitor-row-check { flex: none; width: 16px; height: 16px; margin: 0; accent-color: var(--workbench-accent); }
+.monitor-status-cell { width: 18%; }
 .monitor-job-cell a { display: block; overflow-wrap: anywhere; color: var(--workbench-accent); font-weight: 600; text-underline-offset: 3px; }
 .monitor-job-cell a:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
 .monitor-run-id { display: block; margin-top: 4px; overflow-wrap: anywhere; user-select: all; color: var(--workbench-text-muted); font-family: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace; font-size: var(--workbench-font-meta); }
-.monitor-number, .monitor-table time { font-variant-numeric: tabular-nums; white-space: nowrap; }
-.monitor-run-times > div { display: flex; gap: 8px; align-items: baseline; white-space: nowrap; }
+.monitor-number, .monitor-table time { font-variant-numeric: tabular-nums; }
+.monitor-duration { white-space: nowrap; font-family: 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace; font-weight: 600; }
+.monitor-table time { overflow-wrap: normal; }
+.monitor-run-times > div { display: flex; gap: 8px; align-items: baseline; }
 .monitor-run-times > div + div { margin-top: 4px; }
-.monitor-run-times > div > span:first-child { color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); }
+.monitor-run-times > div > span:first-child { flex: none; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); }
 .monitor-table .monitor-empty { height: 180px; color: var(--workbench-text-muted); text-align: center; }
 .monitor-pagination { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding: 10px 14px; border-top: 1px solid var(--workbench-border); }
 .monitor-pagination > span { color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); font-variant-numeric: tabular-nums; }
-@media (max-width: 600px) {
-  .monitor-search-field, .monitor-status-field { flex-basis: 100%; max-width: none; }
-  .monitor-filters > :deep(.el-button) { margin: 0; }
+/* Available width also changes when the navigation rail expands. */
+@container (max-width: 980px) {
+  .monitor-table { table-layout: fixed; }
+  .monitor-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .monitor-table tbody { display: block; }
+  .monitor-table tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: baseline;
+    gap: 8px 16px;
+    padding: 16px;
+  }
+  .monitor-table tbody tr + tr { border-top: 1px solid var(--workbench-border); }
+  .monitor-table td { width: auto; min-width: 0; padding: 0; border: 0; }
+  .monitor-table [data-label], .monitor-run-times > div { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+  .monitor-table [data-label]::before { content: attr(data-label); color: var(--workbench-text-muted); font: 500 var(--workbench-font-meta)/1.5 var(--el-font-family); }
+  .monitor-table .monitor-empty { display: grid; place-items: center; grid-column: 1 / -1; }
+  .monitor-status-cell { text-align: end; }
+  .monitor-table .monitor-duration { grid-column: 1 / -1; padding-top: 8px; border-top: 1px solid var(--workbench-border); }
+}
+@container (max-width: 640px) {
+  .monitor-filters { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 12px; }
+  .monitor-search-field { grid-column: 1 / -1; }
+  .monitor-table tbody tr { grid-template-columns: minmax(0, 1fr); gap: 8px; padding: 12px; }
+  .monitor-status-cell { text-align: start; }
+  .monitor-results li { align-items: flex-start; flex-direction: column; }
+  .monitor-results li > a:first-child { flex: none; }
+  .monitor-pagination { padding: 12px; gap: 8px; }
+}
+@container (max-width: 360px) {
+  .monitor-filters { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-height: 600px) {
   .monitor-table-scroll { max-height: none; }

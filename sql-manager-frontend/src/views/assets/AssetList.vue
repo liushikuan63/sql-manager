@@ -1,37 +1,33 @@
 <template>
-  <div class="page-container">
-    <div class="page-header">
+  <section class="page-container inventory-page" aria-labelledby="assets-title">
+    <div class="page-header workbench-heading">
       <div>
-        <h2>{{ t('assets.title') }}</h2>
-        <p class="page-subtitle">{{ t('assets.subtitle') }}</p>
+        <h1 id="assets-title">{{ t('assets.title') }}</h1>
+        <p>{{ t('assets.subtitle') }}</p>
       </div>
-      <el-button v-if="canWriteCurrentScope" type="primary" data-testid="asset-create-btn" @click="openCreateDialog">
-        <el-icon><Plus /></el-icon>
+      <el-button v-if="canWriteCurrentScope" type="primary" :icon="Plus" data-testid="asset-create-btn" @click="openCreateDialog">
         {{ t('assets.create') }}
       </el-button>
     </div>
 
-    <el-card shadow="never" class="search-card">
-      <el-form :inline="true" :model="query" class="search-form">
-        <el-form-item :label="t('assets.scopeType')">
-          <el-select v-model="query.scopeType" style="width: 150px" @change="handleScopeChange">
-            <el-option :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
-            <el-option :label="t('secrets.scopes.PROJECT')" value="PROJECT" />
-          </el-select>
-        </el-form-item>
-        <el-form-item v-if="query.scopeType === 'PROJECT'" :label="t('secrets.project')">
-          <el-select v-model="query.scopeId" style="width: 220px" :placeholder="t('secrets.selectProject')" @change="loadAssets">
-            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
-          </el-select>
-        </el-form-item>
-        <el-form-item>
-          <el-button type="primary" @click="loadAssets">{{ t('common.refresh') }}</el-button>
-        </el-form-item>
-      </el-form>
-    </el-card>
-
     <el-card shadow="never" class="table-card">
-      <el-table v-loading="loading" :data="assets" stripe>
+      <template #header>
+        <el-form :model="query" class="search-form" label-position="top">
+          <el-form-item :label="t('assets.scopeType')">
+            <el-select v-model="query.scopeType" @change="handleScopeChange">
+              <el-option :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
+              <el-option :label="t('secrets.scopes.PROJECT')" value="PROJECT" />
+            </el-select>
+          </el-form-item>
+          <el-form-item v-if="query.scopeType === 'PROJECT'" class="project-filter" :label="t('secrets.project')">
+            <el-select v-model="query.scopeId" fit-input-width :placeholder="t('secrets.selectProject')" @change="loadAssets">
+              <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" :title="project.name" />
+            </el-select>
+          </el-form-item>
+          <el-button :icon="Refresh" @click="loadAssets">{{ t('common.refresh') }}</el-button>
+        </el-form>
+      </template>
+      <el-table v-table-scroll="t('assets.title')" v-loading="loading" :data="assets" stripe>
         <el-table-column prop="name" :label="t('assets.name')" min-width="180" />
         <el-table-column prop="kind" :label="t('assets.kind')" width="140">
           <template #default="{ row }">
@@ -43,12 +39,12 @@
             <el-tag :type="statusTagType(row.lifecycleState)" size="small">{{ stateLabel(row.lifecycleState) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="currentVersionNo" :label="t('assets.latestVersion')" width="110" />
+        <el-table-column prop="currentVersionNo" :label="t('assets.latestVersion')" width="140" />
         <el-table-column prop="revision" :label="t('secrets.revision')" width="95" />
         <el-table-column prop="updatedAt" :label="t('common.updatedAt')" width="180">
           <template #default="{ row }">{{ formatTime(row.updatedAt) }}</template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="380" fixed="right">
+        <el-table-column :label="t('common.actions')" class-name="inventory-actions" width="380" fixed="right">
           <template #default="{ row }">
             <el-button link type="primary" @click="openVersions(row)">{{ t('secrets.versions') }}</el-button>
             <el-button v-if="canWriteRow(row) && row.lifecycleState !== 'ARCHIVED'" link type="primary" data-testid="asset-edit-draft-btn" :loading="draftLoading === row.assetId" @click="openDraftDialog(row)">
@@ -74,8 +70,8 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="createVisible" :title="t('assets.createTitle')" width="min(560px, 94vw)">
-      <el-form :model="createForm" label-width="100px">
+    <el-dialog class="workbench-form-dialog" v-model="createVisible" :title="t('assets.createTitle')" width="min(560px, 94vw)">
+      <el-form :model="createForm" label-position="top">
         <el-form-item :label="t('assets.scopeType')">
           <el-select v-model="createForm.scopeType" style="width: 100%">
             <el-option v-if="userStore.isAdmin" :label="t('secrets.scopes.GLOBAL')" value="GLOBAL" />
@@ -83,8 +79,8 @@
           </el-select>
         </el-form-item>
         <el-form-item v-if="createForm.scopeType === 'PROJECT'" :label="t('secrets.project')">
-          <el-select v-model="createForm.scopeId" style="width: 100%" :placeholder="t('secrets.selectProject')">
-            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
+          <el-select v-model="createForm.scopeId" fit-input-width :placeholder="t('secrets.selectProject')">
+            <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" :title="project.name" />
           </el-select>
         </el-form-item>
         <el-form-item :label="t('assets.name')">
@@ -108,7 +104,7 @@
     </el-dialog>
 
     <el-drawer v-model="versionsVisible" :title="t('assets.versionsTitle')" size="460px">
-      <el-table v-loading="versionsLoading" :data="versions" size="small" stripe>
+      <el-table v-table-scroll="t('assets.versionsTitle')" v-loading="versionsLoading" :data="versions" size="small" stripe>
         <el-table-column prop="versionNo" :label="t('secrets.version')" width="90" />
         <el-table-column prop="createdAt" :label="t('common.createdAt')">
           <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
@@ -119,7 +115,7 @@
       </el-table>
     </el-drawer>
 
-    <el-dialog v-model="draftVisible" :title="t('assets.editDraftTitle')" width="min(560px, 94vw)">
+    <el-dialog class="workbench-form-dialog" v-model="draftVisible" :title="t('assets.editDraftTitle')" width="min(560px, 94vw)">
       <p class="page-subtitle">{{ t('assets.newDefinitionHint') }}</p>
       <el-form :model="draftForm" label-position="top" @submit.prevent>
         <el-form-item :label="t('assets.name')">
@@ -139,14 +135,14 @@
       <div v-if="activeAsset" data-testid="asset-shares-panel">
         <h4 class="drawer-section-title">{{ t('assets.projectShares') }}</h4>
         <div v-if="canWriteRow(activeAsset)" class="share-grant-row">
-          <el-select v-model="shareTargetProjectId" style="width: 240px" :placeholder="t('secrets.selectProject')">
+          <el-select v-model="shareTargetProjectId" fit-input-width style="width: min(100%, 240px)" :placeholder="t('secrets.selectProject')">
             <el-option v-for="project in projects" :key="project.id" :label="project.name" :value="project.id" />
           </el-select>
           <el-button type="primary" :loading="shareBusy" data-testid="grant-share-btn" @click="handleGrantShare">
             {{ t('assets.grantShare') }}
           </el-button>
         </div>
-        <el-table v-loading="sharesLoading" :data="shares" size="small" stripe style="margin-bottom: 20px">
+        <el-table v-table-scroll="t('assets.projectShares')" v-loading="sharesLoading" :data="shares" size="small" stripe style="margin-bottom: 20px">
           <el-table-column prop="targetProjectId" :label="t('secrets.project')" min-width="140">
             <template #default="{ row }">{{ projectName(row.targetProjectId) }}</template>
           </el-table-column>
@@ -164,7 +160,7 @@
         </el-table>
 
         <h4 class="drawer-section-title">{{ t('assets.consumersTitle') }}</h4>
-        <el-table v-loading="sharesLoading" :data="consumers" size="small" stripe>
+        <el-table v-table-scroll="t('assets.consumersTitle')" v-loading="sharesLoading" :data="consumers" size="small" stripe>
           <el-table-column prop="flowId" :label="t('schedules.flow')" min-width="180">
             <template #default="{ row }">{{ row.flowName || row.flowId }}</template>
           </el-table-column>
@@ -177,14 +173,14 @@
         </el-table>
       </div>
     </el-drawer>
-  </div>
+  </section>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { Plus } from '@element-plus/icons-vue'
+import { Plus, Refresh } from '@element-plus/icons-vue'
 import { etlAssetApi } from '@/api/etlAsset'
 import { getProjectList } from '@/api/project'
 import { useUserStore } from '@/stores/user'
@@ -482,12 +478,6 @@ onMounted(async () => {
 </script>
 
 <style scoped>
-.page-container { padding: 0; }
-.page-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
-.page-header h2 { margin: 0; font-size: 20px; font-weight: 600; color: var(--workbench-text-strong); }
-.page-subtitle { margin: 4px 0 0; font-size: 13px; color: var(--workbench-text-muted); }
-.search-card { margin-bottom: 16px; }
-.search-form { margin-bottom: -18px; }
 .drawer-section-title { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
-.share-grant-row { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.share-grant-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
 </style>

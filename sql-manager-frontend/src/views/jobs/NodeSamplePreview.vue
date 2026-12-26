@@ -5,7 +5,7 @@
         <h3>{{ t('jobs.preview.title') }}</h3>
         <p class="field-hint">{{ t('jobs.preview.hint') }}</p>
       </div>
-      <div class="preview-badges" v-if="result">
+      <div v-if="result" class="preview-badges" role="status" aria-atomic="true">
         <span class="preview-badge" data-testid="preview-status">{{ statusText }}</span>
         <span class="preview-badge preview-badge-muted" data-testid="preview-cleanup-state">{{ cleanupText }}</span>
       </div>
@@ -48,11 +48,12 @@
     </p>
 
     <template v-if="result && result.status === 'SUCCEEDED' && Array.isArray(result.rows)">
-      <p class="field-hint" data-testid="preview-summary-metrics">
+      <p :id="`${idPrefix}-metrics`" class="preview-metrics" data-testid="preview-summary-metrics">
         {{ t('jobs.preview.metricsSummary', { readRows: result.readRows ?? 0, sampleRows: result.sampleRows ?? result.rows.length, bytes: result.valueBytes ?? 0 }) }}
       </p>
-      <div v-if="result.rows.length" class="preview-table-wrap">
-        <table class="output-fields preview-sample-table" data-testid="preview-sample-table">
+      <div v-if="result.rows.length" class="preview-table-wrap" role="region" tabindex="0"
+        :aria-label="t('jobs.preview.title')" :aria-describedby="`${idPrefix}-metrics`">
+        <table class="output-fields preview-sample-table" data-testid="preview-sample-table" :aria-label="t('jobs.preview.title')">
           <thead>
             <tr>
               <th v-for="field in result.outputFields" :key="field.name" scope="col">
@@ -453,7 +454,9 @@ onBeforeUnmount(() => {
 <style scoped>
 .node-sample-preview {
   display: grid;
-  gap: var(--workbench-space-2, 12px);
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-2);
+  overflow-wrap: anywhere;
   min-width: 0;
   margin-top: var(--workbench-space-3, 16px);
   padding-top: var(--workbench-space-2, 12px);
@@ -466,11 +469,15 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: var(--workbench-space-1, 8px);
 }
-.preview-header h3, .preview-diagnostics h4, p {
+.preview-header > div:first-child { flex: 1 1 24rem; }
+.preview-header h3, p {
   margin: 0;
 }
 .preview-header h3 {
-  font-size: var(--workbench-font-section, 14px);
+  margin-bottom: 4px;
+  color: var(--workbench-text);
+  font-size: var(--workbench-font-section);
+  font-weight: 650;
 }
 .preview-badges {
   display: flex;
@@ -491,10 +498,29 @@ onBeforeUnmount(() => {
   font-weight: 500;
   color: var(--workbench-text-muted);
 }
+.preview-budget-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  align-items: end;
+  gap: var(--workbench-space-2);
+}
+.preview-budget-grid :deep(.el-form-item) { min-width: 0; margin-bottom: 0; }
+.preview-budget-grid :deep(.el-form-item__label) { height: auto; line-height: 1.5; }
+.preview-budget-grid :deep(.el-input__wrapper:has([aria-invalid=true])) {
+  box-shadow: 0 0 0 1px var(--el-color-danger) inset;
+}
 .preview-actions {
   display: flex;
   flex-wrap: wrap;
   gap: var(--workbench-space-1, 8px);
+}
+.preview-actions :deep(.el-button) {
+  margin: 0;
+  max-width: 100%;
+  min-height: 36px;
+  height: auto;
+  line-height: 1.4;
+  white-space: normal;
 }
 .preview-banner {
   padding: 8px 10px;
@@ -506,18 +532,55 @@ onBeforeUnmount(() => {
 }
 .preview-banner-warn {
   border-color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
+}
+.preview-metrics {
+  color: var(--workbench-text-regular);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 .preview-table-wrap {
   min-width: 0;
   max-width: 100%;
-  overflow-x: auto;
+  max-height: min(46dvh, 26rem);
+  overflow: auto;
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
+.preview-sample-table {
+  width: 100%;
+  border-spacing: 0;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 .preview-sample-table th, .preview-sample-table td {
-  white-space: nowrap;
+  min-width: 8rem;
+  padding: var(--workbench-space-1) 12px;
+  text-align: start;
+  vertical-align: top;
+}
+.preview-sample-table th {
+  position: sticky;
+  top: 0;
+  background: var(--workbench-panel-muted);
+  border-bottom: 1px solid var(--workbench-border);
+  font-weight: 600;
+}
+.preview-sample-table tr + tr td { border-top: 1px solid var(--workbench-border); }
+.preview-sample-table tbody tr:hover { background: var(--workbench-accent-soft); }
+/* Give long identifiers their bounded intrinsic width before the table wraps them. */
+.preview-sample-table th code { width: max-content; }
+.preview-sample-table code {
+  display: block;
+  max-width: 40ch;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--workbench-font-mono, monospace);
 }
 .preview-type-tag {
-  margin-left: 6px;
-  font-size: 11px;
+  display: block;
+  margin-top: 2px;
+  font-size: var(--workbench-font-meta);
   font-weight: 400;
   color: var(--workbench-text-muted);
 }
@@ -525,7 +588,7 @@ onBeforeUnmount(() => {
   display: inline-block;
   padding: 1px 6px;
   border-radius: 3px;
-  font-size: 11px;
+  font-size: var(--workbench-font-meta);
   font-family: monospace;
   color: var(--workbench-text-muted);
   border: 1px dashed var(--workbench-border);
@@ -545,9 +608,11 @@ onBeforeUnmount(() => {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-.node-sample-preview :deep(button:focus-visible),
-.node-sample-preview :deep(input:focus-visible) {
+.preview-table-wrap:focus-visible {
   outline: 2px solid var(--workbench-focus);
   outline-offset: 2px;
+}
+@media (max-height: 560px) {
+  .preview-sample-table th { position: static; }
 }
 </style>

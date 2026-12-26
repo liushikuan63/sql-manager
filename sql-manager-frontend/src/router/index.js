@@ -2,7 +2,8 @@
  * Vue Router 路由配置
  *
  * 路由结构：
- * / → 重定向到 /datasource
+ * / → 重定向到 /dashboard
+ * /validation → 双表校验，/validation/:taskId → 迁移任务校验报告
  * /datasource → 数据源管理
  * /project → 迁移项目（列表 + 创建向导 + 项目详情）
  * /typemapping → 类型映射规则管理
@@ -101,7 +102,7 @@ const routes = [
     path: '/validation',
     name: 'ValidationStandalone',
     component: () => import('@/views/validation/ValidationReport.vue'),
-    meta: { titleKey: 'routes.validation', icon: 'Checked' }
+    meta: { titleKey: 'nav.validation', icon: 'Checked' }
   },
   {
     path: '/validation/:taskId',
@@ -220,6 +221,11 @@ router.beforeEach(async (to) => {
   }
   if (!userStore.isIdentityReady) {
     return userStore.token ? { path: '/identity', query: { redirect: to.fullPath } } : login
+  }
+  // /validation?reportId=… is also a read-only link for existing reports.
+  if (to.name === 'ValidationStandalone' && !userStore.canOperate) {
+    const id = Number(to.query.reportId)
+    if (!Number.isSafeInteger(id) || id <= 0) return '/dashboard'
   }
   if (to.meta.roles && !to.meta.roles.includes(userStore.userRole)) {
     ElMessage.warning(translate('http.forbidden'))

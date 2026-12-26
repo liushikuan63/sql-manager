@@ -4,27 +4,23 @@
   规则匹配逻辑：源库+目标库+源类型 → 目标类型，优先级数值越大越先匹配（后端处理）
 -->
 <template>
-  <div class="type-mapping">
-    <!-- 搜索栏 -->
-    <el-card shadow="never" class="search-card">
-      <el-row :gutter="12" align="middle">
-        <el-col :xs="24" :sm="8" :md="5">
-          <el-select v-model="searchParams.srcDbType" :placeholder="t('typeMapping.sourceDatabase')" clearable style="width: 100%" @change="loadData">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
-          </el-select>
-        </el-col>
-        <el-col :xs="24" :sm="8" :md="5">
-          <el-select v-model="searchParams.destDbType" :placeholder="t('typeMapping.targetDatabase')" clearable style="width: 100%" @change="loadData">
-            <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
-          </el-select>
-        </el-col>
-        <el-col :xs="12" :sm="4" :md="4">
-          <el-button type="primary" @click="loadData"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
-        </el-col>
-        <el-col :xs="12" :sm="4" :md="10" style="text-align: right">
-          <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()"><el-icon><Plus /></el-icon> {{ t('typeMapping.add') }}</el-button>
-        </el-col>
-      </el-row>
+  <section class="type-mapping" aria-labelledby="type-mapping-title">
+    <header class="workbench-heading">
+      <h1 id="type-mapping-title">{{ t('routes.typeMapping') }}</h1>
+      <el-button v-if="userStore.canOperate" type="primary" @click="openDialog()">
+        <el-icon aria-hidden="true"><Plus /></el-icon>{{ t('typeMapping.add') }}
+      </el-button>
+    </header>
+    <el-card shadow="never">
+      <form role="search" class="workbench-filters" :aria-label="t('routes.typeMapping')" @submit.prevent="handleSearch">
+        <el-select v-model="searchParams.srcDbType" :aria-label="t('typeMapping.sourceDatabase')" :placeholder="t('typeMapping.sourceDatabase')" clearable @change="handleSearch">
+          <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+        </el-select>
+        <el-select v-model="searchParams.destDbType" :aria-label="t('typeMapping.targetDatabase')" :placeholder="t('typeMapping.targetDatabase')" clearable @change="handleSearch">
+          <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
+        </el-select>
+        <el-button native-type="submit"><el-icon aria-hidden="true"><Search /></el-icon>{{ t('common.search') }}</el-button>
+      </form>
     </el-card>
 
     <!-- 方向覆盖快捷筛选：默认仅聚合已配置方向，避免 306 格零值墙；可一键展开全量矩阵 -->
@@ -58,6 +54,7 @@
             <button
               type="button"
               class="direction-cell"
+              :aria-pressed="isCurrentDirection(row.src.value, dest.value)"
               :class="{ 'is-selected': isCurrentDirection(row.src.value, dest.value), 'is-empty': dest.count === 0 }"
               @click="selectDirection(row.src.value, dest.value)"
             >
@@ -72,7 +69,7 @@
 
     <!-- 规则列表 -->
     <el-card shadow="never">
-      <el-table :data="tableData" v-loading="loading" stripe>
+      <el-table v-table-scroll="t('routes.typeMapping')" :data="tableData" v-loading="loading" stripe>
         <el-table-column prop="id" label="ID" width="80" />
         <el-table-column prop="srcDbType" :label="t('typeMapping.sourceDatabase')" width="100">
           <template #default="{ row }">{{ dbTypeLabel(row.srcDbType) }}</template>
@@ -97,7 +94,7 @@
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty v-if="!loadError" :description="t('typeMapping.empty')" :image-size="72" />
+          <el-empty v-if="!loading && !loadError" :description="t('typeMapping.empty')" :image-size="72" />
         </template>
       </el-table>
       <el-pagination
@@ -106,6 +103,7 @@
         v-model:page-size="searchParams.size"
         :total="total"
         :page-sizes="[10, 20, 50]"
+        :pager-count="isMobile ? 5 : 7"
         layout="total, sizes, prev, pager, next"
         style="margin-top: 16px; justify-content: flex-end"
         @size-change="loadData"
@@ -117,18 +115,18 @@
         show-icon
         :closable="false"
         :title="t('typeMapping.loadFailed')"
-        :description="loadError"
         style="margin-top: 12px"
       >
         <template #default>
+          <span class="load-error-detail">{{ loadError }}</span>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
     </el-card>
 
     <!-- 新增/编辑规则弹窗 -->
-    <el-dialog v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('typeMapping.edit') : t('typeMapping.add')" width="500px">
-      <el-form ref="formRef" :model="editForm" :rules="formRules" label-width="100px">
+    <el-dialog class="workbench-form-dialog" v-if="userStore.canOperate" v-model="dialogVisible" :title="isEdit ? t('typeMapping.edit') : t('typeMapping.add')" width="500px">
+      <el-form ref="formRef" :model="editForm" :rules="formRules" label-position="top">
         <el-form-item :label="t('typeMapping.sourceDatabase')" prop="srcDbType">
           <el-select v-model="editForm.srcDbType" style="width: 100%">
             <el-option v-for="opt in dbTypeOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
@@ -155,7 +153,7 @@
         <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -164,7 +162,7 @@
  * 职责：规则分页展示、按源/目标库类型筛选、方向覆盖矩阵快捷筛选、自定义规则的新增/编辑/删除
  * 注意：系统内置规则（isSystem=true）后端禁止修改，前端同时隐藏操作按钮双保险
  */
-import { ref, reactive, computed, onMounted } from 'vue'
+import { ref, reactive, computed, inject, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { ElMessage } from 'element-plus'
@@ -181,6 +179,7 @@ import { confirmDanger } from '@/utils/confirm'
 const loading = ref(false)
 const userStore = useUserStore()
 const { t } = useI18n()
+const isMobile = inject('isMobile', false)
 const dbTypeOptions = computed(() => getDbTypeOptions(t))
 const loadError = ref('') // 加载失败原因（区分“无数据”与“请求失败”）
 const submitting = ref(false)
@@ -238,8 +237,7 @@ const visibleDirectionRows = computed(() => {
 function clearDirectionFilter() {
   searchParams.srcDbType = ''
   searchParams.destDbType = ''
-  searchParams.page = 1
-  loadData()
+  handleSearch()
 }
 
 function isCurrentDirection(srcDbType, destDbType) {
@@ -255,6 +253,10 @@ function selectDirection(srcDbType, destDbType) {
     searchParams.srcDbType = srcDbType
     searchParams.destDbType = destDbType
   }
+  handleSearch()
+}
+
+function handleSearch() {
   searchParams.page = 1
   loadData()
 }
@@ -363,7 +365,8 @@ onMounted(() => {
 
 <style scoped>
 .type-mapping { display: flex; flex-direction: column; gap: 16px; }
-.search-card :deep(.el-card__body) { padding-bottom: 12px; }
+.type-mapping .workbench-heading { margin-bottom: 0; }
+.type-mapping .workbench-heading .el-icon { margin-inline-end: 6px; }
 .priority-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.5; margin-top: 4px; }
 
 .direction-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 14px; }

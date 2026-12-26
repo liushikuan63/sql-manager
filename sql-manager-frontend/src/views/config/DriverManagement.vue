@@ -3,44 +3,37 @@
   功能：查看各数据库产品驱动状态；管理员导入/替换或移除外部 JDBC 驱动 JAR。
 -->
 <template>
-  <div class="driver-management">
+  <section class="driver-management" aria-labelledby="driver-management-title">
+    <header class="driver-heading">
+      <h1 id="driver-management-title">{{ t('config.driverTitle') }}</h1>
+      <p>{{ t('config.driverIntro') }}</p>
+    </header>
+
     <el-card shadow="never">
-      <template #header>
-        <span style="font-size: 16px; font-weight: 600">{{ t('config.driverTitle') }}</span>
-      </template>
-      <el-alert
-        type="info"
-        :closable="false"
-        show-icon
-        :title="t('config.driverIntro')"
-        style="margin-bottom: 16px"
-      />
       <el-alert
         v-if="loadError"
+        class="driver-error"
         type="error"
         show-icon
         :closable="false"
         :title="t('config.driverLoadFailed')"
-        :description="loadError"
-        style="margin-bottom: 12px"
       >
-        <template #default>
-          <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
-        </template>
+        <span>{{ loadError }}</span>
+        <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
       </el-alert>
-      <el-table :data="products" v-loading="loading" stripe>
-        <el-table-column :label="t('datasource.type')" width="190">
+      <el-table v-table-scroll="t('config.driverTitle')" :data="products" v-loading="loading" stripe>
+        <el-table-column :label="t('datasource.type')" width="172">
           <template #default="{ row }">
-            <el-tag size="small">{{ dbTypeLabel(row.dbType, t) }}</el-tag>
+            <strong class="driver-product">{{ dbTypeLabel(row.dbType, t) }}</strong>
           </template>
         </el-table-column>
-        <el-table-column prop="driverClass" :label="t('config.driverClass')" min-width="280" />
-        <el-table-column :label="t('config.driverStatus')" width="130">
+        <el-table-column :label="t('config.driverStatus')" width="124">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)" size="small">{{ statusLabel(row.status) }}</el-tag>
           </template>
         </el-table-column>
-        <el-table-column prop="jarFileName" :label="t('config.driverJar')" min-width="190">
+        <el-table-column prop="driverClass" :label="t('config.driverClass')" min-width="240" class-name="driver-code" />
+        <el-table-column prop="jarFileName" :label="t('config.driverJar')" min-width="186" class-name="driver-code">
           <template #default="{ row }">{{ row.jarFileName || '-' }}</template>
         </el-table-column>
         <el-table-column prop="uploadedAt" :label="t('config.driverUploadedAt')" width="190">
@@ -64,8 +57,8 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-if="isAdmin" v-model="dialogVisible" :title="t('config.driverImportTitle')" width="560px" destroy-on-close>
-      <el-form label-width="130px">
+    <el-dialog class="workbench-form-dialog" v-if="isAdmin" v-model="dialogVisible" :title="t('config.driverImportTitle')" width="560px" destroy-on-close>
+      <el-form label-position="top">
         <el-form-item :label="t('datasource.type')">
           <el-input :model-value="dbTypeLabel(importForm.dbType, t)" disabled />
         </el-form-item>
@@ -73,7 +66,10 @@
           <el-input v-model="importForm.driverClass" :placeholder="t('config.driverClassHint')" />
         </el-form-item>
         <el-form-item :label="t('config.driverUrlTemplate')">
-          <el-input v-model="importForm.urlTemplate" :placeholder="t('config.driverUrlTemplateHint')" />
+          <el-input v-model="importForm.urlTemplate" aria-describedby="driver-url-hint" />
+          <p id="driver-url-hint" class="driver-url-hint">
+            {{ t('config.driverUrlTemplateHint', { host: '{host}', port: '{port}', database: '{database}' }) }}
+          </p>
         </el-form-item>
         <el-form-item :label="t('config.driverFile')" required>
           <el-upload
@@ -84,7 +80,7 @@
             accept=".jar"
             :on-change="handleFileChange"
             :on-remove="handleFileRemove"
-            style="width: 100%"
+            class="driver-upload"
           >
             <div class="el-upload__text">{{ t('config.driverFileRequired') }}</div>
           </el-upload>
@@ -95,7 +91,7 @@
         <el-button type="primary" :loading="submitting" @click="handleSubmit">{{ t('common.confirm') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -204,5 +200,55 @@ onMounted(() => { loadData() })
 </script>
 
 <style scoped>
-.driver-management { padding: 0; }
+.driver-heading {
+  margin-bottom: var(--workbench-space-2);
+}
+.driver-heading h1 {
+  margin: 0;
+  font-size: var(--workbench-font-title);
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.driver-heading p,
+.driver-url-hint {
+  margin: var(--workbench-space-1) 0 0;
+  color: var(--workbench-text-muted);
+  font-size: var(--workbench-font-body);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.driver-product {
+  color: var(--workbench-text);
+  font-weight: 600;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+.driver-management :deep(td.driver-code .cell) {
+  font-family: var(--workbench-font-mono, ui-monospace, Consolas, monospace);
+  font-size: 13px;
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+.driver-error {
+  margin-bottom: var(--workbench-space-2);
+}
+.driver-error :deep(.el-alert__description) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
+  overflow-wrap: anywhere;
+}
+.driver-upload {
+  width: 100%;
+  min-width: 0;
+}
+.driver-upload :deep(.el-upload-dragger) {
+  padding: var(--workbench-space-2);
+  background: var(--workbench-panel-muted);
+}
+.driver-upload :deep(.el-upload-dragger.is-dragover) {
+  background: var(--workbench-accent-soft);
+}
 </style>

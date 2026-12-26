@@ -53,11 +53,12 @@ export function createProject(data, { silent = false } = {}) {
 }
 
 /** 修改迁移项目（名称/备注/建表策略/冲突策略） */
-export function updateProject(id, data) {
+export function updateProject(id, data, { silent = false } = {}) {
   return request({
     url: `/projects/${id}`,
     method: 'put',
-    data
+    data,
+    silent
   })
 }
 

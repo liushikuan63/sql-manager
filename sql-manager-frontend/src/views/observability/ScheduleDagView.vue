@@ -1,17 +1,17 @@
 <template>
-  <div class="observability-page">
-    <div class="page-header">
+  <section class="observability-page" aria-labelledby="observability-title">
+    <div class="page-header workbench-heading">
       <div>
-        <h2>{{ t('observability.title') }}</h2>
-        <p class="subtitle">{{ t('observability.subtitle') }}</p>
+        <h1 id="observability-title">{{ t('observability.title') }}</h1>
+        <p>{{ t('observability.subtitle') }}</p>
       </div>
-      <el-button type="primary" @click="loadAll">{{ t('observability.refresh') }}</el-button>
+      <el-button :icon="Refresh" @click="loadAll">{{ t('observability.refresh') }}</el-button>
     </div>
 
     <div class="kpi-grid">
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.totalRuns') }}</div>
-        <div class="kpi-val">{{ trends.totalRuns }}</div>
+        <div class="kpi-val kpi-total">{{ trends.totalRuns }}</div>
       </el-card>
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.successRate') }}</div>
@@ -19,7 +19,7 @@
       </el-card>
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.failedRuns') }}</div>
-        <div class="kpi-val">{{ trends.failedRuns }}</div>
+        <div class="kpi-val" :class="{ 'kpi-failed': trends.failedRuns > 0 }">{{ trends.failedRuns }}</div>
       </el-card>
       <el-card shadow="never">
         <div class="kpi-label">{{ t('observability.alertCount') }}</div>
@@ -27,105 +27,96 @@
       </el-card>
     </div>
 
-    <el-tabs v-model="activeTab" type="border-card">
+    <el-tabs v-model="activeTab" class="observability-tabs">
       <el-tab-pane :label="t('observability.timeseriesTab')" name="trends">
         <div class="trend-toolbar">
-          <el-radio-group v-model="trendRange" size="small" @change="loadTimeseries">
+          <el-radio-group v-model="trendRange" :aria-label="t('observability.timeseriesTab')" @change="loadTimeseries">
             <el-radio-button value="24h">24h</el-radio-button>
             <el-radio-button value="7d">7d</el-radio-button>
           </el-radio-group>
           <span class="trend-legend">
-            <span class="legend-dot legend-ok" /> {{ t('observability.succeededLegend') }}
-            <span class="legend-dot legend-fail" /> {{ t('observability.failedLegend') }}
+            <span class="legend-ok">{{ t('observability.succeededLegend') }}</span>
+            <span class="legend-fail">{{ t('observability.failedLegend') }}</span>
           </span>
         </div>
-        <div class="svg-chart-wrap">
+        <div v-if="chart.bars.length" class="svg-chart-wrap">
+          <div class="trend-scale"><span>{{ chart.peak || '' }}</span><span>0</span></div>
           <svg
-            v-if="timeseriesBuckets.length"
             data-testid="obs-timeseries-svg"
-            viewBox="0 0 720 180"
+            viewBox="0 0 660 128"
+            preserveAspectRatio="none"
             class="timeseries-svg"
             role="img"
             :aria-label="t('observability.timeseriesTab')"
           >
-            <line x1="36" y1="150" x2="704" y2="150" stroke="#d1d5db" stroke-width="1" />
-            <g v-for="(bar, idx) in svgBars" :key="idx">
-              <rect
-                :x="bar.x"
-                :y="bar.okY"
-                :width="bar.w"
-                :height="bar.okH"
-                fill="#10b981"
-                rx="2"
-              >
-                <title>{{ bar.label }}: OK {{ bar.succeeded }} / FAIL {{ bar.failed }}</title>
-              </rect>
-              <rect
-                v-if="bar.failH > 0"
-                :x="bar.x"
-                :y="bar.failY"
-                :width="bar.w"
-                :height="bar.failH"
-                fill="#ef4444"
-                rx="2"
-              />
+            <g v-for="(bar, idx) in chart.bars" :key="idx" :transform="`translate(${bar.x},0)`">
+              <title>{{ bar.label }} · {{ t('observability.succeededLegend') }} {{ bar.succeeded }} / {{ t('observability.failedLegend') }} {{ bar.failed }}</title>
+              <rect y="0" :width="chart.width" height="128" class="bar-track" rx="2" />
+              <rect :y="128 - bar.okH" :width="chart.width" :height="bar.okH" fill="var(--el-color-success)" rx="2" />
+              <rect :y="128 - bar.okH - bar.failH" :width="chart.width" :height="bar.failH" fill="var(--el-color-danger)" rx="2" />
             </g>
           </svg>
-          <el-empty v-else :description="t('observability.emptyTrends')" :image-size="48" />
+          <div class="trend-axis">
+            <span v-for="(tick, idx) in chart.ticks" :key="idx">{{ tick }}</span>
+          </div>
         </div>
+        <el-empty v-else :description="t('observability.emptyTrends')" :image-size="48" />
         <h4 class="slow-nodes-heading">{{ t('observability.slowNodesTitle') }}</h4>
         <el-table
+          v-table-scroll="t('observability.slowNodesTitle')"
           :data="slowNodes"
-          size="small"
-          stripe
           data-testid="obs-slow-nodes-table"
         >
-          <el-table-column prop="runId" :label="t('observability.colRunId')" min-width="150" />
-          <el-table-column prop="nodeId" :label="t('observability.colNodeId')" min-width="130" />
-          <el-table-column prop="durationMs" :label="t('observability.colDurationMs')" width="130" />
-          <el-table-column prop="rowsRead" :label="t('observability.colRowsRead')" width="120" />
-          <el-table-column prop="rowsWritten" :label="t('observability.colRowsWritten')" width="120" />
+          <el-table-column prop="runId" :label="t('observability.colRunId')" min-width="160" show-overflow-tooltip />
+          <el-table-column prop="nodeId" :label="t('observability.colNodeId')" min-width="140" show-overflow-tooltip />
+          <el-table-column prop="durationMs" :label="t('observability.colDurationMs')" width="140" align="right" />
+          <el-table-column prop="rowsRead" :label="t('observability.colRowsRead')" width="120" align="right" />
+          <el-table-column prop="rowsWritten" :label="t('observability.colRowsWritten')" width="130" align="right" />
         </el-table>
       </el-tab-pane>
 
-      <el-tab-pane :label="t('observability.dagTab')" name="dag">
+      <el-tab-pane :label="t('observability.dagTab')" name="dag" lazy>
         <div v-if="user.canOperate" class="dag-edge-toolbar" data-testid="dag-edge-toolbar">
-          <el-select v-model="edgeUpstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeUpstream')">
+          <el-select v-model="edgeUpstreamId" :aria-label="t('observability.edgeUpstream')" :placeholder="t('observability.edgeUpstream')">
             <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
           </el-select>
-          <span class="edge-arrow">→</span>
-          <el-select v-model="edgeDownstreamId" size="small" style="width: 210px" :placeholder="t('observability.edgeDownstream')">
+          <span class="edge-arrow" aria-hidden="true">→</span>
+          <el-select v-model="edgeDownstreamId" :aria-label="t('observability.edgeDownstream')" :placeholder="t('observability.edgeDownstream')">
             <el-option v-for="s in scheduleOptions" :key="s.id" :label="`${s.name} (${s.flowName || s.flowId})`" :value="s.id" />
           </el-select>
-          <el-button size="small" type="primary" :disabled="!dependencies" data-testid="dag-add-edge-btn" @click="mutateDagEdge(true)">{{ t('observability.addEdge') }}</el-button>
-          <el-button size="small" type="danger" plain :disabled="!dependencies" data-testid="dag-remove-edge-btn" @click="mutateDagEdge(false)">{{ t('observability.removeEdge') }}</el-button>
+          <div class="edge-actions">
+            <el-button type="primary" :disabled="!dependencies" data-testid="dag-add-edge-btn" @click="mutateDagEdge(true)">{{ t('observability.addEdge') }}</el-button>
+            <el-button type="danger" plain :disabled="!dependencies" data-testid="dag-remove-edge-btn" @click="mutateDagEdge(false)">{{ t('observability.removeEdge') }}</el-button>
+          </div>
         </div>
         <ScheduleDependencyDialog v-if="user.canOperate && activeTab === 'dag'" ref="dependencies" :schedules="scheduleOptions" @saved="dependenciesSaved" />
         <p v-if="dependencyDecision" role="status" data-testid="deps-result">{{ t('dfSchedule.result', dependencyDecision) }}</p>
         <div v-if="dagNodes.length" class="dag-container">
-          <VueFlow :nodes="dagNodes" :edges="dagEdges" fit-view-on-init />
+          <VueFlow :nodes="dagNodes" :edges="dagEdges" :nodes-connectable="false" :min-zoom="0.02" fit-view-on-init>
+            <GraphViewControls />
+          </VueFlow>
         </div>
         <el-empty v-else :description="t('observability.emptyDag')" />
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.liveLogsTab')" name="logs">
         <div class="log-controls">
-          <el-input v-model="runIdInput" :placeholder="t('observability.runIdPlaceholder')" style="width: 260px" size="small" />
-          <el-button type="primary" size="small" @click="connectSse">{{ t('observability.connectStream') }}</el-button>
-          <el-button size="small" @click="disconnectSse">{{ t('observability.disconnectStream') }}</el-button>
+          <el-input v-model="runIdInput" :aria-label="t('observability.colRunId')" :placeholder="t('observability.runIdPlaceholder')" />
+          <el-button type="primary" @click="connectSse">{{ t('observability.connectStream') }}</el-button>
+          <el-button @click="disconnectSse">{{ t('observability.disconnectStream') }}</el-button>
           <el-tag v-if="sseStatus === 'connected'" type="success" size="small">{{ t('observability.sseConnected') }}</el-tag>
           <el-tag v-else type="info" size="small">{{ t('observability.sseDisconnected') }}</el-tag>
         </div>
-        <pre class="log-console">{{ logLines.join('\n') || t('observability.noLogs') }}</pre>
+        <pre class="log-console" tabindex="0" :aria-label="t('observability.liveLogsTab')">{{ logLines.join('\n') || t('observability.noLogs') }}</pre>
       </el-tab-pane>
 
       <el-tab-pane :label="t('observability.prometheusTab')" name="prometheus">
         <div class="prom-toolbar">
-          <el-button size="small" :disabled="!prometheusText" @click="copyPrometheus">
+          <el-button :disabled="!prometheusText" @click="copyPrometheus">
             {{ t('observability.copyMetrics') }}
           </el-button>
         </div>
-        <pre v-if="prometheusText" class="prom-box">{{ prometheusText }}</pre>
+        <pre v-if="prometheusText" class="prom-box" tabindex="0" :aria-label="t('observability.prometheusTab')">{{ prometheusText }}</pre>
         <el-empty v-else :description="t('observability.emptyMetrics')" :image-size="64" />
       </el-tab-pane>
 
@@ -167,7 +158,7 @@
         <el-empty v-else :description="t('observability.capUnavailable')" />
       </el-tab-pane>
     </el-tabs>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -175,7 +166,11 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, r
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { VueFlow } from '@vue-flow/core'
+import { Refresh } from '@element-plus/icons-vue'
+import { Position, VueFlow } from '@vue-flow/core'
+import '@vue-flow/core/dist/style.css'
+import '@vue-flow/core/dist/theme-default.css'
+import GraphViewControls from '@/components/GraphViewControls.vue'
 import { observabilityApi } from '@/api/observability'
 import { ecosystemApi } from '@/api/ecosystem'
 import { useUserStore } from '@/stores/user'
@@ -184,39 +179,42 @@ const ScheduleDependencyDialog = defineAsyncComponent(() => import('@/views/oper
 
 const user = useUserStore()
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const route = useRoute()
 const activeTab = ref('trends')
 const trends = reactive({ totalRuns: 0, succeededRuns: 0, failedRuns: 0, successRate: 0, alertDeliveries: 0 })
 const trendRange = ref('24h')
 const timeseriesBuckets = ref([])
 const slowNodes = ref([])
-const svgBars = computed(() => {
-  const list = timeseriesBuckets.value || []
-  if (!list.length) return []
-  const maxTotal = Math.max(1, ...list.map((b) => Number(b.succeeded || 0) + Number(b.failed || 0)))
-  const chartW = 660
-  const chartH = 128
-  const step = chartW / list.length
-  const barW = Math.max(4, Math.min(22, step - 4))
-  return list.map((b, i) => {
-    const ok = Number(b.succeeded || 0)
-    const fail = Number(b.failed || 0)
-    const okH = Math.round((ok / maxTotal) * chartH)
-    const failH = Math.round((fail / maxTotal) * chartH)
-    const x = Math.round(40 + i * step + (step - barW) / 2)
+const chart = computed(() => {
+  const buckets = timeseriesBuckets.value
+  if (!buckets.length) return { bars: [] }
+  const peak = Math.max(...buckets.map(b => Number(b.succeeded || 0) + Number(b.failed || 0)))
+  const scale = 128 / Math.max(1, peak)
+  const step = 660 / buckets.length
+  const width = Math.min(40, step * 0.72)
+  const bars = buckets.map((bucket, index) => {
+    const succeeded = Number(bucket.succeeded || 0)
+    const failed = Number(bucket.failed || 0)
     return {
-      x,
-      w: barW,
-      okH,
-      okY: 150 - okH,
-      failH,
-      failY: 150 - okH - failH,
-      succeeded: ok,
-      failed: fail,
-      label: String(b.ts || '')
+      x: index * step + (step - width) / 2,
+      okH: succeeded * scale,
+      failH: failed * scale,
+      succeeded,
+      failed,
+      label: String(bucket.ts || '')
     }
   })
+  const format = new Intl.DateTimeFormat(locale.value, trendRange.value === '7d'
+    ? { month: '2-digit', day: '2-digit' }
+    : { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  const last = bars.length - 1
+  const ticks = bars.filter((_, index) => index === 0 || index === Math.floor(last / 2) || index === last)
+    .map(({ label }) => {
+      const value = Date.parse(label)
+      return Number.isFinite(value) ? format.format(value) : ''
+    })
+  return { bars, peak, ticks, width }
 })
 const dagNodes = ref([])
 const dagEdges = ref([])
@@ -275,7 +273,12 @@ async function loadAll() {
   if (dagResult.status === 'fulfilled') {
     const dagRes = dagResult.value
     const dag = dagRes?.data || dagRes || { nodes: [], edges: [] }
-    dagNodes.value = dag.nodes || []
+    // The server lays out dependency layers along the horizontal axis.
+    dagNodes.value = (dag.nodes || []).map(node => ({
+      ...node,
+      sourcePosition: Position.Right,
+      targetPosition: Position.Left
+    }))
     dagEdges.value = dag.edges || []
   }
   if (promResult.status === 'fulfilled') {
@@ -381,127 +384,217 @@ onBeforeUnmount(disconnectSse)
 </script>
 
 <style scoped>
-.observability-page {
-  padding: 16px;
-}
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-}
-.subtitle {
-  margin: 4px 0 0;
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
+.observability-tabs {
+  --el-tabs-header-height: 48px;
+  padding: 0 var(--workbench-space-2) var(--workbench-space-2);
+  background: var(--workbench-panel);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
 }
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-  margin-bottom: 16px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--workbench-space-2);
+  margin-bottom: var(--workbench-space-2);
 }
 .kpi-label {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-muted);
+  margin-bottom: var(--workbench-space-1);
 }
 .kpi-val {
-  font-size: 24px;
-  font-weight: 600;
-  margin-top: 4px;
+  font-size: clamp(20px, 2.2vw, 28px);
+  font-weight: 650;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 }
-.dag-edge-toolbar {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-bottom: 12px;
+.kpi-total {
+  color: var(--workbench-accent);
 }
-.edge-arrow {
-  font-weight: 600;
-  color: var(--el-text-color-secondary);
+.kpi-failed {
+  color: var(--el-color-danger);
 }
-.dag-container {
-  height: 420px;
-  border: 1px solid var(--el-border-color);
-  border-radius: 6px;
-}
-.log-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.prom-toolbar {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: 8px;
-}
-.log-console,
-.prom-box {
-  background: #111827;
-  color: #e5e7eb;
-  padding: 12px;
-  border-radius: 6px;
-  min-height: 260px;
-  max-height: 440px;
-  overflow: auto;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-}
-.capabilities-grid {
-  padding: 4px 0;
-}
-.cap-section {
-  margin-bottom: 12px;
-}
-.cap-title {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 6px;
-  color: var(--el-text-color-regular);
-}
+.trend-toolbar,
+.dag-edge-toolbar,
+.log-controls,
+.prom-toolbar,
+.edge-actions,
 .cap-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  align-items: center;
+  gap: var(--workbench-space-1);
+}
+.trend-toolbar,
+.dag-edge-toolbar,
+.log-controls,
+.prom-toolbar {
+  margin-bottom: var(--workbench-space-2);
 }
 .trend-toolbar {
-  display: flex;
   justify-content: space-between;
+}
+.trend-legend,
+.trend-legend span {
+  display: flex;
   align-items: center;
-  margin-bottom: 12px;
+  gap: var(--workbench-space-1);
+}
+.trend-legend,
+.svg-chart-wrap {
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-muted);
 }
 .trend-legend {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  gap: var(--workbench-space-2);
 }
-.legend-dot {
-  display: inline-block;
+.trend-legend span::before {
+  content: '';
   width: 10px;
   height: 10px;
-  border-radius: 2px;
+  border-radius: 3px;
 }
-.legend-ok { background: #10b981; }
-.legend-fail { background: #ef4444; }
+.legend-ok::before {
+  background: var(--el-color-success);
+}
+.legend-fail::before {
+  background: var(--el-color-danger);
+}
 .svg-chart-wrap {
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 6px;
-  padding: 8px;
-  margin-bottom: 16px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  margin-bottom: var(--workbench-space-3);
+  font-variant-numeric: tabular-nums;
+}
+.trend-scale,
+.trend-axis {
+  display: flex;
+  justify-content: space-between;
+}
+.trend-scale {
+  flex-direction: column;
+  text-align: right;
+}
+.trend-axis {
+  grid-column: 2;
 }
 .timeseries-svg {
   width: 100%;
-  height: 180px;
-  display: block;
+  height: 160px;
+  border-bottom: 1px solid var(--workbench-border);
 }
-.slow-nodes-heading {
-  margin: 0 0 8px;
-  font-size: 14px;
-  font-weight: 600;
+.bar-track {
+  fill: var(--workbench-panel-muted);
+}
+.timeseries-svg g:hover .bar-track {
+  fill: var(--workbench-accent-soft);
+}
+.slow-nodes-heading,
+.cap-title {
+  margin: 0 0 var(--workbench-space-1);
+  font-size: var(--workbench-font-body);
+  font-weight: 650;
+}
+.dag-edge-toolbar .el-select {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.edge-arrow {
+  color: var(--workbench-accent);
+  font-weight: 650;
+}
+.edge-actions .el-button + .el-button,
+.log-controls .el-button + .el-button {
+  margin-left: 0;
+}
+.dag-container {
+  height: clamp(280px, min(48vh, 80vw), 520px);
+  overflow: hidden;
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  background: radial-gradient(var(--workbench-border) 1px, transparent 1px) 0 0 / 18px 18px;
+}
+.dag-container :deep(.vue-flow__node-default) {
+  --vf-node-color: var(--workbench-accent);
+  width: 180px;
+  padding: 12px;
+  background: var(--workbench-panel);
+  color: var(--workbench-text);
+  border-color: var(--workbench-accent);
+  border-radius: var(--workbench-radius);
+  overflow-wrap: anywhere;
+  font-size: var(--workbench-font-body);
+}
+.dag-container :deep(.vue-flow__node-default:focus-visible) {
+  outline: 2px solid var(--workbench-focus);
+  outline-offset: 3px;
+}
+.dag-container :deep(.vue-flow__handle) {
+  background: var(--workbench-accent);
+  border-color: var(--workbench-panel);
+}
+.dag-container :deep(.vue-flow__edge-path) {
+  stroke: var(--workbench-control-border);
+  stroke-width: 1.5;
+}
+.dag-container :deep(.vue-flow__edge-textbg) {
+  fill: var(--workbench-panel);
+}
+.dag-container :deep(.vue-flow__edge-text) {
+  fill: var(--workbench-text);
+}
+.log-controls .el-input {
+  flex: 1 1 260px;
+  min-width: 0;
+  max-width: 420px;
+}
+.prom-toolbar {
+  justify-content: flex-end;
+}
+.log-console,
+.prom-box {
+  margin: 0;
+  background: var(--workbench-nav);
+  color: var(--workbench-nav-text);
+  padding: var(--workbench-space-2);
+  border-radius: var(--workbench-radius);
+  min-height: 260px;
+  max-height: 440px;
+  overflow: auto;
+  font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.cap-section + .cap-section {
+  margin-top: var(--workbench-space-2);
+}
+.cap-tags .el-tag {
+  height: auto;
+  max-width: 100%;
+  padding-block: 4px;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 900px) {
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--workbench-space-1);
+  }
+}
+@media (max-width: 640px) {
+  .dag-edge-toolbar .el-select {
+    flex-basis: 100%;
+  }
+  .edge-arrow {
+    margin-inline: auto;
+    transform: rotate(90deg);
+  }
+  .edge-actions {
+    flex-basis: 100%;
+  }
+  .edge-actions .el-button {
+    flex: 1;
+  }
 }
 </style>

@@ -2,12 +2,12 @@
   <div class="visual-flow-canvas" :style="{ height }" data-testid="visual-flow-canvas" @keydown.esc="pending = null">
     <div class="vfc-toolbar">
       <div class="vfc-legend" aria-hidden="true">
-        <span class="vfc-dot is-source" /><span>{{ t('jobs.canvas.source') }}</span>
-        <span class="vfc-dot is-transform" /><span>{{ t('jobs.canvas.transform') }}</span>
-        <span class="vfc-dot is-route" /><span>{{ t('jobs.canvas.route') }}</span>
-        <span class="vfc-dot is-merge" /><span>{{ t('jobs.canvas.merge') }}</span>
-        <span class="vfc-dot is-subflow" /><span>{{ t('jobs.canvas.subflow') }}</span>
-        <span class="vfc-dot is-sink" /><span>{{ t('jobs.canvas.sink') }}</span>
+        <span class="vfc-dot is-source">{{ t('jobs.canvas.source') }}</span>
+        <span class="vfc-dot is-transform">{{ t('jobs.canvas.transform') }}</span>
+        <span class="vfc-dot is-route">{{ t('jobs.canvas.route') }}</span>
+        <span class="vfc-dot is-merge">{{ t('jobs.canvas.merge') }}</span>
+        <span class="vfc-dot is-subflow">{{ t('jobs.canvas.subflow') }}</span>
+        <span class="vfc-dot is-sink">{{ t('jobs.canvas.sink') }}</span>
       </div>
       <div class="vfc-guide">
         <span role="status" :title="hint">{{ hint }}</span>
@@ -15,9 +15,11 @@
         <span v-else-if="canRenderVueFlow && editable" class="vfc-instruction">{{ t('dfDagCanvas.instruction') }}</span>
       </div>
       <div v-if="canRenderVueFlow" class="vfc-actions">
-        <button type="button" data-testid="vfc-zoom-out" :aria-label="t('dfDagCanvas.zoomOut')" :disabled="viewport.zoom <= minZoom" @click="zoomOut()">−</button>
-        <button type="button" :title="t('dfDagCanvas.actualSize')" @click="focusNode(selectedId, 1)">{{ Math.round(viewport.zoom * 100) }}%</button>
-        <button type="button" data-testid="vfc-zoom-in" :aria-label="t('dfDagCanvas.zoomIn')" :disabled="viewport.zoom >= maxZoom" @click="zoomIn()">+</button>
+        <div class="vfc-zoom">
+          <button type="button" data-testid="vfc-zoom-out" :aria-label="t('dfDagCanvas.zoomOut')" :disabled="viewport.zoom <= minZoom" @click="zoomOut()">−</button>
+          <button type="button" :title="t('dfDagCanvas.actualSize')" @click="focusNode(selectedId, 1)">{{ Math.round(viewport.zoom * 100) }}%</button>
+          <button type="button" data-testid="vfc-zoom-in" :aria-label="t('dfDagCanvas.zoomIn')" :disabled="viewport.zoom >= maxZoom" @click="zoomIn()">+</button>
+        </div>
         <button type="button" data-testid="vfc-fit-view" :aria-label="t('jobs.canvas.fitView')" :title="t('jobs.canvas.fitView')" @click="fitCanvas()">
           <FullScreen aria-hidden="true" /><span>{{ t('jobs.canvas.fitView') }}</span>
         </button>
@@ -75,6 +77,7 @@
               @keydown="moveNode($event, id)"
             >
               <span class="vfc-node-head">
+                <component :is="roleIcons[data.role]" aria-hidden="true" />
                 <span class="vfc-node-kind" :title="data.kind">{{ data.kindLabel || data.kind }}</span>
                 <span v-if="data.badge" class="vfc-node-badge">{{ data.badge }}</span>
               </span>
@@ -143,7 +146,11 @@
         </div>
       </div>
       <div v-if="canRenderVueFlow && interactive && showMinimap && mapOpen" class="vfc-map">
-        <MiniMap :width="138" :height="84" :aria-label="t('dfDagCanvas.minimap')" pannable zoomable />
+        <MiniMap
+          :width="138" :height="84" :aria-label="t('dfDagCanvas.minimap')" pannable zoomable
+          :node-color="minimapNodeColor" mask-color="color-mix(in srgb, var(--workbench-page) 62%, transparent)"
+          mask-stroke-color="var(--workbench-accent)" :mask-stroke-width="2"
+        />
       </div>
     </div>
   </div>
@@ -153,7 +160,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { BaseEdge, ConnectionMode, Handle, MarkerType, Position, VueFlow, getBezierPath, useVueFlow } from '@vue-flow/core'
-import { FullScreen, Grid, MapLocation } from '@element-plus/icons-vue'
+import { Coin, Connection, DocumentCopy, Download, FullScreen, Grid, MapLocation, Operation, Share } from '@element-plus/icons-vue'
 import { Background } from '@vue-flow/background'
 import { MiniMap } from '@vue-flow/minimap'
 import '@vue-flow/core/dist/style.css'
@@ -179,9 +186,14 @@ const maxZoom = 2
 const editable = computed(() => props.interactive && !props.readonly)
 const mapOpen = ref(false)
 const pending = ref(null)
+const roleIcons = { source: Coin, transform: Operation, route: Share, merge: Connection, subflow: DocumentCopy, sink: Download }
 const hint = computed(() => pending.value
   ? t('dfDagCanvas.pending', { node: pending.value.source, port: pending.value.sourceHandle })
   : t('dfDagCanvas.configure'))
+
+function minimapNodeColor(node) {
+  return node.id === props.selectedId ? 'var(--workbench-accent)' : 'var(--workbench-control-border)'
+}
 
 function detectVueFlowSupport() {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false
@@ -464,7 +476,7 @@ const flowEdges = computed(() => {
       sourceHandle: edge.sourcePort || 'out', targetHandle: edge.targetPort || 'in',
       label, data: { description }, ariaLabel: description,
       domAttributes: { 'data-vfc-edge-id': edge.id },
-      markerEnd: { type: MarkerType.ArrowClosed, color: isRouteEdge ? '#ea580c' : '#64748b' },
+      markerEnd: { type: MarkerType.ArrowClosed, color: stroke },
       style: { stroke, strokeWidth: isHighlighted ? 3 : 2 }
     }
   })
@@ -684,8 +696,8 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px 12px;
-  padding: 6px 10px;
+  gap: 6px 12px;
+  padding: 8px 12px;
   background: var(--workbench-panel, #ffffff);
   border-bottom: 1px solid var(--workbench-border, var(--el-border-color-lighter, #ebeef5));
   flex-wrap: wrap;
@@ -694,26 +706,36 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 10px;
+  gap: 6px 14px;
   font-size: 12px;
-  color: var(--workbench-text-muted, #475569);
+  color: var(--workbench-text-regular, #334155);
+}
+.is-source, .role-source { --role-base: #2563eb; }
+.is-transform, .role-transform { --role-base: #4f46e5; }
+.is-merge, .role-merge { --role-base: #7c3aed; }
+.is-subflow, .role-subflow { --role-base: #d97706; }
+.is-route, .role-route { --role-base: #ea580c; }
+.is-sink, .role-sink { --role-base: #059669; }
+.vfc-node, .vfc-dot, .vfc-fallback-node {
+  --role-color: color-mix(in srgb, var(--role-base) 76%, var(--workbench-text, #0f172a));
 }
 .vfc-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.vfc-dot::before {
+  content: '';
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  display: inline-block;
+  background: var(--role-color);
 }
-.vfc-dot.is-source { background: #2563eb; }
-.vfc-dot.is-transform { background: #4f46e5; }
-.vfc-dot.is-route { background: #ea580c; }
-.vfc-dot.is-merge { background: #7c3aed; }
-.vfc-dot.is-subflow { background: #d97706; }
-.vfc-dot.is-sink { background: #059669; }
 .vfc-actions, .vfc-guide {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
 }
 .vfc-actions {
@@ -728,37 +750,57 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
 }
 .vfc-actions svg { width: 15px; height: 15px; }
 .vfc-guide {
-  flex: 1;
+  order: 1;
+  flex: 1 0 100%;
+  gap: 8px;
   font-size: 12px;
   line-height: 1.5;
   color: var(--workbench-text-muted, #475569);
 }
 .vfc-guide button { flex-shrink: 0; }
-.vfc-guide span {
-  white-space: nowrap;
+.vfc-guide [role="status"] {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
   overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--workbench-text-regular, #334155);
+}
+.vfc-instruction {
+  padding-inline-start: 8px;
+  border-inline-start: 1px solid var(--workbench-border, #cbd5e1);
 }
 .vfc-actions button, .vfc-guide button {
   cursor: pointer;
-  min-width: 30px;
-  height: 30px;
+  min-width: 32px;
+  height: 32px;
   border-radius: 6px;
   padding: 0 8px;
   font: inherit;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  color: inherit;
+  color: var(--workbench-text-regular, #334155);
   background: var(--workbench-panel, #fff);
   border: 1px solid var(--workbench-border, #cbd5e1);
 }
-.vfc-actions button[aria-pressed='true'], .vfc-actions button:hover, .vfc-guide button:hover {
+.vfc-zoom { display: flex; }
+.vfc-zoom button:first-child { border-radius: 6px 0 0 6px; font-size: 17px; }
+.vfc-zoom button:last-child { border-radius: 0 6px 6px 0; font-size: 17px; }
+.vfc-zoom button[title] {
+  min-width: 54px;
+  border-radius: 0;
+  border-inline: 0;
+  font-weight: 600;
+  background: var(--workbench-panel-muted, #f1f5f9);
+}
+.vfc-actions button[aria-pressed='true'], .vfc-actions button:enabled:hover, .vfc-guide button:hover {
   background: var(--workbench-accent-soft, #eef2ff);
   color: var(--workbench-accent, #4338ca);
 }
+.vfc-actions button[aria-pressed='true'] { border-color: currentColor; }
 .vfc-actions button:disabled { cursor: default; opacity: 0.5; }
 .visual-flow-canvas button:focus-visible, .visual-flow-canvas .vfc-handle:focus-visible {
-  outline: 2px solid var(--workbench-accent, #4f46e5);
+  outline: 2px solid var(--workbench-focus, #4f46e5);
   outline-offset: 3px;
 }
 .vfc-stage {
@@ -775,6 +817,12 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   height: 100%;
   background: var(--workbench-page, #f8fafc);
 }
+.vfc-stage :deep(.vue-flow__edge-path) { stroke-linejoin: round; }
+.vfc-stage :deep(.vue-flow__connection-path) {
+  stroke: var(--workbench-accent, #4f46e5);
+  stroke-width: 2px;
+  stroke-dasharray: 6 4;
+}
 .vfc-map {
   position: relative;
   flex-shrink: 0;
@@ -790,22 +838,25 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   transform: none;
   background: var(--workbench-panel, #fff);
 }
-@container (max-width: 1230px) {
-  .vfc-legend { display: none; }
-}
 @container (max-width: 920px) {
-  .vfc-instruction { display: none; }
+  .vfc-legend, .vfc-instruction { display: none; }
+  .vfc-guide { order: 0; flex: 1; }
 }
 @container (max-width: 670px) {
   .vfc-actions button span { display: none; }
   .vfc-actions button { padding: 0 5px; }
 }
 @container (max-width: 530px) {
-  .vfc-toolbar { padding-inline: 7px; }
+  .vfc-toolbar { padding: 6px 8px 8px; }
   .vfc-guide { flex-basis: 100%; }
   .vfc-actions { margin-inline-start: 0; }
   .vfc-stage { flex-direction: column; }
   .vfc-map { width: 100%; border-left: 0; border-top: 1px solid var(--workbench-border, #cbd5e1); }
+}
+@container (max-width: 257px) {
+  .vfc-actions { gap: 3px; }
+  .vfc-actions button { min-width: 28px; }
+  .vfc-zoom button[title] { min-width: 48px; }
 }
 .vfc-node {
   position: relative;
@@ -813,17 +864,13 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   height: 100%;
   border-radius: 9px;
   background: var(--workbench-panel, #ffffff);
-  box-shadow: inset 0 0 0 1px var(--workbench-border, #cbd5e1), inset 0 4px var(--role-color), 0 2px 5px rgb(15 23 42 / 7%);
+  box-shadow: inset 0 3px var(--role-color), inset 0 0 0 1px var(--workbench-border, #cbd5e1), 0 3px 8px rgb(15 23 42 / 8%);
 }
-.vfc-node.role-source { --role-color: #2563eb; }
-.vfc-node.role-transform { --role-color: #4f46e5; }
-.vfc-node.role-merge { --role-color: #7c3aed; }
-.vfc-node.role-subflow { --role-color: #d97706; }
-.vfc-node.role-route { --role-color: #ea580c; }
-.vfc-node.role-sink { --role-color: #059669; }
+.vfc-node:hover { outline: 1px solid var(--role-color); }
 .vfc-node.is-selected {
   outline: 2px solid var(--workbench-accent, #4f46e5);
-  box-shadow: inset 0 4px var(--role-color), 0 0 0 5px color-mix(in srgb, var(--workbench-accent, #4f46e5) 18%, transparent);
+  background: var(--workbench-accent-soft, #eef2ff);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--workbench-accent, #4f46e5) 16%, transparent);
 }
 .vfc-node-body {
   box-sizing: border-box;
@@ -841,15 +888,20 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   font: inherit;
   line-height: 1.35;
 }
-.vfc-node-body:focus-visible { outline-offset: -4px; }
+.vfc-node .vfc-node-body:focus-visible { outline-offset: -5px; }
 .vfc-node-head {
   min-width: 0;
   max-width: 100%;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  margin-bottom: 4px;
+  gap: 5px;
+  margin-bottom: 3px;
+}
+.vfc-node-head svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--role-color);
 }
 .vfc-node-kind, .vfc-node-badge {
   white-space: nowrap;
@@ -857,13 +909,13 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   text-overflow: ellipsis;
 }
 .vfc-node-kind {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--workbench-text-muted, #64748b);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--workbench-text-regular, #334155);
 }
 .vfc-node-badge {
-  font-size: 10px;
+  margin-inline-start: auto;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 999px;
   background: var(--workbench-accent-soft, #eef2ff);
@@ -872,8 +924,8 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
 }
 .vfc-node-title {
   max-width: 100%;
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 15px;
+  font-weight: 650;
   color: var(--workbench-text, #0f172a);
   white-space: nowrap;
   overflow: hidden;
@@ -881,9 +933,9 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
 }
 .vfc-node-summary {
   max-width: 100%;
-  margin-top: 3px;
+  margin-top: 2px;
   font-size: 12px;
-  color: var(--workbench-text-muted, #64748b);
+  color: var(--workbench-text-regular, #334155);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -902,8 +954,8 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.vfc-port-row.source { text-align: right; }
-.vfc-port-row.target { text-align: left; }
+.vfc-port-row.source { text-align: right; box-shadow: inset -2px 0 var(--role-color); }
+.vfc-port-row.target { text-align: left; box-shadow: inset 2px 0 var(--role-color); }
 .vfc-node .vfc-handle {
   box-sizing: border-box;
   width: 22px;
@@ -916,6 +968,14 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
    particular JOIN's target named 'right' must still be on the left. */
 .vfc-node .vfc-handle.target { left: 0; right: auto; bottom: auto; transform: translate(-50%, -50%); }
 .vfc-node .vfc-handle.source { right: 0; left: auto; bottom: auto; transform: translate(50%, -50%); }
+.vfc-node .vfc-handle.target::after {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--workbench-panel, #fff);
+  pointer-events: none;
+}
 .vfc-node .vfc-handle.connectable:hover, .vfc-node .vfc-handle.is-pending {
   border-width: 2px;
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--role-color) 32%, transparent);
@@ -945,7 +1005,7 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   padding: 8px 12px;
   border-radius: 8px;
   border: 1.5px solid var(--workbench-border, #cbd5e1);
-  border-left-width: 4px;
+  border-left: 4px solid var(--role-color);
   background: var(--workbench-panel, #ffffff);
   color: var(--workbench-text, #0f172a);
   display: flex;
@@ -955,12 +1015,6 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
   text-align: left;
   cursor: pointer;
 }
-.vfc-fallback-node.role-source { border-left-color: #2563eb; }
-.vfc-fallback-node.role-transform { border-left-color: #4f46e5; }
-.vfc-fallback-node.role-merge { border-left-color: #7c3aed; }
-.vfc-fallback-node.role-subflow { border-left-color: #d97706; }
-.vfc-fallback-node.role-route { border-left-color: #ea580c; }
-.vfc-fallback-node.role-sink { border-left-color: #059669; }
 .vfc-fallback-node.is-selected {
   border-color: var(--workbench-accent, #4f46e5);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--workbench-accent, #4f46e5) 22%, transparent);
@@ -972,8 +1026,10 @@ watch(() => dimensions.value.width > 0 && dimensions.value.height > 0, ready => 
 }
 .vfc-fallback-edge {
   padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  border-radius: 6px;
+  font-size: 12px;
   background: var(--workbench-panel-muted, #f1f5f9);
   border: 1px solid var(--workbench-border, #e2e8f0);
   color: var(--workbench-text-regular, #334155);

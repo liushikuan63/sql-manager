@@ -133,7 +133,31 @@ describe('ETL schedule list', () => {
       versionId: '20000000-0000-0000-0000-000000000001',
       parameters: { window: '2026-12-01' }
     }))
+    expect(api.createSchedule.mock.calls[0][0].retryPolicy).toEqual({ maxRetries: 0 })
     expect(api.getSchedules).toHaveBeenCalledTimes(2)
+  })
+
+  it('submits admission retries independently of a business parameter named retryPolicy', async () => {
+    await render()
+    await wrapper.get('.schedule-actions button:last-child').trigger('click')
+    await flushPromises()
+    const inputs = wrapper.findAll('.el-dialog input')
+    await inputs[0].setValue('Nightly orders')
+    await inputs[1].setValue(schedule().flowId)
+    await inputs[2].setValue(schedule().versionId)
+    await wrapper.findAll('.el-dialog .el-input-number input').at(-1).setValue('2')
+    await wrapper.get('.el-dialog textarea').setValue('[]')
+    await wrapper.findAll('.el-dialog__footer button').at(-1).trigger('click')
+    await flushPromises()
+    expect(api.createSchedule).not.toHaveBeenCalled()
+    expect(wrapper.get('.el-dialog').text()).toContain(zh.schedules.invalidParameters)
+    await wrapper.get('.el-dialog textarea').setValue('{"retryPolicy":"shipping"}')
+    await wrapper.findAll('.el-dialog__footer button').at(-1).trigger('click')
+    await flushPromises()
+    expect(api.createSchedule).toHaveBeenCalledWith(expect.objectContaining({
+      parameters: { retryPolicy: 'shipping' },
+      retryPolicy: { maxRetries: 2, backoffMode: 'EXPONENTIAL', initialDelayMs: 5000, maxDelayMs: 300000 }
+    }))
   })
 
   it('detaches a version when the flow changes and ignores a delayed previous selection', async () => {

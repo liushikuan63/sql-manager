@@ -249,6 +249,76 @@ export function rejectTopologyAllowed(draft) {
     && Array.isArray(draft.chain.steps) && draft.chain.steps.length === 1 && draft.chain.steps[0]?.kind === 'ASSERT'
 }
 
+// Keep the V2 keys out of linear/chain serializers. Only a v7 DAG freezes and executes them.
+const httpDagOptions = ['method', 'requestBody', 'paginationMode', 'pageParam', 'sizeParam', 'startPage', 'pageSize',
+  'cursorParam', 'nextCursorPath', 'recordsPath', 'oauthTokenUrl']
+const httpBodySensitive = new Set(['password', 'passwd', 'pwd', 'secret', 'clientsecret', 'credential', 'credentials',
+  'username', 'token', 'accesstoken', 'refreshtoken', 'apikey', 'accesskey', 'secretkey', 'privatekey', 'url',
+  'jdbcurl', 'connectionurl', 'connectionstring', 'authorization', 'cookie', 'session', 'sessionid', 'bearer'])
+
+function validHttpBody(body) {
+  if (!body || body.length > 4096) return false
+  try {
+    JSON.parse(body, (name, value) => {
+      if (httpBodySensitive.has(name.replace(/[^a-z0-9]/gi, '').toLowerCase())) throw new TypeError('HTTP_BODY')
+      return value
+    })
+    return true
+  } catch { return false }
+}
+
+// Generated pagination keys are subject to the same query-name policy as the saved URL.
+function validHttpPaginationParam(value) {
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(value)) return false
+  const key = value.replace(/[_.-]/g, '').toLowerCase()
+  return !/token|secret|password|credential|apikey|accesskey|privatekey|session|signature|authorization|cookie|bearer/.test(key)
+    && !['auth', 'authkey', 'key', 'code', 'pwd', 'passwd', 'username', 'sig', 'sas', 'googleaccessid'].includes(key)
+}
+
+function validDagHttpSource(config, historical) {
+  if (!object(config)) return false
+  const base = Object.fromEntries(Object.entries(config).filter(([key]) => !httpDagOptions.includes(key)))
+  if (!canEditExplicitSource('HTTP_SOURCE', base)) return false
+  if ((!historical || 'maxBytes' in config) && !statefulBudget(config.maxBytes, 1, 67108864)) return false
+  if ('maxPages' in config && !statefulBudget(config.maxPages, 1, 100)) return false
+  if (httpDagOptions.some(key => key in config && !['pageSize', 'startPage'].includes(key) && typeof config[key] !== 'string')) return false
+  if (['authType', 'secretRef', 'authHeader'].some(key => key in config && typeof config[key] !== 'string')) return false
+  // The publisher accepts case-insensitive enums. Preserve their original spelling when reopening a draft.
+  const method = (config.method ?? 'GET').toUpperCase()
+  const paginationMode = (config.paginationMode ?? 'NONE').toUpperCase()
+  const authType = (config.authType ?? '').toUpperCase()
+  const recordsPath = config.recordsPath ?? ''
+  if (!['GET', 'POST'].includes(method) || !['NONE', 'OFFSET', 'PAGE_NUMBER', 'CURSOR'].includes(paginationMode)) return false
+  if ('authType' in config && !['NONE', 'BEARER', 'BASIC', 'API_KEY', 'OAUTH2'].includes(authType)) return false
+  if (authType && authType !== 'NONE' && !config.secretRef) return false
+  if (authType === 'NONE' && config.secretRef) return false
+  if (config.secretRef && !/^[A-Za-z0-9._:/@-]{1,128}$/.test(config.secretRef)) return false
+  if (config.authHeader && ((authType && authType !== 'API_KEY') || !/^[A-Za-z0-9_.-]{1,64}$/.test(config.authHeader)
+    || /^(host|content-length|transfer-encoding|connection|cookie|proxy-authorization|content-type|accept-encoding)$/i.test(config.authHeader))) return false
+  if (authType === 'OAUTH2' ? !/^https?:\/\/.+/.test(config.oauthTokenUrl) : 'oauthTokenUrl' in config) return false
+  if ((method === 'POST' || paginationMode !== 'NONE' || recordsPath || authType === 'OAUTH2')
+    && (config.format !== 'JSON_ARRAY' || 'retry' in config)) return false
+  if ('requestBody' in config && (method !== 'POST' || !validHttpBody(config.requestBody))) return false
+  const path = /^(\$\.)?[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/
+  if (recordsPath && recordsPath !== '$' && (recordsPath.length > 256 || !path.test(recordsPath))) return false
+  if (paginationMode === 'CURSOR') {
+    // The response must contain both the records array and a cursor field.
+    if (!historical && (!recordsPath || recordsPath === '$')) return false
+    if (!config.nextCursorPath || config.nextCursorPath.length > 256 || !path.test(config.nextCursorPath)) return false
+  } else if ('nextCursorPath' in config || 'cursorParam' in config) return false
+  if (!['PAGE_NUMBER', 'OFFSET'].includes(paginationMode)
+    && ['pageParam', 'startPage', 'sizeParam', 'pageSize'].some(key => key in config)) return false
+  if (['pageParam', 'sizeParam', 'cursorParam'].some(key => key in config && !validHttpPaginationParam(config[key]))) return false
+  if ('startPage' in config && (!Number.isInteger(config.startPage) || config.startPage < 0 || config.startPage > 100000)) return false
+  if ('sizeParam' in config && !('pageSize' in config)) return false
+  if ('pageSize' in config) {
+    if (!Number.isInteger(config.pageSize) || config.pageSize < 1 || config.pageSize > 10000) return false
+    const offset = paginationMode === 'OFFSET'
+    if ((config.pageParam || (offset ? 'offset' : 'page')) === (config.sizeParam || (offset ? 'limit' : 'size'))) return false
+  }
+  return true
+}
+
 // Missing properties and empty names/URLs/assets are drafts; present properties keep their DSL shape.
 function canEditExplicitSource(kind, config) {
   if (!object(config) || Object.keys(config).some(key => !explicitSourceKeys[kind].includes(key))) return false
@@ -700,25 +770,50 @@ export function validRouteConfig(config) {
     && object(item.predicate) && validPredicate(item.predicate))
 }
 
-export function validOutboundSinkConfig(kind, config) {
+export const httpSinkModes = Object.freeze(['JSON_ARRAY', 'NDJSON', 'SINGLE_RECORD'])
+
+function validBridgeUrl(value, historical) {
+  if (typeof value !== 'string' || !value.trim() || value.length > 512) return false
+  // Existing drafts with native broker addresses must open so users can replace them.
+  if (historical && !value.includes('://')) return true
+  if (!/^https?:\/\/[^/]/.test(value) || /[\s?#\\]/.test(value)) return false
+  try {
+    const url = new URL(value)
+    const authority = value.split('/')[2]
+    return !authority.includes('@') && !authority.endsWith(':') && url.port !== '0' && !url.hostname.includes('_')
+  } catch {
+    return false
+  }
+}
+
+export const outboundBudgetLimits = Object.freeze({ batchSize: 500, timeoutSeconds: 300 })
+
+export function validOutboundSinkConfig(kind, config, historical = false) {
   if (!object(config)) return false
+  // Older v7 versions can be reopened at their original limits. Publishing and replay use the worker limits.
+  if ('batchSize' in config && !statefulBudget(config.batchSize, 1, historical ? 1000 : outboundBudgetLimits.batchSize)) return false
+  if ('timeoutSeconds' in config && !statefulBudget(config.timeoutSeconds, 1, historical ? 600 : outboundBudgetLimits.timeoutSeconds)) return false
+  if ('maxRows' in config && !statefulBudget(config.maxRows, 1, 100000)) return false
+  if ('maxValueBytes' in config && !statefulBudget(config.maxValueBytes, 1024, 1048576)) return false
   if (kind === 'KAFKA_SINK') {
-    return typeof config.bootstrapServers === 'string' && config.bootstrapServers.trim().length > 0
+    return validBridgeUrl(config.bootstrapServers, historical)
       && typeof config.topic === 'string' && config.topic.trim().length > 0
   }
   if (kind === 'RABBITMQ_SINK') {
     const hasExchange = typeof config.exchange === 'string' && config.exchange.trim().length > 0
     const hasRouting = (typeof config.routingKey === 'string' && config.routingKey.trim().length > 0)
       || (typeof config.routingKeyField === 'string' && config.routingKeyField.trim().length > 0)
-    return typeof config.host === 'string' && config.host.trim().length > 0 && (hasExchange || hasRouting)
+    return validBridgeUrl(config.host, historical) && (hasExchange || hasRouting)
   }
   if (kind === 'ROCKETMQ_SINK') {
-    return typeof config.namesrvAddr === 'string' && config.namesrvAddr.trim().length > 0
-      && typeof config.producerGroup === 'string' && config.producerGroup.trim().length > 0
+    return validBridgeUrl(config.namesrvAddr, historical)
+      && (!('producerGroup' in config) || (typeof config.producerGroup === 'string' && config.producerGroup.trim().length > 0))
       && typeof config.topic === 'string' && config.topic.trim().length > 0
   }
   if (kind === 'HTTP_SINK') {
     return typeof config.url === 'string' && /^https?:\/\/.+/.test(config.url.trim())
+      && (!('retryCount' in config) || statefulBudget(config.retryCount, 0, 5))
+      && (!('batchMode' in config) || httpSinkModes.includes(config.batchMode))
   }
   if (kind === 'ELASTICSEARCH_SINK') {
     return typeof config.endpointUrl === 'string' && /^https?:\/\/.+/.test(config.endpointUrl.trim())
@@ -764,16 +859,16 @@ export function emptyFileDagConfig(kind) {
     }
   }
   if (kind === 'KAFKA_SINK') {
-    return { bootstrapServers: '127.0.0.1:9092', topic: 'etl.events', keyField: '', acks: 'all', batchSize: 100, timeoutSeconds: 30, format: 'JSON' }
+    return { bootstrapServers: 'https://kafka-rest.example.com', topic: 'etl.events', keyField: '', acks: 'all', batchSize: 100, timeoutSeconds: 30, format: 'JSON' }
   }
   if (kind === 'RABBITMQ_SINK') {
-    return { host: '127.0.0.1', port: 5672, virtualHost: '/', exchange: 'etl.exchange', routingKey: 'etl.route', timeoutSeconds: 30 }
+    return { host: 'https://rabbitmq.example.com:15671', virtualHost: '/', exchange: 'etl.exchange', routingKey: 'etl.route', timeoutSeconds: 30 }
   }
   if (kind === 'ROCKETMQ_SINK') {
-    return { namesrvAddr: '127.0.0.1:9876', producerGroup: 'etl-producer', topic: 'etl_events', tag: '', timeoutSeconds: 30 }
+    return { namesrvAddr: 'https://rocketmq-bridge.example.com', producerGroup: 'etl-producer', topic: 'etl_events', tag: '', timeoutSeconds: 30 }
   }
   if (kind === 'HTTP_SINK') {
-    return { url: 'https://hooks.example.com/ingest', method: 'POST', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
+    return { url: 'https://hooks.example.com/ingest', method: 'POST', batchMode: 'JSON_ARRAY', batchSize: 50, timeoutSeconds: 30, retryCount: 2, headers: {} }
   }
   if (kind === 'ELASTICSEARCH_SINK') {
     return { endpointUrl: 'https://es.example.com:9200', indexName: 'dataforge_idx', idField: 'id', batchSize: 100, timeoutSeconds: 15, headers: {} }
@@ -830,18 +925,19 @@ export function validFileDagConfig(kind, config, allowExtended = false) {
   return validDagDraftConfig(kind, config, allowExtended)
 }
 
-function validDagDraftConfig(kind, config, allowExtended) {
+function validDagDraftConfig(kind, config, allowExtended, historical = false) {
   // A raw JSON edit must not persist a QUERY that can only be reopened in a linear chain.
   if (kind === 'JDBC_SOURCE' && object(config) && (config.sourceMode === 'QUERY' || 'querySql' in config)) return false
   // A v7 DAG may contain ASSERT, but REJECT is reserved for the dedicated three-node chains.
   if (kind === 'ASSERT' && config?.quality?.action === 'REJECT') return false
   if (!safeDagNumbers(config)) return false
+  if (kind === 'HTTP_SOURCE' && allowExtended) return validDagHttpSource(config, historical)
   if (kind === 'UNION_ALL') return object(config) && Object.keys(config).length === 0
   if (kind === 'LOOKUP') return validLookupConfig(config)
   if (kind === 'JOIN') return validJoinConfig(config)
   if (kind === 'SUBFLOW') return validSubflowConfig(config)
   if (kind === 'ROUTE') return validRouteConfig(config)
-  if (outboundSinkKinds.includes(kind)) return validOutboundSinkConfig(kind, config)
+  if (outboundSinkKinds.includes(kind)) return validOutboundSinkConfig(kind, config, historical)
   if (kind === 'MASK') {
     return object(config) && Array.isArray(config.rules) && config.rules.length >= 1 && config.rules.length <= 64
       && config.rules.every(r => object(r) && typeof r.field === 'string' && r.field.trim().length > 0 && maskStrategies.includes(r.strategy))
@@ -939,7 +1035,7 @@ export function fileDagOrder(definition) {
   const nodes = new Map()
   for (const node of definition.nodes) {
     if (!object(node) || Object.keys(node).some(key => !['id', 'kind', 'config'].includes(key))
-      || !validChainId(node.id) || nodes.has(node.id) || !validDagDraftConfig(node.kind, node.config, hasRouteOutbound)) return null
+      || !validChainId(node.id) || nodes.has(node.id) || !validDagDraftConfig(node.kind, node.config, hasRouteOutbound, true)) return null
     nodes.set(node.id, node)
   }
   const sources = [...nodes.values()].filter(node => isAnyDagSource(node.kind))
@@ -1382,6 +1478,11 @@ export function importWorkbenchQuery(envelope) {
     || !object(node.config) || Object.keys(node.config).some(key => !['datasourceId', 'datasourceName', 'dbType', 'schemaName', 'sourceMode', 'querySql'].includes(key))
     || node.config.sourceMode !== 'QUERY' || typeof node.config.querySql !== 'string' || !node.config.querySql.trim()
     || node.config.querySql.length > 16384) throw new TypeError('Unsupported Workbench query envelope')
+  // Legacy envelopes can carry a session-only catalog or schema that QUERY cannot replay.
+  if ((node.config.schemaName != null && node.config.schemaName !== '')
+    || (node.config.dbType != null && !/^(MYSQL|POSTGRESQL)$/i.test(node.config.dbType))) {
+    throw new TypeError('Unsupported Workbench query scope')
+  }
   const id = node.config.datasourceId == null || node.config.datasourceId === '' ? null : Number(node.config.datasourceId)
   if (id != null && (!Number.isSafeInteger(id) || id < 1)) throw new TypeError('Unsupported Workbench query binding')
   if (id == null && typeof node.config.dataSourceRef !== 'string') throw new TypeError('Unsupported Workbench query binding')

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import zhCN from '@/i18n/locales/zh-CN'
 import enUS from '@/i18n/locales/en-US'
 import { hasTranslation, normalizeLocale, setLocale, translate } from '@/i18n'
@@ -23,6 +23,28 @@ describe('i18n', () => {
 
   it('中英文词条键集合完全一致', () => {
     expect(flattenKeys(enUS).sort()).toEqual(flattenKeys(zhCN).sort())
+  })
+
+  it.each(['zh-CN', 'en-US'])('renders literal email and version separators in %s alert fields', (locale) => {
+    setLocale(locale)
+    const errors = vi.spyOn(console, 'error')
+    try {
+      expect(translate('alerts.endpointPlaceholder')).toContain('ops@example.com')
+      expect(translate('alerts.recipientPlaceholder')).toBe('ops@example.com')
+      expect(translate('alerts.secretRefPlaceholder')).toContain('@1')
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it.each(['zh-CN', 'en-US'])('keeps both the row count and duration in the %s validation summary', (locale) => {
+    setLocale(locale)
+    for (const count of [0, 1, 23]) {
+      const summary = translate('validation.summary', { count, duration: 457 })
+      expect(summary).toContain(String(count))
+      expect(summary).toContain('457 ms')
+    }
   })
 
   it('wizard filter guidance is localized and preserves the WHERE behavior', () => {

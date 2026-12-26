@@ -8,90 +8,102 @@
   - 支持进入项目详情、删除项目
 -->
 <template>
-  <div class="project-list">
-    <!-- 顶部操作栏 -->
-    <el-card shadow="never" class="search-card">
-      <el-row :gutter="16" align="middle">
-        <el-col :span="6">
-          <el-input
-            v-model="searchParams.name"
-            :placeholder="t('project.namePlaceholder')"
-            clearable
-            @clear="loadData"
-          />
-        </el-col>
-        <el-col :span="6">
-          <el-button type="primary" @click="handleSearch">
-            <el-icon><Search /></el-icon> {{ t('common.search') }}
-          </el-button>
-        </el-col>
-        <el-col :span="12" style="text-align: right">
-          <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">
-            <el-icon><Plus /></el-icon> {{ t('project.create') }}
-          </el-button>
-        </el-col>
-      </el-row>
-    </el-card>
+  <section class="project-list" aria-labelledby="projects-title">
+    <header class="page-header">
+      <h1 id="projects-title">{{ t('project.title') }}</h1>
+      <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">
+        <el-icon><Plus /></el-icon> {{ t('project.create') }}
+      </el-button>
+    </header>
 
     <!-- 项目列表 -->
     <el-card shadow="never" class="table-card">
-      <el-table :data="tableData" v-loading="loading" stripe>
-        <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="name" :label="t('project.name')" min-width="150" />
-        <el-table-column v-if="userStore.canOperate" :label="t('project.sourceToTarget')" min-width="220">
+      <form class="search-card" role="search" aria-labelledby="projects-title" @submit.prevent="handleSearch">
+        <el-input
+          v-model="searchParams.name"
+          :aria-label="t('project.name')"
+          :placeholder="t('project.namePlaceholder')"
+          clearable
+          @clear="handleSearch"
+        />
+        <el-button native-type="submit">
+          <el-icon><Search /></el-icon> {{ t('common.search') }}
+        </el-button>
+      </form>
+      <el-table v-table-scroll="t('project.title')" :data="tableData" v-loading="loading" :aria-busy="loading" stripe>
+        <el-table-column prop="id" label="ID" width="56" />
+        <el-table-column prop="name" :label="t('project.name')" min-width="132">
           <template #default="{ row }">
-            <span>{{ getSourceName(row.srcSourceId) }}</span>
-            <el-icon style="margin: 0 6px; color: var(--el-color-primary)"><Right /></el-icon>
-            <span>{{ getSourceName(row.destSourceId) }}</span>
+            <router-link class="project-name" :to="`/project/${row.id}`">{{ row.name }}</router-link>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.status')" width="90" align="center">
+        <el-table-column v-if="userStore.canOperate" :label="t('project.sourceToTarget')" min-width="200">
+          <template #default="{ row }">
+            <div class="project-path">
+              <span>{{ getSourceName(row.srcSourceId) }}</span>
+              <el-icon aria-hidden="true"><Right /></el-icon>
+              <span>{{ getSourceName(row.destSourceId) }}</span>
+            </div>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('common.status')" width="104" align="center">
           <template #default="{ row }">
             <el-tag :type="statusTagType(row.status)" size="small">
               {{ statusLabel(row.status) }}
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column :label="t('project.taskProgress')" min-width="230">
+        <el-table-column :label="t('project.taskProgress')" min-width="142">
           <template #default="{ row }">
             <span v-if="row.taskTotal > 0" class="task-stats">
               <el-tag v-if="row.taskRunning > 0" type="primary" size="small" effect="plain">
                 {{ t('dashboard.runningCount', { count: row.taskRunning }) }}
               </el-tag>
-              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain" style="margin-left: 4px">
+              <el-tag v-if="row.taskFailed > 0" type="danger" size="small" effect="plain">
                 {{ t('dashboard.failedCount', { count: row.taskFailed }) }}
               </el-tag>
-              <el-tag v-if="row.taskCompleted > 0" type="success" size="small" effect="plain" style="margin-left: 4px">
+              <el-tag
+                v-if="row.taskCompleted != null"
+                :type="row.taskCompleted > 0 ? 'success' : 'info'"
+                size="small"
+                effect="plain"
+              >
                 {{ t('dashboard.completedCount', { completed: row.taskCompleted, total: row.taskTotal }) }}
               </el-tag>
             </span>
             <span v-else style="color: var(--el-text-color-secondary)">-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="createTime" :label="t('project.createdAt')" width="180" />
-        <el-table-column :label="t('common.operation')" width="320" fixed="right">
+        <el-table-column prop="createTime" :label="t('project.createdAt')" width="112">
           <template #default="{ row }">
-            <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
-              {{ t('common.details') }}
-            </el-button>
-            <el-button v-if="userStore.canOperate" link type="primary" @click="openEdit(row)">
-              {{ t('common.edit') }}
-            </el-button>
-            <el-button
-              v-if="userStore.canOperate"
-              link type="success"
-              :loading="executingId === row.id"
-              @click="handleExecuteAll(row)"
-            >
-              {{ t('project.executeAll') }}
-            </el-button>
-            <el-button v-if="userStore.canOperate" link type="danger" @click="handleDelete(row)">
-              {{ t('common.delete') }}
-            </el-button>
+            <span class="project-created">{{ String(row.createTime ?? '').replace('T', ' ') }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column :label="t('common.operation')" :width="userStore.canOperate ? 212 : 88" fixed="right">
+          <template #default="{ row }">
+            <div class="project-actions">
+              <el-button link type="primary" @click="router.push(`/project/${row.id}`)">
+                {{ t('common.details') }}
+              </el-button>
+              <el-button v-if="userStore.canOperate" link type="primary" @click="openEdit(row)">
+                {{ t('common.edit') }}
+              </el-button>
+              <el-button
+                v-if="userStore.canOperate"
+                link type="success"
+                :loading="executingId === row.id"
+                @click="handleExecuteAll(row)"
+              >
+                {{ t('project.executeAll') }}
+              </el-button>
+              <el-button v-if="userStore.canOperate" link type="danger" @click="handleDelete(row)">
+                {{ t('common.delete') }}
+              </el-button>
+            </div>
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty v-if="!loadError" :description="t('project.empty')" :image-size="72">
+          <el-empty v-if="!loading && !loadError" :description="t('project.empty')" :image-size="72">
             <el-button v-if="userStore.canOperate" type="primary" @click="router.push('/project/create')">{{ t('project.create') }}</el-button>
           </el-empty>
         </template>
@@ -104,6 +116,7 @@
         v-model:page-size="searchParams.size"
         :total="total"
         :page-sizes="[10, 20, 50]"
+        :pager-count="isMobile ? 5 : 7"
         layout="total, sizes, prev, pager, next, jumper"
         style="margin-top: 16px; justify-content: flex-end"
         @size-change="loadData"
@@ -116,10 +129,10 @@
         show-icon
         :closable="false"
         :title="t('project.loadFailed')"
-        :description="loadError"
         style="margin-top: 12px"
       >
         <template #default>
+          <span class="load-error-detail">{{ loadError }}</span>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
@@ -127,7 +140,7 @@
 
     <!-- 项目修改弹窗 -->
     <ProjectEditDialog v-if="userStore.canOperate" v-model="editVisible" :project="editingProject" @saved="loadData" />
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -135,7 +148,7 @@
  * 迁移项目列表页
  * 展示所有项目，支持搜索、创建、删除
  */
-import { ref, reactive, onBeforeUnmount, onMounted } from 'vue'
+import { ref, reactive, inject, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
 import { useRouter } from 'vue-router'
@@ -151,6 +164,7 @@ import ProjectEditDialog from './ProjectEditDialog.vue'
 const router = useRouter()
 const userStore = useUserStore()
 const { t } = useI18n()
+const isMobile = inject('isMobile', false)
 
 // ========== 状态 ==========
 const loading = ref(false)
@@ -280,16 +294,68 @@ onMounted(() => {
 .project-list {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--workbench-space-2);
+  min-width: 0;
 }
 
-.search-card :deep(.el-card__body) {
-  padding-bottom: 0;
+.page-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--workbench-space-1);
 }
-.task-stats {
-  display: inline-flex;
+.page-header h1 {
+  font-size: var(--workbench-font-title);
+  font-weight: 650;
+  line-height: 1.35;
+}
+.search-card {
+  display: grid;
+  grid-template-columns: minmax(0, 320px) auto;
+  justify-content: start;
+  gap: var(--workbench-space-1);
+  margin-bottom: var(--workbench-space-2);
+}
+.project-name,
+.project-path,
+.project-created {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+.project-name {
+  color: var(--workbench-accent);
+  font-weight: 600;
+  text-decoration: none;
+  text-underline-offset: 3px;
+}
+.project-name:hover, .project-name:focus-visible {
+  text-decoration: underline;
+}
+.project-path {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--workbench-space-1);
+}
+.project-path > span:first-child {
+  grid-column: 1 / -1;
+}
+.project-path .el-icon {
+  color: var(--workbench-accent);
+}
+.project-created {
+  font-variant-numeric: tabular-nums;
+  color: var(--workbench-text-muted);
+}
+.task-stats,
+.project-actions {
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0;
+  gap: 4px var(--workbench-space-1);
+}
+.project-actions .el-button + .el-button {
+  margin-inline-start: 0;
 }
 </style>

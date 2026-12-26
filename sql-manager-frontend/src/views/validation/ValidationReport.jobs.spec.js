@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { reactive } from 'vue'
 import ElementPlus from 'element-plus'
 import i18n, { setLocale, translate } from '@/i18n'
 import ValidationReport from './ValidationReport.vue'
@@ -58,7 +59,7 @@ describe('ValidationReport asynchronous jobs and persisted scope', () => {
     Object.values(api).forEach(value => value?.mockReset?.())
     api.repairs.mockResolvedValue([])
     api.user.canOperate = true
-    api.route.query = {}
+    api.route = reactive({ params: { taskId: '11' }, query: {} })
     setLocale('zh-CN')
   })
   afterEach(() => {
@@ -173,6 +174,51 @@ describe('ValidationReport asynchronous jobs and persisted scope', () => {
     oldResponse.resolve(reportFixture({ id: 3, reportId: 3, jobId: 3 }))
     await Promise.all([first, second])
     expect(vm.report.reportId).toBe(4)
+  })
+
+  it.each([{ taskId: 12 }, { id: 22, reportId: 22 }])('rejects another task or report at a pinned link: %o', async scope => {
+    api.route.query = { reportId: '7' }
+    api.detail.mockResolvedValueOnce(reportFixture({ status: 'RUNNING', result: 0, ...scope }))
+    const vm = await renderReport()
+    expect(vm.report).toBeNull()
+    expect(wrapper.text()).toContain(translate('validation.reportLoadFailed'))
+    await vm.cancelJob()
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
+  it('keeps report-only links readable and excludes actions requiring a task', async () => {
+    api.route.params = {}
+    api.route.query = { reportId: '7' }
+    const vm = await renderReport(reportFixture({ status: 'RUNNING', result: 0 }))
+    expect(vm.report.reportId).toBe(7)
+    await vm.cancelJob()
+    expect(api.cancel).not.toHaveBeenCalled()
+    expect(api.repairs).not.toHaveBeenCalled()
+  })
+
+  it('rejects a mismatched history row before selecting a job', async () => {
+    const vm = await renderReport(reportFixture({ taskId: 33, status: 'RUNNING', result: 0 }))
+    expect(vm.report).toBeNull()
+    expect(vm.historyFailed).toBe(true)
+    await vm.cancelJob()
+    expect(api.cancel).not.toHaveBeenCalled()
+  })
+
+  it('releases a pending spinner when navigating to a task without reports', async () => {
+    api.route.query = { reportId: '7' }
+    const pending = deferred()
+    api.detail.mockReturnValueOnce(pending.promise)
+    const vm = await renderReport()
+    expect(vm.loading).toBe(true)
+    api.history.mockResolvedValue({ records: [], total: 0 })
+    api.route.params.taskId = '13'
+    api.route.query = {}
+    await flushPromises()
+    pending.resolve(reportFixture())
+    await flushPromises()
+    expect(vm.loading).toBe(false)
+    expect(vm.report).toBeNull()
+    expect(wrapper.text()).toContain(translate('validation.empty'))
   })
 
   it('cancels an active selected job and keeps its result undetermined', async () => {

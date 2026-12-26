@@ -2,25 +2,17 @@
   AuditLog.vue - 审计日志与不可变安全事件哈希链双视图
 -->
 <template>
-  <div class="audit-log">
+  <section class="audit-log" aria-labelledby="audit-title">
+    <header class="workbench-heading"><h1 id="audit-title">{{ t('routes.audit') }}</h1></header>
     <el-tabs v-model="activeTab" @tab-change="onTabChange">
       <el-tab-pane :label="t('audit.tabs.operations')" name="operations">
-        <el-card shadow="never" class="search-card">
-          <el-row :gutter="16" align="middle">
-            <el-col :span="5">
-              <el-input v-model="searchParams.action" :placeholder="t('audit.actionType')" clearable @clear="loadData" />
-            </el-col>
-            <el-col :span="5">
-              <el-input v-model="searchParams.userId" :placeholder="t('audit.userIdPlaceholder')" clearable @clear="loadData" @input="onUserIdInput" />
-            </el-col>
-            <el-col :span="4">
-              <el-button type="primary" @click="handleSearch"><el-icon><Search /></el-icon> {{ t('common.search') }}</el-button>
-            </el-col>
-          </el-row>
-        </el-card>
-
-        <el-card shadow="never" style="margin-top: 12px">
-          <el-table :data="tableData" v-loading="loading" stripe>
+        <el-card shadow="never">
+          <form role="search" class="workbench-filters" :aria-label="t('audit.tabs.operations')" @submit.prevent="handleSearch">
+            <el-input v-model="searchParams.action" :aria-label="t('audit.actionType')" :placeholder="t('audit.actionType')" clearable @clear="handleSearch" />
+            <el-input v-model="searchParams.userId" :aria-label="t('audit.userId')" :placeholder="t('audit.userIdPlaceholder')" inputmode="numeric" clearable @clear="handleSearch" @input="onUserIdInput" />
+            <el-button native-type="submit"><el-icon aria-hidden="true"><Search /></el-icon>{{ t('common.search') }}</el-button>
+          </form>
+          <el-table v-table-scroll="t('audit.tabs.operations')" :data="tableData" v-loading="loading" stripe>
             <el-table-column prop="id" label="ID" width="80" />
             <el-table-column prop="userId" :label="t('audit.userId')" width="80" />
             <el-table-column prop="action" :label="t('audit.actionType')" width="150" />
@@ -29,7 +21,7 @@
             <el-table-column prop="ipAddress" :label="t('audit.ip')" width="130" />
             <el-table-column prop="createTime" :label="t('audit.time')" width="180" />
             <template #empty>
-              <el-empty v-if="!loadError" :description="t('audit.empty')" :image-size="72" />
+              <el-empty v-if="!loading && !loadError" :description="t('audit.empty')" :image-size="72" />
             </template>
           </el-table>
           <el-pagination
@@ -38,6 +30,7 @@
             v-model:page-size="searchParams.size"
             :total="total"
             :page-sizes="[10, 20, 50]"
+            :pager-count="isMobile ? 5 : 7"
             layout="total, sizes, prev, pager, next"
             style="margin-top: 16px; justify-content: flex-end"
             @size-change="loadData"
@@ -49,10 +42,10 @@
             show-icon
             :closable="false"
             :title="t('audit.loadFailed')"
-            :description="loadError"
             style="margin-top: 12px"
           >
             <template #default>
+              <span class="load-error-detail">{{ loadError }}</span>
               <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
             </template>
           </el-alert>
@@ -85,7 +78,7 @@
             style="margin-bottom: 12px"
           />
 
-          <el-table :data="eventsData" v-loading="eventsLoading" stripe size="small">
+          <el-table v-table-scroll="t('audit.tabs.events')" :data="eventsData" v-loading="eventsLoading" stripe size="small">
             <el-table-column prop="sequence_no" label="Seq" width="80" />
             <el-table-column prop="action" :label="t('audit.actionType')" width="160" />
             <el-table-column prop="target_type" :label="t('audit.target')" width="130" />
@@ -101,6 +94,7 @@
             v-model:page-size="eventParams.size"
             :total="eventsTotal"
             :page-sizes="[20, 50, 100]"
+            :pager-count="isMobile ? 5 : 7"
             layout="total, sizes, prev, pager, next"
             style="margin-top: 16px; justify-content: flex-end"
             @size-change="loadEvents"
@@ -109,16 +103,17 @@
         </el-card>
       </el-tab-pane>
     </el-tabs>
-  </div>
+  </section>
 </template>
 
 <script setup>
-import { ref, reactive, onMounted } from 'vue'
+import { ref, reactive, inject, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
 import { getAuditLogList, getAuditEvents, verifyAuditEventChain } from '@/api/auditLog'
 
 const { t } = useI18n()
+const isMobile = inject('isMobile', false)
 const activeTab = ref('operations')
 const loading = ref(false)
 const loadError = ref('')
@@ -205,7 +200,5 @@ onMounted(() => { loadData() })
 </script>
 
 <style scoped>
-.audit-log { display: flex; flex-direction: column; gap: 16px; }
-.search-card :deep(.el-card__body) { padding-bottom: 0; }
-.chain-toolbar { display: flex; gap: 8px; margin-bottom: 12px; }
+.chain-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 </style>

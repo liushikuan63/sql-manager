@@ -66,6 +66,7 @@ async function render({ realWidgets = false, locale = 'zh-CN', viewer = false } 
   wrapper = mount(FlowDesigner, { attachTo: realWidgets ? document.body : undefined, global: {
     plugins: [createI18n({ legacy: false, locale, messages: { 'zh-CN': zh, 'en-US': en } }), ...(elementPlus ? [elementPlus.default] : [])],
     stubs: realWidgets ? {} : {
+      ElDropdown: true, ElDropdownMenu: true, ElDropdownItem: true, ElDrawer: true,
       ElForm: true, ElFormItem: true, ElDialog: true, ElCard: true, ElAlert: true, ElButton: true, ElTag: true, ElSwitch: true,
       ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: true, ElTableColumn: true, ElPagination: true, RouterLink: true
     },

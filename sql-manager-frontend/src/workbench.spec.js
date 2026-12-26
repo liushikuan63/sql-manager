@@ -74,6 +74,9 @@ describe('workbench palette guardrails (static tokens, not browser coverage)', (
       for (const key of ['--workbench-text', '--workbench-text-regular', '--workbench-text-muted', '--workbench-accent']) {
         expect(contrast(colors[key], colors['--workbench-panel']), key).toBeGreaterThanOrEqual(4.5)
       }
+      for (const surface of ['--workbench-panel-muted', '--workbench-accent-soft']) {
+        expect(contrast(colors['--workbench-text-muted'], colors[surface]), surface).toBeGreaterThanOrEqual(4.5)
+      }
       expect(contrast(colors['--workbench-on-accent'], colors['--workbench-accent'])).toBeGreaterThanOrEqual(4.5)
       for (const status of ['success', 'warning', 'danger', 'info']) {
         expect(contrast(colors[`--el-color-${status}`], colors[`--el-color-${status}-light-9`]), status).toBeGreaterThanOrEqual(4.5)

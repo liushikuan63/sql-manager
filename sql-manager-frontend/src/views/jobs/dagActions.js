@@ -72,8 +72,8 @@ function newConfig(graph, kind) {
     return config
   }
   if (kind === 'FILE_SOURCE') {
-    const previous = !modern && graph.nodes.find(node => node.kind === kind)
-    return { assetId: '', format: 'CSV', fields: cloneJson(previous?.config.fields || []) }
+    const previous = modern ? undefined : graph.nodes.find(node => node.kind === kind)
+    return { assetId: '', format: 'CSV', fields: cloneJson(previous?.config?.fields || []) }
   }
   if (kind === 'UNION_ALL') return {}
   if (kind === 'STRING') return { fields: [{ name: '', action: 'TRIM' }] }

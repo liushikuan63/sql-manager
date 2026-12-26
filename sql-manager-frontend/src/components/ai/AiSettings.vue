@@ -23,42 +23,46 @@
       </template>
       <template v-else>
         <label>{{ t('dfAi.provider') }}
-          <select v-model="form.providerId" data-testid="ai-provider">
+          <select v-model="form.providerId" data-testid="ai-provider" :title="provider?.label">
             <option value="" disabled>{{ t('dfAi.selectProvider') }}</option>
             <option v-for="p in data.providers" :key="p.id" :value="p.id">{{ p.label }} · {{ t(p.local ? 'dfAi.local' : 'dfAi.external') }}</option>
           </select>
         </label>
-        <label>{{ t('dfAi.model') }}
-          <select v-model="form.model" data-testid="ai-model" :disabled="!provider">
-            <option value="" disabled>{{ t('dfAi.chooseModel') }}</option>
-            <option v-for="model in provider?.models" :key="model" :value="model">{{ model }}</option>
-          </select>
-        </label>
-        <small v-if="provider">{{ provider.kind }} · {{ t(provider.structured ? 'dfAi.structured' : 'dfAi.textOnly') }}</small>
-        <template v-if="provider?.requiresKey">
+        <div class="ai-field">
+          <label>{{ t('dfAi.model') }}
+            <select v-model="form.model" data-testid="ai-model" :disabled="!provider" :title="form.model"
+              :aria-describedby="provider ? 'ai-model-hint' : undefined">
+              <option value="" disabled>{{ t('dfAi.chooseModel') }}</option>
+              <option v-for="model in provider?.models" :key="model" :value="model">{{ model }}</option>
+            </select>
+          </label>
+          <small v-if="provider" id="ai-model-hint">{{ provider.kind }} · {{ t(provider.structured ? 'dfAi.structured' : 'dfAi.textOnly') }}</small>
+        </div>
+        <div v-if="provider?.requiresKey" class="ai-field">
           <label>{{ t('dfAi.credential') }}
             <input v-model="key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="none"
               data-testid="ai-key" aria-describedby="ai-key-hint" :required="!retained" />
           </label>
           <small id="ai-key-hint">{{ t(retained ? 'dfAi.retained' : 'dfAi.newKey') }}</small>
-        </template>
+        </div>
         <small v-else-if="provider">{{ t('dfAi.keyless') }}</small>
         <label class="ai-check"><input v-model="form.enabled" type="checkbox" data-testid="ai-enabled" />{{ t('dfAi.enableMine') }}</label>
       </template>
       <fieldset class="ai-limits">
         <legend>{{ t('dfAi.limits') }}</legend>
-        <label v-for="(max, field) in limits" :key="field">{{ t(`dfAi.${field}`) }}
-          <input v-model.number="form[field]" type="number" min="1" :max="max" required :data-testid="`ai-${field}`"
+        <div v-for="(max, field) in limits" :key="field" class="ai-field">
+          <label :for="`ai-${field}`">{{ t(`dfAi.${field}`) }}</label>
+          <input :id="`ai-${field}`" v-model.number="form[field]" type="number" inputmode="numeric" min="1" :max="max" required :data-testid="`ai-${field}`"
             :aria-invalid="!valid(field)" :aria-describedby="`ai-bound-${field}`" />
           <small :id="`ai-bound-${field}`">1 – {{ max }}</small>
-        </label>
+        </div>
       </fieldset>
     </fieldset>
-    <div v-if="!pending" class="ai-actions">
+    <div v-if="!pending" class="ai-actions ai-settings-actions">
       <button class="ai-primary" type="button" data-testid="ai-save" :disabled="busy || !canSave" @click="save">{{ t('dfAi.save') }}</button>
       <template v-if="!policy">
         <button type="button" data-testid="ai-test" :disabled="busy || !canTest" @click="confirm('test')">{{ t('dfAi.test') }}</button>
-        <button v-if="canRevoke" type="button" data-testid="ai-revoke" :disabled="busy" @click="confirm('revoke')">{{ t('dfAi.revoke') }}</button>
+        <button v-if="canRevoke" class="ai-revoke" type="button" data-testid="ai-revoke" :disabled="busy" @click="confirm('revoke')">{{ t('dfAi.revoke') }}</button>
       </template>
       <button type="button" :disabled="busy" @click="emit('refresh')">{{ t('dfAi.reload') }}</button>
     </div>
@@ -66,7 +70,7 @@
       <p id="ai-confirm-text">{{ t(pending === 'test' ? 'dfAi.probeNotice' : 'dfAi.revokeNotice', { model: record.model || '—', provider: record.providerId || '—' }) }}</p>
       <div class="ai-actions">
         <button ref="back" type="button" :disabled="busy" @click="cancelConfirm">{{ t('dfAi.cancel') }}</button>
-        <button type="button" :disabled="busy" aria-describedby="ai-confirm-text" data-testid="ai-confirm" @click="execute">
+        <button type="button" :class="{ 'ai-revoke': pending === 'revoke' }" :disabled="busy" aria-describedby="ai-confirm-text" data-testid="ai-confirm" @click="execute">
           {{ t(pending === 'test' ? 'dfAi.confirmTest' : 'dfAi.confirmRevoke') }}
         </button>
       </div>

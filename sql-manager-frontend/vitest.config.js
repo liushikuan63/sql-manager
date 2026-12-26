@@ -15,6 +15,7 @@ export default defineConfig({
   },
   test: {
     environment: 'jsdom',
+    setupFiles: ['./src/testSetup.js'],
     include: ['src/**/*.spec.js'],
     restoreMocks: true
   }

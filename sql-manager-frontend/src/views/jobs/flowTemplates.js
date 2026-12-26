@@ -182,9 +182,10 @@ const TEMPLATES = [
       draft.source = {
         ...draft.source,
         schema: 'public',
-        table: 'orders',
+        // A new event advances the cursor even when it updates an existing order.
+        table: 'order_changes',
         watermarkMode: 'APPEND_ONLY',
-        watermarkColumns: ['updated_at', 'id']
+        watermarkColumns: ['change_seq']
       }
       draft.chain = {
         enabled: true,
@@ -194,7 +195,7 @@ const TEMPLATES = [
             kind: 'MAP',
             config: {
               mappings: [
-                { source: 'id', target: 'order_id' },
+                { source: 'order_id', target: 'order_id' },
                 { source: 'status', target: 'status' },
                 { source: 'updated_at', target: 'updated_at' }
               ]
@@ -225,24 +226,23 @@ const TEMPLATES = [
       draft.source = {
         ...draft.source,
         schema: 'public',
-        table: 'customers',
-        watermarkMode: 'APPEND_ONLY',
-        watermarkColumns: ['updated_at', 'id'],
+        table: 'customer_delete_batch',
         deleteFlagColumn: 'is_deleted'
       }
       draft.chain = {
         enabled: true,
         steps: [
           {
+            // Selecting a real source resets its WHERE. Keep this guard in the chain:
+            // unmarked rows would otherwise reach DELETE_MARKED as ordinary inserts.
+            id: 'filter_deleted',
+            kind: 'FILTER',
+            config: { predicate: { op: 'EQ', field: 'is_deleted', value: true } }
+          },
+          {
             id: 'map_delete_marked',
             kind: 'MAP',
-            config: {
-              mappings: [
-                { source: 'id', target: 'customer_id' },
-                { source: 'name', target: 'customer_name' },
-                { source: 'is_deleted', target: 'is_deleted' }
-              ]
-            }
+            config: { mappings: [{ source: 'id', target: 'id' }] }
           }
         ]
       }
@@ -404,7 +404,7 @@ const TEMPLATES = [
               id: 'kafka_vip',
               kind: 'KAFKA_SINK',
               config: {
-                bootstrapServers: '127.0.0.1:9092',
+                bootstrapServers: 'https://kafka-rest.example.com',
                 topic: 'orders.vip',
                 keyField: 'tier',
                 acks: 'all',
@@ -417,8 +417,7 @@ const TEMPLATES = [
               id: 'rabbit_high',
               kind: 'RABBITMQ_SINK',
               config: {
-                host: '127.0.0.1',
-                port: 5672,
+                host: 'https://rabbitmq.example.com:15671',
                 virtualHost: '/',
                 exchange: 'orders.high',
                 routingKey: 'high',
@@ -488,7 +487,7 @@ const TEMPLATES = [
               id: 'sink_vip_kafka',
               kind: 'KAFKA_SINK',
               config: {
-                bootstrapServers: '127.0.0.1:9092',
+                bootstrapServers: 'https://kafka-rest.example.com',
                 topic: 'orders.vip',
                 keyField: 'order_id',
                 acks: 'all',

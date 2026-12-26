@@ -26,7 +26,8 @@ async function render({ mobile = false, locale = 'zh-CN', role = 'VIEWER' } = {}
   wrapper = shallowMount(App, { global: { plugins: [pinia, i18n], stubs: {
     ElConfigProvider: Slot, ElContainer: Slot, ElAside: Slot, ElHeader: Slot, ElMain: Slot,
     ElMenu: Menu, ElMenuItem: MenuItem, ElMenuItemGroup: MenuGroup, ElIcon: Slot, ElDropdown: Slot, ElDropdownItem: true, ElDropdownMenu: true,
-    ElDrawer: Slot, ElButton: true, ElBreadcrumb: true, ElBreadcrumbItem: true, ElSelect: true, ElOption: true,
+    ElDrawer: Slot, ElButton: true, ElSelect: true, ElOption: true,
+    RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
     RouterView: true, IdentityRecovery: true, Coin: true, Odometer: true, Connection: true, FolderOpened: true,
     Position: true, Switch: true, Setting: true, Document: true, User: true, ArrowDown: true, Fold: true, Expand: true, Sunny: true, Moon: true
   } } })
@@ -44,19 +45,32 @@ afterEach(() => { wrapper?.unmount(); wrapper = null; vi.unstubAllGlobals() })
 describe('P1 jobs entry in the existing workbench menus', () => {
   it('adds the translated jobs entry and active prefix to desktop and drawer without removing /project', async () => {
     await render()
-    expect(wrapper.findAll('a[href="/jobs"]')).toHaveLength(2)
-    expect(wrapper.findAll('a[href="/project"]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-active] a[href="/jobs"]')).toHaveLength(2)
+    expect(wrapper.findAll('[data-active] a[href="/project"]')).toHaveLength(2)
     expect(wrapper.findAll('[data-active="/jobs"]')).toHaveLength(2)
-    expect(wrapper.findAll('a[href="/jobs"]').every(link => link.text() === translate('nav.jobs'))).toBe(true)
-    expect(wrapper.find('a[href="/datasource"]').exists()).toBe(false)
-    expect(wrapper.find('a[href="/audit"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-active] a[href="/jobs"]').every(link => link.text() === translate('nav.jobs'))).toBe(true)
+    expect(wrapper.find('[data-active] a[href="/datasource"]').exists()).toBe(false)
+    expect(wrapper.find('[data-active] a[href="/audit"]').exists()).toBe(false)
   })
   it('keeps the jobs and quick migration links in the mobile menu in English', async () => {
     await render({ mobile: true, locale: 'en-US' })
-    expect(wrapper.findAll('a[href="/jobs"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-active] a[href="/jobs"]')).toHaveLength(1)
     expect(wrapper.get('a[href="/jobs"]').text()).toBe(translate('nav.jobs'))
     expect(wrapper.get('a[href="/project"]').text()).toBe(translate('nav.project'))
     expect(wrapper.get('[data-active="/jobs"]').exists()).toBe(true)
+  })
+
+  it('names the current page and translates both parent links when changing locale', async () => {
+    api.route.path = api.route.fullPath = '/config/drivers'
+    api.route.meta.titleKey = 'config.driverTitle'
+    await render({ role: 'ADMIN' })
+    const crumbs = wrapper.get('.breadcrumbs')
+    expect(crumbs.attributes('aria-label')).toBe(translate('nav.breadcrumb'))
+    expect(crumbs.findAll('a').map(link => link.attributes('href'))).toEqual(['/dashboard', '/config'])
+    setLocale('en-US')
+    await flushPromises()
+    expect(crumbs.get('a[href="/config"]').text()).toBe(translate('nav.config'))
+    expect(crumbs.get('[aria-current="page"]').text()).toBe(translate('config.driverTitle'))
   })
 
   it('shows a single unobtrusive delay notice and clears it after recovery', async () => {
@@ -75,13 +89,27 @@ describe('P1 jobs entry in the existing workbench menus', () => {
 
   it.each(['ADMIN', 'DBA', 'VIEWER'])('groups the same permitted navigation on both surfaces for %s', async role => {
     await render({ role })
-    const surfaces = wrapper.findAll('nav')
+    const surfaces = wrapper.findAll('nav[aria-label="' + translate('nav.primary') + '"]')
     expect(surfaces).toHaveLength(2)
-    const expected = ['/dashboard', '/jobs', '/project', '/workbench', '/schema-governance', ...(role === 'VIEWER' ? [] : ['/datasource']), '/assets', '/typemapping', '/operations', '/operations/schedules', '/observability', '/alerts', ...(role === 'ADMIN' ? ['/config/drivers'] : []), '/config', ...(role === 'ADMIN' ? ['/config/users', '/secrets', '/audit'] : [])]
+    const expected = ['/dashboard', '/jobs', '/project', '/workbench', '/schema-governance', ...(role === 'VIEWER' ? [] : ['/validation', '/datasource']), '/assets', '/typemapping', '/operations', '/operations/schedules', '/observability', '/alerts', ...(role === 'ADMIN' ? ['/config/drivers'] : []), '/config', ...(role === 'ADMIN' ? ['/config/users', '/secrets', '/audit'] : [])]
     for (const surface of surfaces) {
       expect(surface.findAll('a').map(item => item.attributes('href'))).toEqual(expected)
       const groups = surface.findAll('[data-menu-group]')
       expect(groups.map(item => item.attributes('data-menu-group'))).toEqual(['development', 'resources', 'operations', 'administration'].map(key => translate(`nav.groups.${key}`)))
+    }
+  })
+
+  it.each(['ADMIN', 'DBA', 'VIEWER'])('keeps one menu tab stop on a task report for %s', async role => {
+    api.route.path = api.route.fullPath = '/validation/23'
+    api.route.meta.titleKey = 'routes.validation'
+    await render({ role })
+    expect(wrapper.get('.breadcrumbs a[href="/project"]').text()).toBe(translate('nav.project'))
+    for (const surface of wrapper.findAll('nav[aria-label="' + translate('nav.primary') + '"]')) {
+      const current = surface.findAll('[aria-current="page"]')
+      expect(current).toHaveLength(1)
+      expect(current[0].attributes('href')).toBe('/project')
+      expect(surface.findAll('[tabindex="0"]')).toHaveLength(1)
+      expect(current[0].attributes('tabindex')).toBe('0')
     }
   })
 

@@ -33,6 +33,7 @@ export function listWorkbenchHistory(params) {
 export function listWorkbenchSnippets(params) {
   return request({
     url: '/workbench/snippets',
+    silent: true,
     method: 'get',
     params
   })
@@ -41,6 +42,7 @@ export function listWorkbenchSnippets(params) {
 export function saveWorkbenchSnippet(data) {
   return request({
     url: '/workbench/snippets',
+    silent: true,
     method: 'post',
     data
   })
@@ -56,6 +58,7 @@ export function deleteWorkbenchSnippet(id) {
 export function convertWorkbenchSqlToEtlDraft(data) {
   return request({
     url: '/workbench/to-etl-draft',
+    silent: true,
     method: 'post',
     data
   })

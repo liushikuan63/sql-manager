@@ -170,7 +170,9 @@ describe('ProjectDetail refresh and role boundaries', () => {
     await Promise.all([first, latest])
     expect(concurrentCalls).toBe(1)
     expect(acceptedOldPage).toBe(false)
-    expect(api.getTaskList.mock.calls.at(-1)[1].page).toBe(3)
+    const pages = api.getTaskList.mock.calls.map(([, params]) => params)
+    expect(pages.filter(params => params.statusGroup === 'all').map(params => params.page)).toEqual([1, 3])
+    expect(pages.at(-1)).toEqual({ page: 1, size: 1, statusGroup: '4' })
     expect(vm.tasks.map(row => row.id)).toEqual([303])
   })
 
@@ -214,6 +216,73 @@ describe('ProjectDetail refresh and role boundaries', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(vm.isStale).toBe(true)
     expect(wrapper.text()).toContain('task.refreshStale')
+  })
+
+  it('counts failed tasks across a full snapshot including live updates, never error rows or warnings', async () => {
+    api.getTaskProgress.mockResolvedValueOnce({ taskId: 102, status: 4, errorRows: 0 })
+    const vm = await mountDetail([
+      { ...pendingRow, status: 4 },
+      { ...pendingRow, id: 102, status: 2 },
+      { ...pendingRow, id: 103, status: 3, failureCode: 'deferredConstraintFailed' }
+    ])
+    expect(api.getTaskList).toHaveBeenCalledTimes(1)
+    expect(vm.tasks[1]).not.toHaveProperty('errorRows')
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"2"}')
+  })
+
+  it('reads the project-wide failed total for a partial page even in a viewer summary', async () => {
+    api.user.canOperate = false
+    api.getTaskList.mockResolvedValueOnce({ records: [{ id: 101, status: 1 }], total: 42 })
+      .mockResolvedValueOnce({ records: [{ id: 120, status: 4 }], total: 6 })
+    const vm = await mountDetail()
+    expect(api.getTaskList).toHaveBeenLastCalledWith('9', { page: 1, size: 1, statusGroup: '4' },
+      { silent: true, timeout: 10000 })
+    expect(vm.taskTotal).toBe(42)
+    expect(vm.tasks.map(row => row.id)).toEqual([101])
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"6"}')
+  })
+
+  it('reuses the failed filter total including confirmed zero, and does not default a missing count to zero', async () => {
+    const vm = await mountDetail()
+    api.getTaskList.mockClear().mockResolvedValueOnce({ records: [{ ...pendingRow, status: 4 }], total: 33 })
+    vm.statusGroup = '4'
+    await flushPromises()
+    expect(api.getTaskList).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"33"}')
+    api.getTaskList.mockResolvedValueOnce({ records: [], total: 0 })
+    await vm.pollProgress()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"0"}')
+    api.getTaskList.mockResolvedValueOnce({ records: [] })
+    await vm.pollProgress()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"common.unknown"}')
+  })
+
+  it('keeps list and progress usable if a separate failed count is denied or unavailable', async () => {
+    const vm = await mountDetail()
+    const running = { records: [{ ...pendingRow, status: 2 }], total: 1 }
+    api.getTaskList.mockResolvedValueOnce(running).mockRejectedValueOnce({ response: { status: 403 } })
+    vm.statusGroup = '2'
+    await flushPromises()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"http.forbidden"}')
+    expect(vm.tasks[0].migratedRows).toBe(10)
+    expect(vm.refreshFailed).toBe(false)
+    api.getTaskList.mockResolvedValueOnce(running).mockRejectedValueOnce(new Error('offline'))
+    await vm.pollProgress()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"common.unknown"}')
+    expect(vm.progressFailedCount).toBe(0)
+  })
+
+  it('discards a late failed count across project changes and clears it on a revoked list read', async () => {
+    const count = deferred()
+    api.getTaskList.mockResolvedValueOnce({ records: [pendingRow], total: 42 }).mockReturnValueOnce(count.promise)
+    const vm = await mountDetail()
+    api.route.params.id = '10'
+    count.resolve({ records: [], total: 42 })
+    await flushPromises()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"0"}')
+    api.getTaskList.mockRejectedValueOnce({ code: 403 })
+    await vm.pollProgress()
+    expect(wrapper.get('.refresh-status').text()).toContain('task.projectFailedCount {"count":"http.forbidden"}')
   })
 
   it('bounds progress requests per round and performs them with bounded parallelism', async () => {

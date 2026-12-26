@@ -1,30 +1,31 @@
 <template>
   <el-dialog
+    class="workbench-form-dialog"
     v-model="visible" :title="t('schedules.dependencies.title')" width="min(560px, 94vw)"
     :close-on-click-modal="false" :close-on-press-escape="!saving" :show-close="!saving"
     destroy-on-close
   >
-    <p v-if="target" class="target">{{ target.name }} ({{ target.id }})</p>
+    <p v-if="target" class="target"><strong>{{ target.name }}</strong><code>{{ target.id }}</code></p>
     <p v-if="loading" role="status">{{ t('dfSchedule.loading') }}</p>
     <p v-if="error" class="error" role="alert">{{ error }}</p>
     <template v-if="preview">
-      <p v-if="edge" class="target">
-        {{ edge.add ? t('observability.addEdge') : t('observability.removeEdge') }}:
-        {{ edge.name }} → {{ target.name }}
+      <p v-if="edge" class="dependency-edge">
+        <strong>{{ edge.add ? t('observability.addEdge') : t('observability.removeEdge') }}</strong>
+        <span>{{ edge.name }} → {{ target.name }}</span>
       </p>
-      <el-form v-else label-position="top" @submit.prevent>
+      <el-form v-else class="dependencies-form" label-position="top" @submit.prevent>
         <el-form-item :label="t('schedules.dependencies.upstreamLabel')">
           <el-select
-            v-model="selected" multiple filterable :disabled="saving" :multiple-limit="32"
+            v-model="selected" multiple filterable fit-input-width :disabled="saving" :multiple-limit="32"
             style="width: 100%" :placeholder="t('schedules.dependencies.placeholder')"
           >
-            <el-option v-for="item in options" :key="item.id" :label="item.label" :value="item.id" />
+            <el-option v-for="item in options" :key="item.id" class="schedule-option" :label="item.label" :value="item.id" />
           </el-select>
         </el-form-item>
       </el-form>
-      <p data-testid="deps-impact" aria-live="polite">
-        {{ t('dfSchedule.impact', { affected, frozen: preview.impact.frozen }) }}
-        {{ removing ? t('dfSchedule.removing') : t('dfSchedule.noRemoval') }}
+      <p class="dependency-impact" data-testid="deps-impact" aria-live="polite">
+        <strong>{{ t('dfSchedule.impact', { affected, frozen: preview.impact.frozen }) }}</strong>
+        <span>{{ removing ? t('dfSchedule.removing') : t('dfSchedule.noRemoval') }}</span>
       </p>
       <fieldset v-if="affected" :disabled="saving">
         <legend>{{ t('dfSchedule.action') }}</legend>
@@ -34,7 +35,7 @@
           <input v-model="action" type="radio" name="slot-action" value="RELEASE" :disabled="!preview.enabled" />
           {{ t('dfSchedule.release', { count: releaseCount, remaining: affected - releaseCount }) }}
         </label>
-        <p v-if="!preview.enabled">{{ t('dfSchedule.disabled') }}</p>
+        <p v-if="!preview.enabled" class="disabled-hint">{{ t('dfSchedule.disabled') }}</p>
         <label v-if="action !== 'PAUSE'" class="confirmation">
           <input v-model="confirmed" type="checkbox" data-testid="deps-confirm" />
           {{ action === 'CANCEL' ? t('dfSchedule.ackCancel', { count: affected }) : t('dfSchedule.ackRelease', { count: releaseCount }) }}
@@ -42,11 +43,13 @@
       </fieldset>
     </template>
     <template #footer>
-      <el-button :disabled="saving" @click="visible = false">{{ t('common.cancel') }}</el-button>
-      <el-button v-if="error" :disabled="loading || saving" data-testid="reload-deps-btn" @click="reload">{{ t('common.refresh') }}</el-button>
-      <el-button type="primary" :disabled="!canSave" :loading="saving" data-testid="save-deps-btn" @click="save">
-        {{ t('common.save') }}
-      </el-button>
+      <div class="dependency-actions">
+        <el-button :disabled="saving" @click="visible = false">{{ t('common.cancel') }}</el-button>
+        <el-button v-if="error" :disabled="loading || saving" data-testid="reload-deps-btn" @click="reload">{{ t('common.refresh') }}</el-button>
+        <el-button :type="action === 'CANCEL' ? 'danger' : 'primary'" :disabled="!canSave" :loading="saving" data-testid="save-deps-btn" @click="save">
+          {{ t('common.save') }}
+        </el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -170,10 +173,69 @@ async function save() {
 </script>
 
 <style scoped>
-.target { overflow-wrap: anywhere; font-weight: 600; }
-.error { color: var(--el-color-danger); }
-fieldset { border: 1px solid var(--el-border-color); border-radius: 6px; min-width: 0; }
-legend { font-weight: 600; }
-label { display: flex; align-items: baseline; gap: 6px; margin-block: 10px; }
-.confirmation { border-top: 1px solid var(--el-border-color); padding-top: 10px; font-weight: 600; }
+.target, .dependency-edge, .dependency-impact {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+.target, .dependency-edge { margin-bottom: var(--workbench-space-2); }
+.target strong, .dependency-edge strong, .dependency-impact strong, legend {
+  color: var(--workbench-text);
+  font-weight: 600;
+}
+.target code {
+  color: var(--workbench-text-muted);
+  font: var(--workbench-font-meta)/1.5 'IBM Plex Mono', 'Cascadia Code', Consolas, monospace;
+  user-select: all;
+}
+.error, .dependency-impact {
+  padding: 12px;
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-accent-soft);
+  color: var(--workbench-text-regular);
+}
+.error { overflow-wrap: anywhere; color: var(--el-color-danger); background: var(--el-color-danger-light-9); }
+.dependencies-form :deep(.el-form-item__label) {
+  height: auto;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.schedule-option {
+  height: auto;
+  padding-block: var(--workbench-space-1);
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+fieldset {
+  margin-top: var(--workbench-space-2);
+  min-width: 0;
+  padding: var(--workbench-space-1);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+}
+legend { max-width: 100%; padding: 0 4px; line-height: 1.5; overflow-wrap: anywhere; }
+label {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--workbench-space-1);
+  padding: var(--workbench-space-1);
+  line-height: 1.55;
+  border-radius: var(--el-border-radius-base);
+  cursor: pointer;
+}
+label:has(:checked) { background: var(--workbench-panel-muted); color: var(--workbench-text); }
+label:has(:disabled) { color: var(--workbench-text-muted); cursor: not-allowed; }
+input { flex: none; width: 16px; height: 16px; margin-top: 3px; accent-color: var(--workbench-accent); }
+.disabled-hint { color: var(--el-color-warning); padding-inline: var(--workbench-space-1); }
+.confirmation {
+  margin-top: var(--workbench-space-1);
+  font-weight: 600;
+  border: 1px solid var(--el-color-warning-light-5);
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+}
+.dependency-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: var(--workbench-space-1); }
+.dependency-actions .el-button { margin: 0; }
 </style>

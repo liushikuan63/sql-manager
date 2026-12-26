@@ -861,8 +861,8 @@
             <p v-if="runtimeError" role="alert" class="inline-error">{{ runtimeError }}</p>
           </div>
           <p v-if="history[kind].error" role="alert" class="inline-error">{{ history[kind].error }}</p>
-          <div class="history-table-scroll" role="region" :aria-label="t(`jobs.${kind}`)" tabindex="0" :aria-busy="history[kind].loading">
-            <el-table :data="history[kind].records" row-key="id" :empty-text="history[kind].error ? t('common.loadingFailed') : t('common.noData')">
+          <div class="history-table-scroll" :aria-busy="history[kind].loading">
+            <el-table v-table-scroll="t(kind === 'runs' ? 'jobs.workspace.runs' : 'jobs.workspace.versions')" :data="history[kind].records" row-key="id" :empty-text="history[kind].error ? t('common.loadingFailed') : t('common.noData')">
               <el-table-column v-if="kind === 'runs'" :label="t('common.status')" min-width="145"><template #default="{ row }"><el-tag :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
               <el-table-column prop="versionNo" :label="t('jobs.versionNo')" width="100" />
               <el-table-column v-if="kind === 'versions'" prop="draftRevision" :label="t('jobs.revision')" width="110" />
@@ -885,8 +885,8 @@
             <p v-if="releaseHistory.loading" role="status" class="field-hint">{{ t('jobs.release.loading') }}</p>
             <p v-if="releaseHistory.error" role="alert" class="inline-error" data-testid="release-error">{{ releaseHistory.error }}</p>
             <p v-if="!releaseHistory.loading && !releaseHistory.error && !releaseHistory.records.length" class="field-hint" data-testid="release-empty">{{ t('jobs.release.empty') }}</p>
-            <div v-if="releaseHistory.records.length" class="history-table-scroll" role="region" :aria-label="t('jobs.release.title')" tabindex="0">
-              <el-table :data="releaseHistory.records" row-key="id">
+            <div v-if="releaseHistory.records.length" class="history-table-scroll">
+              <el-table v-table-scroll="t('jobs.release.title')" :data="releaseHistory.records" row-key="id">
                 <el-table-column prop="releaseNo" :label="t('jobs.release.releaseNo')" width="100" />
                 <el-table-column :label="t('jobs.release.action')" width="110"><template #default="{ row }">{{ releaseActionLabel(row.action) }}</template></el-table-column>
                 <el-table-column prop="versionNo" :label="t('jobs.versionNo')" width="100" />
@@ -913,13 +913,11 @@
               <p>{{ t('jobs.lifecycle.diffHint', { version: details.versions.versionNo }) }}</p>
               <el-button v-if="userStore.canOperate" :disabled="editorLocked || !!fileBusy || !!pendingUpload || !!selectedFile" data-testid="restore-version" @click="restoreVersion(details.versions)">{{ t('jobs.lifecycle.restore') }}</el-button>
               <p v-if="!versionComparison.changes.length">{{ t('jobs.lifecycle.noChanges') }}</p>
-              <div v-else class="jobs-table-scroll" role="region" :aria-label="t('jobs.lifecycle.diffTitle')" tabindex="0">
-                <el-table :data="versionComparison.changes">
-                  <el-table-column prop="path" :label="t('jobs.lifecycle.path')" min-width="220" />
-                  <el-table-column :label="t('jobs.lifecycle.before')" min-width="220"><template #default="{ row }"><code>{{ row.before }}</code></template></el-table-column>
-                  <el-table-column :label="t('jobs.lifecycle.after')" min-width="220"><template #default="{ row }"><code>{{ row.after }}</code></template></el-table-column>
-                </el-table>
-              </div>
+              <el-table v-else v-table-scroll="t('jobs.lifecycle.diffTitle')" :data="versionComparison.changes">
+                <el-table-column prop="path" :label="t('jobs.lifecycle.path')" min-width="220" />
+                <el-table-column :label="t('jobs.lifecycle.before')" min-width="220"><template #default="{ row }"><code>{{ row.before }}</code></template></el-table-column>
+                <el-table-column :label="t('jobs.lifecycle.after')" min-width="220"><template #default="{ row }"><code>{{ row.after }}</code></template></el-table-column>
+              </el-table>
               <p v-if="versionComparison.truncated" role="status">{{ t('jobs.lifecycle.diffTruncated') }}</p>
             </section>
             <section v-if="kind === 'versions'" class="version-schema-diff" data-testid="schema-diff-panel" :aria-busy="schemaDiffPanel.loading">
@@ -935,17 +933,15 @@
                 </dl>
                 <p v-if="!schemaDiffPanel.result.base" class="field-hint" data-testid="schema-diff-no-baseline">{{ t('jobs.lifecycle.schemaDiffNoBaseline') }}</p>
                 <p v-else-if="!schemaDiffChanges.length" class="field-hint" data-testid="schema-diff-empty">{{ t('jobs.lifecycle.schemaDiffNoChanges') }}</p>
-                <div v-else class="jobs-table-scroll" role="region" :aria-label="t('jobs.lifecycle.schemaDiffTitle')" tabindex="0" data-testid="schema-diff-table">
-                  <el-table :data="schemaDiffChanges">
-                    <el-table-column prop="nodeId" :label="t('jobs.lifecycle.schemaDiffNode')" min-width="120" />
-                    <el-table-column prop="nodeRole" :label="t('jobs.lifecycle.schemaDiffRole')" width="110" />
-                    <el-table-column prop="code" :label="t('jobs.lifecycle.schemaDiffCode')" min-width="190" />
-                    <el-table-column prop="path" :label="t('jobs.lifecycle.path')" min-width="100" />
-                    <el-table-column :label="t('jobs.lifecycle.before')" min-width="200"><template #default="{ row }"><code>{{ row.before }}</code></template></el-table-column>
-                    <el-table-column :label="t('jobs.lifecycle.after')" min-width="200"><template #default="{ row }"><code>{{ row.after }}</code></template></el-table-column>
-                    <el-table-column :label="t('jobs.lifecycle.schemaDiffSeverity')" min-width="150"><template #default="{ row }">{{ schemaSeverityLabel(row.severity) }}</template></el-table-column>
-                  </el-table>
-                </div>
+                <el-table v-else v-table-scroll="t('jobs.lifecycle.schemaDiffTitle')" :data="schemaDiffChanges" data-testid="schema-diff-table">
+                  <el-table-column prop="nodeId" :label="t('jobs.lifecycle.schemaDiffNode')" min-width="120" />
+                  <el-table-column prop="nodeRole" :label="t('jobs.lifecycle.schemaDiffRole')" width="110" />
+                  <el-table-column prop="code" :label="t('jobs.lifecycle.schemaDiffCode')" min-width="190" />
+                  <el-table-column prop="path" :label="t('jobs.lifecycle.path')" min-width="100" />
+                  <el-table-column :label="t('jobs.lifecycle.before')" min-width="200"><template #default="{ row }"><code>{{ row.before }}</code></template></el-table-column>
+                  <el-table-column :label="t('jobs.lifecycle.after')" min-width="200"><template #default="{ row }"><code>{{ row.after }}</code></template></el-table-column>
+                  <el-table-column :label="t('jobs.lifecycle.schemaDiffSeverity')" min-width="150"><template #default="{ row }">{{ schemaSeverityLabel(row.severity) }}</template></el-table-column>
+                </el-table>
                 <p v-if="schemaDiffPanel.result.truncated" role="status" data-testid="schema-diff-truncated">{{ t('jobs.lifecycle.schemaDiffTruncated') }}</p>
                 <el-alert v-if="schemaDiffPanel.result.verdict === 'INCOMPATIBLE'" :title="t('jobs.lifecycle.schemaDiffPublishBlocked')" type="warning" :closable="false" show-icon data-testid="schema-diff-incompatible" />
                 <el-switch v-if="userStore.canOperate && schemaDiffPanel.result.verdict === 'INCOMPATIBLE'" :model-value="schemaDiffAcknowledge" :active-text="t('jobs.lifecycle.schemaDiffAcknowledge')" :disabled="editorLocked" data-testid="schema-diff-acknowledge" @update:model-value="value => { schemaDiffAcknowledge = value === true }" />
@@ -1091,8 +1087,8 @@
             </section>
             <section v-if="kind === 'runs' && details.runs.steps?.length" class="run-steps">
               <h3>{{ t('jobs.workspace.steps') }}</h3>
-              <div class="history-table-scroll" role="region" :aria-label="t('jobs.workspace.steps')" tabindex="0">
-                <el-table :data="details.runs.steps" row-key="id">
+              <div class="history-table-scroll">
+                <el-table v-table-scroll="t('jobs.workspace.steps')" :data="details.runs.steps" row-key="id">
                   <el-table-column prop="nodeId" :label="t('jobs.workspace.node')" min-width="150" />
                   <el-table-column prop="nodeKind" :label="t('jobs.workspace.nodeType')" min-width="160" />
                   <el-table-column :label="t('common.status')" min-width="145"><template #default="{ row }"><el-tag :type="statusType(row.status)">{{ statusLabel(row.status) }}</el-tag></template></el-table-column>
@@ -1121,7 +1117,7 @@
       </template>
     </template>
 
-    <el-dialog v-model="runParameterDialog.open" :title="t('jobs.runParameters.title')" width="min(560px, 92vw)"
+    <el-dialog class="workbench-form-dialog" v-model="runParameterDialog.open" :title="t('jobs.runParameters.title')" width="min(560px, 92vw)"
       data-testid="run-parameter-dialog" append-to-body destroy-on-close>
       <p class="field-hint">{{ t('jobs.runParameters.hint') }}</p>
       <p v-if="!runParameterDialog.schema.length" class="field-hint">{{ t('jobs.runParameters.empty') }}</p>
@@ -1135,7 +1131,7 @@
           </label>
           <select v-if="parameter.type === 'BOOLEAN'" :id="`run-parameter-${parameter.name}`"
             :value="runParameterValue(parameter)" @change="setRunParameterValue(parameter, $event.target.value)">
-            <option value="">{{ t('jobs.runParameters.optional') }}</option>
+            <option value="">{{ runBooleanPlaceholder(parameter) }}</option>
             <option value="true">true</option>
             <option value="false">false</option>
           </select>
@@ -1164,7 +1160,7 @@
         <p v-else class="field-hint">{{ assetTarget ? t('dfDesign.bindHint', { version: assetTarget }) : t('dfDesign.draftHint') }}</p>
         <p v-if="bindingId" role="status">{{ t('dfDesign.binding') }}</p>
         <p v-if="failedAssetId && notice" role="alert" class="inline-error">{{ notice }}</p>
-        <el-table v-if="assetCatalogItems.length" :data="assetCatalogItems" size="small" stripe>
+        <el-table v-if="assetCatalogItems.length" v-table-scroll="t('assets.title')" :data="assetCatalogItems" size="small" stripe>
           <el-table-column prop="name" :label="t('assets.name')" min-width="150" />
           <el-table-column prop="kind" :label="t('assets.kind')" width="110" />
           <el-table-column prop="currentVersionNo" :label="t('secrets.version')" width="75" />
@@ -2030,6 +2026,7 @@ function hydrateWorkbenchDraft() {
     hydrating = false
   } catch {
     hydrating = false
+    operationError.value = t('jobs.query.importInvalid')
   }
 }
 async function initialize() {
@@ -2208,7 +2205,11 @@ async function loadMetadata(side) {
   }
 }
 function setField(key, value) { if (!editorLocked.value) form[key] = value }
-function setConfig(side, key, value) { if (!editorLocked.value && !(side === 'source' && isExplicitSource.value)) form[side][key] = value }
+function setConfig(side, key, value) {
+  if (editorLocked.value || (side === 'source' && isExplicitSource.value)) return
+  form[side][key] = value
+  if (side === 'source' && key === 'watermarkMode' && !value) form.source.watermarkColumns = []
+}
 const queryParameterText = computed(() => stringifyEtlJson(Array.isArray(form.parameters) ? form.parameters : [], undefined, 2))
 const queryParameterError = ref('')
 const queryDraftError = computed(() => isQuerySource.value && !draftBody.value ? t('jobs.query.sqlInvalid') : '')
@@ -3330,23 +3331,28 @@ function runParameterValue(parameter) {
   return raw
 }
 
-function setRunParameterValue(parameter, value) {
-  // Typing always marks the field explicit so "" and "0" are real values, not "absent".
-  runParameterDialog.inputs = { ...runParameterDialog.inputs, [parameter.name]: value }
-  runParameterDialog.explicit = { ...runParameterDialog.explicit, [parameter.name]: true }
+function runBooleanPlaceholder(parameter) {
+  if (parameter.default !== undefined) return `${t('jobs.runParameters.defaultValue')} (${parameter.default})`
+  return parameter.required ? t('jobs.runParameters.required') : t('jobs.runParameters.optional')
 }
 
-/**
- * Overrides only. A field the operator never touched falls back to the declared default on the
- * server; an explicitly emptied or nulled field is submitted as a real ""/null value.
- */
+function setRunParameterValue(parameter, value) {
+  // Clearing a BOOLEAN removes the override. An empty text input still supplies a real string.
+  const explicit = parameter.type !== 'BOOLEAN' || value !== ''
+  runParameterDialog.inputs = { ...runParameterDialog.inputs, [parameter.name]: value }
+  runParameterDialog.explicit = { ...runParameterDialog.explicit, [parameter.name]: explicit }
+}
+
 function runParameterOverrides() {
   const overrides = {}
   for (const parameter of runParameterDialog.schema) {
     if (!runParameterDialog.explicit[parameter.name]) continue
     const raw = runParameterDialog.inputs[parameter.name]
-    if (raw === null) { overrides[parameter.name] = null; continue }
-    overrides[parameter.name] = parameter.type === 'BOOLEAN' ? raw === 'true' : raw
+    if (parameter.type === 'BOOLEAN' && (raw === 'true' || raw === 'false')) {
+      overrides[parameter.name] = raw === 'true'
+    } else {
+      overrides[parameter.name] = raw
+    }
   }
   return overrides
 }
@@ -4112,8 +4118,7 @@ h2 code { color: var(--workbench-text-muted); font-size: var(--workbench-font-me
 .inline-error { color: var(--el-color-danger); white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--workbench-space-1) 0; }
 pre { max-width: 100%; max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--workbench-text-regular); background: var(--workbench-panel-muted); border: 1px solid var(--workbench-border); border-radius: 4px; padding: var(--workbench-space-2); margin-top: var(--workbench-space-1); font-size: var(--workbench-font-meta); }
 summary { cursor: pointer; color: var(--workbench-accent); }
-.history-table-scroll { overflow-x: auto; margin-top: var(--workbench-space-1); }
-.history-table-scroll :deep(.el-table) { min-width: 670px; }
+.history-table-scroll { margin-top: var(--workbench-space-1); }
 .history-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: var(--workbench-space-1); margin-top: var(--workbench-space-2); color: var(--workbench-text-muted); }
 .release-panel { display: grid; gap: var(--workbench-space-1); min-width: 0; margin-top: var(--workbench-space-3); padding-top: var(--workbench-space-2); border-top: 1px solid var(--workbench-border); }
 .release-panel h3 { margin: 0; font-size: var(--workbench-font-section); }
@@ -4146,9 +4151,8 @@ summary { cursor: pointer; color: var(--workbench-accent); }
   .action-toggle:focus-visible { outline: 2px solid var(--workbench-accent); }
   .designer-actions { flex-basis: 100%; }
   .designer-actions:not(.expanded) { display: none; }
-  .workspace-tabs { gap: 14px; }
-  .workflow-options { min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; padding: 3px; }
-  .workflow-options > * { flex-shrink: 0; }
+  .workspace-tabs { flex-wrap: wrap; gap: 2px 14px; }
+  .workflow-options { min-width: 0; max-width: 100%; }
   .endpoint-grid, .budget-grid, .number-rule-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stateful-sort-fields, .aggregate-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
@@ -4157,7 +4161,9 @@ summary { cursor: pointer; color: var(--workbench-accent); }
   .designer-actions { width: 100%; }
   .designer-heading { position: static; }
   .workflow-start { padding: 8px; }
-  .workflow-options { gap: 6px; }
+  .workflow-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
+  .workflow-options button { padding: 5px; min-height: 32px; overflow-wrap: anywhere; }
+  .workspace-tabs button { font-size: 13px; }
   .canvas-toolbar h2 { flex-basis: 100%; }
   .canvas-tip { display: none; }
   .configure-node { margin-inline-start: auto; }

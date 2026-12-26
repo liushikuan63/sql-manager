@@ -1,22 +1,22 @@
 <template>
-  <div class="alert-center-page">
-    <div class="page-header">
+  <section class="alert-center-page" aria-labelledby="alerts-title">
+    <div class="page-header workbench-heading">
       <div>
-        <h2>{{ t('alerts.title') }}</h2>
-        <p class="subtitle">{{ t('alerts.subtitle') }}</p>
+        <h1 id="alerts-title">{{ t('alerts.title') }}</h1>
+        <p>{{ t('alerts.subtitle') }}</p>
       </div>
-      <el-button type="primary" @click="reloadAll">{{ t('alerts.refresh') }}</el-button>
+      <el-button :icon="Refresh" :loading="loading" @click="reloadAll">{{ t('alerts.refresh') }}</el-button>
     </div>
 
-    <el-tabs v-model="activeTab" type="border-card">
+    <el-tabs v-model="activeTab" class="alert-tabs">
       <el-tab-pane :label="t('alerts.channelsTab')" name="channels">
         <div v-if="userStore.canOperate" class="toolbar">
-          <el-button type="primary" size="small" @click="openChannelDialog()">
+          <el-button type="primary" :icon="Plus" @click="openChannelDialog()">
             {{ t('alerts.addChannel') }}
           </el-button>
         </div>
-        <el-table v-loading="loading" :data="channels" border size="small">
-          <el-table-column prop="name" :label="t('alerts.channelName')" min-width="160" />
+        <el-table v-table-scroll="t('alerts.channelsTab')" v-loading="loading" :data="channels">
+          <el-table-column prop="name" :label="t('alerts.channelName')" min-width="160" show-overflow-tooltip />
           <el-table-column prop="channelType" :label="t('alerts.channelType')" width="130">
             <template #default="{ row }">
               <el-tag size="small" effect="plain">{{ channelTypeLabel(row.channelType) }}</el-tag>
@@ -52,12 +52,12 @@
 
       <el-tab-pane :label="t('alerts.rulesTab')" name="rules">
         <div v-if="userStore.canOperate" class="toolbar">
-          <el-button type="primary" size="small" @click="openRuleDialog()">
+          <el-button type="primary" :icon="Plus" @click="openRuleDialog()">
             {{ t('alerts.addRule') }}
           </el-button>
         </div>
-        <el-table v-loading="loading" :data="rules" border size="small">
-          <el-table-column prop="name" :label="t('alerts.ruleName')" min-width="160" />
+        <el-table v-table-scroll="t('alerts.rulesTab')" v-loading="loading" :data="rules">
+          <el-table-column prop="name" :label="t('alerts.ruleName')" min-width="160" show-overflow-tooltip />
           <el-table-column prop="scopeType" :label="t('alerts.scope')" width="150">
             <template #default="{ row }">
               <el-tag size="small" effect="plain">{{ scopeTypeLabel(row.scopeType) }}</el-tag>
@@ -85,14 +85,14 @@
       </el-tab-pane>
 
       <el-tab-pane :label="t('alerts.deliveriesTab')" name="deliveries">
-        <el-table v-loading="loading" :data="deliveries" border size="small">
+        <el-table v-table-scroll="t('alerts.deliveriesTab')" v-loading="loading" :data="deliveries">
           <el-table-column prop="eventType" :label="t('alerts.eventType')" width="150">
             <template #default="{ row }">{{ eventTypeLabel(row.eventType) }}</template>
           </el-table-column>
-          <el-table-column prop="channelId" :label="t('alerts.channelId')" min-width="150">
+          <el-table-column prop="channelId" :label="t('alerts.channelId')" min-width="150" show-overflow-tooltip>
             <template #default="{ row }">{{ channelNameById(row.channelId) }}</template>
           </el-table-column>
-          <el-table-column prop="status" :label="t('alerts.status')" width="170">
+          <el-table-column prop="status" :label="t('alerts.status')" width="195">
             <template #default="{ row }">
               <el-tag :type="row.status === 'SENT' ? 'success' : row.status === 'SUPPRESSED_COOLDOWN' ? 'warning' : 'danger'" size="small">
                 {{ deliveryStatusLabel(row.status) }}
@@ -116,8 +116,8 @@
       </el-tab-pane>
     </el-tabs>
 
-    <el-dialog v-model="channelDialogVisible" :title="t('alerts.addChannel')" width="520px">
-      <el-form :model="channelForm" label-width="110px" size="small">
+    <el-dialog class="workbench-form-dialog" v-model="channelDialogVisible" :title="t('alerts.addChannel')" width="520px">
+      <el-form :model="channelForm" label-position="top" class="alert-form">
         <el-form-item :label="t('alerts.channelName')">
           <el-input v-model="channelForm.name" />
         </el-form-item>
@@ -129,7 +129,7 @@
         <el-form-item :label="channelForm.channelType === 'EMAIL' ? t('alerts.recipientEmail') : t('alerts.endpoint')">
           <el-input v-model="channelForm.endpoint" :placeholder="channelForm.channelType === 'EMAIL' ? t('alerts.recipientPlaceholder') : t('alerts.endpointPlaceholder')" />
         </el-form-item>
-        <template v-if="channelForm.channelType === 'EMAIL'">
+        <div v-if="channelForm.channelType === 'EMAIL'" class="email-fields">
           <el-form-item :label="t('alerts.smtpHost')">
             <el-input v-model="channelForm.smtpHost" placeholder="smtp.example.com" data-testid="alert-smtp-host" />
           </el-form-item>
@@ -146,7 +146,7 @@
             <el-checkbox v-model="channelForm.starttls" data-testid="alert-smtp-starttls">STARTTLS</el-checkbox>
             <el-checkbox v-model="channelForm.ssl" data-testid="alert-smtp-ssl">SSL/TLS</el-checkbox>
           </el-form-item>
-        </template>
+        </div>
         <el-form-item :label="t('alerts.secretRef')">
           <el-input v-model="channelForm.secretRef" :placeholder="t('alerts.secretRefPlaceholder')" />
         </el-form-item>
@@ -157,8 +157,8 @@
       </template>
     </el-dialog>
 
-    <el-dialog v-model="ruleDialogVisible" :title="t('alerts.addRule')" width="520px">
-      <el-form :model="ruleForm" label-width="110px" size="small">
+    <el-dialog class="workbench-form-dialog" v-model="ruleDialogVisible" :title="t('alerts.addRule')" width="520px">
+      <el-form :model="ruleForm" label-position="top" class="alert-form">
         <el-form-item :label="t('alerts.ruleName')">
           <el-input v-model="ruleForm.name" />
         </el-form-item>
@@ -198,17 +198,18 @@
         <el-button type="primary" @click="submitRule">{{ t('alerts.save') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { Plus, Refresh } from '@element-plus/icons-vue'
 import { alertApi } from '@/api/observability'
 import { useUserStore } from '@/stores/user'
 
-const { t } = useI18n()
+const { t, te } = useI18n()
 const userStore = useUserStore()
 const loading = ref(false)
 const activeTab = ref('channels')
@@ -265,23 +266,23 @@ function thresholdLabel(rule) {
 
 function channelTypeLabel(ct) {
   const key = `alerts.channelTypes.${ct}`
-  return t(key) === key ? ct : t(key)
+  return te(key) ? t(key) : (ct || '—')
 }
 
 function scopeTypeLabel(scope) {
   const key = `alerts.scopes.${scope}`
-  return t(key) === key ? scope : t(key)
+  return te(key) ? t(key) : (scope || '—')
 }
 
 function eventTypeLabel(et) {
   const key = `alerts.events.${et}`
-  return t(key) === key ? et : t(key)
+  return te(key) ? t(key) : (et || '—')
 }
 
 function deliveryStatusLabel(status) {
   if (status === 'SKIPPED_DISABLED') return t('dfEvents.skippedDisabled')
   const key = `alerts.deliveryStatuses.${status}`
-  return t(key) === key ? status : t(key)
+  return te(key) ? t(key) : (status || '—')
 }
 
 function channelNameById(id) {
@@ -433,22 +434,26 @@ onMounted(reloadAll)
 </script>
 
 <style scoped>
-.alert-center-page {
-  padding: 16px;
-}
-.page-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: 16px;
-}
-.subtitle {
-  margin: 4px 0 0;
-  color: var(--el-text-color-secondary);
-  font-size: 13px;
+.alert-tabs {
+  --el-tabs-header-height: 48px;
+  padding: 0 var(--workbench-space-2) var(--workbench-space-2);
+  background: var(--workbench-panel);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
 }
 .toolbar {
-  margin-bottom: 12px;
+  margin-bottom: var(--workbench-space-2);
+}
+.alert-form :deep(.el-form-item) {
+  margin-bottom: var(--workbench-space-2);
+}
+.email-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 184px), 1fr));
+  column-gap: var(--workbench-space-2);
+}
+.email-fields > :last-child {
+  grid-column: 1 / -1;
 }
 .threshold-hint {
   color: var(--el-text-color-regular);
@@ -457,8 +462,9 @@ onMounted(reloadAll)
   margin-top: 4px;
 }
 .scope-id-hint {
-  margin-left: 4px;
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  display: block;
+  overflow-wrap: anywhere;
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-muted);
 }
 </style>

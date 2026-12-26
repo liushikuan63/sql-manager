@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
+import { reactive } from 'vue'
 import { createI18n } from 'vue-i18n'
 import ElementPlus, { ElMessage, ElSelect } from 'element-plus'
 import zhCN from '@/i18n/locales/zh-CN'
@@ -9,8 +10,9 @@ import { downloadExport, snapshotExport } from './workbenchExport'
 import * as api from '@/api/workbench'
 import { getSourceList } from '@/api/datasource'
 
-vi.mock('vue-router', () => ({ useRouter: () => ({ push: vi.fn() }) }))
-const user = vi.hoisted(() => ({ canOperate: true, isIdentityReady: true, sessionRevision: 1, userInfo: { id: 7 } }))
+const push = vi.hoisted(() => vi.fn())
+vi.mock('vue-router', () => ({ useRouter: () => ({ push, currentRoute: { value: { name: 'FlowCreate' } } }) }))
+const user = reactive({ canOperate: true, isIdentityReady: true, sessionRevision: 1, userInfo: { id: 7 } })
 vi.mock('@/stores/user', () => ({ useUserStore: () => user }))
 vi.mock('@/api/datasource', () => ({
   getSourceList: vi.fn(async () => ({ records: [{ id: 8, name: 'sample', dbType: 'H2' }, { id: 9, name: 'other', dbType: 'H2' }] }))
@@ -36,8 +38,8 @@ let wrapper
 let files
 const byId = id => wrapper.get(`[data-testid="workbench-${id}"]`)
 const schema = () => wrapper.get('input[placeholder="Schema（可选）"]')
-async function open() {
-  const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zhCN } })
+async function open(messages = zhCN) {
+  const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': messages } })
   wrapper = mount(SqlWorkbench, { global: { plugins: [i18n, ElementPlus] } })
   await flushPromises()
 }
@@ -53,6 +55,7 @@ async function readFile(blob) {
 
 beforeEach(() => {
   user.canOperate = true
+  user.sessionRevision = 1
   vi.clearAllMocks()
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   files = []
@@ -106,6 +109,191 @@ describe('AI business bridge', () => {
     wrapper = null
     expect(capture().handle).toBeNull()
     expect(await page.handle.provider.apply(proposal, page.stamp)).toBe(false)
+  })
+})
+
+describe('private SQL snippets', () => {
+  async function openSnippet() {
+    await wrapper.findAll('.editor-toolbar button').find(button => button.text() === zhCN.workbench.saveSnippet).trigger('click')
+    await flushPromises()
+    return wrapper.get('.el-dialog')
+  }
+
+  const confirm = dialog => dialog.get('.el-dialog__footer .el-button--primary')
+
+  it('flags blank titles, sends one private request and retains both fields for a retry', async () => {
+    const pending = Promise.withResolvers()
+    api.saveWorkbenchSnippet.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ id: 12 })
+    await open()
+    const dialog = await openSnippet()
+    const [title, description] = dialog.findAll('input')
+    await title.setValue('   ')
+    await confirm(dialog).trigger('click')
+    expect(api.saveWorkbenchSnippet).not.toHaveBeenCalled()
+    await vi.waitFor(() => expect(dialog.text()).toContain(zhCN.common.required))
+
+    await title.setValue('  summary  ')
+    await description.setValue('keep this')
+    const save = confirm(dialog)
+    await Promise.all([save.trigger('click'), save.trigger('click')])
+    expect(api.saveWorkbenchSnippet).toHaveBeenCalledTimes(1)
+    expect(api.saveWorkbenchSnippet).toHaveBeenCalledWith({
+      datasourceId: 8, title: 'summary', description: 'keep this', sqlText: 'SELECT 1 AS ok;', shared: false
+    })
+    expect(save.element.disabled).toBe(true)
+    expect(title.element.disabled).toBe(true)
+    pending.reject({ code: 403, message: 'private_diagnostic' })
+    await flushPromises()
+    expect(dialog.text()).toContain(zhCN.dfWorkbench.denied)
+    expect(dialog.text()).not.toContain('private_diagnostic')
+    expect(title.element.value).toBe('  summary  ')
+    expect(description.element.value).toBe('keep this')
+    expect(save.element.disabled).toBe(false)
+    expect(ElMessage.success).not.toHaveBeenCalled()
+    await save.trigger('click')
+    await flushPromises()
+    expect(api.saveWorkbenchSnippet).toHaveBeenCalledTimes(2)
+    expect(ElMessage.success).toHaveBeenCalledWith(zhCN.workbench.snippetSaved)
+    expect(wrapper.vm.$.setupState.snippetDialogVisible).toBe(false)
+    expect(api.listWorkbenchSnippets).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['success', 'failure'])('ignores late %s while saving a snippet for another data source', async outcome => {
+    const oldSave = Promise.withResolvers()
+    const newSave = Promise.withResolvers()
+    api.saveWorkbenchSnippet.mockReturnValueOnce(oldSave.promise).mockReturnValueOnce(newSave.promise)
+    await open()
+    await confirm(await openSnippet()).trigger('click')
+    wrapper.getComponent(ElSelect).vm.$emit('update:modelValue', 9)
+    await flushPromises()
+    expect(wrapper.vm.$.setupState.snippetDialogVisible).toBe(false)
+    const dialog = await openSnippet()
+    await dialog.get('input').setValue('other source')
+    await confirm(dialog).trigger('click')
+    expect(api.saveWorkbenchSnippet).toHaveBeenLastCalledWith(expect.objectContaining({ datasourceId: 9, title: 'other source' }))
+    if (outcome === 'success') oldSave.resolve({ id: 1 })
+    else oldSave.reject({ code: 403 })
+    await flushPromises()
+    expect(wrapper.vm.$.setupState.snippetDialogVisible).toBe(true)
+    expect(confirm(dialog).element.disabled).toBe(true)
+    expect(dialog.text()).not.toContain(zhCN.dfWorkbench.denied)
+    expect(ElMessage.success).not.toHaveBeenCalled()
+    expect(api.listWorkbenchSnippets).toHaveBeenCalledTimes(2)
+    newSave.resolve({ id: 2 })
+    await flushPromises()
+    expect(ElMessage.success).toHaveBeenCalledTimes(1)
+    expect(api.listWorkbenchSnippets).toHaveBeenCalledTimes(3)
+  })
+
+  it('drops the draft and suppresses late save feedback when the session changes', async () => {
+    const pending = Promise.withResolvers()
+    api.saveWorkbenchSnippet.mockReturnValueOnce(pending.promise)
+    await open()
+    const dialog = await openSnippet()
+    await dialog.get('input').setValue('private name')
+    await confirm(dialog).trigger('click')
+    user.sessionRevision++
+    pending.resolve({ id: 2 })
+    await flushPromises()
+    expect(wrapper.vm.$.setupState.snippetDialogVisible).toBe(false)
+    expect(wrapper.vm.$.setupState.snippetTitle).toBe('')
+    expect(ElMessage.success).not.toHaveBeenCalled()
+    expect(api.listWorkbenchSnippets).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps the post-save list when the original load returns late', async () => {
+    const pending = Promise.withResolvers()
+    api.listWorkbenchSnippets.mockReturnValueOnce(pending.promise).mockResolvedValueOnce([{ id: 12, title: 'latest' }])
+    api.saveWorkbenchSnippet.mockResolvedValueOnce({ id: 12 })
+    await open()
+    await confirm(await openSnippet()).trigger('click')
+    await flushPromises()
+    pending.resolve([])
+    await flushPromises()
+    expect(wrapper.vm.$.setupState.snippets).toEqual([{ id: 12, title: 'latest' }])
+  })
+
+  it('retries a failed list refresh without submitting the saved snippet again', async () => {
+    await open()
+    api.saveWorkbenchSnippet.mockResolvedValueOnce({ id: 12 })
+    api.listWorkbenchSnippets.mockRejectedValueOnce(new Error('private_diagnostic'))
+      .mockResolvedValueOnce([{ id: 12, title: 'latest' }])
+    await confirm(await openSnippet()).trigger('click')
+    await flushPromises()
+    const sidebar = wrapper.get('.workbench-sidebar')
+    expect(sidebar.text()).toContain(zhCN.dfWorkbench.unavailable)
+    expect(sidebar.text()).not.toContain('private_diagnostic')
+    expect(sidebar.text()).not.toContain(zhCN.workbench.emptySnippets)
+    await sidebar.get('.el-alert button').trigger('click')
+    await flushPromises()
+    expect(sidebar.text()).toContain('latest')
+    expect(api.saveWorkbenchSnippet).toHaveBeenCalledTimes(1)
+    expect(api.listWorkbenchSnippets).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('workbench ETL conversion', () => {
+  const key = 'workbench_etl_draft'
+  const config = { datasourceId: 8, schemaName: '', dbType: 'PostgreSQL', sourceMode: 'QUERY', querySql: 'SELECT id FROM shop.orders' }
+  const draft = { nodes: [{ kind: 'JDBC_SOURCE', config }] }
+  const convert = () => wrapper.findAll('button').find(button => button.text() === zhCN.workbench.toEtlDraft).trigger('click')
+  afterEach(() => sessionStorage.removeItem(key))
+
+  it('forwards the SQL without removing LIMIT and displays the redacted rejection', async () => {
+    await open({ ...zhCN, dfWorkbench: { ...zhCN.dfWorkbench, etlQuery: 'ETL QUERY {0}' } })
+    const id = '035bcc69-e840-4e26-bbb6-fad84ff531ef'
+    const sql = 'SELECT id FROM orders LIMIT 50;'
+    await schema().setValue('Sales')
+    wrapper.vm.$.setupState.activeTab.sql = sql
+    api.convertWorkbenchSqlToEtlDraft.mockRejectedValueOnce({ messageKey: 'dfWorkbench.etlQuery', messageArgs: [id], message: 'private_diagnostic' })
+    await convert()
+    await flushPromises()
+    expect(api.convertWorkbenchSqlToEtlDraft).toHaveBeenCalledWith({ datasourceId: 8, schemaName: 'Sales', sql })
+    expect(wrapper.text()).toContain('ETL QUERY ' + id)
+    expect(wrapper.text()).not.toContain('private_diagnostic')
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(push).not.toHaveBeenCalled()
+    expect(ElMessage.success).not.toHaveBeenCalled()
+  })
+
+  it('refuses an old server envelope with a transient schema before handing off', async () => {
+    await open()
+    api.convertWorkbenchSqlToEtlDraft.mockResolvedValueOnce({ nodes: [{ kind: 'JDBC_SOURCE', config: { ...config, schemaName: 'Sales' } }] })
+    await convert()
+    await flushPromises()
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(push).not.toHaveBeenCalled()
+    expect(ElMessage.success).not.toHaveBeenCalled()
+  })
+
+  it('removes its pending draft if navigation fails', async () => {
+    await open()
+    wrapper.vm.$.setupState.activeTab.sql = config.querySql
+    api.convertWorkbenchSqlToEtlDraft.mockResolvedValueOnce(draft)
+    push.mockRejectedValueOnce(new Error('failed to navigate'))
+    await convert()
+    await flushPromises()
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(ElMessage.success).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain(zhCN.dfWorkbench.unavailable)
+  })
+
+  it('discards a late response after an edit, then hands off the current qualified query', async () => {
+    await open()
+    let resolveDraft
+    api.convertWorkbenchSqlToEtlDraft.mockReturnValueOnce(new Promise(resolve => { resolveDraft = resolve }))
+    await convert()
+    wrapper.vm.$.setupState.activeTab.sql = config.querySql
+    resolveDraft(draft)
+    await flushPromises()
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(push).not.toHaveBeenCalled()
+    api.convertWorkbenchSqlToEtlDraft.mockResolvedValueOnce({ code: 0, data: draft })
+    await convert()
+    await flushPromises()
+    expect(JSON.parse(sessionStorage.getItem(key))).toEqual(draft)
+    expect(push).toHaveBeenCalledWith('/jobs/new')
+    expect(ElMessage.success).toHaveBeenCalledTimes(1)
   })
 })
 

@@ -27,7 +27,7 @@
       style="margin-bottom: 12px"
     />
 
-    <el-table :data="members" v-loading="loading" stripe size="small">
+    <el-table v-table-scroll="t('project.members.title')" :data="members" v-loading="loading" stripe size="small">
       <el-table-column prop="userId" :label="t('project.members.userId')" width="100" />
       <el-table-column prop="username" :label="t('project.members.username')" min-width="140" />
       <el-table-column :label="t('project.members.role')" width="180">
@@ -56,8 +56,8 @@
       </el-table-column>
     </el-table>
 
-    <el-dialog v-model="dialogVisible" :title="t('project.members.add')" width="420px">
-      <el-form label-width="90px">
+    <el-dialog class="workbench-form-dialog" v-model="dialogVisible" :title="t('project.members.add')" width="420px">
+      <el-form label-position="top">
         <el-form-item :label="t('project.members.userId')">
           <el-input v-model="form.userId" type="number" />
         </el-form-item>
@@ -177,6 +177,7 @@ onMounted(() => { loadMembers() })
 </script>
 
 <style scoped>
-.card-header { display: flex; justify-content: space-between; align-items: center; font-size: 16px; font-weight: 600; }
-.header-actions { display: flex; gap: 8px; }
+.card-header { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; font-size: 16px; font-weight: 600; }
+.header-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.header-actions .el-button + .el-button { margin-left: 0; }
 </style>

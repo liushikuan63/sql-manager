@@ -3,16 +3,17 @@
   功能：配置项列表展示、编辑配置值
 -->
 <template>
-  <div class="system-config">
+  <section class="system-config" aria-labelledby="system-config-title">
+    <header class="workbench-heading config-heading">
+      <h1 id="system-config-title">{{ t('config.title') }}</h1>
+      <div class="config-actions">
+        <button type="button" aria-haspopup="dialog" data-testid="ai-config-model" @click="openAiAssistant('MODEL')">{{ t('dfAi.MODEL') }}</button>
+        <button v-if="userStore.isAdmin" type="button" aria-haspopup="dialog" data-testid="ai-config-policy" @click="openAiAssistant('POLICY')">{{ t('dfAi.POLICY') }}</button>
+      </div>
+    </header>
     <el-card shadow="never">
-      <template #header>
-        <div class="config-heading">
-          <span style="font-size: 16px; font-weight: 600">{{ t('config.title') }}</span>
-          <button type="button" aria-haspopup="dialog" data-testid="ai-config-model" @click="openAiAssistant('MODEL')">{{ t('dfAi.MODEL') }}</button>
-          <button v-if="userStore.isAdmin" type="button" aria-haspopup="dialog" data-testid="ai-config-policy" @click="openAiAssistant('POLICY')">{{ t('dfAi.POLICY') }}</button>
-        </div>
-      </template>
-      <el-table :data="configList" v-loading="loading" stripe>
+      <p class="config-hint">{{ t('config.wizardDefaultsHint') }}</p>
+      <el-table v-table-scroll="t('config.title')" :data="configList" v-loading="loading" stripe>
         <el-table-column prop="configKey" :label="t('config.key')" width="200" />
         <el-table-column :label="t('config.name')" width="180">
           <template #default="{ row }">{{ getConfigLabel(row) }}</template>
@@ -31,7 +32,7 @@
           </template>
         </el-table-column>
         <template #empty>
-          <el-empty v-if="!loadError" :description="t('config.empty')" :image-size="72" />
+          <el-empty v-if="!loading && !loadError" :description="t('config.empty')" :image-size="72" />
         </template>
       </el-table>
       <el-alert
@@ -40,17 +41,17 @@
         show-icon
         :closable="false"
         :title="t('config.loadFailed')"
-        :description="loadError"
         style="margin-top: 12px"
       >
         <template #default>
+          <span class="load-error-detail">{{ loadError }}</span>
           <el-button size="small" type="danger" plain @click="loadData">{{ t('common.reload') }}</el-button>
         </template>
       </el-alert>
     </el-card>
 
-    <el-dialog v-if="userStore.isAdmin" v-model="dialogVisible" :title="t('config.edit')" width="400px">
-      <el-form :model="editForm" label-width="100px">
+    <el-dialog class="workbench-form-dialog" v-if="userStore.isAdmin" v-model="dialogVisible" :title="t('config.edit')" width="400px">
+      <el-form :model="editForm" label-position="top">
         <el-form-item :label="t('config.name')">{{ getConfigLabel(editForm) }}</el-form-item>
         <el-form-item :label="t('config.value')">
           <el-select v-if="editForm.options" v-model="editForm.configValue" style="width: 100%">
@@ -65,7 +66,7 @@
         <el-button type="primary" :loading="submitting" @click="handleSave">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -108,7 +109,7 @@ const parsedOptions = computed(() => {
         }
       }
       return {
-        value: item,
+        value: String(item),
         label: configOptionLabel(editForm.configKey, item, t, te, item)
       }
     })
@@ -141,7 +142,7 @@ async function loadData() {
 /** 打开编辑弹窗：整行回填，含 options 原始 JSON（供 parsedOptions 解析） */
 function openEdit(row) {
   if (!userStore.isAdmin) return
-  Object.assign(editForm, { ...row })
+  Object.assign(editForm, { ...row, configValue: String(row.configValue ?? '') })
   dialogVisible.value = true
 }
 
@@ -165,8 +166,10 @@ onMounted(() => { loadData() })
 
 <style scoped>
 .system-config { padding: 0; }
-.config-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.config-heading span { margin-right: auto; }
+.config-hint { margin: 0 0 12px; color: var(--el-text-color-regular); line-height: 1.6; }
+.config-heading { justify-content: flex-start; gap: 8px; flex-wrap: wrap; }
+.config-heading h1 { margin-right: auto; }
+.config-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .config-heading button {
   border: 1px solid var(--workbench-border); background: var(--workbench-panel); color: var(--workbench-text);
   border-radius: 6px; font: inherit; cursor: pointer; min-height: 36px; padding: 4px 12px;

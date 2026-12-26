@@ -4,7 +4,7 @@ import { createI18n } from 'vue-i18n'
 import ElementPlus, { ElSelect } from 'element-plus'
 import zh from '@/i18n/locales/zh-CN'
 import en from '@/i18n/locales/en-US'
-import { applySchemaDdl, dryRunSchemaDdl, listSchemaBaselines, runSchemaDiff } from '@/api/workbench'
+import { applySchemaDdl, dryRunSchemaDdl, getSchemaDictionary, getSchemaErGraph, listSchemaBaselines, runSchemaDiff } from '@/api/workbench'
 import { getSourceList } from '@/api/datasource'
 import SchemaGovernance from './SchemaGovernance.vue'
 
@@ -12,7 +12,8 @@ const user = vi.hoisted(() => ({ canOperate: true }))
 vi.mock('@/stores/user', () => ({ useUserStore: () => user }))
 vi.mock('@/api/datasource', () => ({ getSourceList: vi.fn() }))
 vi.mock('@/api/workbench', () => ({
-  applySchemaDdl: vi.fn(), dryRunSchemaDdl: vi.fn(), runSchemaDiff: vi.fn(), listSchemaBaselines: vi.fn()
+  applySchemaDdl: vi.fn(), dryRunSchemaDdl: vi.fn(), runSchemaDiff: vi.fn(), listSchemaBaselines: vi.fn(),
+  getSchemaDictionary: vi.fn(), getSchemaErGraph: vi.fn()
 }))
 
 let wrapper
@@ -63,6 +64,122 @@ afterEach(() => {
 })
 
 describe('schema catalog visibility', () => {
+  it('reuses the namespace resolved by the comparison when inspecting and applying DDL', async () => {
+    await open('zh-CN')
+    const plan = { ...diff(0), targetSchema: 'resolved' }
+    await compare(plan)
+    dryRunSchemaDdl.mockResolvedValueOnce({ statements: plan.ddlStatements, destructive: false, confirmToken: 'preview' })
+    await wrapper.get(dryRun).trigger('click')
+    await flushPromises()
+    expect(dryRunSchemaDdl).toHaveBeenCalledWith(expect.objectContaining({ schemaName: 'resolved' }))
+    await wrapper.get(apply).trigger('click')
+    await flushPromises()
+    expect(applySchemaDdl).toHaveBeenCalledWith(expect.objectContaining({ schemaName: 'resolved' }))
+  })
+
+  it('separates review-only suggestions from executable statements and clears stale counts', async () => {
+    await open('zh-CN')
+    const review = '[data-testid="schema-review-only"]'
+    const preview = '-- REVIEW BEFORE EXECUTE: ALTER TABLE orders DROP COLUMN price;'
+    await compare({ ...diff(0), combinedDdl: preview, reviewOnlyCount: 2, ddlStatements: [] })
+    expect(wrapper.get(review).text()).toContain('2')
+    expect(wrapper.find(dryRun).exists()).toBe(false)
+    await compare({ ...diff(0), combinedDdl: preview + '\n' + alter, reviewOnlyCount: 1 })
+    expect(wrapper.get(review).text()).toContain('1')
+    dryRunSchemaDdl.mockResolvedValueOnce({ statements: [alter], destructive: false, confirmToken: 'preview' })
+    await wrapper.get(dryRun).trigger('click')
+    await flushPromises()
+    expect(dryRunSchemaDdl).toHaveBeenCalledWith(expect.objectContaining({ statements: [alter] }))
+    await compare({ ...diff(0), reviewOnlyCount: 0 })
+    expect(wrapper.find(review).exists()).toBe(false)
+    await compare(diff(0))
+    expect(wrapper.find(review).exists()).toBe(false)
+  })
+
+  it('clears dictionary downloads when switching source and discards slow responses from another schema', async () => {
+    await open('zh-CN')
+    const dictionary = wrapper.get('#pane-dictionary')
+    const source = dictionary.getComponent(ElSelect)
+    source.vm.$emit('update:modelValue', 1)
+    getSchemaDictionary.mockResolvedValueOnce({ markdown: 'dictionary A' })
+    await dictionary.get('button').trigger('click')
+    await flushPromises()
+    expect(dictionary.text()).toContain('dictionary A')
+    expect(dictionary.text()).toContain(zh.schemaGov.downloadMd)
+    source.vm.$emit('update:modelValue', 2)
+    await flushPromises()
+    expect(dictionary.text()).not.toContain('dictionary A')
+    expect(dictionary.text()).not.toContain(zh.schemaGov.downloadMd)
+    let finish
+    getSchemaDictionary.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await dictionary.get('button').trigger('click')
+    await dictionary.get('input[placeholder="' + zh.schemaGov.sourceSchema + '"]').setValue('other')
+    getSchemaDictionary.mockResolvedValueOnce({ markdown: 'current' })
+    await dictionary.get('button').trigger('click')
+    await flushPromises()
+    finish({ markdown: 'obsolete' })
+    await flushPromises()
+    expect(dictionary.text()).toContain('current')
+    expect(dictionary.text()).not.toContain('obsolete')
+  })
+
+  it('keeps full foreign key names available outside the fixed gaps between ER tables', async () => {
+    await open('en-US')
+    const er = wrapper.get('#pane-er')
+    er.getComponent(ElSelect).vm.$emit('update:modelValue', 1)
+    const edge = { id: 'fk_1', source: 'orders', target: 'customers', label: 'billing_customer_identifier -> customer_id' }
+    getSchemaErGraph.mockResolvedValueOnce({ nodes: [{ id: 'orders' }, { id: 'customers' }], edges: [edge], omittedRelationCount: 3 })
+    await er.get('button').trigger('click')
+    await flushPromises()
+    expect(er.get('[data-testid="schema-er-omitted"]').text()).toContain('3')
+    const relation = er.get('.er-relations li').text()
+    expect(relation).toContain('orders → customers')
+    expect(relation).toContain(edge.label)
+    const flow = er.getComponent({ name: 'VueFlow' })
+    expect(flow.props('fitViewOnInit')).toBe(true)
+    // Four table columns, 320px apart, inside the 249px mobile canvas.
+    expect(flow.props('minZoom')).toBeLessThanOrEqual(249 / (3 * 320 + 244))
+    const rendered = flow.props('edges')[0]
+    expect(rendered).toMatchObject({ id: 'fk_1', source: 'orders', target: 'customers', label: '1' })
+    expect(rendered.ariaLabel).toContain(edge.label)
+    er.getComponent(ElSelect).vm.$emit('update:modelValue', 2)
+    await flushPromises()
+    expect(er.find('.er-relations').exists()).toBe(false)
+    expect(er.find('[data-testid="schema-er-omitted"]').exists()).toBe(false)
+  })
+
+  it('shows an empty result instead of an unresponsive canvas when the schema has no tables', async () => {
+    await open('en-US')
+    const er = wrapper.get('#pane-er')
+    er.getComponent(ElSelect).vm.$emit('update:modelValue', 1)
+    getSchemaErGraph.mockResolvedValueOnce({ nodes: [], edges: [] })
+    await er.get('button').trigger('click')
+    await flushPromises()
+    expect(er.find('.er-canvas-wrap').exists()).toBe(false)
+    expect(er.get('.el-empty').text()).toContain(en.schemaGov.noErTables)
+  })
+
+  it('clears the ER graph on schema edits and ignores an older source after switching back', async () => {
+    await open('zh-CN')
+    const er = wrapper.get('#pane-er')
+    const source = er.getComponent(ElSelect)
+    source.vm.$emit('update:modelValue', 1)
+    getSchemaErGraph.mockResolvedValueOnce({ nodes: [{ id: 'orders' }], edges: [] })
+    await er.get('button').trigger('click')
+    await flushPromises()
+    expect(er.find('.er-canvas-wrap').exists()).toBe(true)
+    await er.get('input[placeholder="' + zh.schemaGov.sourceSchema + '"]').setValue('other')
+    expect(er.find('.er-canvas-wrap').exists()).toBe(false)
+    let finish
+    getSchemaErGraph.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await er.get('button').trigger('click')
+    source.vm.$emit('update:modelValue', 2)
+    source.vm.$emit('update:modelValue', 1)
+    finish({ nodes: [{ id: 'outdated' }], edges: [] })
+    await flushPromises()
+    expect(er.find('.er-canvas-wrap').exists()).toBe(false)
+  })
+
   it('shows read-only baselines without requesting the restricted source catalog', async () => {
     user.canOperate = false
     listSchemaBaselines.mockResolvedValue([{ id: 'baseline-one', schemaName: 'orders' }])

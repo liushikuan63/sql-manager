@@ -205,7 +205,8 @@
               <span v-if="loading" role="status">{{ t('dfDagLinks.loading') }}</span>
             </div>
             <p v-if="error" class="dag-error" role="alert" data-testid="dag-meta-error">{{ error }}</p>
-            <div v-if="columns.length" class="dag-chips dag-columns" data-testid="dag-meta-columns">
+            <div v-if="columns.length" class="dag-chips dag-columns" data-testid="dag-meta-columns"
+              role="region" :aria-label="t('dfDagLinks.columns')" tabindex="0">
               <span v-for="column in columns" :key="column.name">{{ column.name }} <small>{{ column.type }}</small></span>
             </div>
             <p v-else-if="!loading && !error" class="dag-hint">{{ t('dfDagLinks.manual') }}</p>
@@ -274,7 +275,8 @@
             </template>
           </DagNodeConfigForm>
         </template>
-        <div v-if="mergeKinds.includes(selectedNode.kind)" class="dag-field-lists" data-testid="dag-input-fields">
+        <div v-if="mergeKinds.includes(selectedNode.kind)" class="dag-field-lists" data-testid="dag-input-fields"
+          role="region" :aria-label="t('jobs.chain.inputFields')" tabindex="0">
           <div v-for="edge in incoming" :key="edge.id" class="dag-field-row">
             <strong>{{ edge.targetPort }} · {{ edge.source }}</strong>
             <span>{{ fieldInfo.inputs[edge.targetPort]?.join(' · ') || t('dfDagLinks.unknown') }}</span>
@@ -284,7 +286,8 @@
           </datalist>
           <datalist :id="fieldList('as')"><option v-for="name in fieldInfo.targets" :key="name" :value="name" /></datalist>
         </div>
-        <div v-if="fieldInfo.output.length && !jdbcNode" class="dag-field-row" data-testid="dag-output-fields">
+        <div v-if="fieldInfo.output.length && !jdbcNode" class="dag-field-row dag-output-fields" data-testid="dag-output-fields"
+          role="region" :aria-label="t('dfDagLinks.output')" tabindex="0">
           <strong>{{ t('dfDagLinks.output') }}</strong><span>{{ fieldInfo.output.join(' · ') }}</span>
         </div>
         <p v-if="Object.keys(parseErrors).some(key => key.startsWith(`${selectedNode.id}:`))" :id="jsonErrorId" class="dag-error" role="alert">{{ t('jobs.dag.invalidJson') }}</p>
@@ -320,7 +323,7 @@
 <script setup>
 import { computed, getCurrentInstance, nextTick, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { cloneJson, fileDagExtendedTransforms, fileDagNodeKinds, fileDagOrder, isAnyDagSink, isAnyDagSource, isWorkflowV7Dag, joinTypes, lookupMissingActions, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
+import { cloneJson, fileDagExtendedTransforms, fileDagNodeKinds, fileDagOrder, isAnyDagSink, isAnyDagSource, isWorkflowV7Dag, joinTypes, lookupMissingActions, outboundSinkKinds, parseFileDagJson, sourceFormats, validFileDagConfig } from './flowDefinition'
 import { dagAction, edgeIssue, freeInputs, inputPorts, mergeKinds, nextId, outputPorts } from './dagActions'
 import { dagFields } from './dagFields'
 import { useDagMetadata } from './useDagMetadata'
@@ -651,7 +654,12 @@ const issues = computed(() => {
 const topologyValid = computed(() => fileDagOrder(props.definition) !== null)
 const pendingInput = computed(() => Object.keys(parseErrors).length > 0 || numberErrors.value.size > 0)
 const editorValid = computed(() => topologyValid.value && !pendingInput.value)
-const publishValid = computed(() => editorValid.value && !openRoutes.value.size)
+// fileDagOrder also accepts historical sink limits and incomplete HTTP source drafts.
+const publishValid = computed(() => editorValid.value && !openRoutes.value.size
+  && props.definition.nodes.every(node => {
+    if (node.kind === 'HTTP_SOURCE' || outboundSinkKinds.includes(node.kind)) return validFileDagConfig(node.kind, node.config, true)
+    return true
+  }))
 // Observe accepted graph changes, including parent-side uploads. A save that
 // echoes the same graph is not an edit and must not erase the undo branch.
 watch(() => props.definition, definition => {
@@ -881,12 +889,12 @@ function replaceConfig(id, config) {
 </script>
 
 <style scoped>
-.file-dag-editor { --dag-cyan: var(--workbench-accent, #5c46d8); --dag-blue: var(--el-color-primary-dark-2, #4330aa); min-width: 0; border-color: var(--workbench-border, var(--el-border-color)); border-radius: 6px; box-shadow: none; }
+.file-dag-editor { min-width: 0; overflow-wrap: anywhere; }
 .file-dag-editor :deep(.el-card__header) { padding: 8px 12px; background: var(--workbench-panel-muted, var(--el-fill-color-light)); }
 .file-dag-editor :deep(.el-card__body) { padding: 8px 12px 12px; }
 h2 { margin: 0; font-size: var(--workbench-font-section, 18px); color: var(--workbench-text, var(--el-text-color-primary)); overflow-wrap: anywhere; }
-.dag-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 16px; }
-.dag-history { display: flex; margin-inline-start: auto; flex-wrap: wrap; gap: 6px; }
+.dag-heading { display: flex; align-items: center; flex-wrap: wrap; gap: var(--workbench-space-1) var(--workbench-space-2); }
+.dag-history { display: flex; margin-inline-start: auto; flex-wrap: wrap; gap: var(--workbench-space-1); }
 .dag-history :deep(.el-button + .el-button) { margin-left: 0; }
 .dag-hint { color: var(--workbench-text-muted, var(--el-text-color-secondary)); font-size: 13px; line-height: 1.65; margin: 10px 0; overflow-wrap: anywhere; }
 .dag-error { color: var(--el-color-danger); font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
@@ -894,7 +902,7 @@ h2 { margin: 0; font-size: var(--workbench-font-section, 18px); color: var(--wor
 .dag-counts div { display: flex; align-items: baseline; gap: 5px; }
 .dag-counts dt, .dag-counts dd span, .dag-keyboard-hint { color: var(--workbench-text-muted, var(--el-text-color-secondary)); font-weight: 400; font-size: 12px; }
 .dag-counts dd { margin: 0; color: var(--workbench-text, var(--el-text-color-primary)); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.dag-status { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; font-weight: 500; color: var(--dag-cyan); }
+.dag-status { display: flex; align-items: center; gap: 8px; margin: 0; font-size: 13px; font-weight: 500; color: var(--workbench-accent); }
 .dag-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex-shrink: 0; }
 .dag-status.invalid { color: var(--el-color-danger); }
 .dag-workspace { display: grid; width: 100%; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: 8px; }
@@ -907,30 +915,41 @@ h2 { margin: 0; font-size: var(--workbench-font-section, 18px); color: var(--wor
 .dag-neighbors { font-size: 13px; color: var(--workbench-text-regular, var(--el-text-color-regular)); }
 .dag-keyboard-hint { margin-inline-start: auto; line-height: 1.5; }
 .dag-chips, .dag-issues { display: flex; align-items: center; flex-wrap: wrap; min-width: 0; gap: 6px; overflow-wrap: anywhere; }
-.dag-chip, .dag-command { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 34px; padding: 6px 10px; border: 1px solid var(--workbench-border, var(--el-border-color)); border-radius: 5px; background: var(--workbench-panel, var(--el-bg-color)); color: var(--dag-blue); cursor: pointer; font: inherit; font-size: 13px; font-weight: 500; line-height: 1.4; text-align: start; overflow-wrap: anywhere; }
+.dag-chip, .dag-command { box-sizing: border-box; min-width: 0; max-width: 100%; min-height: 34px; padding: 6px 10px; border: 1px solid var(--workbench-border, var(--el-border-color)); border-radius: 5px; background: var(--workbench-panel, var(--el-bg-color)); color: var(--workbench-accent); cursor: pointer; font: inherit; font-size: 13px; font-weight: 500; line-height: 1.4; text-align: start; overflow-wrap: anywhere; }
 .dag-command { min-height: 38px; padding-inline: 12px; color: var(--workbench-text, var(--el-text-color-primary)); }
-.dag-command[aria-expanded="true"], .dag-chip:hover:not(:disabled), .dag-command:hover:not(:disabled) { border-color: var(--dag-cyan); background: var(--workbench-accent-soft, var(--el-color-primary-light-9)); color: var(--dag-blue); }
-.dag-apply { color: var(--el-color-white); background: var(--el-color-primary); border-color: var(--el-color-primary); }
+.dag-command[aria-expanded="true"], .dag-chip:hover:not(:disabled), .dag-command:not(.dag-apply):hover:not(:disabled) { border-color: var(--workbench-accent); background: var(--workbench-accent-soft, var(--el-color-primary-light-9)); color: var(--workbench-accent); }
+.dag-apply { color: var(--workbench-on-accent); background: var(--workbench-accent); border-color: var(--workbench-accent); font-weight: 600; }
+.dag-apply:hover:enabled { box-shadow: 0 0 0 3px var(--workbench-accent-soft); }
 .dag-command:disabled, .dag-chip:disabled { color: var(--el-disabled-text-color); background: var(--el-disabled-bg-color); border-color: var(--el-disabled-border-color); cursor: not-allowed; }
-.dag-command:focus-visible, .dag-chip:focus-visible, summary:focus-visible { outline: 2px solid var(--dag-cyan); outline-offset: 2px; }
-.dag-command-body { margin-top: 8px; padding: 4px 12px; border-inline-start: 3px solid var(--dag-cyan); background: var(--workbench-panel-muted, var(--el-fill-color-light)); }
+.dag-command:focus-visible, .dag-chip:focus-visible, summary:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.dag-command-body { margin-top: 8px; padding: 4px 12px; border-inline-start: 3px solid var(--workbench-accent); background: var(--workbench-panel-muted, var(--el-fill-color-light)); }
 .dag-issues, .dag-caution { margin-block: 10px; font-size: 13px; color: var(--workbench-text-regular, var(--el-text-color-regular)); line-height: 1.6; }
 .dag-review, .dag-issues .dag-chip, .dag-caution { border: 1px solid var(--el-color-warning-light-5); background: var(--el-color-warning-light-9); color: var(--workbench-text, var(--el-text-color-primary)); }
 .dag-caution { padding: 8px 12px; border-radius: 5px; overflow-wrap: anywhere; }
 .dag-library { margin-top: 12px; color: var(--workbench-text-regular, var(--el-text-color-regular)); font-size: 13px; }
-summary { cursor: pointer; overflow-wrap: anywhere; }
+summary { padding-block: 6px; cursor: pointer; overflow-wrap: anywhere; }
+summary:hover { text-decoration: underline; text-underline-offset: 3px; }
 .dag-meta, .dag-field-lists { margin-top: 14px; font-size: 13px; line-height: 1.6; }
-.dag-columns, .dag-field-lists { max-height: 220px; overflow: auto; }
+.dag-columns, .dag-field-lists, .dag-output-fields { max-height: min(35dvh, 220px); overflow: auto; }
+.dag-columns { margin-top: var(--workbench-space-1); }
 .dag-columns > span { padding: 4px 8px; background: var(--workbench-panel, var(--el-bg-color)); border: 1px solid var(--workbench-border, var(--el-border-color)); border-radius: 4px; }
 .dag-columns small { color: var(--workbench-text-regular, var(--el-text-color-regular)); }
 .dag-field-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; padding-block: 8px; margin-top: 6px; border-top: 1px solid var(--workbench-border, var(--el-border-color)); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .dag-field-row span { flex: 1 1 220px; }
-.dag-issues:focus, .dag-history :deep(button:focus-visible) { outline: 2px solid var(--dag-blue); outline-offset: 3px; }
-.dag-controls { border: 0; padding: 0; margin: 0; min-width: 0; }
-.dag-controls legend { font-weight: 600; margin-bottom: 8px; }
+.dag-issues:focus, .dag-history :deep(button:focus-visible) { outline: 2px solid var(--workbench-focus); outline-offset: 3px; }
+.dag-controls { border: 0; padding: 0; margin: 0; min-width: 0; overflow-wrap: anywhere; }
+
 .dag-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; margin: 12px 0; }
 .dag-toolbar > label { flex: 1 1 200px; }
-.dag-toolbar :deep(.el-button) { max-width: 100%; height: auto; min-height: 34px; white-space: normal; overflow-wrap: anywhere; }
+:is(.dag-toolbar, .dag-history, .dag-block, .dag-edge, .dag-remove) :deep(.el-button) {
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 36px;
+  white-space: normal;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
 .dag-remove { display: flex; justify-content: flex-end; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--workbench-border, var(--el-border-color-lighter)); }
 .dag-remove :deep(button:not(:disabled)) { color: var(--el-color-danger); }
 .dag-input-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 16px; }
@@ -945,23 +964,23 @@ summary { cursor: pointer; overflow-wrap: anywhere; }
 .dag-limits summary, .dag-connections summary, .dag-help summary { cursor: pointer; color: var(--workbench-text-regular); font-size: 13px; }
 .dag-limits .dag-input-grid { margin-top: 12px; }
 label { display: flex; flex-direction: column; gap: 6px; color: var(--workbench-text-regular, var(--el-text-color-regular)); font-size: 14px; min-width: 0; }
-input, select, textarea { box-sizing: border-box; width: 100%; min-height: 38px; padding: 8px 10px; border: 1px solid var(--workbench-control-border, var(--el-border-color)); border-radius: 4px; color: var(--workbench-text, var(--el-text-color-primary)); background: var(--workbench-panel, var(--el-fill-color-blank)); font: inherit; }
+input, select, textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 38px; padding: 8px 10px; border: 1px solid var(--workbench-control-border, var(--el-border-color)); border-radius: 4px; color: var(--workbench-text, var(--el-text-color-primary)); background: var(--workbench-panel, var(--el-fill-color-blank)); font: inherit; }
 textarea { font-family: var(--workbench-font-mono, monospace); resize: vertical; line-height: 1.6; tab-size: 2; }
-input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--dag-cyan); outline-offset: 2px; }
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
 [aria-invalid="true"] { border-color: var(--el-color-danger); }
 fieldset:disabled input, fieldset:disabled select, fieldset:disabled textarea { background: var(--el-disabled-bg-color); cursor: not-allowed; }
 .dag-edges { list-style: none; padding: 0; margin: 0; display: grid; gap: 0; }
 .dag-edge { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr)); gap: 12px; align-items: end; padding: 16px 0; border-top: 1px solid var(--workbench-border, var(--el-border-color-lighter)); }
 .dag-edge code { align-self: center; overflow-wrap: anywhere; font-size: 12px; }
-:global(html.dark) .file-dag-editor { --dag-cyan: var(--workbench-accent, #b6a7ff); --dag-blue: var(--el-color-primary-dark-2, #d3caff); }
+
 .dag-tools { display: contents; }
 .dag-toggle-tools { display: none; }
 @media (max-width: 1024px) {
   .dag-toggle-tools { display: block; }
-  .dag-tools { display: flex; flex-wrap: wrap; gap: 6px; width: 100%; }
+  .dag-tools { display: flex; flex-wrap: wrap; gap: var(--workbench-space-1); width: 100%; }
   .dag-tools:not(.expanded) { display: none; }
-  .dag-quick > .dag-chips { gap: 5px; }
-  .dag-quick .dag-picker { flex: 1 1 0; max-width: none; }
+  .dag-quick > .dag-chips { gap: var(--workbench-space-1); }
+  .dag-quick .dag-picker { flex: 1 1 160px; max-width: none; }
   .dag-quick .dag-command { padding-inline: 6px; }
   .dag-heading { gap: 5px 10px; }
   .dag-heading h2 { font-size: 14px; }
@@ -973,14 +992,15 @@ fieldset:disabled input, fieldset:disabled select, fieldset:disabled textarea { 
 @media (max-width: 720px) {
   .file-dag-editor :deep(.el-card__body), .file-dag-editor :deep(.el-card__header) { padding: 8px; }
   .dag-heading { gap: 6px 10px; }
-  .dag-counts { gap: 4px 10px; }
-  .dag-picker { max-width: none; }
   .dag-picker select { min-height: 44px; }
   .dag-keyboard-hint { margin-inline-start: 0; }
   .dag-row { grid-template-columns: minmax(0, 1fr); }
-  .dag-heading h2, .dag-counts dd span { display: none; }
-  .dag-command { min-height: 44px; padding-inline: 8px; }
-  .dag-quick .dag-picker { min-width: 60px; }
+  .dag-heading h2 { flex-basis: 100%; }
+  .dag-command { min-height: 44px; }
+  .dag-quick .dag-picker { flex-basis: 100%; }
+  .dag-quick > .dag-chips > .dag-command { flex-grow: 1; text-align: center; }
+  .dag-tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 132px), 1fr)); }
+  .dag-chip { min-height: 40px; }
   .dag-apply { text-align: center; }
   .dag-command-body .dag-apply { width: 100%; }
   .dag-edge { grid-template-columns: minmax(0, 1fr); }

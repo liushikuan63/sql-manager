@@ -112,6 +112,37 @@ describe('flowTemplates', () => {
     expect(JSON.stringify(payload)).not.toContain('capability')
   })
 
+  it('uses a change sequence for the watermark and the original order key for UPSERT', () => {
+    const draft = buildFlowTemplate('jdbc-upsert-watermark', identityT)
+    draft.source.dataSourceId = 1
+    draft.sink.dataSourceId = 2
+    const saved = draftPayload(draft)
+    const [source, map, sink] = saved.definition.nodes
+    expect(source.config).toMatchObject({ table: 'order_changes', watermarkMode: 'APPEND_ONLY', watermarkColumns: ['change_seq'] })
+    expect(map.config.mappings).toEqual([
+      { source: 'order_id', target: 'order_id' },
+      { source: 'status', target: 'status' },
+      { source: 'updated_at', target: 'updated_at' }
+    ])
+    expect(sink.config).toMatchObject({ table: 'dwd_orders', writeMode: 'UPSERT' })
+    expect(draftPayload(readDraft(saved)).definition).toEqual(saved.definition)
+  })
+
+  it('filters the current delete batch before projecting the unchanged key', () => {
+    const draft = buildFlowTemplate('jdbc-delete-marked', identityT)
+    draft.source.dataSourceId = 1
+    draft.sink.dataSourceId = 2
+    const saved = draftPayload(draft)
+    const [source, filter, map, sink] = saved.definition.nodes
+    expect(source.config).toMatchObject({ table: 'customer_delete_batch', deleteFlagColumn: 'is_deleted' })
+    expect(source.config).not.toHaveProperty('watermarkMode')
+    expect(source.config).not.toHaveProperty('watermarkColumns')
+    expect(filter).toMatchObject({ kind: 'FILTER', config: { predicate: { op: 'EQ', field: 'is_deleted', value: true } } })
+    expect(map.config.mappings).toEqual([{ source: 'id', target: 'id' }])
+    expect(sink.config).toMatchObject({ table: 'dim_customers', writeMode: 'DELETE_MARKED' })
+    expect(draftPayload(readDraft(saved)).definition).toEqual(saved.definition)
+  })
+
   it('builds valid drafts serializable by draftPayload for every template', () => {
     for (const item of listFlowTemplates(identityT)) {
       const draft = buildFlowTemplate(item.id, identityT)

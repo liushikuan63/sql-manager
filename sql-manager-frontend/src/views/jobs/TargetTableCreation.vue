@@ -25,7 +25,7 @@
       </div>
       <template v-if="actions?.canOperate">
         <p v-if="!actions.ready && !status?.pending">{{ t(actions.environmentCode ? 'dfTableCreation.saveFirst' : 'dfTableCreation.needEnvironment') }}</p>
-        <button type="button" data-testid="table-preview" :disabled="!canPreview" @click="preview">
+        <button type="button" data-testid="table-preview" :aria-busy="!!status?.pending" :disabled="!canPreview" @click="preview">
           {{ t(status?.pending ? 'dfTableCreation.pending' : 'dfTableCreation.preview') }}
         </button>
         <p v-if="status?.error" role="alert" class="warning" data-testid="table-error">{{ status.error }}</p>
@@ -34,12 +34,14 @@
           <strong>{{ actions.environmentCode }} · {{ plan.dialect }} · {{ target }}</strong>
           <p>{{ t('dfTableCreation.keys') }}: <code>{{ plan.primaryKeys.join(', ') }}</code></p>
           <p v-if="plan.exists" role="status" data-testid="table-exists">{{ t('dfTableCreation.exists') }}</p>
-          <pre v-if="plan.ddl" data-testid="table-ddl" tabindex="0">{{ plan.ddl }}</pre>
+          <pre v-if="plan.ddl" data-testid="table-ddl" role="region" tabindex="0" :aria-label="t('dfTableCreation.preview')">{{ plan.ddl }}</pre>
           <details>
             <summary>{{ t('dfTableCreation.columns', { count: plan.columns.length }) }}</summary>
-            <ul><li v-for="column in plan.columns" :key="column.name">
-              <code>{{ column.name }} · {{ column.type }}</code> · {{ t(column.nullable ? 'jobs.file.nullableYes' : 'jobs.file.nullableNo') }}
-            </li></ul>
+            <ul tabindex="0" :aria-label="t('dfTableCreation.columns', { count: plan.columns.length })">
+              <li v-for="column in plan.columns" :key="column.name">
+                <code>{{ column.name }} · {{ column.type }}</code> · {{ t(column.nullable ? 'jobs.file.nullableYes' : 'jobs.file.nullableNo') }}
+              </li>
+            </ul>
           </details>
           <template v-if="!plan.exists && mode === 'BEFORE_PUBLISH'">
             <label class="ack"><input v-model="acknowledged" type="checkbox" data-testid="table-ack" :disabled="!canPreview">
@@ -105,21 +107,73 @@ function preview() {
 </script>
 
 <style scoped>
-.creation { display: grid; justify-items: start; gap: 8px; min-width: 0; margin-block: 14px; padding: 14px; border: 1px solid var(--workbench-border, var(--el-border-color)); border-radius: 6px; color: var(--workbench-text-regular, var(--el-text-color-regular)); font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.creation {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: var(--workbench-space-1);
+  min-width: 0;
+  margin-block: var(--workbench-space-2);
+  padding: var(--workbench-space-2);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel-muted);
+  color: var(--workbench-text-regular);
+  font-size: var(--workbench-font-body);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
 .creation > *, .plan > * { min-width: 0; max-width: 100%; }
 .field, .plan { display: grid; gap: 6px; width: 100%; grid-template-columns: minmax(0, 1fr); }
-.field, .plan strong { color: var(--workbench-text, var(--el-text-color-primary)); font-weight: 500; }
-.field select, .field input, button { box-sizing: border-box; min-height: 34px; max-width: 100%; min-width: 0; padding: 5px 10px; border: 1px solid var(--el-border-color); border-radius: 5px; background: var(--el-bg-color); color: inherit; font: inherit; font-weight: 400; }
-button, summary { width: fit-content; cursor: pointer; overflow-wrap: anywhere; }
-button { color: var(--el-color-primary-dark-2); }
-button:enabled:hover { border-color: var(--el-color-primary); }
-button[aria-pressed=true], .confirm { background: var(--workbench-accent, var(--el-color-primary)); color: white; }
+.field, .plan strong { color: var(--workbench-text); font-weight: 600; }
+.plan { gap: var(--workbench-space-1); padding-top: 12px; border-top: 1px solid var(--workbench-border); }
+.field select, .field input, button {
+  min-height: 36px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: var(--el-border-radius-base);
+  background: var(--workbench-panel);
+  color: inherit;
+  font: inherit;
+  font-weight: 400;
+}
+.field select { text-overflow: ellipsis; }
+.field input[aria-invalid=true] { border-color: var(--el-color-danger); }
+button, summary { width: fit-content; max-width: 100%; cursor: pointer; overflow-wrap: anywhere; }
+summary { padding-block: 6px; font-weight: 500; }
+summary:hover { text-decoration: underline; text-underline-offset: 3px; }
+button { color: var(--workbench-accent); font-weight: 500; }
+button:enabled:hover { border-color: var(--workbench-accent); box-shadow: 0 0 0 2px var(--workbench-accent-soft); }
+button[aria-pressed=true], .confirm {
+  border-color: var(--workbench-accent);
+  background: var(--workbench-accent);
+  color: var(--workbench-on-accent);
+  font-weight: 600;
+}
 :disabled { opacity: .65; cursor: not-allowed; }
-:focus-visible { outline: 2px solid var(--workbench-accent, var(--el-color-primary)); outline-offset: 2px; }
-.choices { display: flex; flex-wrap: wrap; gap: 6px; max-height: 10rem; overflow-y: auto; padding: 4px; }
-.ack { display: flex; align-items: baseline; gap: 6px; margin-block: 6px; }
-.ack input { flex: none; margin: 0; }
+:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.choices { display: flex; flex-wrap: wrap; gap: var(--workbench-space-1); max-height: 10rem; overflow-y: auto; padding: 4px; scroll-padding: 4px; }
+.ack { display: flex; align-items: flex-start; gap: var(--workbench-space-1); margin-block: 4px; cursor: pointer; }
+.ack input { flex: none; width: 1rem; height: 1rem; margin: 3px 0 0; accent-color: var(--workbench-accent); }
 p, pre, ul { margin: 0; font-size: 13px; }
-.warning { color: var(--el-color-danger-dark-2); }
-pre { max-height: 16rem; padding: 10px; overflow: auto; white-space: pre-wrap; background: var(--workbench-panel-muted, var(--el-fill-color-light)); border-radius: 4px; }
+.warning { color: var(--el-color-danger); }
+code, pre { font-family: var(--workbench-font-mono, monospace); }
+pre, ul {
+  max-height: min(36dvh, 16rem);
+  overflow: auto;
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--el-border-radius-base);
+  background: var(--workbench-panel);
+  color: var(--workbench-text);
+}
+pre { padding: 12px; white-space: pre-wrap; tab-size: 2; }
+ul { padding-inline-start: 2rem; }
+li { padding: 6px 8px; }
+li + li { border-top: 1px solid var(--workbench-border); }
+@media (max-width: 480px) {
+  .creation { padding: var(--workbench-space-1); }
+  .creation > button, .confirm { width: 100%; }
+}
 </style>

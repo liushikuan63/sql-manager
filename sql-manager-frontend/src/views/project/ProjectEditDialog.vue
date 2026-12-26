@@ -5,25 +5,42 @@
 -->
 <template>
   <el-dialog
+    class="workbench-form-dialog"
     :model-value="modelValue"
     :title="t('project.edit')"
     width="min(560px, 94vw)"
     :close-on-click-modal="false"
+    :close-on-press-escape="!saving"
+    :show-close="!saving"
     @update:model-value="$emit('update:modelValue', $event)"
     @open="initForm"
   >
-    <el-form :model="form" label-width="90px">
+    <el-form class="project-edit-form" :model="form" :disabled="saving" label-position="top" @submit.prevent>
       <el-form-item :label="t('project.name')" required>
-        <el-input v-model="form.name" maxlength="100" :placeholder="t('project.namePlaceholder')" />
+        <el-input v-model="form.name" :aria-invalid="nameRequired || undefined"
+          :aria-describedby="nameRequired ? 'edit-project-error' : undefined" @input="nameRequired = false"
+          maxlength="100" show-word-limit :placeholder="t('project.namePlaceholder')" />
       </el-form-item>
       <el-form-item :label="t('project.tableStrategy')">
-        <el-radio-group v-model="form.createTableStrategy">
+        <el-radio-group v-model="form.createTableStrategy" class="strategy-options" :aria-label="t('project.tableStrategy')">
           <el-radio v-for="opt in createTableStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">{{ createTableStrategyHint }}</div>
+        <el-alert
+          v-if="form.createTableStrategy === 2"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="t('project.overwriteWarning')"
+        />
       </el-form-item>
       <el-form-item :label="t('project.conflictStrategy')">
-        <el-radio-group v-model="form.conflictStrategy" :disabled="form.createTableStrategy !== 1">
+        <el-radio-group
+          v-model="form.conflictStrategy"
+          class="strategy-options conflict-options"
+          :aria-label="t('project.conflictStrategy')"
+          :disabled="form.createTableStrategy !== 1"
+        >
           <el-radio v-for="opt in conflictStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
         </el-radio-group>
         <div class="strategy-hint">
@@ -36,17 +53,14 @@
         <el-input v-model="form.description" type="textarea" :rows="3" :placeholder="t('project.descriptionPlaceholder')" />
       </el-form-item>
     </el-form>
-    <el-alert
-      v-if="form.createTableStrategy === 2"
-      type="warning"
-      :closable="false"
-      show-icon
-      :title="t('project.overwriteWarning')"
-      style="margin-bottom: 8px"
-    />
     <template #footer>
-      <el-button @click="$emit('update:modelValue', false)">{{ t('common.cancel') }}</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">{{ t('common.save') }}</el-button>
+      <div v-if="nameRequired || saveError" id="edit-project-error" class="edit-error" role="alert">
+        <span>{{ nameRequired ? t('project.updateNameRequired') : saveError }}</span>
+      </div>
+      <div class="edit-actions">
+        <el-button :disabled="saving" @click="$emit('update:modelValue', false)">{{ t('common.cancel') }}</el-button>
+        <el-button type="primary" :loading="saving" @click="submit">{{ t('common.save') }}</el-button>
+      </div>
     </template>
   </el-dialog>
 </template>
@@ -72,6 +86,8 @@ const createTableStrategyOptions = computed(() => getCreateTableStrategyOptions(
 const conflictStrategyOptions = computed(() => getConflictStrategyOptions(t))
 
 const saving = ref(false)
+const nameRequired = ref(false)
+const saveError = ref('')
 const editingId = ref(null)
 const form = reactive({
   name: '',
@@ -82,6 +98,8 @@ const form = reactive({
 
 /** 打开弹窗时用当前项目数据回填（建表策略 NULL 时默认按自动建表展示） */
 function initForm() {
+  nameRequired.value = false
+  saveError.value = ''
   editingId.value = props.project?.id ?? null
   if (editingId.value == null) return
   form.name = props.project.name || ''
@@ -101,30 +119,27 @@ const createTableStrategyHint = computed(() => {
   return map[form.createTableStrategy] ? t(map[form.createTableStrategy]) : ''
 })
 
-/**
- * 提交修改：名称空校验 → 调 updateProject → 触发 saved 事件刷新父页
- * saving 防重复点击；错误提示由 request.js 统一弹出（此处仅提取文案补充上下文）
- */
+// 表单错误留在操作区，避免窄屏全局消息覆盖标题和关闭按钮。
 async function submit() {
-  if (saving.value || !props.modelValue || editingId.value == null || props.project?.id !== editingId.value) return
-  if (!form.name.trim()) {
-    ElMessage.warning(t('project.updateNameRequired'))
-    return
-  }
+  const id = editingId.value
+  if (saving.value || !props.modelValue || id == null || props.project?.id !== id) return
+  saveError.value = ''
+  nameRequired.value = !form.name.trim()
+  if (nameRequired.value) return
   saving.value = true
   try {
-    await updateProject(props.project.id, {
+    await updateProject(id, {
       name: form.name.trim(),
       createTableStrategy: form.createTableStrategy,
       conflictStrategy: form.conflictStrategy,
       description: form.description
-    })
+    }, { silent: true })
+    if (props.project?.id !== id || !props.modelValue) return
     ElMessage.success(t('project.editSuccess'))
     emit('update:modelValue', false)
     emit('saved')
   } catch (err) {
-    // request.js 已弹出后端错误；此处再弹会重复，直接记录日志
-    console.error('项目修改失败：', err)
+    if (props.project?.id === id && props.modelValue) saveError.value = err?.message || t('common.operationFailed')
   } finally {
     saving.value = false
   }
@@ -132,10 +147,78 @@ async function submit() {
 </script>
 
 <style scoped>
+.project-edit-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-2);
+}
+.project-edit-form .el-form-item {
+  min-width: 0;
+  margin-bottom: 0;
+}
+.project-edit-form :deep(.el-form-item__label) {
+  font-weight: 600;
+  line-height: 1.4;
+}
+.strategy-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--workbench-space-1);
+  width: 100%;
+}
+.conflict-options {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.strategy-options .el-radio {
+  min-height: 38px;
+  height: auto;
+  margin: 0;
+  padding: 6px var(--workbench-space-1);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--el-border-radius-base);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.4;
+}
+.strategy-options .el-radio:not(.is-disabled):hover {
+  border-color: var(--workbench-accent);
+}
+.strategy-options .el-radio.is-checked:not(.is-disabled) {
+  background: var(--workbench-accent-soft);
+  border-color: var(--workbench-accent);
+}
+.strategy-options .el-radio.is-disabled {
+  background: var(--workbench-panel-muted);
+}
+.strategy-hint, .project-edit-form .el-alert {
+  margin-top: var(--workbench-space-1);
+}
 .strategy-hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
+  font-size: var(--workbench-font-meta);
+  color: var(--workbench-text-muted);
   line-height: 1.5;
-  margin-top: 4px;
+  overflow-wrap: anywhere;
+}
+.edit-error {
+  max-height: 18vh;
+  overflow: auto;
+  margin-bottom: var(--workbench-space-1);
+  text-align: start;
+  color: var(--el-color-danger);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.edit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--workbench-space-1);
+}
+.edit-actions .el-button { margin: 0; }
+@media (max-width: 420px) {
+  .strategy-options {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .edit-actions .el-button { flex: 1 0 auto; min-height: 38px; }
 }
 </style>

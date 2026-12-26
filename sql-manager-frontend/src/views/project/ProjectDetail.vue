@@ -3,19 +3,19 @@
   功能：任务列表展示、实时进度条（5秒轮询）、启停控制按钮、断点续传状态展示
 -->
 <template>
-  <div class="project-detail">
+  <section class="project-detail" aria-labelledby="project-detail-title">
     <!-- 项目信息 -->
     <el-card shadow="never" class="info-card">
       <template #header>
         <div class="card-header">
-          <span>{{ t('project.detail') }}</span>
+          <h1 id="project-detail-title">{{ t('project.detail') }}</h1>
           <div>
             <el-button v-if="canOperate" type="primary" :disabled="!projectReady" @click="editVisible = true">{{ t('common.edit') }}</el-button>
             <el-button @click="$router.back()">{{ t('common.back') }}</el-button>
           </div>
         </div>
       </template>
-      <el-descriptions v-if="project" :column="3" border>
+      <el-descriptions v-if="project" :column="isMobile ? 1 : 3" border>
         <el-descriptions-item :label="t('project.name')">{{ project.name }}</el-descriptions-item>
         <el-descriptions-item :label="t('common.status')">
           <el-tag :type="statusTagType(project.status)" size="small">{{ statusLabel(project.status) }}</el-tag>
@@ -24,7 +24,7 @@
         <el-descriptions-item :label="t('project.sourceDatasource')">{{ srcSourceName }}</el-descriptions-item>
         <el-descriptions-item :label="t('project.targetDatasource')">{{ destSourceName }}</el-descriptions-item>
         <el-descriptions-item :label="t('project.tableStrategy')">{{ createTableStrategyLabel }}</el-descriptions-item>
-        <el-descriptions-item :label="t('common.remark')" :span="3">{{ project.description || '-' }}</el-descriptions-item>
+        <el-descriptions-item :label="t('common.remark')" :span="isMobile ? 1 : 3">{{ project.description || '-' }}</el-descriptions-item>
       </el-descriptions>
     </el-card>
 
@@ -45,6 +45,9 @@
       <div class="refresh-status" role="status" aria-live="polite">
         <span>{{ lastSuccessfulAt
           ? t('task.lastSuccessfulRefresh', { time: lastSuccessfulLabel }) : t('task.refreshNever') }}</span>
+        <span :class="{ 'failed-tasks': failedTaskCount > 0 }">
+          {{ t('task.projectFailedCount', { count: failedCountLabel }) }}
+        </span>
         <span v-if="refreshFailed" class="refresh-warning">{{ t('task.refreshFailed') }}</span>
         <span v-if="isStale" class="refresh-warning">{{ t('task.refreshStale') }}</span>
         <span v-if="progressFailedCount" class="refresh-warning">{{ t('task.progressRefreshPartial', { count: progressFailedCount }) }}</span>
@@ -54,16 +57,16 @@
       <div class="filter-bar">
         <span class="filter-label">{{ t('task.filter') }}</span>
         <el-radio-group v-model="statusGroup" size="small" @change="onFilterChange">
-          <el-radio-button label="all">{{ t('common.all') }}</el-radio-button>
-          <el-radio-button label="unfinished">{{ t('task.unfinished') }}</el-radio-button>
-          <el-radio-button label="completed">{{ statusLabel(3) }}</el-radio-button>
-          <el-radio-button label="8">{{ statusLabel(8) }}</el-radio-button>
-          <el-radio-button label="7">{{ statusLabel(7) }}</el-radio-button>
-          <el-radio-button label="2">{{ statusLabel(2) }}</el-radio-button>
-          <el-radio-button label="1">{{ statusLabel(1) }}</el-radio-button>
-          <el-radio-button label="4">{{ statusLabel(4) }}</el-radio-button>
-          <el-radio-button label="5">{{ statusLabel(5) }}</el-radio-button>
-          <el-radio-button label="6">{{ statusLabel(6) }}</el-radio-button>
+          <el-radio-button value="all">{{ t('common.all') }}</el-radio-button>
+          <el-radio-button value="unfinished">{{ t('task.unfinished') }}</el-radio-button>
+          <el-radio-button value="completed">{{ statusLabel(3) }}</el-radio-button>
+          <el-radio-button value="8">{{ statusLabel(8) }}</el-radio-button>
+          <el-radio-button value="7">{{ statusLabel(7) }}</el-radio-button>
+          <el-radio-button value="2">{{ statusLabel(2) }}</el-radio-button>
+          <el-radio-button value="1">{{ statusLabel(1) }}</el-radio-button>
+          <el-radio-button value="4">{{ statusLabel(4) }}</el-radio-button>
+          <el-radio-button value="5">{{ statusLabel(5) }}</el-radio-button>
+          <el-radio-button value="6">{{ statusLabel(6) }}</el-radio-button>
         </el-radio-group>
         <span class="filter-hint">{{ t('task.filterHint') }}</span>
       </div>
@@ -83,6 +86,7 @@
       </div>
 
       <el-table
+        v-table-scroll="t('task.title')"
         :data="tasks"
         v-loading="loading"
         @selection-change="onSelectionChange"
@@ -232,6 +236,7 @@
         v-model:page-size="taskSize"
         :total="taskTotal"
         :page-sizes="[10, 20, 50, 100]"
+        :pager-count="isMobile ? 5 : 7"
         layout="total, sizes, prev, pager, next, jumper"
         style="margin-top: 16px; justify-content: flex-end"
         @size-change="loadTasks"
@@ -241,7 +246,7 @@
       <el-empty v-if="!loading && tasks.length === 0" :description="t('task.empty')" />
     </el-card>
 
-    <el-dialog v-model="phaseDialogVisible" :title="t('task.phaseDetails')" width="min(680px, calc(100vw - 32px))" @closed="closePhases">
+    <el-dialog class="workbench-form-dialog" v-model="phaseDialogVisible" :title="t('task.phaseDetails')" width="min(680px, calc(100vw - 32px))" @closed="closePhases">
       <div v-loading="phaseLoading" data-testid="task-phase-details">
         <p v-if="phaseTask">{{ t('task.phaseIdentity', { id: phaseTask.id, generation: phaseData?.executionGeneration ?? '-' }) }}</p>
         <el-alert v-if="phaseError" :title="t('task.phaseLoadFailed')" type="error" :closable="false" />
@@ -250,7 +255,7 @@
         <el-alert v-if="phaseTask?.failureCode === 'deferredConstraintFailed'"
           :title="t('task.constraintWarning')" type="warning" :closable="false" />
         <el-alert v-if="requiresManualReconciliation(phaseTask)" :title="t('task.manualReconciliation')" type="warning" :closable="false" />
-        <el-table :data="phaseData?.phases || []">
+        <el-table v-table-scroll="t('task.phaseDetails')" :data="phaseData?.phases || []">
           <el-table-column :label="t('task.phaseName')" min-width="100">
             <template #default="{ row }">{{ t(`task.phaseNames.${row.phase}`) }}</template>
           </el-table-column>
@@ -272,7 +277,7 @@
 
     <!-- 项目修改弹窗 -->
     <ProjectEditDialog v-if="canOperate && projectReady" v-model="editVisible" :project="project" @saved="loadProject" />
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -280,7 +285,7 @@
  * 项目详情与任务监控
  * 支持实时进度轮询、速率/ETA 展示、断点续传状态显示
  */
-import { ref, computed, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
+import { ref, computed, inject, onMounted, onBeforeUnmount, onUnmounted, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
@@ -299,6 +304,7 @@ import { formatNumber, formatDuration } from '@/utils/format'
 import ProjectEditDialog from './ProjectEditDialog.vue'
 import ProjectMembersPanel from './ProjectMembersPanel.vue'
 
+const isMobile = inject('isMobile', false)
 const route = useRoute()
 const router = useRouter()
 const { t, te, locale } = useI18n()
@@ -435,15 +441,20 @@ const actioningTaskId = ref(null)
 const batchActioning = ref(false)
 
 const { tasks, total: taskTotal, loading, lastSuccessfulAt, refreshFailed,
-  progressFailedCount, isStale, refresh: refreshTasks } = useTaskMonitor({
+  progressFailedCount, failedTaskCount, failedCountForbidden, isStale, refresh: refreshTasks } = useTaskMonitor({
   getQuery: () => ({ projectId: projectId.value, page: taskPage.value, size: taskSize.value,
-    statusGroup: statusGroup.value }),
-  fetchList: ({ projectId: id, ...params }) => getTaskList(id, params, { silent: true, timeout: 10000 }),
+    statusGroup: statusGroup.value, sessionRevision: userStore.sessionRevision }),
+  fetchList: ({ projectId: id, page, size, statusGroup }) => getTaskList(id, { page, size, statusGroup },
+    { silent: true, timeout: 10000 }),
   fetchProgress: id => getTaskProgress(id, { timeout: 5000 }),
   onIdentityChange: () => { selectedTasks.value = [] }
 })
 const lastSuccessfulLabel = computed(() => lastSuccessfulAt.value == null ? ''
   : new Date(lastSuccessfulAt.value).toLocaleTimeString(locale.value))
+const failedCountLabel = computed(() => {
+  if (failedCountForbidden.value) return t('http.forbidden')
+  return failedTaskCount.value == null ? t('common.unknown') : formatNumber(failedTaskCount.value)
+})
 
 watch(canOperate, allowed => {
   if (!allowed) {
@@ -760,17 +771,19 @@ onUnmounted(() => {
 
 <style scoped>
 .project-detail { display: flex; flex-direction: column; gap: 16px; }
-.card-header { display: flex; justify-content: space-between; align-items: center; font-size: 16px; font-weight: 600; }
-.info-card :deep(.el-card__body) { padding-bottom: 0; }
+.card-header { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; font-size: 16px; font-weight: 600; }
+.card-header h1 { font: inherit; }
 .batch-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 10px 16px;
   margin-bottom: 12px;
   background: var(--workbench-panel-muted);
   border-radius: 4px;
 }
+.batch-bar .el-button + .el-button { margin-left: 0; }
 .batch-info { font-size: 14px; color: var(--el-text-color-regular); }
 .batch-info b { color: var(--el-color-primary); }
 .filter-bar {
@@ -780,9 +793,20 @@ onUnmounted(() => {
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
+.filter-bar .el-radio-group { gap: 6px; }
+.filter-bar :deep(.el-radio-button__inner) {
+  border-inline-start: var(--el-border);
+  border-radius: 5px;
+  box-shadow: none;
+}
+@media (max-width: 767px) {
+  .batch-bar { padding: 10px; }
+  .batch-info { flex-basis: 100%; }
+}
 .filter-label { font-size: 14px; color: var(--el-text-color-regular); }
 .refresh-status { display: flex; flex-wrap: wrap; gap: 8px 16px; margin-bottom: 12px; font-size: 12px; color: var(--el-text-color-secondary); }
 .refresh-warning { color: var(--el-color-warning-dark-2); }
+.failed-tasks { color: var(--el-color-danger); }
 .filter-hint { font-size: 12px; color: var(--el-text-color-secondary); margin-left: auto; }
 .progress-detail { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; display: flex; gap: 12px; align-items: center; }
 .speed-info { color: var(--el-color-primary); }

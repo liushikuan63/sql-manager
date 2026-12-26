@@ -1,12 +1,12 @@
 <template>
-  <div class="schema-governance">
-    <div class="gov-header">
-      <h2>{{ t('schemaGov.title') }}</h2>
-    </div>
+  <section class="schema-governance" aria-labelledby="schema-governance-title">
+    <header class="workbench-heading">
+      <h1 id="schema-governance-title">{{ t('schemaGov.title') }}</h1>
+    </header>
 
     <el-alert v-if="!userStore.canOperate" type="info" :closable="false" :title="t('schemaGov.viewerHint')" />
     <el-alert v-else-if="sourcesFailed" type="error" :closable="false" :title="t('wizard.sourcesUnavailable')" />
-    <el-tabs v-model="activeTab">
+    <el-tabs v-model="activeTab" class="governance-tabs">
       <el-tab-pane v-if="userStore.canOperate" :label="t('schemaGov.diffTab')" name="diff">
         <div class="gov-toolbar">
           <el-select v-model="srcDatasourceId" :placeholder="t('schemaGov.sourceDatasource')" style="width: 210px">
@@ -51,6 +51,15 @@
             </el-button>
           </div>
           <el-alert
+            v-if="diffResult.reviewOnlyCount > 0"
+            class="ddl-impact"
+            data-testid="schema-review-only"
+            type="info"
+            :title="t('schemaGov.reviewOnly', { count: diffResult.reviewOnlyCount })"
+            :closable="false"
+            show-icon
+          />
+          <el-alert
             v-if="diffResult.blocked || pgChanges.length"
             class="ddl-impact"
             data-testid="schema-ddl-impact"
@@ -85,7 +94,7 @@
               {{ t('schemaGov.confirmDestructiveLabel') }}
             </el-checkbox>
           </div>
-          <el-table :data="diffResult.tables || []" border size="small" style="margin-top: 10px">
+          <el-table v-table-scroll="t('schemaGov.diffTab')" :data="diffResult.tables || []" border size="small" style="margin-top: 10px">
             <el-table-column prop="tableName" :label="t('schemaGov.tableName')" width="220" />
             <el-table-column prop="changeType" :label="t('schemaGov.changeType')" width="120">
               <template #default="{ row }">
@@ -108,7 +117,7 @@
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
           </el-select>
           <el-input v-model="dictSchema" :placeholder="t('schemaGov.sourceSchema')" style="width: 150px" />
-          <el-button type="primary" :loading="loading" @click="loadDictionary">
+          <el-button type="primary" :loading="dictLoading" @click="loadDictionary">
             {{ t('schemaGov.generateDict') }}
           </el-button>
           <el-button v-if="dictMarkdown" @click="downloadMarkdown">
@@ -125,27 +134,48 @@
             <el-option v-for="ds in datasources" :key="ds.id" :label="ds.name" :value="ds.id" />
           </el-select>
           <el-input v-model="erSchema" :placeholder="t('schemaGov.sourceSchema')" style="width: 150px" />
-          <el-button type="primary" :loading="loading" @click="loadErGraph">
+          <el-button type="primary" :loading="erLoading" @click="loadErGraph">
             {{ t('schemaGov.loadEr') }}
           </el-button>
         </div>
-        <div v-if="erGraph" class="er-canvas-wrap">
-          <VueFlow :nodes="erGraph.nodes || []" :edges="erGraph.edges || []" fit-view-on-init>
+        <el-alert
+          v-if="erGraph?.omittedRelationCount > 0"
+          class="ddl-impact"
+          data-testid="schema-er-omitted"
+          type="warning"
+          :title="t('schemaGov.omittedRelations', { count: erGraph.omittedRelationCount })"
+          :closable="false"
+          show-icon
+        />
+        <div v-if="erGraph?.nodes?.length" class="er-canvas-wrap">
+          <VueFlow :nodes="erGraph.nodes" :edges="erEdges" :nodes-connectable="false" :min-zoom="0.02" fit-view-on-init>
+            <GraphViewControls />
             <template #node-erTable="{ data }">
+              <Handle type="target" :position="Position.Left" />
               <div class="er-node">
-                <div class="er-node-title">{{ data.tableName }}</div>
+                <div class="er-node-title" :title="data.tableName">{{ data.tableName }}</div>
                 <div v-for="col in (data.columns || []).slice(0, 10)" :key="col.name" class="er-node-col">
-                  <span>{{ col.primaryKey ? '🔑 ' : '' }}{{ col.name }}</span>
-                  <span class="er-col-type">{{ col.type }}</span>
+                  <span :title="col.name">{{ col.primaryKey ? '🔑 ' : '' }}{{ col.name }}</span>
+                  <span class="er-col-type" :title="col.type">{{ col.type }}</span>
                 </div>
                 <div v-if="(data.columns || []).length > 10" class="er-node-more">
                   {{ t('schemaGov.moreColumns', { count: data.columns.length - 10 }) }}
                 </div>
               </div>
+              <Handle type="source" :position="Position.Right" />
             </template>
           </VueFlow>
         </div>
-        <el-empty v-else :description="t('schemaGov.emptyEr')" :image-size="64" />
+        <el-empty v-else-if="!erLoading" :description="t(erGraph ? 'schemaGov.noErTables' : 'schemaGov.emptyEr')" :image-size="64" />
+        <ol v-if="erGraph?.edges?.length" class="er-relations">
+          <li v-for="(edge, index) in erGraph.edges" :key="edge.id">
+            <span class="er-relation-number" aria-hidden="true">{{ index + 1 }}</span>
+            <div>
+              <strong>{{ edge.source }} → {{ edge.target }}</strong>
+              <code>{{ edge.label }}</code>
+            </div>
+          </li>
+        </ol>
       </el-tab-pane>
 
       <el-tab-pane :label="t('schemaGov.baselinesTab')" name="baselines">
@@ -159,7 +189,7 @@
             {{ t('schemaGov.loadBaselines') }}
           </el-button>
         </div>
-        <el-table :data="baselines" border size="small" data-testid="schema-baselines-table" :empty-text="baselineId ? undefined : t('schemaGov.selectForHistory')">
+        <el-table v-table-scroll="t('schemaGov.baselinesTab')" :data="baselines" border size="small" data-testid="schema-baselines-table" :empty-text="baselineId ? undefined : t('schemaGov.selectForHistory')">
           <el-table-column prop="id" :label="t('schemaGov.baselineId')" width="220" show-overflow-tooltip />
           <el-table-column prop="datasourceId" :label="t('schemaGov.targetDatasource')" width="120" />
           <el-table-column prop="schemaName" :label="t('schemaGov.targetSchema')" width="140" />
@@ -168,12 +198,15 @@
         </el-table>
       </el-tab-pane>
     </el-tabs>
-  </div>
+  </section>
 </template>
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { VueFlow } from '@vue-flow/core'
+import { Handle, MarkerType, Position, VueFlow } from '@vue-flow/core'
+import '@vue-flow/core/dist/style.css'
+import '@vue-flow/core/dist/theme-default.css'
+import GraphViewControls from '@/components/GraphViewControls.vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { useUserStore } from '@/stores/user'
@@ -204,6 +237,8 @@ const ddlInspection = ref(null)
 const confirmDestructive = ref(false)
 const ddlBusy = ref(false)
 const canInspect = computed(() => !diffResult.value?.blocked && diffResult.value?.ddlStatements?.length > 0)
+// Keep a resolved connection default bound to the same schema through preview and apply.
+const ddlSchema = computed(() => diffResult.value?.targetSchema ?? dstSchema.value)
 const confirmationPending = computed(() => Boolean(ddlInspection.value?.destructive && !confirmDestructive.value))
 const inspectionTitle = computed(() => {
   if (ddlInspection.value?.temporalPrecisionReview) return t('dfSchema.temporalPrecision')
@@ -240,10 +275,33 @@ watch(baselineDatasourceId, () => {
 const dictDatasourceId = ref(null)
 const dictSchema = ref('')
 const dictMarkdown = ref('')
+const dictLoading = ref(false)
+let dictRequest = 0
+watch([dictDatasourceId, dictSchema, () => userStore.canOperate, () => userStore.sessionRevision], () => {
+  dictRequest++
+  dictMarkdown.value = ''
+  dictLoading.value = false
+}, { flush: 'sync' })
 
 const erDatasourceId = ref(null)
 const erSchema = ref('')
 const erGraph = ref(null)
+// The fixed grid leaves only 76px between tables. Keep full identifiers in the legend.
+const erEdges = computed(() => (erGraph.value?.edges || []).map((edge, index) => ({
+  ...edge,
+  label: String(index + 1),
+  ariaLabel: [edge.source + ' → ' + edge.target, edge.label].filter(Boolean).join(' · '),
+  markerEnd: { type: MarkerType.ArrowClosed, color: 'var(--workbench-control-border)' },
+  labelBgPadding: [6, 3],
+  labelBgBorderRadius: 6
+})))
+const erLoading = ref(false)
+let erRequest = 0
+watch([erDatasourceId, erSchema, () => userStore.canOperate, () => userStore.sessionRevision], () => {
+  erRequest++
+  erGraph.value = null
+  erLoading.value = false
+}, { flush: 'sync' })
 
 function unwrap(res) {
   return res && typeof res === 'object' && 'code' in res && 'data' in res ? res.data : res
@@ -304,7 +362,7 @@ async function runDdlDryRun() {
   try {
     const res = await dryRunSchemaDdl({
       datasourceId: dstDatasourceId.value,
-      schemaName: dstSchema.value,
+      schemaName: ddlSchema.value,
       statements: diffResult.value.ddlStatements
     })
     if (version !== diffVersion) return
@@ -325,7 +383,7 @@ async function executeDdlApply() {
   try {
     await applySchemaDdl({
       datasourceId: targetId,
-      schemaName: dstSchema.value,
+      schemaName: ddlSchema.value,
       statements: ddlInspection.value.statements || diffResult.value?.ddlStatements || [],
       confirmDestructive: confirmDestructive.value,
       confirmToken: ddlInspection.value.confirmToken
@@ -365,18 +423,21 @@ async function loadBaselines() {
 }
 
 async function loadDictionary() {
-  if (!dictDatasourceId.value) return
-  loading.value = true
+  if (!dictDatasourceId.value || dictLoading.value || !userStore.canOperate) return
+  const request = ++dictRequest
+  dictMarkdown.value = ''
+  dictLoading.value = true
   try {
     const res = await getSchemaDictionary({
       datasourceId: dictDatasourceId.value,
       schemaName: dictSchema.value,
       format: 'MARKDOWN'
     })
+    if (disposed || request !== dictRequest) return
     const payload = unwrap(res)
     dictMarkdown.value = typeof payload === 'string' ? payload : (payload?.markdown || '')
   } finally {
-    loading.value = false
+    if (!disposed && request === dictRequest) dictLoading.value = false
   }
 }
 
@@ -391,16 +452,18 @@ function downloadMarkdown() {
 }
 
 async function loadErGraph() {
-  if (!erDatasourceId.value) return
-  loading.value = true
+  if (!erDatasourceId.value || erLoading.value || !userStore.canOperate) return
+  const request = ++erRequest
+  erGraph.value = null
+  erLoading.value = true
   try {
     const res = await getSchemaErGraph({
       datasourceId: erDatasourceId.value,
       schemaName: erSchema.value
     })
-    erGraph.value = unwrap(res) || null
+    if (!disposed && request === erRequest) erGraph.value = unwrap(res) || null
   } finally {
-    loading.value = false
+    if (!disposed && request === erRequest) erLoading.value = false
   }
 }
 
@@ -417,14 +480,22 @@ onMounted(loadDatasources)
 </script>
 
 <style scoped>
-.schema-governance {
-  padding: 16px;
+.governance-tabs {
+  --el-tabs-header-height: 48px;
+  padding: 0 var(--workbench-space-2) var(--workbench-space-2);
+  border: 1px solid var(--workbench-border);
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel);
 }
 .gov-toolbar {
   display: flex;
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 12px;
+}
+.gov-toolbar .el-button + .el-button { margin-inline-start: 0; }
+@media (max-width: 620px) {
+  .gov-toolbar > * { flex: 1 1 100%; min-width: 0; }
 }
 .diff-summary {
   display: flex;
@@ -444,19 +515,61 @@ onMounted(loadDatasources)
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 12px;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .er-canvas-wrap {
-  height: 520px;
+  height: clamp(360px, min(60vh, 82vw), 600px);
+  overflow: hidden;
+  background: radial-gradient(var(--workbench-border) 1px, transparent 1px) 0 0 / 18px 18px;
   border: 1px solid var(--el-border-color-light);
   border-radius: 8px;
 }
+.er-canvas-wrap :deep(.vue-flow__handle) { background: var(--workbench-accent); }
+.er-canvas-wrap :deep(.vue-flow__edge-path) { stroke: var(--workbench-control-border); stroke-width: 1.5; }
+.er-canvas-wrap :deep(.vue-flow__edge-textbg) { fill: var(--workbench-accent-soft); stroke: var(--workbench-control-border); }
+.er-canvas-wrap :deep(.vue-flow__edge-text) { fill: var(--workbench-text); font-size: 13px; font-weight: 600; }
+.er-relations {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 8px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+}
+.er-relations li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: var(--workbench-panel-muted);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.er-relation-number {
+  flex: none;
+  min-width: 24px;
+  line-height: 24px;
+  text-align: center;
+  border-radius: 6px;
+  background: var(--workbench-accent-soft);
+  font-weight: 600;
+}
+.er-relations code { display: block; color: var(--workbench-text-muted); }
+/* The server places tables on a 320 by 260 grid, including up to ten visible columns. */
 .er-node {
-  min-width: 200px;
+  width: 244px;
+  line-height: 18px;
   background: var(--el-bg-color);
   border: 1px solid var(--el-border-color);
   border-radius: 6px;
   overflow: hidden;
   font-size: 12px;
+}
+.er-node-title, .er-node-col span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .er-node-title {
   background: var(--el-color-primary-light-9);
@@ -467,14 +580,14 @@ onMounted(loadDatasources)
 .er-node-col {
   display: flex;
   justify-content: space-between;
-  padding: 4px 10px;
-  gap: 12px;
+  padding: 0 10px;
+  gap: 8px;
 }
 .er-col-type {
   color: var(--el-text-color-secondary);
 }
 .er-node-more {
-  padding: 4px 10px 6px;
+  padding: 2px 10px;
   font-size: 11px;
   color: var(--el-text-color-secondary);
   border-top: 1px dashed var(--el-border-color-lighter);

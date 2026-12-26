@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { parseEtlJson } from '@/utils/etlJson'
 import { checkpointCursorText, readCheckpointObservation } from './runCheckpoint'
 
 const runId = '30000000-0000-0000-0000-000000000001'
@@ -34,6 +35,18 @@ describe('checkpoint observation contract', () => {
     expect(checkpointCursorText({ cols: ['id', 'name'], values: [1, null] })).toBe('id=1, name=NULL')
   })
 
+  it('preserves exact numeric cursor text from the ETL JSON parser', () => {
+    const cursor = parseEtlJson('{"cols":["id","price"],"typeTags":["INT64","DECIMAL"],"values":[9007199254740993,12.50]}')
+    const observation = readCheckpointObservation(payload({ watermark: true, loaded: null, committed: view({ cursor }) }))
+    expect(checkpointCursorText(observation.committed)).toBe('id=9007199254740993, price=12.50')
+  })
+
+  it('only treats explicit nulls as an empty checkpoint', () => {
+    for (const data of [{ loaded: null }, { committed: null }, { loaded: {}, committed: null }]) {
+      expect(readCheckpointObservation(payload({ watermark: true, ...data })).state).toBe('unavailable')
+    }
+  })
+
   it('keeps loaded and committed separate instead of borrowing one for the other', () => {
     const observation = readCheckpointObservation(payload({ watermark: true, loaded: view(), committed: null }))
     expect(observation.loaded.committedGeneration).toBe(7)
@@ -51,6 +64,7 @@ describe('checkpoint observation contract', () => {
       view({ stateVersion: 2 })
     ]) {
       const observation = readCheckpointObservation(payload({ watermark: true, loaded: null, committed: invalid }))
+      expect(observation.state).toBe('unavailable')
       expect(observation.committed).toBeNull()
     }
   })

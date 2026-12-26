@@ -5,7 +5,7 @@ import { createHash, webcrypto } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { defineComponent, h, nextTick, reactive } from 'vue'
-import { flushPromises, mount, shallowMount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, shallowMount } from '@vue/test-utils'
 import { createI18n } from 'vue-i18n'
 import FlowDesigner from './FlowDesigner.vue'
 import FlowList from './FlowList.vue'
@@ -44,7 +44,11 @@ const Slot = defineComponent({ setup(_props, { slots }) { return () => h('div', 
 const Alert = defineComponent({ props: ['title', 'type'], setup(props) { return () => h('div', { 'data-type': props.type }, props.title) } })
 const Button = defineComponent({ props: ['disabled', 'loading'], emits: ['click'], setup(props, { slots, emit }) { return () => h('button', { disabled: props.disabled || props.loading, onClick: () => emit('click') }, slots.default?.()) } })
 const Table = defineComponent({ props: ['data'], setup(props) { return () => h('div', (props.data || []).map(row => h('div', JSON.stringify(row)))) } })
-const widgets = { FlowNodeDialog: Slot, ElForm: Slot, ElFormItem: Slot, ElDialog: true, ElCard: Slot, ElAlert: Alert, ElButton: Button, ElTag: Slot, ElSwitch: Slot, ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: Table, ElTableColumn: true, ElPagination: true, RouterLink: Slot }
+const widgets = {
+  FlowNodeDialog: Slot, ElDropdown: Slot, ElDropdownMenu: Slot, ElDropdownItem: Slot, ElDrawer: Slot,
+  ElForm: Slot, ElFormItem: Slot, ElDialog: true, ElCard: Slot, ElAlert: Alert, ElButton: Button, ElTag: Slot, ElSwitch: Slot,
+  ElSelect: true, ElOption: true, ElInput: true, ElInputNumber: true, ElTable: Table, ElTableColumn: true, ElPagination: true, RouterLink: Slot
+}
 const deferred = () => {
   let resolve, reject
   const promise = new Promise((yes, no) => { resolve = yes; reject = no })
@@ -232,7 +236,15 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
 })
-afterEach(() => { wrapper?.unmount(); wrapper = null; vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = '' })
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = null
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
+  document.body.innerHTML = ''
+  // In development vue-i18n keeps a measure for each translation in this test worker.
+  performance.clearMeasures()
+})
 
 describe('draft action and environment labels', () => {
   it.each([true, false])('describes draft persistence, separate from publishing (new: %s)', async fresh => {
@@ -764,9 +776,10 @@ describe('node sample preview integration', () => {
   it('imports a real Workbench envelope and preserves whitespace while refusing unsupported data', async () => {
     api.route.name = 'FlowCreate'
     api.route.params = {}
+    const querySql = '  SELECT id FROM catalog.source_rows  '
     sessionStorage.setItem('workbench_etl_draft', JSON.stringify({ schemaVersion: 'file-dag-v7', name: 'Workbench query', nodes: [
       { id: 'src_workbench_1', kind: 'JDBC_SOURCE', label: 'SQL Workbench Source', config: {
-        datasourceId: 1, datasourceName: 'MySQL source', dbType: 'MYSQL', schemaName: 'catalog', sourceMode: 'QUERY', querySql
+        datasourceId: 1, datasourceName: 'MySQL source', dbType: 'MYSQL', schemaName: '', sourceMode: 'QUERY', querySql
       } }
     ], edges: [] }))
     const vm = await render(FlowDesigner, { fresh: true })
@@ -781,6 +794,18 @@ describe('node sample preview integration', () => {
     await vm.saveDraft()
     expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config.querySql).toBe(querySql)
     expect(api.createFlow.mock.calls[0][0].definition.nodes[0].config).not.toHaveProperty('table')
+  })
+
+  it('reports an unsupported Workbench scope instead of opening its SQL on the default database', async () => {
+    api.route.name = 'FlowCreate'
+    api.route.params = {}
+    const config = { datasourceId: 1, schemaName: 'catalog', sourceMode: 'QUERY', querySql: 'SELECT id FROM source_rows' }
+    sessionStorage.setItem('workbench_etl_draft', JSON.stringify({ nodes: [{ kind: 'JDBC_SOURCE', config }] }))
+    const vm = await render(FlowDesigner, { fresh: true })
+    expect(vm.operationError).toBe(zh.jobs.query.importInvalid)
+    expect(vm.isQuerySource).toBe(false)
+    expect(sessionStorage.getItem('workbench_etl_draft')).toBeNull()
+    expect(api.createFlow).not.toHaveBeenCalled()
   })
 
   it('syncs sink datasource when switching to QUERY mode and clears parameters when switching back to TABLE', async () => {
@@ -1176,6 +1201,25 @@ describe('editable workflow entry', () => {
     await flushPromises()
     expect(vm.form.dag.definition.nodes[0].config.table).toBe('after')
     expect(vm.dagEnabled).toBe(true)
+  })
+
+  it('keeps the delete filter when selecting real endpoints and removes disabled watermark columns', async () => {
+    const vm = await render(FlowDesigner, { fresh: true })
+    await vm.applyFlowTemplate('jdbc-delete-marked')
+    vm.changeDataSource('source', 1)
+    vm.changeSchema('source', 'public')
+    vm.changeTable('source', 'customer_delete_batch')
+    vm.changeDataSource('sink', 2)
+    vm.changeSchema('sink', 'dw')
+    vm.changeTable('sink', 'dim_customers')
+    vm.setConfig('source', 'watermarkMode', 'APPEND_ONLY')
+    vm.setConfig('source', 'watermarkColumns', ['id'])
+    vm.setConfig('source', 'watermarkMode', '')
+    const [source, filter, map] = draftPayload(vm.form).definition.nodes
+    expect(source.config).not.toHaveProperty('watermarkColumns')
+    expect(source.config.deleteFlagColumn).toBe('is_deleted')
+    expect(filter.config.predicate).toEqual({ op: 'EQ', field: 'is_deleted', value: true })
+    expect(map.config.mappings).toEqual([{ source: 'id', target: 'id' }])
   })
 
   it('preserves file selection, pending uploads and operations when another start is requested', async () => {
@@ -2524,6 +2568,64 @@ describe('frozen run acceptance and status-idempotent cancellation', () => {
     await vm.submitRunParameters()
     expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId, parameters: { cutoff: '2026-01-01' } })
     expect(vm.runParameterDialog.open).toBe(false)
+  })
+
+  async function renderRunParameters(parameters) {
+    api.getFlowVersions.mockResolvedValue(page([publishedVersion()]))
+    api.getFlowVersion.mockResolvedValue({
+      ...publishedVersion(),
+      snapshot: { definition: { protocolVersion: 1, nodes: [], edges: [], parameters } }
+    })
+    const vm = await render(FlowDesigner, { realWidgets: true })
+    await vm.runVersion(publishedVersion())
+    await flushPromises()
+    // ElDialog teleports to the body. Exercise the native select and the real submit button.
+    return new DOMWrapper(document.body)
+  }
+
+  it('blocks a cleared required BOOLEAN run parameter but accepts an explicit false', async () => {
+    const dialog = await renderRunParameters([{ name: 'enabled', type: 'BOOLEAN', required: true }])
+    const select = dialog.get('#run-parameter-enabled')
+    const submit = dialog.get('[data-testid="submit-run-parameters"]')
+    expect(select.element.selectedOptions[0].text).toBe(zh.jobs.runParameters.required)
+    expect(submit.element.disabled).toBe(true)
+    await select.setValue('true')
+    expect(submit.element.disabled).toBe(false)
+    await select.setValue('')
+    expect(submit.element.disabled).toBe(true)
+    expect(dialog.get('.run-parameter-field [role="alert"]').text()).toBe(zh.jobs.runParameters.error.ETL_PARAMETER_REQUIRED)
+    await submit.trigger('click')
+    expect(api.startFlowRun).not.toHaveBeenCalled()
+
+    await select.setValue('false')
+    await submit.trigger('click')
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(api.startFlowRun.mock.calls[0][1]).toEqual({ versionId, parameters: { enabled: false } })
+  })
+
+  it('omits a cleared optional BOOLEAN run parameter and resolves declared defaults after clearing', async () => {
+    const dialog = await renderRunParameters([
+      { name: 'optionalFlag', type: 'BOOLEAN', required: false },
+      { name: 'dryRun', type: 'BOOLEAN', required: true, default: true },
+      { name: 'disabledFlag', type: 'BOOLEAN', default: false },
+      { name: 'nullableFlag', type: 'BOOLEAN', nullable: true, default: null },
+      { name: 'note', type: 'STRING', required: true }
+    ])
+    for (const name of ['optionalFlag', 'dryRun', 'disabledFlag', 'nullableFlag']) {
+      const select = dialog.get('#run-parameter-' + name)
+      await select.setValue(name === 'disabledFlag' ? 'true' : 'false')
+      await select.setValue('')
+    }
+    expect(dialog.get('#run-parameter-optionalFlag').element.selectedOptions[0].text).toBe(zh.jobs.runParameters.optional)
+    expect(dialog.get('#run-parameter-dryRun').element.selectedOptions[0].text).toContain('true')
+    const note = dialog.get('#run-parameter-note')
+    await note.setValue('text')
+    await note.setValue('')
+    await dialog.get('[data-testid="submit-run-parameters"]').trigger('click')
+    expect(api.startFlowRun).toHaveBeenCalledTimes(1)
+    expect(api.startFlowRun.mock.calls[0][1]).toStrictEqual({
+      versionId, parameters: { dryRun: true, disabledFlag: false, nullableFlag: null, note: '' }
+    })
   })
 
   it('submits directly without a dialog when the published version declares no parameters', async () => {

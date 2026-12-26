@@ -54,6 +54,37 @@ describe('workflow canvas actions', () => {
   const control = name => wrapper.get(`[data-testid="dag-${name}"]`)
   const select = id => control('selected-node').setValue(id)
   const graphNow = () => wrapper.props('definition')
+  it('keeps old outbound budgets readable and restores preflight only when both limits are fixed', async () => {
+    const definition = workflow()
+    const sink = definition.nodes.find(node => node.id === 'sink')
+    sink.kind = 'REDIS_SINK'
+    sink.config = { ...emptyFileDagConfig(sink.kind), batchSize: 1000, timeoutSeconds: 600 }
+    render(definition, { initialSelectedId: 'sink' })
+    const publishable = () => wrapper.emitted('publish-validity').at(-1)[0]
+    const saved = () => graphNow().nodes.find(node => node.id === 'sink').config
+    expect(wrapper.emitted('validity').at(-1)).toEqual([true])
+    expect(publishable()).toBe(false)
+    await control('configure').trigger('click')
+    const batch = wrapper.get('[data-testid="outbound-batch-size"]')
+    const timeout = wrapper.get('[data-testid="outbound-timeout-seconds"]')
+    expect(batch.element.value).toBe('1000')
+    expect(timeout.element.value).toBe('600')
+    await batch.setValue('500')
+    expect(publishable()).toBe(false)
+    await timeout.setValue('300')
+    expect(publishable()).toBe(true)
+    expect(saved()).toMatchObject({ batchSize: 500, timeoutSeconds: 300 })
+    await control('toggle-json-mode').trigger('click')
+    const json = control('config-json')
+    await json.setValue(JSON.stringify({ ...saved(), timeoutSeconds: 301 }))
+    expect(publishable()).toBe(false)
+    expect(json.attributes('aria-invalid')).toBe('true')
+    expect(saved().timeoutSeconds).toBe(300)
+    await json.setValue(JSON.stringify({ ...saved(), timeoutSeconds: 1 }))
+    expect(publishable()).toBe(true)
+    expect(saved().timeoutSeconds).toBe(1)
+  })
+
   const dialog = () => wrapper.getComponent({ name: 'FlowNodeDialog' })
   async function closeSettings() {
     const done = wrapper.get('[data-testid="node-dialog-done"]')

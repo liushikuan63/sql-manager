@@ -46,6 +46,13 @@ describe.each(['zh-CN', 'en-US'])('run checkpoint panel (%s)', locale => {
     expect(wrapper.text()).toContain('7')
   })
 
+  it('accepts the unwrapped cursor returned by the request interceptor', async () => {
+    api.read.mockResolvedValue({ watermark: true, loaded: null, committed: committed() })
+    render(locale)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="checkpoint-committed"]').text()).toContain('id=42')
+  })
+
   it('renders the empty state instead of a fabricated cursor', async () => {
     api.read.mockResolvedValue(payload({ watermark: true, loaded: null, committed: null, snapshotHash: 'b'.repeat(64) }))
     render(locale)

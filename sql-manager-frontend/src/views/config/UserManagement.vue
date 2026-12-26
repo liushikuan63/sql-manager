@@ -1,20 +1,24 @@
 <template>
-  <section v-if="userStore.isAdmin" class="user-management-page" data-testid="user-management-page">
-    <el-card shadow="never">
-      <template #header>
-        <div class="card-header">
-          <h2>{{ t('nav.userManagement') }}</h2>
-          <el-button type="primary" size="small" data-testid="create-user-btn" :disabled="submitting || loading || updating != null" @click="createVisible = true">
-            {{ t('common.create') }}
-          </el-button>
-        </div>
-      </template>
+  <section v-if="userStore.isAdmin" class="user-management-page" data-testid="user-management-page" aria-labelledby="user-management-title">
+    <header class="user-heading">
+      <h1 id="user-management-title">{{ t('nav.userManagement') }}</h1>
+      <el-button
+        type="primary"
+        data-testid="create-user-btn"
+        :disabled="submitting || loading || updating != null"
+        @click="createVisible = true"
+      >
+        <el-icon aria-hidden="true"><Plus /></el-icon>
+        <span>{{ t('common.create') }}</span>
+      </el-button>
+    </header>
 
-      <el-table v-loading="loading" :data="users" stripe>
-        <el-table-column prop="id" label="ID" width="80" />
-        <el-table-column prop="username" :label="t('auth.username')" min-width="140" />
-        <el-table-column prop="realName" :label="t('users.realName')" min-width="140" />
-        <el-table-column prop="role" :label="t('users.role')" min-width="160">
+    <el-card shadow="never">
+      <el-table v-table-scroll="t('nav.userManagement')" v-loading="loading" :data="users" stripe>
+        <el-table-column prop="id" label="ID" width="76" />
+        <el-table-column prop="username" :label="t('auth.username')" min-width="156" class-name="username" />
+        <el-table-column prop="realName" :label="t('users.realName')" min-width="140" class-name="real-name" />
+        <el-table-column prop="role" :label="t('users.role')" min-width="144">
           <template #default="{ row }">
             <el-tag size="small">{{ te(`app.roles.${row.role}`) ? t(`app.roles.${row.role}`) : row.role }}</el-tag>
           </template>
@@ -26,10 +30,10 @@
             </el-tag>
           </template>
         </el-table-column>
-        <el-table-column :label="t('common.actions')" width="220">
+        <el-table-column :label="t('common.actions')" width="124">
           <template #default="{ row }">
             <el-button
-              size="small"
+              plain
               :type="row.enabled ? 'warning' : 'success'"
               :disabled="row.enabled == null || loading || submitting || updating != null"
               :loading="updating === row.id"
@@ -42,10 +46,11 @@
       </el-table>
     </el-card>
 
-    <el-dialog v-model="createVisible" :title="t('users.create')" width="min(440px, 94vw)" @closed="resetForm">
+    <el-dialog class="workbench-form-dialog" v-model="createVisible" :title="t('users.create')" width="min(440px, 94vw)" @closed="resetForm">
+      <p id="user-create-hint" class="user-create-hint">{{ t('users.required') }}</p>
       <el-form :model="form" label-position="top" @submit.prevent>
         <el-form-item :label="t('auth.username')" required>
-          <el-input v-model="form.username" maxlength="64" autocomplete="off" data-testid="new-user-username" />
+          <el-input v-model="form.username" maxlength="64" autocomplete="off" data-testid="new-user-username" aria-describedby="user-create-hint" />
         </el-form-item>
         <el-form-item :label="t('users.realName')">
           <el-input v-model="form.realName" />
@@ -58,7 +63,7 @@
           </el-select>
         </el-form-item>
         <el-form-item :label="t('users.initialPassword')" required>
-          <el-input v-model="form.initialSecret" maxlength="128" autocomplete="new-password" type="password" show-password />
+          <el-input v-model="form.initialSecret" maxlength="128" autocomplete="new-password" type="password" show-password aria-describedby="user-create-hint" />
         </el-form-item>
       </el-form>
       <template #footer>
@@ -164,9 +169,34 @@ onMounted(loadUsers)
 </script>
 
 <style scoped>
-.card-header {
+.user-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: var(--workbench-space-1);
+  margin-bottom: var(--workbench-space-2);
+}
+.user-heading h1 {
+  margin: 0;
+  font-size: var(--workbench-font-title);
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.user-management-page :deep(td.username .cell) {
+  color: var(--workbench-text);
+  font-weight: 600;
+}
+.user-management-page :deep(td.username .cell),
+.user-management-page :deep(td.real-name .cell) {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+.user-create-hint {
+  margin: 0 0 var(--workbench-space-2);
+  color: var(--workbench-text-muted);
+  font-size: var(--workbench-font-body);
+  line-height: 1.6;
 }
 </style>

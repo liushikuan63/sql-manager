@@ -2,12 +2,13 @@
   <el-drawer
     :model-value="visible"
     :title="t('dfDrawer.title', { runId })"
-    append-to-body size="min(100%, 64rem)" data-testid="reject-replay-drawer"
+    :aria-describedby="`reject-progress-${artifactId}`"
+    append-to-body size="min(100%, 64rem)" class="reject-replay-drawer" data-testid="reject-replay-drawer"
     @opened="pageStatus?.focus()" @close="invalidate" @closed="emit('update:visible', false)"
   >
     <section ref="content" class="reject-content" :aria-busy="busy">
-      <div class="reject-toolbar">
-        <p ref="pageStatus" tabindex="-1" role="status" data-testid="reject-page-status">
+      <div class="reject-toolbar page-overview">
+        <p ref="pageStatus" :id="`reject-progress-${artifactId}`" tabindex="-1" role="status" data-testid="reject-page-status">
           {{ loading ? t('jobs.rejectArtifact.loading') : t('dfDrawer.progress', {
             count: rows.length, total: page?.total ?? rowCount ?? '—',
             first: rows[0]?.lineNumber ?? '—', last: rows.at(-1)?.lineNumber ?? '—'
@@ -20,11 +21,11 @@
       <p v-if="pageError" role="alert" class="reject-error">{{ t('dfDrawer.pageError') }}</p>
       <p v-if="receiptError" role="alert" class="reject-error">{{ t('dfDrawer.receiptError') }}</p>
       <p v-if="actionError" role="alert" class="reject-error">{{ actionError }}</p>
-      <p v-if="page && !supported" role="status" data-testid="reject-read-only">
+      <p v-if="page && !supported" role="status" class="read-only" data-testid="reject-read-only">
         {{ t('dfDrawer.readOnly') }} <code v-if="page.reason">{{ page.reason }}</code>
       </p>
       <p v-if="supported && !hasDigest" role="alert" class="reject-error">{{ t('dfDrawer.noDigest') }}</p>
-      <div v-if="lastReplayResult" role="status" class="receipt-summary">
+      <div v-if="lastReplayResult" role="status" class="receipt-summary" :data-status="lastReplayResult.status">
         <p>{{ t('ecosystem.replaySummary', lastReplayResult) }}</p>
         <code data-testid="reject-replay-receipt-id">{{ lastReplayResult.replayReceiptId }}</code>
         <p v-if="lastReplayResult.status === 'UNKNOWN'">{{ t('ecosystem.replayUnknown') }}</p>
@@ -39,7 +40,7 @@
       </div>
       <details v-if="receipts.length" class="receipt-history">
         <summary>{{ t('dfDrawer.history', { count: receipts.length }) }}</summary>
-        <ul>
+        <ul tabindex="0" :aria-label="t('dfDrawer.history', { count: receipts.length })">
           <li v-for="receipt in receipts" :key="receipt.replayId">
             <template v-if="receipt.writtenToTarget != null || receipt.failed != null">
               {{ t('ecosystem.replaySummary', receiptSummary(receipt)) }}
@@ -50,17 +51,21 @@
           </li>
         </ul>
       </details>
-      <form v-if="page?.nextAfterLine != null" class="reject-toolbar" @submit.prevent="jumpToLine">
-        <el-button native-type="button" :disabled="busy || !previous.length" data-testid="reject-prev" @click="navigate('prev')">
-          {{ t('dfDrawer.previous') }}
-        </el-button>
-        <el-button native-type="button" :disabled="busy || !page.hasMore" data-testid="reject-next" @click="navigate('next')">
-          {{ t('dfDrawer.next') }}
-        </el-button>
-        <label>{{ t('dfDrawer.line') }}
-          <input v-model="jumpLine" type="number" min="1" :max="page.total" step="1" required data-testid="reject-jump-line" />
-        </label>
-        <button type="submit" :disabled="busy || !page.total" data-testid="reject-jump">{{ t('dfDrawer.go') }}</button>
+      <form v-if="page?.nextAfterLine != null" class="reject-toolbar page-navigation" :aria-label="t('dfDrawer.rows')" @submit.prevent="jumpToLine">
+        <div class="reject-toolbar">
+          <el-button native-type="button" :disabled="busy || !previous.length" data-testid="reject-prev" @click="navigate('prev')">
+            {{ t('dfDrawer.previous') }}
+          </el-button>
+          <el-button native-type="button" :disabled="busy || !page.hasMore" data-testid="reject-next" @click="navigate('next')">
+            {{ t('dfDrawer.next') }}
+          </el-button>
+        </div>
+        <div class="reject-toolbar jump-controls">
+          <label>{{ t('dfDrawer.line') }}
+            <input v-model="jumpLine" type="number" inputmode="numeric" min="1" :max="page.total" step="1" required data-testid="reject-jump-line" />
+          </label>
+          <button type="submit" :disabled="busy || !page.total" data-testid="reject-jump">{{ t('dfDrawer.go') }}</button>
+        </div>
       </form>
       <div v-if="rows.length" :key="afterLine" class="reject-rows" tabindex="0" role="region" :aria-label="t('dfDrawer.rows')">
         <table>
@@ -82,22 +87,23 @@
                 </label>
                 <template v-else>{{ row.lineNumber }}</template>
               </th>
-              <td>{{ row.reason }}</td>
-              <td><code>{{ stringifyEtlJson(row.payload ?? {}) }}</code></td>
+              <td><bdi>{{ row.reason }}</bdi></td>
+              <td><code dir="ltr">{{ stringifyEtlJson(row.payload ?? {}) }}</code></td>
             </tr>
           </tbody>
         </table>
       </div>
       <p v-else-if="page && !loading" role="status">{{ t('common.noData') }}</p>
       <template v-if="supported">
-        <p role="status">{{ t('dfDrawer.selected', { count: selected.size }) }}</p>
+        <p role="status" class="selection-status">{{ t('dfDrawer.selected', { count: selected.size }) }}</p>
         <fieldset v-for="draft in drafts" :key="rowKey(draft.lineNumber)" :disabled="!canEdit">
           <legend>{{ t('dfDrawer.patch', { line: draft.lineNumber }) }}</legend>
           <div v-for="(edit, index) in draft.edits" :key="edit.id" class="reject-edit" role="group"
             :aria-label="t('dfDrawer.fieldGroup', { line: draft.lineNumber, index: index + 1 })">
-            <div class="reject-toolbar">
-              <label>{{ t('dfDrawer.field') }}
+            <div class="reject-toolbar edit-controls">
+              <label class="edit-field">{{ t('dfDrawer.field') }}
                 <select v-model="edit.field" :id="editId(edit)" :data-testid="`reject-field-${suffix(draft, index)}`"
+                  :title="edit.field || undefined"
                   :aria-invalid="fieldError(draft, edit)" :aria-describedby="fieldError(draft, edit) ? errorId(edit) : undefined"
                   @change="resetValue(edit)">
                   <option disabled value="">{{ t('dfDrawer.choose') }}</option>
@@ -107,7 +113,7 @@
                   </option>
                 </select>
               </label>
-              <label>{{ t('ecosystem.overrideValue') }}
+              <label class="edit-field">{{ t('ecosystem.overrideValue') }}
                 <select v-if="fieldFor(edit)?.type === 'BOOLEAN'" v-model="edit.value" :disabled="edit.setNull"
                   :data-testid="`reject-value-${suffix(draft, index)}`" :aria-invalid="valueError(edit)"
                   :aria-describedby="valueError(edit) ? errorId(edit) : undefined">
@@ -118,11 +124,11 @@
                   :data-testid="`reject-value-${suffix(draft, index)}`" :aria-invalid="valueError(edit)"
                   :aria-describedby="valueError(edit) ? errorId(edit) : undefined" />
               </label>
-              <label v-if="fieldFor(edit)?.type === 'STRING'">
+              <label v-if="fieldFor(edit)?.type === 'STRING'" class="edit-flag">
                 <input v-model="edit.setEmpty" type="checkbox" :disabled="edit.setNull" :data-testid="`reject-empty-${suffix(draft, index)}`" />
                 {{ t('dfDrawer.setEmpty') }}
               </label>
-              <label v-if="fieldFor(edit)?.nullable">
+              <label v-if="fieldFor(edit)?.nullable" class="edit-flag">
                 <input v-model="edit.setNull" type="checkbox" :disabled="edit.setEmpty" :data-testid="`reject-null-${suffix(draft, index)}`" />
                 {{ t('dfDrawer.setNull') }}
               </label>
@@ -140,7 +146,7 @@
               @click="deselect(draft)">{{ t('dfDrawer.remove') }}</button>
           </div>
         </fieldset>
-        <el-button native-type="button" type="primary" :loading="replaying" :disabled="!canEdit || !selected.size"
+        <el-button class="write-button" native-type="button" type="primary" :loading="replaying" :disabled="!canEdit || !selected.size"
           data-testid="reject-replay-btn" @click="handleReplay">{{ t('dfDrawer.write', { count: selected.size }) }}</el-button>
       </template>
     </section>
@@ -601,33 +607,116 @@ onBeforeUnmount(invalidate)
 </script>
 
 <style scoped>
-.reject-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; overflow-wrap: anywhere; }
-.reject-toolbar, label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.reject-toolbar > p { flex: 1 1 14rem; }
-.reject-content p { margin: 0; line-height: 1.6; }
-.reject-content :deep(.el-button) { height: auto; white-space: normal; margin: 0; justify-self: start; }
+/* The drawer is teleported to body. Its long run identifier must leave room for Close. */
+:global(.reject-replay-drawer.el-drawer) { --el-drawer-padding-primary: clamp(12px, 3vw, 24px); }
+:global(.reject-replay-drawer .el-drawer__header) {
+  margin: 0;
+  padding-block: 12px;
+  gap: var(--workbench-space-2);
+  border-bottom: 1px solid var(--workbench-border);
+}
+:global(.reject-replay-drawer .el-drawer__title) { min-width: 0; overflow-wrap: anywhere; line-height: 1.45; }
+:global(.reject-replay-drawer .el-drawer__close-btn) { flex: none; padding: 6px; }
+.reject-content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-2);
+  color: var(--workbench-text);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.reject-toolbar, label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--workbench-space-1); min-width: 0; }
+.page-overview > p { flex: 1 1 12rem; font-weight: 600; }
+.page-navigation { justify-content: space-between; }
+.reject-content .el-button { max-width: 100%; min-height: 34px; height: auto; white-space: normal; line-height: 1.4; margin: 0; }
+.reject-content .el-button :deep(span) { min-width: 0; }
+.write-button { justify-self: end; }
 .reject-content :is(input:not([type=checkbox]), select, button:not(.el-button)) {
-  font: inherit; color: var(--el-text-color-primary); background: var(--el-bg-color); padding: 4px 8px;
-  min-width: 0; max-width: 100%; min-height: 32px; border: 1px solid var(--el-border-color); border-radius: 4px;
+  color: var(--workbench-text);
+  background: var(--workbench-panel);
+  padding: 4px 10px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 34px;
+  border: 1px solid var(--workbench-control-border);
+  border-radius: var(--el-border-radius-base);
+}
+.reject-content button:not(.el-button):enabled:hover, .receipt-history summary:hover {
+  border-color: var(--workbench-accent);
+  color: var(--workbench-accent);
+  background: var(--workbench-accent-soft);
 }
 .reject-content input[type=number] { width: 7rem; }
-.reject-content input[type=checkbox] { width: 1rem; height: 1rem; margin: 0; }
-.reject-content :is(button, summary, select, input[type=checkbox]) { cursor: pointer; }
-.reject-content :disabled { cursor: not-allowed; opacity: .7; }
-.reject-content :focus-visible { outline: 2px solid var(--workbench-focus, var(--el-color-primary)); outline-offset: 2px; }
-.reject-content fieldset, .receipt-summary { min-width: 0; border: 1px solid var(--el-border-color); border-radius: 6px; padding: 12px; }
-.reject-content fieldset label { flex: 1 1 12rem; min-width: 0; }
-.reject-content fieldset label:has(input[type=checkbox]) { flex-basis: 6rem; }
-.reject-content legend { font-weight: 600; }
+.reject-content input[type=checkbox] { flex: none; width: 1rem; height: 1rem; accent-color: var(--workbench-accent); }
+.reject-content :is(button:not(.el-button), summary, select, input[type=checkbox], label:has(input[type=checkbox])) { cursor: pointer; }
+.reject-content :is(input, select, button:not(.el-button)):disabled { cursor: not-allowed; opacity: .65; }
+.reject-content :is(input, select)[aria-invalid="true"] { border-color: var(--el-color-danger); }
+.receipt-history summary:focus-visible { outline: 2px solid var(--workbench-focus); outline-offset: 2px; }
+.read-only, .reject-error, .receipt-summary {
+  padding: 10px 12px;
+  border-radius: var(--el-border-radius-base);
+  background: var(--workbench-panel-muted);
+}
+.reject-error { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+.receipt-summary { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--workbench-space-1); border-inline-start: 3px solid var(--workbench-control-border); }
+.receipt-summary[data-status="SUCCEEDED"] { border-color: var(--el-color-success); }
+.receipt-summary[data-status="FAILED_KNOWN"] { border-color: var(--el-color-danger); }
+.receipt-summary:is([data-status="UNKNOWN"], [data-status="APPLYING"]) {
+  border-color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
+}
+.receipt-summary code { justify-self: start; min-width: 0; max-width: 100%; user-select: all; }
+.receipt-history, .reject-rows, fieldset { min-width: 0; border: 1px solid var(--workbench-border); border-radius: var(--workbench-radius); }
+.receipt-history summary { padding: 8px 12px; font-weight: 600; border-radius: inherit; }
+.receipt-history ul { margin: 0; padding: 0; list-style: none; }
+.receipt-history li { padding: 10px 12px; border-top: 1px solid var(--workbench-border); }
+.receipt-history time { display: block; color: var(--workbench-text-muted); font-size: var(--workbench-font-meta); }
+.reject-rows, .receipt-history ul { max-height: clamp(9rem, 44vh, 28rem); overflow: auto; }
+.reject-rows { scroll-padding-block-start: 4rem; }
+.reject-rows table { table-layout: fixed; width: 100%; border-spacing: 0; font-size: 13px; }
+.reject-rows th, .reject-rows td { padding: 10px 12px; vertical-align: top; text-align: start; }
+.reject-rows thead th {
+  position: sticky;
+  inset-block-start: 0;
+  background: var(--workbench-panel-muted);
+  color: var(--workbench-text-regular);
+  font-weight: 600;
+}
+.reject-rows thead th:first-child { width: 7.25rem; }
+.reject-rows thead th:nth-child(2) { width: 24%; }
+.reject-rows tbody :is(th, td) { border-top: 1px solid var(--workbench-border); }
+.reject-rows tbody th { padding-block: 5px; }
+.reject-rows label { min-height: 32px; }
+.reject-rows code { white-space: pre-wrap; color: var(--workbench-text-regular); }
+.reject-rows tbody tr:hover { background: var(--workbench-panel-muted); }
+.reject-rows tbody tr:is(:focus-within, :has(input:checked)) { background: var(--workbench-accent-soft); }
+.selection-status { color: var(--workbench-text-regular); }
+fieldset { padding: 12px; }
+legend { max-width: 100%; padding-inline: 6px; font-weight: 650; color: var(--workbench-accent); }
 .reject-edit { margin-bottom: 12px; }
-.reject-edit + .reject-edit { border-top: 1px solid var(--el-border-color-lighter); padding-top: 12px; }
-.reject-error { color: var(--el-color-danger); }
-.reject-rows, .receipt-history ul { max-height: min(44vh, 28rem); overflow: auto; }
-.reject-rows table { width: 100%; border-spacing: 0; text-align: start; font-size: var(--el-font-size-small); }
-.reject-rows th, .reject-rows td { padding: 10px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: start; }
-.reject-rows thead th { position: sticky; inset-block-start: 0; background: var(--el-fill-color-light); }
-.reject-rows tbody th { min-width: 5rem; }
-.reject-rows td:nth-child(2) { width: 22%; }
-.reject-rows tr { scroll-margin-block-start: 4rem; }
-.reject-rows tr:focus-within { background: var(--el-color-primary-light-9); }
+.reject-edit + .reject-edit { border-top: 1px solid var(--workbench-border); padding-top: 12px; }
+.reject-edit .reject-error { margin-top: var(--workbench-space-1); }
+.edit-controls { align-items: flex-end; gap: 8px 12px; }
+.edit-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; flex: 1 1 12rem; }
+.edit-field :is(input, select) { width: 100%; text-overflow: ellipsis; }
+.edit-flag { min-height: 34px; flex-wrap: nowrap; }
+
+@media (max-width: 560px) {
+  .reject-content { gap: 12px; }
+  .page-navigation > .reject-toolbar { flex: 1 0 100%; }
+  .page-navigation .el-button { flex: 1 1 7rem; }
+  .jump-controls label { flex: 1 1 8rem; }
+  .jump-controls input[type=number] { flex: 1 1 5rem; min-width: 5rem; }
+  .reject-rows thead th:first-child { width: 5.25rem; }
+  .reject-rows :is(th, td) { padding-inline: 6px; }
+  .reject-rows label { gap: 4px; }
+  .edit-field { flex-basis: 100%; }
+  .write-button { justify-self: stretch; }
+}
+@media (max-height: 480px) {
+  :global(.reject-replay-drawer .el-drawer__header) { padding-block: 6px; }
+  :global(.reject-replay-drawer .el-drawer__body) { padding-block: 10px; }
+  .reject-content { gap: 10px; }
+}
 </style>

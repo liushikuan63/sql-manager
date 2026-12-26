@@ -11,7 +11,7 @@ vi.mock('@/utils/request', () => ({ default: api.request }))
 vi.mock('@/api/schedule', () => ({ getSchedules: api.getSchedules, getScheduleDependencies: api.getScheduleDependencies }))
 vi.mock('@/api/observability', () => ({
   observabilityApi: {
-    getDashboardTrends: async () => ({}), getScheduleDag: async () => ({}),
+    getDashboardTrends: async () => ({}), getScheduleDag: async () => ({ nodes: [{ id: 'up', label: 'First', position: { x: 0, y: 0 } }] }),
     getPrometheusMetrics: async () => '', getTimeseriesTrends: async () => ({})
   }
 }))
@@ -35,10 +35,11 @@ beforeEach(() => {
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
 })
-async function render() {
+async function render(showDag = true) {
   const i18n = createI18n({ legacy: false, locale: 'zh-CN', messages: { 'zh-CN': zh } })
   wrapper = mount(ScheduleDagView, { attachTo: document.body, global: { plugins: [i18n, ElementPlus], stubs: { VueFlow: true } } })
   await flushPromises()
+  if (!showDag) return
   await wrapper.get('#tab-dag').trigger('click')
   await flushPromises()
 }
@@ -58,6 +59,17 @@ afterEach(() => {
 })
 
 describe('schedule DAG dependency decisions', () => {
+  it('mounts the graph only after its tab has a visible viewport', async () => {
+    await render(false)
+    expect(wrapper.find('.dag-container').exists()).toBe(false)
+    await wrapper.get('#tab-dag').trigger('click')
+    await flushPromises()
+    const flow = wrapper.get('.dag-container').getComponent({ name: 'VueFlow' })
+    expect(flow.props('fitViewOnInit')).toBe(true)
+    // Three jobs, 230px apart, inside the 249px mobile canvas.
+    expect(flow.props('minZoom')).toBeLessThanOrEqual(249 / (2 * 230 + 180))
+  })
+
   it('previews a partial edge removal and sends only the approved version while preserving other upstreams', async () => {
     await render()
     await removeEdge()

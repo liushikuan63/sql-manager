@@ -62,6 +62,36 @@ describe('R5-B3 multi-branch workflow DAG designer', () => {
     expect(wrapper.find('[data-vfc-edge-id="e1"]').text()).toContain('VIP')
   })
 
+  it('exposes the HTTP wire format and retains an explicit zero retry count', async () => {
+    const node = { id: 'http_1', kind: 'HTTP_SINK', config: { batchSize: 50, retryCount: 0 } }
+    const wrapper = mount(DagNodeConfigForm, {
+      props: { node },
+      global: { plugins: [createTestI18n()], stubs }
+    })
+    const select = wrapper.get('[data-testid="http-sink-batch-mode"]')
+    expect(select.findAll('option').map(option => option.attributes('value'))).toEqual(['JSON_ARRAY', 'NDJSON', 'SINGLE_RECORD'])
+    expect(select.element.value).toBe('JSON_ARRAY')
+    await select.setValue('SINGLE_RECORD')
+    const config = wrapper.emitted('update:config')[0][0]
+    expect(config).toEqual({ ...node.config, batchMode: 'SINGLE_RECORD' })
+    await wrapper.setProps({ node: { ...node, config } })
+    expect(wrapper.find('[data-testid="http-sink-batch-size"]').exists()).toBe(false)
+    expect(wrapper.get('input[min="0"]').element.value).toBe('0')
+  })
+
+  it.each([
+    ['KAFKA_SINK', 'kafka-bootstrap', 'Kafka REST Proxy'],
+    ['RABBITMQ_SINK', 'rabbit-host', 'RabbitMQ Management HTTP API'],
+    ['ROCKETMQ_SINK', 'rocket-namesrv', 'RocketMQ HTTP']
+  ])('labels %s as an HTTP gateway', (kind, testId, label) => {
+    const wrapper = mount(DagNodeConfigForm, {
+      props: { node: { id: 'sink', kind, config: {} } },
+      global: { plugins: [createTestI18n()], stubs }
+    })
+    expect(wrapper.get('[data-testid="' + testId + '"]').element.parentElement.textContent).toContain(label)
+    expect(wrapper.find('input[max="65535"]').exists()).toBe(false)
+  })
+
   it('renders P5 transform editors and secretRef datalist options in DagNodeConfigForm', () => {
     const maskWrapper = mount(DagNodeConfigForm, {
       props: {

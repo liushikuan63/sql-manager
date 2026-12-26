@@ -9,16 +9,26 @@
         {{ t('jobs.checkpoint.empty') }}
       </p>
       <dl v-if="observation.committed" data-testid="checkpoint-committed">
-        <dt>{{ t('jobs.checkpoint.cursor') }}</dt>
-        <dd><code>{{ checkpointCursorText(observation.committed) }}</code></dd>
-        <dt>{{ t('jobs.checkpoint.committedRun') }}</dt>
-        <dd><code>{{ observation.committed.committedRunId }}</code></dd>
-        <dt>{{ t('jobs.checkpoint.committedAt') }}</dt>
-        <dd>{{ observation.committed.committedAt }}</dd>
-        <dt>{{ t('jobs.checkpoint.generation') }}</dt>
-        <dd>{{ observation.committed.committedGeneration }}</dd>
-        <dt>{{ t('jobs.checkpoint.stateVersion') }}</dt>
-        <dd>{{ observation.committed.stateVersion }}</dd>
+        <div class="checkpoint-cursor">
+          <dt>{{ t('jobs.checkpoint.cursor') }}</dt>
+          <dd><code>{{ checkpointCursorText(observation.committed) }}</code></dd>
+        </div>
+        <div>
+          <dt>{{ t('jobs.checkpoint.committedRun') }}</dt>
+          <dd><code>{{ observation.committed.committedRunId }}</code></dd>
+        </div>
+        <div>
+          <dt>{{ t('jobs.checkpoint.committedAt') }}</dt>
+          <dd>{{ observation.committed.committedAt }}</dd>
+        </div>
+        <div>
+          <dt>{{ t('jobs.checkpoint.generation') }}</dt>
+          <dd>{{ observation.committed.committedGeneration }}</dd>
+        </div>
+        <div>
+          <dt>{{ t('jobs.checkpoint.stateVersion') }}</dt>
+          <dd>{{ observation.committed.stateVersion }}</dd>
+        </div>
       </dl>
       <p v-else-if="observation.loaded" class="field-hint" data-testid="checkpoint-loaded">
         {{ t('jobs.checkpoint.loadedOnly') }}
@@ -59,7 +69,8 @@ async function load() {
   try {
     const result = await getEtlRunCheckpoint(runId, { signal: controller.signal })
     if (disposed || current !== seq || props.run?.id !== runId) return
-    observation.value = readCheckpointObservation(result)
+    // request() unwraps Result.data, while the checkpoint parser expects the envelope.
+    observation.value = readCheckpointObservation(typeof result?.watermark === 'boolean' ? { data: result } : result)
   } catch (error) {
     if (disposed || current !== seq) return
     if (error?.name === 'CanceledError' || error?.code === 'ERR_CANCELED') return
@@ -81,12 +92,37 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.run-checkpoint { display: grid; justify-items: start; min-width: 0; gap: var(--workbench-space-1); margin-block: var(--workbench-space-2); }
-h3, p, dl, dd { margin: 0; }
-h3 { font-size: var(--workbench-font-section); }
-p, dd { line-height: 1.6; overflow-wrap: anywhere; }
+.run-checkpoint {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--workbench-space-1);
+  margin-block: var(--workbench-space-2);
+  padding-top: var(--workbench-space-2);
+  border-top: 1px solid var(--workbench-border);
+  overflow-wrap: anywhere;
+}
+h3 { margin: 0; font-size: var(--workbench-font-section); font-weight: 650; }
+p { margin: 0; font-size: 13px; line-height: 1.6; }
 .field-hint { color: var(--workbench-text-muted); }
-dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 16px; max-width: 100%; }
-dt { color: var(--workbench-text-muted); }
-dd code { overflow-wrap: anywhere; }
+.run-checkpoint { container-type: inline-size; }
+dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px var(--workbench-space-2);
+  padding: 12px;
+  margin: 0;
+  border-radius: var(--workbench-radius);
+  background: var(--workbench-panel-muted);
+  font-variant-numeric: tabular-nums;
+}
+dt { color: var(--workbench-text-regular); font-size: var(--workbench-font-meta); }
+dd { margin: 3px 0 0; font-size: 13px; }
+.checkpoint-cursor { grid-column: 1 / -1; }
+.checkpoint-cursor code { font-weight: 600; white-space: pre-wrap; }
+@container (min-width: 420px) {
+  dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container (min-width: 850px) {
+  dl { grid-template-columns: 2fr 1.5fr 1fr 1fr; }
+}
 </style>

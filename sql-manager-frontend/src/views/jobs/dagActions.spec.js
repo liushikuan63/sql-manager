@@ -74,6 +74,17 @@ describe('dagActions — atomic edits on graph drafts', () => {
     expect(inputPorts(g.nodes[0])).toEqual([])
     expect(outputPorts(g.nodes.at(-1))).toEqual([])
   })
+  it('adds an independent file source in v7 and copies only fields in legacy drafts', () => {
+    const draft = graph()
+    const fields = [{ name: 'order_id', type: 'STRING' }]
+    draft.nodes[0] = { id: 'a', kind: 'FILE_SOURCE', config: { fields, assetId: 'orders', format: 'CSV' } }
+    const add = () => dagAction(draft, { type: 'add', kind: 'FILE_SOURCE' }).definition.nodes.at(-1)
+    expect(add().config).toEqual({ assetId: '', format: 'CSV', fields: [] })
+    draft.nodes[1].kind = 'FILE_SOURCE'
+    const legacy = add()
+    expect(legacy.config).toEqual({ assetId: '', format: 'CSV', fields })
+    expect(legacy.config.fields[0]).not.toBe(fields[0])
+  })
   it('accepts a v7 stream on a second named port, still rejects the identical edge or occupied input', () => {
     const g = graph()
     g.nodes.push(node('j', 'JOIN'))

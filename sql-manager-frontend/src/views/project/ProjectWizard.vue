@@ -3,12 +3,12 @@
   步骤：选数据源 → 勾选源库表 → 预览/调整目标DDL → 确认提交
 -->
 <template>
-  <div class="project-wizard">
+  <section class="project-wizard" aria-labelledby="project-wizard-title">
     <el-card shadow="never">
       <template #header>
         <div class="card-header">
-          <span>{{ t('wizard.title') }}</span>
-          <el-steps :active="currentStep" finish-status="success" style="margin-left: 40px; flex: 1">
+          <h1 id="project-wizard-title">{{ t('wizard.title') }}</h1>
+          <el-steps :active="currentStep" finish-status="success" align-center>
             <el-step :title="t('wizard.stepDatasource')" />
             <el-step :title="t('wizard.stepTables')" />
             <el-step :title="t('wizard.stepPreview')" />
@@ -75,6 +75,15 @@
             </el-radio-group>
             <div class="strategy-hint">{{ createTableStrategyHint }}</div>
           </el-form-item>
+          <el-form-item v-if="usesConflictStrategy" :label="t('project.conflictStrategy')">
+            <el-radio-group v-model="form.conflictStrategy">
+              <el-radio v-for="opt in conflictStrategyOptions" :key="opt.value" :value="opt.value">{{ opt.label }}</el-radio>
+            </el-radio-group>
+            <div class="strategy-hint">{{ t('project.conflictStrategyHint') }}</div>
+          </el-form-item>
+          <el-form-item v-if="form.migrateMode !== 1" :label="t('wizard.batchSize')">
+            <el-input-number v-model="form.batchSize" :min="1" :max="MAX_BATCH_SIZE" :precision="0" :value-on-clear="DEFAULT_BATCH_SIZE" />
+          </el-form-item>
           <el-form-item :label="t('common.remark')">
             <el-input v-model="form.description" type="textarea" :rows="3" class="wizard-field" :placeholder="t('project.descriptionPlaceholder')" />
           </el-form-item>
@@ -84,7 +93,7 @@
       <!-- 步骤2: 选择表 -->
       <div v-show="currentStep === 1" class="step-content">
         <el-alert :title="t('wizard.tableSelectionInfo')" type="info" :closable="false" style="margin-bottom: 16px" />
-        <div style="margin-bottom: 12px; display: flex; align-items: center; gap: 12px">
+        <div style="margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 12px">
           <span style="font-size: 14px; color: var(--el-text-color-regular)">{{ t('project.sourceSchema') }}:</span>
           <template v-if="form.srcSchema.length">
             <el-tag v-for="s in form.srcSchema" :key="s" size="small" type="info" style="margin-right: 4px">{{ s }}</el-tag>
@@ -99,7 +108,7 @@
           <el-button v-if="isRenderLimited" size="small" type="warning" plain @click="selectAllTables">
             {{ t('wizard.selectAllAll', { count: filteredTableList.length }) }}
           </el-button>
-          <el-button size="small" type="primary" plain :disabled="selectedTables.length === 0" @click="openBatchTimeDialog">
+          <el-button size="small" type="primary" plain :disabled="selectedTables.length === 0 || submitting" @click="openBatchTimeDialog">
             {{ t('wizard.configureTime') }}
           </el-button>
           <el-button size="small" type="primary" plain :disabled="selectedTables.length === 0 || !filterSupported || submitting" @click="openBatchFilterDialog">
@@ -113,16 +122,31 @@
             {{ tableListStatus }}
           </span>
         </div>
-        <el-table ref="tableSelRef" :data="displayTableList" v-loading="tableLoading" @selection-change="onTableSelect" style="width: 100%" max-height="480" :row-key="tableRowKey">
+        <el-table v-table-scroll="t('wizard.stepTables')" ref="tableSelRef" :data="displayTableList" v-loading="tableLoading" @selection-change="onTableSelect" style="width: 100%" max-height="480" :row-key="tableRowKey">
           <el-table-column type="selection" width="55" reserve-selection :selectable="() => !submitting" />
           <el-table-column prop="tableName" :label="t('wizard.tableName')" min-width="150" />
           <el-table-column prop="schema" label="Schema" width="120" />
           <el-table-column prop="remarks" :label="t('wizard.remarks')" min-width="200" show-overflow-tooltip />
+          <el-table-column v-if="form.migrateMode !== 1" :label="t('wizard.batchIntervalMs')" width="190">
+            <template #header>
+              <el-tooltip placement="top" :content="t('wizard.batchIntervalHint')">
+                <span>{{ t('wizard.batchIntervalMs') }}</span>
+              </el-tooltip>
+            </template>
+            <template #default="{ row }">
+              <el-input-number :model-value="getBatchInterval(row)" :min="0" :max="MAX_BATCH_INTERVAL_MS" style="width: 100%"
+                :precision="0" :value-on-clear="0" size="small" controls-position="right" :disabled="submitting"
+                :aria-label="tableQualifiedLabel(row) + ' ' + t('wizard.batchIntervalMs')"
+                @update:model-value="setBatchInterval(row, $event)" />
+            </template>
+          </el-table-column>
           <el-table-column :label="t('wizard.timeMigration')" width="200">
             <template #default="{ row }">
               <template v-if="getTimeConfig(row)">
-                <el-tooltip placement="top" :content="timeConfigTooltip(row)">
-                  <el-tag size="small" type="warning" style="cursor: pointer" @click="openTimeDialog(row)">{{ timeConfigSummary(row) }}</el-tag>
+                <el-tooltip placement="top" :content="timeConfigTooltip(row)" :trigger-keys="[]">
+                  <button type="button" class="time-summary" :disabled="submitting"
+                    :aria-label="tableQualifiedLabel(row) + ' ' + t('wizard.setTime') + ' ' + timeConfigTooltip(row)"
+                    @click="openTimeDialog(row)">{{ timeConfigSummary(row) }}</button>
                 </el-tooltip>
                 <el-button link type="danger" size="small" @click="clearTimeConfig(row)">{{ t('wizard.clearTime') }}</el-button>
               </template>
@@ -153,7 +177,7 @@
       <!-- 步骤3: 预览DDL -->
       <div v-show="currentStep === 2" class="step-content">
         <el-alert :title="t('wizard.previewInfo')" type="info" :closable="false" style="margin-bottom: 16px" />
-        <el-table :data="mappingRows" size="small" class="schema-mapping-table">
+        <el-table v-table-scroll="t('wizard.m3.schemaMappingTitle')" :data="mappingRows" size="small" class="schema-mapping-table">
           <el-table-column prop="source" :label="t('project.sourceSchema')" />
           <el-table-column :label="t('project.targetSchema')">
             <template #default="{ row }">
@@ -188,6 +212,8 @@
           <el-descriptions-item :label="t('wizard.tableCount')">{{ t('wizard.tableCountValue', { count: selectedTables.length }) }}</el-descriptions-item>
           <el-descriptions-item :label="t('project.migrateMode')">{{ migrateModeLabel(form.migrateMode) }}</el-descriptions-item>
           <el-descriptions-item :label="t('project.tableStrategy')">{{ form.migrateMode === 2 ? t('wizard.strategyNotApplicable') : createTableStrategyLabel(form.createTableStrategy) }}</el-descriptions-item>
+          <el-descriptions-item v-if="usesConflictStrategy" :label="t('project.conflictStrategy')">{{ conflictStrategyLabel }}</el-descriptions-item>
+          <el-descriptions-item v-if="form.migrateMode !== 1" :label="t('wizard.batchSize')">{{ form.batchSize }}</el-descriptions-item>
           <el-descriptions-item :label="t('common.remark')">{{ form.description || '-' }}</el-descriptions-item>
         </el-descriptions>
         <el-alert
@@ -206,11 +232,14 @@
             style="margin-bottom: 8px" />
           <el-alert v-if="selectedTables.length" :title="filterSummary" type="info" :closable="false"
             style="margin-bottom: 8px" />
-          <el-table :data="selectedTables" stripe size="small" style="margin-top: 8px" max-height="320">
+          <el-table v-table-scroll="t('wizard.selectedTables', { count: selectedTables.length })" :data="selectedTables" stripe size="small" style="margin-top: 8px" max-height="320">
             <el-table-column prop="tableName" :label="t('wizard.tableName')" />
             <el-table-column prop="schema" label="Schema" />
             <el-table-column :label="t('project.targetSchema')">
               <template #default="{ row }">{{ targetSchemaFor(row) }}</template>
+            </el-table-column>
+            <el-table-column v-if="form.migrateMode !== 1" :label="t('wizard.batchIntervalMs')" width="190">
+              <template #default="{ row }">{{ getBatchInterval(row) }}</template>
             </el-table-column>
             <el-table-column :label="t('wizard.timeMigration')" width="260">
               <template #default="{ row }">
@@ -237,7 +266,7 @@
           <el-alert :title="preflightReport.valid ? t('wizard.m3.preflightReady') : t('wizard.m3.preflightBlocked')"
             :type="preflightReport.valid ? 'success' : 'error'" show-icon :closable="false" />
           <div class="strategy-hint">{{ t('wizard.m3.checkedAt', { time: preflightReport.checkedAt }) }}</div>
-          <el-table :data="preflightReport.checks" size="small">
+          <el-table v-table-scroll="t('wizard.m3.checkDetail')" :data="preflightReport.checks" size="small">
             <el-table-column :label="t('common.status')" width="130">
               <template #default="{ row }"><el-tag :type="checkTagType(row.status)">{{ t(`wizard.m3.status.${row.status}`) }}</el-tag></template>
             </el-table-column>
@@ -245,7 +274,7 @@
           </el-table>
           <el-collapse>
             <el-collapse-item v-for="(table, index) in preflightReport.tables" :key="index" :name="index" :title="`${table.source} → ${table.target}`">
-              <el-table :data="table.checks" size="small">
+              <el-table v-table-scroll="t('wizard.m3.tableCheckDetail', { source: table.source, target: table.target })" :data="table.checks" size="small">
                 <el-table-column :label="t('common.status')" width="130">
                   <template #default="{ row }"><el-tag :type="checkTagType(row.status)">{{ t(`wizard.m3.status.${row.status}`) }}</el-tag></template>
                 </el-table-column>
@@ -261,6 +290,7 @@
 
       <!-- v3.23：时间窗口配置对话框（单表/批量共用） -->
       <el-dialog
+        class="workbench-form-dialog"
         v-model="timeDialog.visible"
         :title="timeDialog.mode === 'batch'
           ? t('wizard.timeDialogBatchTitle', { count: selectedTables.length })
@@ -268,7 +298,7 @@
         width="520px"
         append-to-body
       >
-        <el-form label-width="90px">
+        <el-form label-position="top" @submit.prevent>
           <el-form-item :label="t('wizard.timeField')">
             <el-select
               v-model="timeDialog.timeField"
@@ -283,42 +313,43 @@
               <el-option v-for="f in timeDialog.fieldOptions" :key="f" :label="f" :value="f" />
             </el-select>
             <div class="strategy-hint">{{ t('wizard.timeFieldHint') }}</div>
+            <p class="strategy-hint wizard-warning" v-if="timeDialog.fieldFailed" role="status">{{ t('common.loadingFailed') }}</p>
           </el-form-item>
           <el-form-item :label="t('wizard.startTime')">
-            <el-date-picker v-model="timeDialog.timeStart" type="datetime" :placeholder="t('wizard.startTimePlaceholder')"
-              style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
+            <el-date-picker v-model="timeDialog.timeStart" type="datetime" :placeholder="t('wizard.startInclusive')"
+              style="width: 100%" popper-class="wizard-datetime-popper" :popper-options="calendarPopperOptions" value-format="YYYY-MM-DD HH:mm:ss" />
           </el-form-item>
           <el-form-item :label="t('wizard.endTime')">
-            <el-date-picker v-model="timeDialog.timeEnd" type="datetime" :placeholder="t('wizard.endTimePlaceholder')"
-              style="width: 100%" value-format="YYYY-MM-DD HH:mm:ss" />
+            <el-date-picker v-model="timeDialog.timeEnd" type="datetime" :placeholder="t('wizard.endInclusive')"
+              style="width: 100%" popper-class="wizard-datetime-popper" :popper-options="calendarPopperOptions" value-format="YYYY-MM-DD HH:mm:ss" />
           </el-form-item>
         </el-form>
-        <div class="strategy-hint" style="margin-left: 90px">
+        <div class="strategy-hint">
           {{ t('wizard.timeRangeHint') }}
           <template v-if="timeDialog.mode === 'batch'">{{ t('wizard.timeRangeBatchOverwrite') }}</template>
         </div>
-        <div class="strategy-hint" style="margin-left: 90px; color: var(--el-color-warning)">
+        <div class="strategy-hint wizard-warning">
           {{ t('wizard.timePerformanceHint') }}
         </div>
         <template #footer>
           <el-button @click="timeDialog.visible = false">{{ t('common.cancel') }}</el-button>
-          <el-button type="primary" @click="applyTimeDialog">{{ t('common.confirm') }}</el-button>
+          <el-button type="primary" :disabled="submitting" @click="applyTimeDialog">{{ t('common.confirm') }}</el-button>
         </template>
       </el-dialog>
 
-      <el-dialog v-model="filterDialog.visible" :title="filterDialog.mode === 'batch'
+      <el-dialog class="workbench-form-dialog" v-model="filterDialog.visible" :title="filterDialog.mode === 'batch'
         ? t('wizard.filterDialogBatchTitle', { count: filterDialog.targetKeys.length })
         : t('wizard.filterDialogSingleTitle', { table: filterDialog.table })"
         width="560px" append-to-body>
-        <el-form label-width="90px">
+        <el-form label-position="top" @submit.prevent>
           <el-form-item :label="t('wizard.filterCondition')" for="wizard-filter-condition">
             <el-input id="wizard-filter-condition" v-model="filterDialog.value" type="textarea" :rows="4"
               aria-describedby="wizard-filter-hint" :placeholder="t('wizard.filterPlaceholder')"
               maxlength="1024" show-word-limit :disabled="submitting" />
           </el-form-item>
         </el-form>
-        <div id="wizard-filter-hint" class="strategy-hint" style="margin-left: 90px">{{ t('wizard.filterHint') }}</div>
-        <div v-if="filterDialog.mode === 'batch'" class="strategy-hint" style="margin-left: 90px; color: var(--el-color-warning)">
+        <div id="wizard-filter-hint" class="strategy-hint">{{ t('wizard.filterHint') }}</div>
+        <div v-if="filterDialog.mode === 'batch'" class="strategy-hint wizard-warning">
           {{ t('wizard.filterBatchOverwriteHint') }}
         </div>
         <template #footer>
@@ -329,43 +360,43 @@
 
       <!-- v3.24：批量设置时间窗口（逐表列出默认真实时间列，可逐表修改） -->
       <el-dialog
+        class="workbench-form-dialog"
         v-model="batchDialog.visible"
         :title="t('wizard.timeDialogBatchTitle', { count: batchDialog.rows.length })"
         width="880px"
         append-to-body
       >
-        <div class="strategy-hint" style="margin-bottom: 12px">
-          {{ t('wizard.batchTimeIntro') }}
-        </div>
-        <div class="strategy-hint" style="margin-bottom: 12px; color: var(--el-color-warning)">
-          {{ t('wizard.batchTimePerformance') }}
-        </div>
-        <el-table :data="batchDialog.rows" size="small" max-height="420" style="width: 100%" :row-key="tableRowKey">
-          <el-table-column prop="tableName" :label="t('wizard.tableName')" min-width="200" show-overflow-tooltip />
-          <el-table-column :label="t('wizard.timeFieldEditable')" min-width="230">
-            <template #default="{ row }">
-              <el-select v-model="row.timeField" size="small" filterable allow-create default-first-option clearable
-                :loading="row.loading" :placeholder="t('wizard.selectOrInput')" style="width: 100%">
+        <p class="strategy-hint">{{ t('wizard.batchTimeIntro') }}</p>
+        <p class="strategy-hint wizard-warning">{{ t('wizard.batchTimePerformance') }}</p>
+        <ul class="batch-windows">
+          <li v-for="row in batchDialog.rows" :key="row.key" class="batch-window">
+            <strong class="window-table">{{ tableQualifiedLabel(row) }}</strong>
+            <div class="window-field">
+              <span>{{ t('wizard.timeFieldEditable') }}</span>
+              <el-select v-model="row.timeField" filterable allow-create default-first-option clearable
+                :aria-label="tableQualifiedLabel(row) + ' ' + t('wizard.timeField')"
+                :loading="row.loading" :disabled="row.loading" :placeholder="t('wizard.selectOrInput')">
                 <el-option v-for="f in row.fieldOptions" :key="f" :label="f" :value="f" />
               </el-select>
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('wizard.startTime')" width="165">
-            <template #default="{ row }">
-              <el-date-picker v-model="row.timeStart" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
+              <span v-if="row.failed" class="wizard-warning" role="status">{{ t('common.loadingFailed') }}</span>
+            </div>
+            <div>
+              <span>{{ t('wizard.startTime') }}</span>
+              <el-date-picker v-model="row.timeStart" type="datetime" value-format="YYYY-MM-DD HH:mm:ss"
+                :aria-label="tableQualifiedLabel(row) + ' ' + t('wizard.startTime')" popper-class="wizard-datetime-popper" :popper-options="calendarPopperOptions"
                 :placeholder="t('wizard.startInclusive')" style="width: 100%" />
-            </template>
-          </el-table-column>
-          <el-table-column :label="t('wizard.endTime')" width="165">
-            <template #default="{ row }">
-              <el-date-picker v-model="row.timeEnd" type="datetime" size="small" value-format="YYYY-MM-DD HH:mm:ss"
+            </div>
+            <div>
+              <span>{{ t('wizard.endTime') }}</span>
+              <el-date-picker v-model="row.timeEnd" type="datetime" value-format="YYYY-MM-DD HH:mm:ss"
+                :aria-label="tableQualifiedLabel(row) + ' ' + t('wizard.endTime')" popper-class="wizard-datetime-popper" :popper-options="calendarPopperOptions"
                 :placeholder="t('wizard.endInclusive')" style="width: 100%" />
-            </template>
-          </el-table-column>
-        </el-table>
+            </div>
+          </li>
+        </ul>
         <template #footer>
           <el-button @click="batchDialog.visible = false">{{ t('common.cancel') }}</el-button>
-          <el-button type="primary" @click="applyBatchTimeDialog">{{ t('common.confirm') }}</el-button>
+          <el-button type="primary" :disabled="batchTimeLoading || submitting" @click="applyBatchTimeDialog">{{ t('common.confirm') }}</el-button>
         </template>
       </el-dialog>
 
@@ -377,7 +408,7 @@
         <el-button :disabled="submitting" @click="$router.back()">{{ t('common.cancel') }}</el-button>
       </div>
     </el-card>
-  </div>
+  </section>
 </template>
 
 <script setup>
@@ -393,13 +424,21 @@ import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { loadSourceOptions } from '@/utils/sourceOptions'
+import { getConfigList } from '@/api/config'
 import { getSourceTables, getSourceSchemas, getSourceTimeFields } from '@/api/datasource'
 import { previewDDL, preflightMigration, createCheckedProject } from '@/api/project'
-import { getMigrateModeOptions, getCreateTableStrategyOptions, migrateModeLabel as getMigrateModeLabel, createTableStrategyLabel as getCreateTableStrategyLabel, dbTypeLabel } from '@/constants'
+import { getMigrateModeOptions, getCreateTableStrategyOptions, getConflictStrategyOptions, migrateModeLabel as getMigrateModeLabel, createTableStrategyLabel as getCreateTableStrategyLabel, dbTypeLabel } from '@/constants'
 import { getErrorMessage } from '@/utils/error'
 
-/** 批量建任务的默认批次大小（行/批） */
+// An input near mid-screen can have less than a full calendar above and below it.
+const calendarPopperOptions = {
+  modifiers: [{ name: 'preventOverflow', options: { altAxis: true, tether: false, padding: 8 } }]
+}
+
+/** 与服务端预检一致的默认写入批次和上限。 */
 const DEFAULT_BATCH_SIZE = 10000
+const MAX_BATCH_SIZE = 1000000
+const MAX_BATCH_INTERVAL_MS = 2147483647
 
 /** 表格渲染上限：源库表过多时截断展示，避免一次性挂载大量 DOM 卡顿（可搜索缩小范围） */
 const TABLE_RENDER_LIMIT = 500
@@ -457,10 +496,43 @@ const form = reactive({
   srcSchema: [],      // 多选 Schema，存储为数组
   destSchema: '',     // 新增源 schema 的默认目标，显式映射优先
   migrateMode: 3,     // 迁移模式: 1=仅结构 2=仅数据 3=结构+数据
+  batchSize: DEFAULT_BATCH_SIZE,
   createTableStrategy: 1,  // 建表策略: 1=自动建表 2=覆盖建表 3=跳过建表 4=仅当不存在时建表（仅 migrateMode=1/3 时生效）
   conflictStrategy: 1, // 旧冲突策略（仅建表策略=自动建表且目标表已存在时作为兼容回退，默认跳过）
   description: ''
 })
+
+const usesConflictStrategy = computed(() => form.migrateMode !== 2 && form.createTableStrategy === 1)
+const conflictStrategyOptions = computed(() => getConflictStrategyOptions(t))
+const conflictStrategyLabel = computed(() => conflictStrategyOptions.value.find(opt => opt.value === form.conflictStrategy)?.label)
+
+// 系统配置只初始化尚未编辑的字段。离开首步（含导入模板）后，即使返回也保留当时的值。
+let batchLocked = false
+let conflictLocked = false
+watch([() => form.batchSize, currentStep], () => { batchLocked = true }, { flush: 'sync', once: true })
+watch([() => form.conflictStrategy, currentStep], () => { conflictLocked = true }, { flush: 'sync', once: true })
+
+function readIntegerSetting(settings, key) {
+  const value = settings.find(item => item?.configKey === key)?.configValue
+  if (typeof value === 'string' && /^[0-9]+$/.test(value.trim())) return Number(value)
+  return typeof value === 'number' ? value : null
+}
+
+async function loadMigrationDefaults() {
+  let settings
+  try {
+    settings = await getConfigList({ silent: true })
+  } catch {
+    // 读取失败时沿用向导内置的安全缺省值，数据源列表可独立加载。
+    return
+  }
+  if (!Array.isArray(settings) || disposed || templateLoading.value || selectedTables.value.length) return
+  const batch = readIntegerSetting(settings, 'default_batch_size')
+  const conflict = readIntegerSetting(settings, 'default_conflict_strategy')
+  if (!batchLocked && Number.isInteger(batch) && batch >= 1 && batch <= MAX_BATCH_SIZE) form.batchSize = batch
+  // 策略 2 会删除并重建目标表，只能由项目显式选择或从模板恢复。
+  if (!conflictLocked && (conflict === 1 || conflict === 3)) form.conflictStrategy = conflict
+}
 
 // ========== v3.23：每表独立时间窗口配置 ==========
 /**
@@ -470,6 +542,7 @@ const form = reactive({
  */
 const tableTimeConfigs = reactive(new Map())
 const tableFilterConfigs = reactive(new Map())
+const tableBatchIntervals = reactive(new Map())
 const mappingSourceSchemas = computed(() => [...new Set([
   ...form.srcSchema, ...selectedTables.value.map(row => row.schema || '')
 ])])
@@ -511,7 +584,8 @@ const timeDialog = reactive({
   timeStart: '',
   timeEnd: '',
   fieldOptions: [],    // 时间字段下拉候选（读取自源表时间/日期类型列）
-  fieldLoading: false
+  fieldLoading: false,
+  fieldFailed: false
 })
 
 /** v3.24：批量设置时间窗口——逐表列出默认真实时间列（可逐表修改），行结构见 openBatchTimeDialog */
@@ -519,6 +593,8 @@ const batchDialog = reactive({
   visible: false,
   rows: []   // [{ key, schema, tableName, timeField, timeStart, timeEnd, fieldOptions, loading }]
 })
+
+const batchTimeLoading = computed(() => batchDialog.rows.some(row => row.loading))
 
 /** 已配置时间窗口的表数量（工具栏提示） */
 const timeConfiguredCount = computed(() => selectedTables.value.filter(t => getTimeConfig(t)).length)
@@ -555,6 +631,16 @@ function getTimeConfig(row) {
 
 function getFilterConfig(row) {
   return tableFilterConfigs.get(tableRowKey(row)) || ''
+}
+
+function getBatchInterval(row) {
+  return tableBatchIntervals.get(tableRowKey(row)) ?? 0
+}
+
+function setBatchInterval(row, value) {
+  const key = tableRowKey(row)
+  if (value === 0) tableBatchIntervals.delete(key)
+  else if (Number.isSafeInteger(value) && value > 0 && value <= MAX_BATCH_INTERVAL_MS) tableBatchIntervals.set(key, value)
 }
 
 function isSelectedTable(row) {
@@ -640,12 +726,13 @@ async function loadTimeFieldOptions(schema, table) {
     && sourceId === form.srcSourceId && targetKey === timeDialog.targetKey && timeDialog.visible
   timeDialog.fieldOptions = []
   timeDialog.fieldLoading = true
+  timeDialog.fieldFailed = false
   try {
     const res = await getSourceTimeFields(sourceId, schema, table)
     if (!isCurrent()) return
     timeDialog.fieldOptions = res || []
-  } catch (err) {
-    if (isCurrent()) console.error('获取时间字段失败：', err)
+  } catch {
+    if (isCurrent()) timeDialog.fieldFailed = true
   } finally {
     if (isCurrent()) timeDialog.fieldLoading = false
   }
@@ -657,12 +744,12 @@ function openTimeDialog(row) {
   timeDialog.mode = 'single'
   timeDialog.targetKey = tableRowKey(row)
   timeDialog.schema = row.schema || ''
-  timeDialog.table = row.tableName
+  timeDialog.table = tableQualifiedLabel(row)
   timeDialog.timeField = existing.timeField
   timeDialog.timeStart = existing.timeStart
   timeDialog.timeEnd = existing.timeEnd
   timeDialog.visible = true
-  loadTimeFieldOptions(timeDialog.schema, timeDialog.table)
+  loadTimeFieldOptions(timeDialog.schema, row.tableName)
 }
 
 /** v3.24：批量打开配置对话框——逐表探测源库真实时间列作为默认字段（可逐表修改），杜绝把不存在的列套到所有表 */
@@ -684,7 +771,8 @@ async function openBatchTimeDialog() {
       timeStart: existing?.timeStart || '',
       timeEnd: existing?.timeEnd || '',
       fieldOptions: [],
-      loading: true
+      loading: true,
+      failed: false
     }
   })
   batchDialog.visible = true
@@ -700,8 +788,8 @@ async function openBatchTimeDialog() {
       if (!row.timeField && opts.length) {
         row.timeField = opts[0]
       }
-    } catch (err) {
-      if (isCurrent()) console.error('获取时间字段失败：', err)
+    } catch {
+      if (isCurrent()) row.failed = true
     } finally {
       if (isCurrent()) row.loading = false
     }
@@ -710,35 +798,38 @@ async function openBatchTimeDialog() {
 
 /** v3.24：确认应用批量配置——逐表写入 tableTimeConfigs（该项全空=清除时间限制） */
 function applyBatchTimeDialog() {
-  if (!batchDialog.visible || submitting.value) return
+  if (!batchDialog.visible || submitting.value || batchTimeLoading.value) return
   const selectedKeys = new Set(selectedTables.value.map(tableRowKey))
-  if (batchDialog.rows.some(row => !selectedKeys.has(row.key))) {
+  if (!selectedKeys.size || batchDialog.rows.length !== selectedKeys.size
+      || batchDialog.rows.some(row => !selectedKeys.has(row.key))) {
     ElMessage.warning(t('wizard.selectionChanged'))
     return
   }
+  // 校验期间只整理草稿，避免后续行报错或用户取消时，前面的行已修改并使预检失效。
+  const changes = new Map()
   for (const row of batchDialog.rows) {
     const field = (row.timeField || '').trim()
     if (field && !/^[A-Za-z0-9_$]+$/.test(field)) {
-      ElMessage.warning(t('wizard.timeFieldInvalid', { table: row.tableName }))
+      ElMessage.warning(t('wizard.timeFieldInvalid', { table: tableQualifiedLabel(row) }))
       return
     }
     if (!field && (row.timeStart || row.timeEnd)) {
-      ElMessage.warning(t('wizard.timeFieldMissing', { table: row.tableName }))
+      ElMessage.warning(t('wizard.timeFieldMissing', { table: tableQualifiedLabel(row) }))
       return
     }
     // v3.31.3：校验时间范围合法性（开始 > 结束 时后端条件恒假，任务会被误判为空表跳过）
     if (field && row.timeStart && row.timeEnd && row.timeStart > row.timeEnd) {
-      ElMessage.warning(t('wizard.timeRangeInvalid', { table: row.tableName }))
+      ElMessage.warning(t('wizard.timeRangeInvalid', { table: tableQualifiedLabel(row) }))
       return
     }
     const config = field
       ? { timeField: field, timeStart: row.timeStart || '', timeEnd: row.timeEnd || '' }
       : null
-    if (config) {
-      tableTimeConfigs.set(row.key, config)
-    } else {
-      tableTimeConfigs.delete(row.key)
-    }
+    changes.set(row.key, config)
+  }
+  for (const [key, config] of changes) {
+    if (config) tableTimeConfigs.set(key, config)
+    else tableTimeConfigs.delete(key)
   }
   batchDialog.visible = false
   ElMessage.success(t('wizard.appliedToTables', { count: batchDialog.rows.length }))
@@ -892,6 +983,7 @@ watch(() => [form.srcSourceId, JSON.stringify(form.srcSchema)], ([sourceId], [pr
   selectedTables.value = []
   tableTimeConfigs.clear()
   tableFilterConfigs.clear()
+  tableBatchIntervals.clear()
   filterDialog.visible = false
   filterDialog.targetKeys = []
   tableSearch.value = ''
@@ -903,7 +995,8 @@ watch(() => [form.srcSourceId, JSON.stringify(form.srcSchema)], ([sourceId], [pr
   timeDialog.fieldLoading = false
   batchDialog.visible = false
   batchDialog.rows = []
-  nextTick(() => tableSelRef.value?.clearSelection())
+  // 先清掉旧勾选。延迟到 nextTick 会让 selection-change([]) 覆盖本轮导入刚恢复的表。
+  tableSelRef.value?.clearSelection()
 }, { flush: 'sync' })
 
 watch(() => [form.destSourceId, form.destSchema], ([sourceId], [previousSourceId]) => {
@@ -927,7 +1020,7 @@ watch(() => JSON.stringify([
 watch(previewTable, invalidatePreview, { flush: 'sync' })
 
 // 配置每次变化都撤销旧预检，包括 A→B→A，提交重试保持原幂等申请和快照。
-watch([form, selectedTables, tableTimeConfigs, tableFilterConfigs, schemaMappings], () => {
+watch([form, selectedTables, tableTimeConfigs, tableFilterConfigs, tableBatchIntervals, schemaMappings], () => {
   wizardRevision++
   preflightRequest++
   preflightReport.value = null
@@ -994,6 +1087,7 @@ const createTableStrategyHint = computed(() => {
 })
 
 onMounted(async () => {
+  loadMigrationDefaults()
   try {
     const options = await loadSourceOptions({ current: () => !disposed })
     if (!disposed) sourceList.value = options
@@ -1221,7 +1315,8 @@ function buildConfiguration() {
       destSchema: targetSchemaFor(table),
       destTable: table.tableName,
       migrateMode: form.migrateMode,
-      batchSize: DEFAULT_BATCH_SIZE,
+      batchSize: form.batchSize,
+      batchIntervalMs: getBatchInterval(table),
       timeField: time?.timeField || null,
       timeStart: time?.timeStart || null,
       timeEnd: time?.timeEnd || null,
@@ -1314,13 +1409,15 @@ function parseTemplate(text) {
   const sources = new Set()
   const targets = new Set()
   config.tasks.forEach(task => {
-    shape(task, ['srcSchema', 'srcTable', 'destSchema', 'destTable', 'migrateMode', 'batchSize', 'whereCondition', 'timeField', 'timeStart', 'timeEnd'])
+    shape(task, ['srcSchema', 'srcTable', 'destSchema', 'destTable', 'migrateMode', 'batchSize', 'batchIntervalMs', 'whereCondition', 'timeField', 'timeStart', 'timeEnd'])
     for (const field of ['srcSchema', 'srcTable', 'destSchema', 'destTable']) string(task[field], 128, true)
     for (const field of ['timeField', 'timeStart', 'timeEnd']) string(task[field], field === 'timeField' ? 128 : 19)
     string(task.whereCondition, 1024, false, true)
     integer(task.migrateMode, 1, 3)
+    integer(task.batchSize, 1, MAX_BATCH_SIZE)
+    if (task.batchIntervalMs !== undefined) integer(task.batchIntervalMs, 0, MAX_BATCH_INTERVAL_MS)
     // 当前向导的模式和批次为全局配置，模板不得隐式丢弃逐表差异。
-    if (task.migrateMode !== config.tasks[0].migrateMode || task.batchSize !== DEFAULT_BATCH_SIZE
+    if (task.migrateMode !== config.tasks[0].migrateMode || task.batchSize !== config.tasks[0].batchSize
         || task.destTable !== task.srcTable || mappings.get(task.srcSchema) !== task.destSchema
         || ((task.timeStart || task.timeEnd) && !task.timeField)) invalid()
     const sourceKey = JSON.stringify([task.srcSchema, task.srcTable])
@@ -1363,6 +1460,7 @@ async function importTemplate(text) {
       name: project.name, srcSourceId: project.srcSourceId, destSourceId: project.destSourceId,
       srcSchema: schemas, destSchema: tasks[0].destSchema,
       createTableStrategy: project.createTableStrategy, conflictStrategy: project.conflictStrategy,
+      batchSize: tasks[0].batchSize,
       description: project.description || '', migrateMode: tasks[0].migrateMode
     })
     srcSchemaList.value = sourceSchemas
@@ -1373,8 +1471,10 @@ async function importTemplate(text) {
     value.schemaMappings.forEach(mapping => schemaMappings.set(mapping.source, mapping.target))
     tableTimeConfigs.clear()
     tableFilterConfigs.clear()
+    tableBatchIntervals.clear()
     tasks.forEach((task, index) => {
       const key = tableRowKey(selected[index])
+      if (task.batchIntervalMs > 0) tableBatchIntervals.set(key, task.batchIntervalMs)
       if (task.timeField) tableTimeConfigs.set(key, { timeField: task.timeField, timeStart: task.timeStart || '', timeEnd: task.timeEnd || '' })
       if (task.whereCondition) tableFilterConfigs.set(key, task.whereCondition)
     })
@@ -1422,7 +1522,9 @@ async function runPreflight() {
   try {
     const report = await preflightMigration(configuration, { silent: true })
     if (disposed || request !== preflightRequest || revision !== wizardRevision) return false
-    if (report?.version !== 1 || !report.configuration || !/^[a-f0-9]{64}$/.test(report.planHash || '')
+    if (report?.version !== 1 || !Array.isArray(report.configuration?.tasks) || !/^[a-f0-9]{64}$/.test(report.planHash || '')
+        || report.configuration.tasks.length !== configuration.tasks.length
+        || configuration.tasks.some((task, i) => task.batchIntervalMs !== (report.configuration.tasks[i]?.batchIntervalMs ?? 0))
         || !Array.isArray(report.tables) || !Array.isArray(report.checks) || typeof report.valid !== 'boolean') {
       throw new Error(t('wizard.m3.invalidReport'))
     }
@@ -1497,12 +1599,61 @@ async function submitProject() {
 
 <style scoped>
 .project-wizard { padding: 0; padding-bottom: 24px; }
-.card-header { display: flex; align-items: center; font-size: 16px; font-weight: 600; gap: 16px; }
+.card-header { display: flex; align-items: center; gap: var(--workbench-space-2); }
+.card-header h1 { font-size: var(--workbench-font-title); font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.card-header .el-steps { flex: 1; min-width: 0; }
+.card-header :deep(.el-step__title) { padding: 6px 3px 0; font-size: 14px; line-height: 1.4; }
+.card-header :deep(.el-step__head.is-process) { color: var(--workbench-accent); border-color: currentColor; }
+.card-header :deep(.el-step__title.is-process) { color: var(--workbench-accent); }
+.template-actions .el-button + .el-button { margin-left: 0; }
 .step-content { padding: 20px 0; min-height: 300px; }
 .wizard-field,
 .preview-select { width: 400px; }
 .ddl-preview { font-family: 'Courier New', monospace; font-size: 14px; margin-top: 12px; }
 .strategy-hint { font-size: 12px; color: var(--el-text-color-secondary); line-height: 1.6; margin-top: 4px; max-width: 560px; }
+.wizard-warning { color: var(--el-color-warning); }
+.time-summary {
+  max-width: 100%;
+  padding: 3px 6px;
+  border: 1px solid var(--el-color-warning-light-7);
+  border-radius: var(--el-border-radius-base);
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning);
+  font-size: var(--workbench-font-meta);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.batch-windows {
+  container-type: inline-size;
+  list-style: none;
+  margin-top: var(--workbench-space-2);
+  border-top: 1px solid var(--workbench-border);
+}
+.batch-window {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) repeat(2, minmax(198px, 1fr));
+  align-items: end;
+  gap: 12px;
+  padding-block: 12px;
+  border-bottom: 1px solid var(--workbench-border);
+}
+.batch-window > div { min-width: 0; }
+.batch-window > div > span { display: block; margin-block: 4px; font-size: var(--workbench-font-meta); }
+.window-table { align-self: center; overflow-wrap: anywhere; }
+@container (max-width: 780px) {
+  .batch-window { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--workbench-space-1); }
+  .window-table, .window-field { grid-column: 1 / -1; }
+}
+@container (max-width: 438px) {
+  .batch-window { grid-template-columns: minmax(0, 1fr); }
+}
+/* Element Plus 将日期面板挂到 body，按可见视口约束日历及底部操作。 */
+:global(.wizard-datetime-popper .el-date-picker) {
+  max-width: calc(100vw - 24px);
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
+}
+:global(.wizard-datetime-popper .el-date-picker .el-picker-panel__content) { width: auto; }
 .template-actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .schema-mapping-table { margin-bottom: 16px; }
 .preflight-panel { display: grid; gap: 12px; padding-bottom: 20px; }
@@ -1519,17 +1670,17 @@ async function submitProject() {
   box-shadow: 0 -2px 8px rgba(0, 0, 0, 0.06);
 }
 
-@media (max-width: 767px) {
+@media (max-width: 980px) {
   .card-header {
     align-items: flex-start;
     flex-direction: column;
     gap: 12px;
   }
 
-  .card-header .el-steps {
-    margin-left: 0 !important;
-    width: 100%;
-  }
+  .card-header .el-steps { width: 100%; }
+}
+@media (max-width: 767px) {
+  .card-header :deep(.el-step__title) { font-size: 12px; overflow-wrap: anywhere; }
 
   .step-content :deep(.el-form-item) {
     flex-direction: column;
