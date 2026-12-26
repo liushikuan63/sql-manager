@@ -34,6 +34,7 @@ npm --prefix sql-manager-frontend run build
 3. 不以 UI 下拉项、JDBC 依赖或单个类型规则推断完整数据库兼容性。新增支持必须补齐元数据、DDL、执行路径、隔离环境测试和兼容性矩阵。
 4. 对可能修改目标表结构或数据的行为，提供明确的前置检查、失败语义和回滚/恢复说明。
 5. 保持当前编码与行尾约定；不要把格式化、依赖升级和业务修复混入同一提交。
+6. 新增页面、弹窗或交互状态时，遵循[界面设计与验收规范](docs/wiki/界面设计与验收规范.md)，检查中英文、深浅模式、键盘操作及窄屏。列表表格应验证实际溢出时的名称、键盘入口和滚动反馈，并确认无溢出时不会增加 Tab 停靠点。PR 附脱敏验收记录，标明视口、入口、角色、模拟或真实接口和未验证范围。
 
 ## 本地检查
 
@@ -43,8 +44,11 @@ npm --prefix sql-manager-frontend run build
 # 后端：编译、单元测试和打包生命周期
 mvn -B -ntp -f sql-manager-backend/pom.xml verify
 
-# 前端：使用锁文件安装并构建
+# 前端：使用锁文件安装，检查样式规则、交互、词条并构建
 npm --prefix sql-manager-frontend ci
+npm --prefix sql-manager-frontend run lint
+npm --prefix sql-manager-frontend run check:i18n
+npm --prefix sql-manager-frontend test
 npm --prefix sql-manager-frontend run build
 
 # 文档与换行空白检查

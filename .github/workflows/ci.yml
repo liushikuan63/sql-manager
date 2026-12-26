@@ -274,7 +274,8 @@ jobs:
             jq -e '.code==0 and .data.status=="UP" and .data.database=="UP"'
           node scripts/ci-browser.mjs
           test -s evidence/draft.png
-          jq -e '.passed==1 and .failed==0 and .skipped==0 and .gitSha==env.GITHUB_SHA' evidence/browser.json
+          jq -e '.passed==1 and .failed==0 and .skipped==0 and .gitSha==env.GITHUB_SHA
+            and .uiChecks==[{"width":1280,"height":600},{"width":390,"height":640},{"width":320,"height":480}]' evidence/browser.json
       - uses: actions/upload-artifact@v4
         with:
           name: browser-evidence
@@ -313,6 +314,7 @@ jobs:
           node scripts/ci-artifact-manifest.mjs --self-test
           python3 -B scripts/ci-tests.py self-test
           node --check scripts/ci-browser.mjs
+          node --check scripts/ci-workbench.mjs
           bash -n scripts/ci-fixture.sh
       - name: 检查空白与行尾问题
         shell: bash
@@ -340,6 +342,7 @@ jobs:
             'docs/wiki/兼容性矩阵.md',
             'docs/wiki/反向代理-API-WebSocket.md',
             'docs/wiki/开发测试与发布.md',
+            'docs/wiki/界面设计与验收规范.md',
             'docs/wiki/FAQ.md',
             'docs/wiki/_Sidebar.md'
           ];

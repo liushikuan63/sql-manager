@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { checkWorkbench } from './ci-workbench.mjs';
 
 const base = 'http://127.0.0.1:14173/sql-manager';
 const jobs = `${base}/jobs`;
@@ -19,14 +20,18 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' });
   let errors = 0;
   page.on('pageerror', () => { errors++; });
+  page.on('console', message => {
+    if (message.type() === 'error') errors++;
+  });
   page.setDefaultTimeout(20000);
 
   // Couple each UI action to the exact API reply; a 200 SPA fallback is not evidence.
-  async function act(method, path, status, action) {
+  async function act(method, path, status, action, query = {}) {
     const [response] = await Promise.all([
       page.waitForResponse(r => {
         const url = new URL(r.url());
-        return url.origin === new URL(base).origin && url.pathname === path && r.request().method() === method;
+        return url.origin === new URL(base).origin && url.pathname === path && r.request().method() === method
+          && Object.entries(query).every(([key, value]) => url.searchParams.get(key) === String(value));
       }),
       action()
     ]);
@@ -60,6 +65,8 @@ try {
   assert.match(draft.id, /^[\da-f-]{36}$/i);
   await page.waitForURL(url => url.pathname === `/sql-manager/jobs/${draft.id}`);
 
+  // Wait for the route's initial GET to finish before matching the reload GET.
+  await page.locator('.flow-designer[aria-busy="false"] #designer-title', { hasText: name }).waitFor();
   phase = '刷新后从管理库复读';
   const saved = await act('GET', `${flows}/${draft.id}`, 200, () => page.reload());
   assert.equal(saved.name, name);
@@ -71,9 +78,18 @@ try {
   assert.equal(errors, 0);
   await mkdir('evidence');
   await page.screenshot({ path: 'evidence/draft.png', animations: 'disabled' });
+
+  const uiChecks = [];
+  for (const viewport of [{ width: 1280, height: 600 }, { width: 390, height: 640 }, { width: 320, height: 480 }]) {
+    phase = `${viewport.width}px 作业表格、导航、快捷跳转与调度弹窗`;
+    await page.goto(jobs);
+    await page.locator('#jobs-title').waitFor();
+    uiChecks.push(await checkWorkbench(page, viewport, { act, api, draft }));
+  }
+  assert.equal(errors, 0);
   const report = {
     gitSha: GITHUB_SHA, browser: browser.version(), scenario: 'login-create-reload',
-    passed: 1, failed: 0, skipped: 0, revision: saved.revision
+    passed: 1, failed: 0, skipped: 0, revision: saved.revision, uiChecks
   };
   await writeFile('evidence/browser.json', `${JSON.stringify(report)}\n`, { flag: 'wx' });
 } catch {

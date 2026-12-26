@@ -13,4 +13,5 @@
 - [ETL 完整性对照](ETL完整性对照.md)
 - [反向代理、API 与 WebSocket](反向代理-API-WebSocket.md)
 - [开发、测试与发布](开发测试与发布.md)
+- [界面设计与验收规范](界面设计与验收规范.md)
 - [FAQ](FAQ.md)
