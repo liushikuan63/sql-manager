@@ -10,6 +10,7 @@ import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.OperationLog;
 import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.OperationLogMapper;
+import com.sqlmanager.service.etl.QuerySqlContract;
 import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -422,12 +423,26 @@ public class SqlWorkbenchService {
         }
         DataSource ds = requireDataSource(datasourceId);
         SqlWorkbenchGuard.GuardDecision decision = SqlWorkbenchGuard.validate(sql, false, null, null, true);
+        if (!"MYSQL".equalsIgnoreCase(ds.getDbType()) && !"POSTGRESQL".equalsIgnoreCase(ds.getDbType())) {
+            throw new WorkbenchFailure(400, UUID.randomUUID().toString(), "dfWorkbench.etlDialect");
+        }
+        boolean usesDefaultNamespace;
+        try {
+            usesDefaultNamespace = QuerySqlContract.workbenchQueryUsesDefaultNamespace(decision.normalizedSql);
+        } catch (IllegalArgumentException unsupported) {
+            throw new WorkbenchFailure(400, UUID.randomUUID().toString(), "dfWorkbench.etlQuery");
+        }
+        // QUERY opens a fresh connection with the datasource defaults. Never drop a meaningful
+        // catalog/schema selection or rewrite the user's SQL to force it through validation.
+        if (usesDefaultNamespace && schemaName != null && !schemaName.isEmpty()) {
+            throw new WorkbenchFailure(400, UUID.randomUUID().toString(), "dfWorkbench.etlNamespace");
+        }
 
         Map<String, Object> sourceConfig = new LinkedHashMap<>();
         sourceConfig.put("datasourceId", ds.getId());
         sourceConfig.put("datasourceName", ds.getName());
         sourceConfig.put("dbType", ds.getDbType());
-        sourceConfig.put("schemaName", schemaName == null ? "" : schemaName);
+        sourceConfig.put("schemaName", "");
         sourceConfig.put("sourceMode", "QUERY");
         sourceConfig.put("querySql", decision.normalizedSql);
 

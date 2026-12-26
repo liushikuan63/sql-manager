@@ -34,8 +34,8 @@ public class RowCountValidator implements ValidationExecutor {
         long destCount;
 
         try {
-            // 查询源端行数
-            String srcSql = "SELECT COUNT(*) FROM " + SqlDialectUtil.quoteTableName(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType())
+            // 源端来自元数据选择，按物理名读取；目标端与 BatchWriter 使用同一迁移命名规则。
+            String srcSql = "SELECT COUNT(*) FROM " + context.quotedSourceTable()
                     + ValidationQueryScope.where(context.getSourcePredicate());
             try (Statement stmt = context.getSourceConnection().createStatement();
                  ResultSet rs = stmt.executeQuery(srcSql)) {

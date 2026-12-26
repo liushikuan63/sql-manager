@@ -107,7 +107,7 @@ class EtlLineageTest {
     }
 
     @Test
-    void unionAllFollowsItsIn0InputAndDoesNotInventEdgesForOtherInputs() {
+    void unionAllFollowsEveryInputWithMatchingFields() {
         ArrayNode left = fields(field("id", "INT64"), decimal("amount", 10, 2));
         ArrayNode right = fields(field("id", "INT64"), decimal("amount", 10, 2));
 
@@ -129,12 +129,97 @@ class EtlLineageTest {
 
         EtlLineage.Result result = EtlLineage.derive(snapshot(plan, definition));
 
-        // The frozen union output is defined by in0 only, so the second parent contributes no edge.
         assertEdges(result,
                 "a.id->union.id:PASSTHROUGH",
                 "a.amount->union.amount:PASSTHROUGH",
+                "b.id->union.id:PASSTHROUGH",
+                "b.amount->union.amount:PASSTHROUGH",
                 "union.id->sink.id:PASSTHROUGH",
                 "union.amount->sink.amount:PASSTHROUGH");
+    }
+
+    @Test
+    void unionAllTracksMappedBranchesAcrossExpandedGraphAndDeduplicatesRepeatedProducer() {
+        ArrayNode ids = fields(field("id", "INT64").put("nullable", false));
+        ArrayNode raw = fields(field("raw_id", "INT64").put("nullable", false));
+        ObjectNode jdbc = table("jdbc", fields(field("id", "INT64").put("nullable", false).put("unsigned", false)));
+        jdbc.put("kind", "JDBC_SOURCE");
+        ObjectNode config = object();
+        config.set("mappings", array(mapping("raw_id", "id")));
+        ObjectNode plan = object();
+        plan.set("sources", array(jdbc, fileSource("file", raw)));
+        plan.set("steps", array(step("map", "MAP", raw, ids, config), step("union", "UNION_ALL", ids, ids, object())));
+        ObjectNode sink = table("sink", fields(field("result", "INT64")));
+        sink.set("mappings", array(mapping("id", "result")));
+        plan.set("sinks", array(sink));
+
+        ObjectNode snapshot = snapshot(plan, chain("subflow", "sink"));
+        String[] nodes = {"jdbc", "file", "map", "union", "sink"};
+        String[] input = {"file", "map", "in"};
+        String[] output = {"union", "sink", "in"};
+        String[] first = {"jdbc", "union", "in0"};
+        String[] second = {"map", "union", "in1"};
+        String[] repeat = {"map", "union", "in2"};
+        snapshot.set("expandedDefinition", ports(nodes, input, repeat, first, second, output));
+        EtlLineage.Result result = EtlLineage.derive(snapshot);
+        assertEdges(result,
+                "file.raw_id->map.id:MAP",
+                "map.id->union.id:PASSTHROUGH",
+                "jdbc.id->union.id:PASSTHROUGH",
+                "union.id->sink.result:MAP");
+        assertEquals(4, result.edges.size());
+        assertEquals(4, EtlLineageStore.closure(result.edges, "result", "up").size());
+        assertEquals(3, EtlLineageStore.closure(result.edges, "raw_id", "down").size());
+        snapshot.set("expandedDefinition", ports(nodes, input, first, second, repeat, output));
+        assertEquals(result.edges, EtlLineage.derive(snapshot).edges);
+    }
+
+    @Test
+    void legacyFileUnionAcceptsAllEightInputsAndRejectsANinthPort() {
+        ArrayNode ids = fields(field("id", "INT64").put("nullable", false));
+        ObjectNode plan = object();
+        ArrayNode sources = plan.putArray("sources");
+        plan.set("steps", array(step("union", "UNION_ALL", ids, ids, object())));
+        plan.set("sink", table("sink", ids));
+        plan.set("mappings", array(mapping("id", "id")));
+        ObjectNode graph = ports(new String[]{"union", "sink"}, new String[]{"union", "sink", "in"});
+        ArrayNode edges = (ArrayNode) graph.get("edges");
+        for (int index = 7; index >= 0; index--) {
+            String id = "file" + index;
+            sources.add(fileSource(id, ids));
+            ((ArrayNode) graph.get("nodes")).addObject().put("id", id).put("kind", "FILE_SOURCE");
+            edges.addObject().put("source", id).put("target", "union").put("targetPort", "in" + index);
+        }
+        EtlLineage.Result result = EtlLineage.derive(snapshot(plan, graph));
+        assertEquals(9, result.edges.size());
+        for (int index = 0; index < 8; index++) {
+            assertEquals(new EtlLineage.Edge("file" + index, "id", "union", "id", EtlLineage.PASSTHROUGH),
+                    result.edges.get(index));
+        }
+        edges.addObject().put("source", "file0").put("target", "union").put("targetPort", "in8");
+        assertTrue(EtlLineage.derive(snapshot(plan, graph)).isUnavailable());
+    }
+
+    @Test
+    void unionAllRejectsMissingOrIncompatibleParentsWithoutPartialLineage() {
+        ArrayNode ids = fields(field("id", "INT64"));
+        ObjectNode plan = object();
+        plan.set("sources", array(fileSource("a", ids), fileSource("b", fields(field("id", "BOOLEAN")))));
+        plan.set("steps", array(step("union", "UNION_ALL", ids, ids, object())));
+        plan.set("sink", table("sink", ids));
+        plan.set("mappings", array(mapping("id", "id")));
+        String[] nodes = {"a", "b", "union", "sink"};
+        String[] first = {"a", "union", "in0"};
+        String[] output = {"union", "sink", "in"};
+        for (ObjectNode graph : Arrays.asList(
+                ports(nodes, first, output),
+                ports(nodes, first, new String[]{"a", "union", "in2"}, output),
+                ports(nodes, first, new String[]{"missing", "union", "in1"}, output),
+                ports(nodes, first, new String[]{"b", "union", "in1"}, output))) {
+            EtlLineage.Result result = EtlLineage.derive(snapshot(plan, graph));
+            assertEquals(EtlLineage.REASON_PLAN_UNRESOLVABLE, result.reason, graph::toString);
+            assertTrue(result.edges.isEmpty());
+        }
     }
 
     @Test

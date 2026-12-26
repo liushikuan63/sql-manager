@@ -1,6 +1,9 @@
 package com.sqlmanager.service.observability;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.jdbc.BadSqlGrammarException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
@@ -8,9 +11,12 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
+import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.DoubleSummaryStatistics;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -29,6 +35,8 @@ public class ObservabilityService {
 
     private static final int MAX_BUFFERED_LINES_PER_RUN = 500;
     private static final int MAX_TRACKED_RUN_BUFFERS = 256;
+    private static final int SLOW_NODE_LIMIT = 10;
+    private static final ObjectMapper SUMMARY_MAPPER = new ObjectMapper();
     private static final Pattern SECRET_PATTERN = Pattern.compile(
             "(?i)(password|passwd|pwd|secret|token|apikey|api_key|authorization)\\s*([=:]\\s*)([^\\s,;\"']+)"
     );
@@ -440,10 +448,13 @@ public class ObservabilityService {
         }
         long bucketSeconds = "1d".equals(b) ? 86400L : 3600L;
         int bucketCount = (int) Math.max(1L, windowSeconds / bucketSeconds);
-        long nowEpoch = Instant.now().getEpochSecond();
-        long startEpoch = nowEpoch - windowSeconds;
+        Instant now = Instant.now();
+        long startEpoch = now.getEpochSecond() - windowSeconds;
+        Timestamp windowStart = Timestamp.from(Instant.ofEpochSecond(startEpoch));
+        Timestamp windowEnd = Timestamp.from(now);
 
         List<Map<String, Object>> buckets = new ArrayList<>(bucketCount);
+        DoubleSummaryStatistics[] throughput = new DoubleSummaryStatistics[bucketCount];
         for (int i = 0; i < bucketCount; i++) {
             long ts = startEpoch + i * bucketSeconds;
             Map<String, Object> item = new LinkedHashMap<>();
@@ -452,26 +463,20 @@ public class ObservabilityService {
             item.put("failed", 0L);
             item.put("rowsRead", 0L);
             item.put("rowsWritten", 0L);
-            item.put("avgThroughputRps", 0.0d);
+            throughput[i] = new DoubleSummaryStatistics();
             buckets.add(item);
         }
 
         List<Map<String, Object>> slowNodes = new ArrayList<>();
         try {
-            List<Map<String, Object>> rows = jdbcTemplate.queryForList(
+            jdbcTemplate.query(
                     "SELECT r.id, r.status, r.start_time, r.end_time, res.summary_json "
                             + "FROM t_etl_run r LEFT JOIN t_etl_run_result res ON res.id = r.id "
-                            + "ORDER BY r.start_time DESC"
-            );
-            for (Map<String, Object> row : rows) {
-                Object startedObj = val(row, "start_time");
-                long startedSec = toEpochSeconds(startedObj);
-                if (startedSec < startEpoch || startedSec > nowEpoch) {
-                    continue;
-                }
-                int idx = (int) Math.min(bucketCount - 1, Math.max(0, (startedSec - startEpoch) / bucketSeconds));
+                            + "WHERE r.start_time BETWEEN ? AND ? ORDER BY r.start_time DESC, r.id", row -> {
+                Instant started = row.getTimestamp("start_time").toInstant();
+                int idx = (int) Math.min(bucketCount - 1, Math.max(0, (started.getEpochSecond() - startEpoch) / bucketSeconds));
                 Map<String, Object> bucketMap = buckets.get(idx);
-                String status = String.valueOf(val(row, "status"));
+                String status = row.getString("status");
                 if ("SUCCEEDED".equalsIgnoreCase(status)) {
                     bucketMap.put("succeeded", ((Number) bucketMap.get("succeeded")).longValue() + 1L);
                 } else if ("FAILED".equalsIgnoreCase(status)) {
@@ -479,52 +484,68 @@ public class ObservabilityService {
                 }
                 long rRead = 0L;
                 long rWrite = 0L;
-                Object summaryObj = val(row, "summary_json");
-                if (summaryObj != null) {
+                boolean observedWrites = false;
+                String summary = row.getString("summary_json");
+                if (summary != null) {
                     try {
-                        com.fasterxml.jackson.databind.JsonNode sNode = new com.fasterxml.jackson.databind.ObjectMapper().readTree(String.valueOf(summaryObj));
+                        JsonNode sNode = SUMMARY_MAPPER.readTree(summary);
                         rRead = sNode.path("rowsRead").asLong(sNode.path("readRows").asLong(0L));
-                        rWrite = sNode.path("rowsWritten").asLong(
-                                sNode.path("writtenRows").asLong(sNode.path("batchedRows").asLong(0L)));
-                    } catch (Exception ignoredSummary) {
+                        long written = sNode.path("rowsWritten").asLong(
+                                sNode.path("writtenRows").asLong(sNode.path("batchedRows").asLong(-1L)));
+                        observedWrites = written >= 0L;
+                        rWrite = Math.max(0L, written);
+                    } catch (IOException ignoredSummary) {
                         // ignore malformed summary JSON
                     }
                 }
                 bucketMap.put("rowsRead", ((Number) bucketMap.get("rowsRead")).longValue() + rRead);
                 bucketMap.put("rowsWritten", ((Number) bucketMap.get("rowsWritten")).longValue() + rWrite);
-                long finishedSec = toEpochSeconds(val(row, "end_time"));
-                long durSec = finishedSec > startedSec ? (finishedSec - startedSec) : 1L;
-                double rps = (double) rWrite / (double) durSec;
-                double prevRps = ((Number) bucketMap.get("avgThroughputRps")).doubleValue();
-                bucketMap.put("avgThroughputRps", prevRps == 0.0d ? rps : (prevRps + rps) / 2.0d);
+                Timestamp finished = row.getTimestamp("end_time");
+                if (finished == null || finished.toInstant().isBefore(started)) {
+                    return;
+                }
+                long durationMs = Duration.between(started, finished.toInstant()).toMillis();
+                // Only indistinguishable timestamps need the historical one-second denominator.
+                if (observedWrites) {
+                    double seconds = durationMs == 0L ? 1.0d : durationMs / 1000.0d;
+                    throughput[idx].accept(rWrite / seconds);
+                }
 
-                if (slowNodes.size() < 10) {
+                if (slowNodes.size() < SLOW_NODE_LIMIT
+                        || durationMs > toLong(slowNodes.get(SLOW_NODE_LIMIT - 1).get("durationMs"))) {
                     Map<String, Object> slow = new LinkedHashMap<>();
-                    String rid = String.valueOf(val(row, "id"));
+                    String rid = row.getString("id");
                     slow.put("runId", rid);
                     slow.put("nodeId", "run:" + rid);
                     slow.put("status", status);
-                    slow.put("durationSeconds", durSec);
-                    slow.put("durationMs", durSec * 1000L);
+                    slow.put("durationSeconds", durationMs / 1000L);
+                    slow.put("durationMs", durationMs);
                     slow.put("rowsRead", rRead);
                     slow.put("rowsWritten", rWrite);
                     slowNodes.add(slow);
+                    slowNodes.sort((left, right) -> Long.compare(
+                            toLong(right.get("durationMs")), toLong(left.get("durationMs"))));
+                    if (slowNodes.size() > SLOW_NODE_LIMIT) {
+                        slowNodes.remove(SLOW_NODE_LIMIT);
+                    }
                 }
-            }
-            slowNodes.sort((a, b2) -> Long.compare(
-                    ((Number) b2.get("durationSeconds")).longValue(),
-                    ((Number) a.get("durationSeconds")).longValue()));
-        } catch (org.springframework.jdbc.BadSqlGrammarException missingTable) {
+            }, windowStart, windowEnd);
+        } catch (BadSqlGrammarException missingTable) {
             // t_etl_run may not exist in lightweight unit-test H2 contexts
+        }
+        for (int i = 0; i < bucketCount; i++) {
+            buckets.get(i).put("avgThroughputRps", throughput[i].getAverage());
+            buckets.get(i).put("throughputSampleCount", throughput[i].getCount());
         }
 
         try {
             List<Map<String, Object>> metricRows = jdbcTemplate.queryForList(
-                    "SELECT run_id, node_id, rows_in, rows_out, duration_ms FROM t_etl_node_metric ORDER BY duration_ms DESC");
+                    "SELECT run_id, node_id, rows_in, rows_out, duration_ms FROM t_etl_node_metric "
+                            + "WHERE created_at BETWEEN ? AND ? ORDER BY duration_ms DESC, id DESC LIMIT ?",
+                    windowStart, windowEnd, SLOW_NODE_LIMIT);
             if (!metricRows.isEmpty()) {
                 slowNodes.clear();
-                for (int i = 0; i < Math.min(10, metricRows.size()); i++) {
-                    Map<String, Object> m = metricRows.get(i);
+                for (Map<String, Object> m : metricRows) {
                     Map<String, Object> slow = new LinkedHashMap<>();
                     slow.put("runId", String.valueOf(val(m, "run_id")));
                     slow.put("nodeId", String.valueOf(val(m, "node_id")));
@@ -536,7 +557,7 @@ public class ObservabilityService {
                     slowNodes.add(slow);
                 }
             }
-        } catch (Exception ignoredMetric) {
+        } catch (BadSqlGrammarException missingTable) {
             // fallback to t_etl_run duration top-10 already populated
         }
 
@@ -546,21 +567,6 @@ public class ObservabilityService {
         result.put("buckets", buckets);
         result.put("slowNodes", slowNodes);
         return result;
-    }
-
-    private static long toEpochSeconds(Object raw) {
-        if (raw == null) return 0L;
-        if (raw instanceof java.sql.Timestamp) return ((java.sql.Timestamp) raw).toInstant().getEpochSecond();
-        if (raw instanceof java.util.Date) return ((java.util.Date) raw).toInstant().getEpochSecond();
-        if (raw instanceof Number) {
-            long n = ((Number) raw).longValue();
-            return n > 10_000_000_000L ? n / 1000L : n;
-        }
-        try {
-            return Instant.parse(String.valueOf(raw)).getEpochSecond();
-        } catch (Exception ignored) {
-            return 0L;
-        }
     }
 
     private static long toLong(Object raw) {

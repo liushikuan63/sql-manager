@@ -237,8 +237,19 @@ class EtlAlertDispatcherTest {
     }
 
     private void settle(EtlFlowStore store, String run, boolean commit) {
-        assertEquals(commit ? "SUCCEEDED" : "FAILED", store.reconcileRun(7L, run, 2L, "RECHECK" + run,
-                commit ? "TARGET_COMMIT_CONFIRMED" : "TARGET_NO_WRITE_CONFIRMED", "audit-" + run).get("toStatus"));
+        if (commit) {
+            // A prior deployment may already have an audited successful settlement in its backlog.
+            // Today's COUNT_PK_DIGEST adapter cannot establish a new commit decision.
+            store.transitionRun(run, 2L, "COMMIT_OUTCOME_UNKNOWN", "SUCCEEDED",
+                    EtlFlowStore.OutcomeEvidence.COMMIT_CONFIRMED);
+            assertEquals(1, jdbc.update("INSERT INTO t_etl_run_reconcile (id,run_id,execution_generation,evidence_id,"
+                            + "decision,from_status,to_status,actor_id,create_time) SELECT ?,id,execution_generation,?,"
+                            + "'TARGET_COMMIT_CONFIRMED','COMMIT_OUTCOME_UNKNOWN',status,7,end_time FROM t_etl_run WHERE id=?",
+                    "legacy-" + run, "RECHECK" + run, run));
+            return;
+        }
+        assertEquals("FAILED", store.reconcileRun(7L, run, 2L, "RECHECK" + run,
+                "TARGET_NO_WRITE_CONFIRMED", "audit-" + run).get("toStatus"));
     }
 
     @Test
@@ -246,6 +257,7 @@ class EtlAlertDispatcherTest {
         String failed = rule("RUN_FAILED", "GLOBAL", null, null);
         EtlFlowStore store = new EtlFlowStore(jdbc, manager, json);
         String noWrite = unknownRun(store, false);
+        assertEquals(1, jdbc.update("UPDATE t_etl_run_evidence SET phase='RECHECK:00000001' WHERE id=?", "RECHECK" + noWrite));
         settle(store, noWrite, false);
         String committed = unknownRun(store, true);
         settle(store, committed, true);

@@ -1,6 +1,7 @@
 package com.sqlmanager.engine.ddl;
 
 import com.sqlmanager.common.util.SqlDialectUtil;
+import com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.IndexMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
@@ -10,6 +11,7 @@ import org.springframework.stereotype.Component;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 /**
@@ -42,20 +44,30 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
 
     @Override
     public String generateCreateTable(TableMeta tableMeta) {
+        return generateCreateTable(tableMeta, qualifiedTableName(tableMeta), this::quoteIdentifier);
+    }
+
+    /** 结构对比使用 JDBC 物理名称。迁移时用于 Oracle 大写名称的折叠会改变目标对象。 */
+    public String generatePhysicalCreateTable(TableMeta source, String targetSchema) {
+        String table = JdbcMetadataIdentifiers.quoteActualTable(targetSchema, source.getTableName(), "POSTGRESQL");
+        return generateCreateTable(source, table, name -> JdbcMetadataIdentifiers.quoteActual(name, "POSTGRESQL"));
+    }
+
+    private String generateCreateTable(TableMeta tableMeta, String table, Function<String, String> quoteColumn) {
         StringBuilder sb = new StringBuilder();
 
-        sb.append("CREATE TABLE ").append(qualifiedTableName(tableMeta)).append(" (\n");
+        sb.append("CREATE TABLE ").append(table).append(" (\n");
 
         // 列定义
         List<String> columnDefs = new ArrayList<>();
         for (ColumnMeta col : tableMeta.getColumns()) {
-            columnDefs.add(buildColumnDef(col));
+            columnDefs.add(buildColumnDef(col, quoteColumn.apply(col.getColumnName())));
         }
 
         // 主键约束
         if (tableMeta.getPrimaryKey() != null && !tableMeta.getPrimaryKey().getColumnNames().isEmpty()) {
             String pkCols = tableMeta.getPrimaryKey().getColumnNames().stream()
-                    .map(this::quoteIdentifier)
+                    .map(quoteColumn)
                     .collect(Collectors.joining(", "));
             columnDefs.add("PRIMARY KEY (" + pkCols + ")");
         }
@@ -65,15 +77,15 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
 
         // 表注释（PG 使用独立的 COMMENT ON 语句）
         if (tableMeta.getComment() != null && !tableMeta.getComment().isEmpty()) {
-            sb.append("\nCOMMENT ON TABLE ").append(qualifiedTableName(tableMeta));
+            sb.append("\nCOMMENT ON TABLE ").append(table);
             sb.append(" IS '").append(escapeString(tableMeta.getComment())).append("';");
         }
 
         // 列注释
         for (ColumnMeta col : tableMeta.getColumns()) {
             if (col.getComment() != null && !col.getComment().isEmpty()) {
-                sb.append("\nCOMMENT ON COLUMN ").append(qualifiedTableName(tableMeta));
-                sb.append(".").append(quoteIdentifier(col.getColumnName()));
+                sb.append("\nCOMMENT ON COLUMN ").append(table);
+                sb.append(".").append(quoteColumn.apply(col.getColumnName()));
                 sb.append(" IS '").append(escapeString(col.getComment())).append("';");
             }
         }
@@ -140,9 +152,9 @@ public class PostgreSQLDDLGenerator implements DDLGenerator {
         return SqlDialectUtil.quoteIdentifier(identifier, getDbType());
     }
 
-    private String buildColumnDef(ColumnMeta col) {
+    private String buildColumnDef(ColumnMeta col, String quotedName) {
         StringBuilder sb = new StringBuilder();
-        sb.append(quoteIdentifier(col.getColumnName()));
+        sb.append(quotedName);
 
         // 自增列使用 SERIAL/BIGSERIAL
         if (col.isAutoIncrement()) {

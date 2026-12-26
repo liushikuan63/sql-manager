@@ -91,6 +91,54 @@ class SchemaGovernancePostgresIT {
     }
 
     @Test
+    void graphExcludesOtherSchemasEvenWhenParentsHaveIdenticalNames() throws Exception {
+        execute("CREATE TABLE " + desired + ".parent (id integer PRIMARY KEY)");
+        execute("CREATE TABLE " + actual + ".parent (id integer PRIMARY KEY)");
+        execute("CREATE TABLE " + actual + ".child (local_id integer REFERENCES " + actual
+                + ".parent, remote_id integer REFERENCES " + desired + ".parent)");
+        Map<String, Object> graph = service.extractErGraph(1L, actual);
+        assertEquals(1, graph.get("relationCount"));
+        assertEquals(1, graph.get("omittedRelationCount"));
+        assertTrue(graph.get("edges").toString().contains("local_id -> id"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void diffKeepsReviewTextButOnlySendsExecutableStatementsToApply() throws Exception {
+        execute("CREATE TABLE " + desired + ".items (id integer NOT NULL)");
+        execute("CREATE TABLE " + actual + ".items (id integer, old_column integer)");
+        execute("CREATE TABLE " + actual + ".archive (id integer)");
+        Map<String, Object> diff = service.diffSchemas(request);
+        assertEquals(2, diff.get("reviewOnlyCount"));
+        assertTrue(diff.get("combinedDdl").toString().contains("DROP COLUMN"));
+        assertTrue(diff.get("combinedDdl").toString().contains("DROP TABLE"));
+        List<String> sql = (List<String>) diff.get("ddlStatements");
+        assertEquals(1, sql.size());
+        assertTrue(sql.get(0).contains("SET NOT NULL"));
+        Map<String, Object> dry = service.dryRunDdl(1L, actual, sql);
+        assertEquals(1, dry.get("statementCount"));
+        Map<String, Object> result = service.applyDdl(1L, actual, sql, true, (String) dry.get("confirmToken"), 1L);
+        assertEquals(1, result.get("executedCount"));
+        Map<String, Object> after = service.diffSchemas(request);
+        assertEquals(2, after.get("reviewOnlyCount"));
+        assertEquals(Collections.emptyList(), after.get("ddlStatements"));
+        execute("SELECT old_column FROM " + actual + ".items");
+        execute("SELECT id FROM " + actual + ".archive");
+    }
+
+    @Test
+    void reviewPlaceholderBlocksEntireBatchBeforeAnyStatementIsApplied() throws Exception {
+        List<String> statements = java.util.Arrays.asList("CREATE TABLE reviewed (id integer)",
+                "-- REVIEW BEFORE EXECUTE: DROP TABLE old_archive;");
+        Map<String, Object> dry = service.dryRunDdl(1L, actual, statements);
+        IllegalArgumentException rejected = org.junit.jupiter.api.Assertions.assertThrows(IllegalArgumentException.class,
+                () -> service.applyDdl(1L, actual, statements, true, (String) dry.get("confirmToken"), 1L));
+        assertEquals("DDL_REVIEW_REQUIRED", rejected.getMessage());
+        assertEquals("0", scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='"
+                + actual + "' AND table_name='reviewed'"));
+    }
+
+    @Test
     void appliesOnlyRequiredActionsAndRecomparesBothWays() throws Exception {
         execute("CREATE TABLE " + desired + ".orders (qty integer NOT NULL)");
         execute("CREATE TABLE " + actual + ".orders (qty integer)");

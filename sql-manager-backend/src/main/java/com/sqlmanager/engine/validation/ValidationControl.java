@@ -12,22 +12,29 @@ import java.sql.Statement;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.function.LongSupplier;
 
 /** Per-job cancellation/deadline shared by every statement and cursor, including metadata queries.
  * A cancelled worker retains its task claim until JDBC resources have actually closed. */
 public final class ValidationControl {
     private final Set<Statement> statements = ConcurrentHashMap.newKeySet();
+    private final LongSupplier nanoTime;
     private final long deadlineNanos;
     private final int queryTimeoutSeconds;
     private volatile String cancellationKey;
 
     public ValidationControl(long timeoutMs, int queryTimeoutSeconds) {
-        this.deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        this(timeoutMs, queryTimeoutSeconds, System::nanoTime);
+    }
+
+    public ValidationControl(long timeoutMs, int queryTimeoutSeconds, LongSupplier nanoTime) {
+        this.nanoTime = nanoTime;
+        this.deadlineNanos = nanoTime.getAsLong() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs);
         this.queryTimeoutSeconds = queryTimeoutSeconds;
     }
 
     public String cancellationKey() { return cancellationKey; }
-    public boolean expired() { return System.nanoTime() >= deadlineNanos; }
+    public boolean expired() { return nanoTime.getAsLong() >= deadlineNanos; }
     public void requestCancel(String key) { if (cancellationKey == null) cancellationKey = key; }
 
     public void cancelStatements() {
@@ -46,7 +53,7 @@ public final class ValidationControl {
     public Connection wrap(Connection connection, Executor networkExecutor) throws SQLException {
         check();
         // Failure to install a network bound fails closed rather than accepting an unbounded job.
-        long remainingMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+        long remainingMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoTime.getAsLong()));
         connection.setNetworkTimeout(networkExecutor, (int) Math.min(Integer.MAX_VALUE, remainingMs));
         return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(), new Class<?>[]{Connection.class},
                 (proxy, method, args) -> {

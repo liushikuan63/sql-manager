@@ -374,7 +374,8 @@ public class EtlJdbcCompiler {
         ArrayNode mappings = EtlChainPlanner.identityMappings(derived.get("outputFields"));
         ObjectNode output = JSON.createObjectNode();
         output.set("fields", derived.get("outputFields").deepCopy());
-        String deleteFlagColumn = applyWriteMode(source, sink, mappings, sinkNode.get("config"), sourceNode.get("config"));
+        String deleteFlagColumn = applyWriteMode(source, sink, mappings, sinkNode.get("config"), sourceNode.get("config"),
+                derived.get("steps"));
         if (deleteFlagColumn != null) source.put("deleteFlagColumn", deleteFlagColumn);
         validateRecordMappings(output, sink, mappings);
         ObjectNode plan = JSON.createObjectNode();
@@ -690,6 +691,9 @@ public class EtlJdbcCompiler {
         JsonNode config = node.get("config");
         ArrayNode fields = EtlFileSchema.validateHttpConfig(config);
         Map<String, Object> binding = httpPolicy.freeze(config.get("url").textValue());
+        if (config.has("oauthTokenUrl")) {
+            httpPolicy.freeze(config.get("oauthTokenUrl").textValue());
+        }
         ObjectNode frozen = JSON.createObjectNode().put("nodeId", node.get("id").textValue())
                 .put("url", (String) binding.get("url")).put("origin", (String) binding.get("origin"))
                 .put("policyId", (String) binding.get("policyId")).put("policyHash", (String) binding.get("policyHash"))
@@ -1353,6 +1357,11 @@ public class EtlJdbcCompiler {
      */
     static String applyWriteMode(ObjectNode source, ObjectNode sink, ArrayNode mappings,
                                 JsonNode sinkConfig, JsonNode sourceConfig) {
+        return applyWriteMode(source, sink, mappings, sinkConfig, sourceConfig, JSON.createArrayNode());
+    }
+
+    static String applyWriteMode(ObjectNode source, ObjectNode sink, ArrayNode mappings,
+                                 JsonNode sinkConfig, JsonNode sourceConfig, JsonNode steps) {
         String mode = sinkConfig.has("writeMode") ? sinkConfig.path("writeMode").asText() : "INSERT";
         boolean flagged = sourceConfig.has("deleteFlagColumn");
         if ("INSERT".equals(mode)) {
@@ -1376,24 +1385,49 @@ public class EtlJdbcCompiler {
         if (column.isEmpty() || flag == null || !"BOOLEAN".equals(flag.path("type").asText())) {
             throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
         }
-        ArrayNode sourceKeys = source.withArray("primaryKeys");
-        ArrayNode sinkKeys = sink.withArray("primaryKeys");
-        if (sourceKeys.size() != sinkKeys.size() || sourceKeys.size() == 0) {
+        JsonNode sourceKeys = source.path("primaryKeys");
+        if (!sourceKeys.isArray() || sourceKeys.size() == 0 || !sourceKeys.equals(sink.get("primaryKeys"))) {
             throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
         }
-        for (int index = 0; index < sourceKeys.size(); index++) {
-            String key = sourceKeys.get(index).asText();
-            if (!key.equals(sinkKeys.get(index).asText())) throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
-            boolean identity = false;
-            for (JsonNode mapping : mappings) {
-                if (key.equals(mapping.path("source").asText())) {
-                    identity = key.equals(mapping.path("target").asText());
-                    break;
-                }
+        Set<String> seenKeys = new HashSet<>();
+        for (JsonNode key : sourceKeys) {
+            if (!key.isTextual() || !seenKeys.add(key.textValue()) || !identityKey(key.textValue(), mappings)
+                    || !preservesDeleteKey(key.textValue(), steps)) {
+                throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
             }
-            if (!identity) throw failure(422, "ETL_UPSERT_KEY_UNSUPPORTED");
         }
         return column;
+    }
+
+    private static boolean identityKey(String key, JsonNode mappings) {
+        for (JsonNode mapping : mappings) {
+            if (key.equals(mapping.path("target").textValue())) return key.equals(mapping.path("source").textValue());
+        }
+        return false;
+    }
+
+    // Output mappings bind the final record to the sink. Only the ordered steps can prove that a
+    // same-named key was never removed, replaced by another column or computed along the way.
+    private static boolean preservesDeleteKey(String key, JsonNode steps) {
+        for (JsonNode step : steps) {
+            JsonNode config = step.get("config");
+            switch (step.get("kind").textValue()) {
+                case "FILTER":
+                    break;
+                case "MAP":
+                    if (!identityKey(key, config.get("mappings"))) return false;
+                    break;
+                case "TYPE_CAST":
+                case "NULL_POLICY":
+                    for (JsonNode rule : config.get("fields")) {
+                        if (key.equals(rule.get("name").textValue()) && !"FAIL".equals(rule.path("action").asText())) return false;
+                    }
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
     }
 
     private static void validateMappings(ObjectNode source, ObjectNode sink, ArrayNode mappings) {

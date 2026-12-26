@@ -1,9 +1,18 @@
 package com.sqlmanager.service;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonSetter;
+import com.fasterxml.jackson.annotation.Nulls;
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
+import com.fasterxml.jackson.databind.DeserializationContext;
+import com.fasterxml.jackson.databind.JsonDeserializer;
+import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
 import lombok.Data;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -45,6 +54,11 @@ public class MigrationConfiguration {
         private String destTable;
         private Integer migrateMode = 3;
         private Integer batchSize = 10000;
+        /** Zero and absent must serialize identically to v1 plans and persisted creation receipts. */
+        @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+        @JsonSetter(nulls = Nulls.FAIL)
+        @JsonDeserialize(using = IntervalDeserializer.class)
+        private int batchIntervalMs;
         private String whereCondition;
         private String timeField;
         private String timeStart;
@@ -55,8 +69,20 @@ public class MigrationConfiguration {
             task.setProjectId(projectId); task.setSrcSchema(srcSchema); task.setSrcTable(srcTable);
             task.setDestSchema(destSchema); task.setDestTable(destTable); task.setMigrateMode(migrateMode);
             task.setBatchSize(batchSize); task.setWhereCondition(whereCondition); task.setTimeField(timeField);
+            task.setBatchIntervalMs(batchIntervalMs);
             task.setTimeStart(timeStart); task.setTimeEnd(timeEnd); task.setStatus(1);
             return task;
+        }
+    }
+
+    // Jackson's default integer coercion truncates fractional values and accepts numeric strings.
+    static class IntervalDeserializer extends JsonDeserializer<Integer> {
+        @Override
+        public Integer deserialize(JsonParser parser, DeserializationContext context) throws IOException {
+            if (!parser.hasToken(JsonToken.VALUE_NUMBER_INT)) {
+                return context.reportInputMismatch(Integer.class, "batchIntervalMs 必须为整数");
+            }
+            return parser.getIntValue();
         }
     }
 }

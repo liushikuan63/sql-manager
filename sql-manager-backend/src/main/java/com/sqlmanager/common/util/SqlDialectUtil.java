@@ -116,6 +116,10 @@ public final class SqlDialectUtil {
                 com.sqlmanager.common.dialect.DatabaseProductRegistry.familyOf(dbType);
         boolean isOracleFamily = family == com.sqlmanager.common.dialect.DatabaseDialectFamily.ORACLE;
         boolean isPgFamily = family == com.sqlmanager.common.dialect.DatabaseDialectFamily.POSTGRESQL;
+        // 时间字段来自源表元数据，裸列名和目标端折叠都会把大写物理列指向同名小写列。
+        if ("POSTGRESQL".equalsIgnoreCase(dbType) || "HIGHGO".equalsIgnoreCase(dbType)) {
+            f = quoteStandard(f);
+        }
         StringBuilder sb = new StringBuilder("(");
         if (hasStart) {
             sb.append(f).append(" >= ").append(timeRangeLiteral(start.trim(), isOracleFamily, isPgFamily));

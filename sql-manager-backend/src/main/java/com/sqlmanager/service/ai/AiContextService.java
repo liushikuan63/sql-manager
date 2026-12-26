@@ -129,12 +129,15 @@ public class AiContextService {
         jdbc.query("SELECT e.phase,e.verdict_class FROM t_etl_run_evidence e JOIN t_etl_target_lock l"
                         + " ON l.run_id=e.run_id AND l.execution_generation=e.execution_generation AND l.target_key=e.target_key"
                         + " WHERE e.run_id=? AND e.execution_generation=? AND e.snapshot_hash=? AND e.adapter='COUNT_PK_DIGEST'"
-                        + " AND (SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?)=1",
+                        + " AND (SELECT COUNT(*) FROM t_etl_target_lock WHERE run_id=? AND execution_generation=?)=1"
+                        + " ORDER BY e.phase",
                 rows -> {
                     String baseline = null, recheck = null;
                     while (rows.next()) {
                         if ("BASELINE".equals(rows.getString(1))) baseline = rows.getString(2);
-                        if ("RECHECK".equals(rows.getString(1))) recheck = rows.getString(2);
+                        if (com.sqlmanager.service.etl.EtlRunEvidenceStore.isRecheck(rows.getString(1))) {
+                            recheck = rows.getString(2);
+                        }
                     }
                     out.observations(baseline, recheck);
                     return null;

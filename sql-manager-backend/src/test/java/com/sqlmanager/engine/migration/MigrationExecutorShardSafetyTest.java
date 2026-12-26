@@ -13,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.sql.Connection;
+import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
@@ -72,6 +73,39 @@ class MigrationExecutorShardSafetyTest {
         verify(source).close();
         verify(target).close();
         assertTrue(context.isCancelled());
+    }
+
+    @Test
+    void interruptedShardIntervalStopsBeforeTheNextReadAndKeepsTheCheckpoint() throws Exception {
+        MigrationShardCkptMapper mapper = mock(MigrationShardCkptMapper.class);
+        when(mapper.selectOne(any())).thenReturn(new MigrationShardCkpt());
+        MigrationExecutor executor = com.sqlmanager.config.TestExecutionGate.wire(new MigrationExecutor());
+        ReflectionTestUtils.setField(executor, "shardCkptMapper", mapper);
+        Connection target = mock(Connection.class);
+        try (Connection source = DriverManager.getConnection("jdbc:h2:mem:;DATABASE_TO_LOWER=TRUE");
+             Statement statement = source.createStatement()) {
+            statement.execute("CREATE TABLE records(id BIGINT PRIMARY KEY)");
+            statement.execute("INSERT INTO records VALUES(1), (2)");
+            MigrationContext context = MigrationContext.builder()
+                    .taskId(38L).srcConnSupplier(() -> source).destConnSupplier(() -> target)
+                    .srcDbType("POSTGRESQL").destDbType("POSTGRESQL").srcTable("records")
+                    .primaryKeyColumns(Collections.singletonList("id"))
+                    .columnMappings(Collections.singletonList(MigrationContext.ColumnMapping.builder()
+                            .srcColumnName("id").destColumnName("id").srcJdbcType(Types.BIGINT)
+                            .destJdbcType(Types.BIGINT).destTypeName("BIGINT").build()))
+                    .readBatchSize(1).batchSize(2).batchIntervalMs(1000).build();
+            Thread.currentThread().interrupt();
+            try {
+                IllegalStateException failure = assertThrows(IllegalStateException.class, () ->
+                        ReflectionTestUtils.invokeMethod(executor, "runShard", context, "id", 1L, 2L, 0, 38L));
+                assertTrue(failure.getMessage().contains("未观察到源区间耗尽"), failure.getMessage());
+                assertTrue(Thread.currentThread().isInterrupted());
+                verify(mapper, never()).update(any(), any());
+                verify(target, never()).commit();
+            } finally {
+                Thread.interrupted();
+            }
+        }
     }
 
     @Test

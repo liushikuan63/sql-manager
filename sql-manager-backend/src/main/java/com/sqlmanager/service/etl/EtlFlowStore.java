@@ -170,8 +170,9 @@ public class EtlFlowStore implements EtlAlertFacts {
         return idempotent(actorId, "RESTORE:" + id, idempotencyKey, hash, "ETL_IDEMPOTENCY_CONFLICT", () -> {
             Map<String, Object> draft = flow(id, true);
             if (number(draft, "revision") != expectedRevision) throw error("ETL_REVISION_CONFLICT", 409);
-            JsonNode snapshot = (JsonNode) version(id, versionIdValue, true).get("snapshot");
-            inspectSnapshot(snapshot, "ETL_SNAPSHOT_CORRUPT", 503);
+            // Restore a validated historical definition for editing. Publication and execution recheck it strictly.
+            JsonNode snapshot = (JsonNode) version(id, versionIdValue, true,
+                    EtlDagContract.Validation.HISTORY_READ).get("snapshot");
             String encoded = definitionText(snapshot.get("definition"));
             jdbc.update("UPDATE t_etl_flow SET definition_json=?,definition_hash=?,revision=?,update_by=?,update_time=? WHERE id=? AND revision=?",
                     encoded, contentHash(parse(encoded), JsonScope.DEFINITION), expectedRevision + 1L, actorId, now(), id, expectedRevision);
@@ -515,13 +516,13 @@ public class EtlFlowStore implements EtlAlertFacts {
             requireFlow(id);
             Map<String, Object> published;
             if (requested != null) {
-                published = version(id, requested, true);
+                published = version(id, requested, true, EtlDagContract.Validation.HISTORY_READ);
             } else {
                 List<String> latest = jdbc.query(
                         "SELECT id FROM t_etl_flow_version WHERE flow_id=? ORDER BY version_no DESC,id DESC LIMIT 1",
                         (row, index) -> row.getString(1), id);
                 if (latest.isEmpty()) { throw error("ETL_NOT_FOUND", 404); }
-                published = version(id, latest.get(0), true);
+                published = version(id, latest.get(0), true, EtlDagContract.Validation.HISTORY_READ);
             }
             return lineageView(id, published, query, null);
         }));
@@ -540,7 +541,8 @@ public class EtlFlowStore implements EtlAlertFacts {
             Map<String, Object> current = run(id, false);
             String hash = (String) current.get("snapshotHash");
             if (hash == null || !hash.matches("[0-9a-f]{64}")) { throw error("ETL_SNAPSHOT_CORRUPT", 503); }
-            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"), true);
+            Map<String, Object> published = version((String) current.get("flowId"), (String) current.get("versionId"),
+                    true, EtlDagContract.Validation.HISTORY_READ);
             // Same triple comparison as the owning snapshot: hash, version number and protocol.
             if (!hash.equals(published.get("snapshotHash"))
                     || number(current, "versionNo") != number(published, "versionNo")
@@ -1914,11 +1916,13 @@ public class EtlFlowStore implements EtlAlertFacts {
                 if (snapshot.targets.size() > 1) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
                 validateStepsAndLocks(id, current, snapshot, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration);
                 List<Map<String, Object>> rows = jdbc.query("SELECT id,run_id,execution_generation,snapshot_hash,target_key,phase,adapter,verdict_class,observation_json,observation_hash "
-                                + "FROM t_etl_run_evidence WHERE run_id=? AND execution_generation=? ORDER BY phase",
+                                + "FROM t_etl_run_evidence WHERE run_id=? AND execution_generation=?"
+                                + " AND (phase='BASELINE' OR phase=(SELECT MAX(phase) FROM t_etl_run_evidence"
+                                + " WHERE run_id=? AND execution_generation=? AND phase<>'BASELINE'))",
                         (row, index) -> map("id", row.getString(1), "runId", row.getString(2), "generation", row.getLong(3),
                                 "snapshotHash", row.getString(4), "targetKey", row.getString(5), "phase", row.getString(6),
                                 "adapter", row.getString(7), "verdict", row.getString(8), "observation", parse(row.getString(9)),
-                                "observationHash", row.getString(10)), id, expectedGeneration);
+                                "observationHash", row.getString(10)), id, expectedGeneration, id, expectedGeneration);
                 if (rows.size() != 2) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
                 Map<String, Object> baseline = null, recheck = null;
                 for (Map<String, Object> row : rows) {
@@ -1934,9 +1938,10 @@ public class EtlFlowStore implements EtlAlertFacts {
                     if (storedObservationHash == null || !storedObservationHash.equals(EtlWatermarkStore.hash(observation.toString()))) {
                         throw error("ETL_EVIDENCE_INVALID", 422);
                     }
-                    if (!observation.path("count").canConvertToLong() || !observation.path("pkDigest").isTextual()
+                    if (!observation.path("count").isIntegralNumber() || !observation.path("count").canConvertToLong()
+                            || observation.path("count").asLong() < 0 || !observation.path("pkDigest").isTextual()
                             || !observation.path("pkDigest").asText().matches("[0-9a-f]{64}")) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
-                    if ("RECHECK".equals(row.get("phase"))) {
+                    if (EtlRunEvidenceStore.isRecheck((String) row.get("phase"))) {
                         java.time.Instant sampled;
                         java.time.Instant unknownAt;
                         try {
@@ -1950,7 +1955,15 @@ public class EtlFlowStore implements EtlAlertFacts {
                     } else if ("BASELINE".equals(row.get("phase"))) baseline = row;
                     else throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
                 }
-                if (recheck == null || !evidence.equals(recheck.get("id"))) throw error("ETL_EVIDENCE_INVALID", 422);
+                if (recheck == null) throw error("ETL_EVIDENCE_INVALID", 422);
+                if (!evidence.equals(recheck.get("id"))) {
+                    List<String> previous = jdbc.queryForList("SELECT phase FROM t_etl_run_evidence WHERE id=?"
+                            + " AND run_id=? AND execution_generation=?", String.class, evidence, id, expectedGeneration);
+                    if (previous.size() == 1 && EtlRunEvidenceStore.isRecheck(previous.get(0))) {
+                        throw error("ETL_EVIDENCE_STALE", 409);
+                    }
+                    throw error("ETL_EVIDENCE_INVALID", 422);
+                }
                 if (baseline == null || !Objects.equals(baseline.get("targetKey"), recheck.get("targetKey"))) {
                     throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
                 }
@@ -1964,23 +1977,15 @@ public class EtlFlowStore implements EtlAlertFacts {
                         && !"NOT_PUBLISHED".equals(reject.get(0).path("status").asText())) {
                     throw error("ETL_STATE_CONFLICT", 409);
                 }
-                if ("TARGET_COMMIT_CONFIRMED".equals(decision)) {
-                    if (!permit || baseline == null) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
-                    JsonNode base = (JsonNode) baseline.get("observation");
-                    if (re.path("count").asLong() <= base.path("count").asLong()) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
-                } else {
-                    if (permit || baseline == null) throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
-                    JsonNode base = (JsonNode) baseline.get("observation");
-                    if (re.path("count").asLong() != base.path("count").asLong()
-                            || !Objects.equals(re.path("pkDigest").asText(), base.path("pkDigest").asText())) {
-                        throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
-                    }
-                    if (!reject.isEmpty() && !"NOT_PUBLISHED".equals(reject.get(0).path("status").asText())) {
-                        throw error("ETL_STATE_CONFLICT", 409);
-                    }
+                // COUNT_PK_DIGEST observes the entire table. An unrelated transaction can add
+                // rows after MAY_WRITE, so only a run-bound commit receipt can prove success.
+                JsonNode base = (JsonNode) baseline.get("observation");
+                if (!"TARGET_NO_WRITE_CONFIRMED".equals(decision) || permit
+                        || re.path("count").asLong() != base.path("count").asLong()
+                        || !Objects.equals(re.path("pkDigest").asText(), base.path("pkDigest").asText())) {
+                    throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
                 }
-                String next = "TARGET_COMMIT_CONFIRMED".equals(decision) ? "SUCCEEDED" : "FAILED";
-                if ("SUCCEEDED".equals(next)) markCheckpointPending(current, snapshotJson);
+                String next = "FAILED";
                 Timestamp ended = now();
                 if (jdbc.update("UPDATE t_etl_run SET status=?,update_time=?,end_time=? WHERE id=? AND status=? AND execution_generation=?",
                         next, ended, ended, id, "COMMIT_OUTCOME_UNKNOWN", expectedGeneration) != 1) throw error("ETL_RECONCILE_CONFLICT", 409);
@@ -2763,7 +2768,17 @@ public class EtlFlowStore implements EtlAlertFacts {
             value.fieldNames().forEachRemaining(fields::add);
             for (String field : fields) {
                 String normalized = field.replace("_", "").replace("-", "").toLowerCase(Locale.ROOT);
-                if (SENSITIVE_KEYS.contains(normalized)) {
+                if ("oauthTokenUrl".equals(field) && httpUrlOwners.contains(value)) {
+                    httpUrl(value.get(field));
+                } else if ("requestBody".equals(field) && httpUrlOwners.contains(value)) {
+                    // A JSON string escapes the object traversal below. Validate its keys before saving a draft.
+                    if (!value.get(field).isTextual()) { throw error("ETL_UNSAFE_JSON", 400); }
+                    try {
+                        EtlFileSchema.validateHttpRequestBody(value.get(field).textValue());
+                    } catch (EtlGraphContract.ContractException invalid) {
+                        throw error("ETL_UNSAFE_JSON", 400);
+                    }
+                } else if (SENSITIVE_KEYS.contains(normalized)) {
                     if (!"url".equals(field) || !httpUrlOwners.contains(value)) { throw error("ETL_UNSAFE_JSON", 400); }
                     httpUrl(value.get(field));
                 }

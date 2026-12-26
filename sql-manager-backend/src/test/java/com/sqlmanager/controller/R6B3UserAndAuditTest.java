@@ -1,11 +1,16 @@
 package com.sqlmanager.controller;
 
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.entity.SysUser;
 import com.sqlmanager.mapper.SysUserMapper;
+import com.sqlmanager.service.audit.OperationEventService;
+import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.apache.ibatis.session.Configuration;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -23,15 +28,25 @@ class R6B3UserAndAuditTest {
 
     @Test
     void userControllerProtectsLastAdminAndNeverExposesPassword() {
+        // The mocked mapper never registers the columns used by the last-admin locking query.
+        if (TableInfoHelper.getTableInfo(SysUser.class) == null) {
+            TableInfoHelper.initTableInfo(new MapperBuilderAssistant(new Configuration(), "user-audit"),
+                    SysUser.class);
+        }
         SysUserMapper mapper = mock(SysUserMapper.class);
         UserController controller = new UserController(mapper);
+        ReflectionTestUtils.setField(controller, "operationEventService", mock(OperationEventService.class));
 
         Map<String, Object> createReq = new LinkedHashMap<String, Object>();
         createReq.put("username", "dba_alice");
         createReq.put("password", "StrongPass!2026");
         createReq.put("role", "DBA");
         when(mapper.selectOne(any())).thenReturn(null);
-        Result<Map<String, Object>> created = controller.create(createReq);
+        when(mapper.insert(any())).thenAnswer(invocation -> {
+            invocation.<SysUser>getArgument(0).setId(2L);
+            return 1;
+        });
+        Result<Map<String, Object>> created = controller.create(createReq, 1L);
         assertEquals(0, created.getCode());
         assertEquals("dba_alice", created.getData().get("username"));
         assertNull(created.getData().get("password"));
@@ -43,7 +58,7 @@ class R6B3UserAndAuditTest {
         onlyAdmin.setRole("ADMIN");
         onlyAdmin.setStatus(1);
         when(mapper.selectById(1L)).thenReturn(onlyAdmin);
-        when(mapper.selectCount(any())).thenReturn(1L);
+        when(mapper.selectList(any())).thenReturn(Collections.singletonList(onlyAdmin));
 
         org.springframework.mock.web.MockHttpServletRequest req = new org.springframework.mock.web.MockHttpServletRequest();
         req.setAttribute("userId", 1L);

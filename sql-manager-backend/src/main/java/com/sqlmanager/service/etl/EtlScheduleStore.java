@@ -71,6 +71,9 @@ public class EtlScheduleStore {
             + " AND EXISTS (SELECT 1 FROM t_etl_schedule_dependency d WHERE d.downstream_schedule_id=s.schedule_id)))";
     private static final int MAX_UPSTREAM = 32;
     private static final int MAX_RERUN_HOPS = 8;
+    // '$' cannot start an EtlParameterContract name. Only schedules with custom admission
+    // controls need this envelope. Published snapshots and run parameters stay unwrapped.
+    private static final String STORED_RETRY_POLICY = "$retryPolicy";
     private static final String SCHEDULE_COLUMNS = "id,name,flow_id,version_id,version_no,parameters_json,parameters_hash,"
             + "cron_expr,timezone,enabled,misfire_policy,misfire_grace_seconds,max_catchup_slots,overlap_policy,"
             + "last_planned_at_utc,create_by,create_time,update_time";
@@ -81,6 +84,7 @@ public class EtlScheduleStore {
     private final TransactionTemplate transactions;
     private final ObjectMapper json;
     private final Clock clock;
+    private volatile int retryResolutionNanos;
 
     @Autowired
     public EtlScheduleStore(JdbcTemplate jdbc, PlatformTransactionManager transactionManager, ObjectMapper objectMapper) {
@@ -107,6 +111,14 @@ public class EtlScheduleStore {
                                       String timezone, JsonNode overrides, String misfirePolicy,
                                       long misfireGraceSeconds, int maxCatchupSlots, String overlapPolicy,
                                       boolean enabled) {
+        return create(actorId, name, flowId, versionId, cronExpr, timezone, overrides, misfirePolicy,
+                misfireGraceSeconds, maxCatchupSlots, overlapPolicy, enabled, null);
+    }
+
+    public Map<String, Object> create(long actorId, String name, String flowId, String versionId, String cronExpr,
+                                      String timezone, JsonNode overrides, String misfirePolicy,
+                                      long misfireGraceSeconds, int maxCatchupSlots, String overlapPolicy,
+                                      boolean enabled, JsonNode retryPolicy) {
         actor(actorId);
         final String normalizedName = text(name, 120, true);
         final String flow = identifier(flowId);
@@ -120,13 +132,29 @@ public class EtlScheduleStore {
         if (maxCatchupSlots < 1 || maxCatchupSlots > 100) { throw error("ETL_SCHEDULE_MISFIRE_INVALID", 422); }
 
         VersionRow versionRow = versionRow(flow, version);
+        // The old form nested an object under parameters. Scalars (including JSON strings)
+        // are legitimate flow values and must always be resolved against the published schema.
+        if (overrides != null && overrides.path("retryPolicy").isObject()) {
+            if (retryPolicy != null) { throw error("ETL_SCHEDULE_INVALID", 422); }
+            ObjectNode businessValues = overrides.deepCopy();
+            retryPolicy = businessValues.remove("retryPolicy");
+            overrides = businessValues;
+        }
         ObjectNode resolved;
         try {
+            if (retryPolicy != null) { EtlRetryPolicy.fromSchedule(retryPolicy); }
             resolved = EtlParameterContract.resolve(versionRow.definition, overrides);
-        } catch (EtlFlowException | EtlGraphContract.ContractException invalid) {
+        } catch (EtlFlowException | EtlGraphContract.ContractException | IllegalArgumentException invalid) {
             throw error("ETL_SCHEDULE_INVALID", 422);
         }
-        final String parametersJson = resolved == null ? null : resolved.toString();
+        JsonNode stored = resolved;
+        if (retryPolicy != null) {
+            ObjectNode envelope = json.createObjectNode();
+            envelope.set(STORED_RETRY_POLICY, retryPolicy);
+            if (resolved != null) { envelope.set("parameters", resolved); }
+            stored = envelope;
+        }
+        final String parametersJson = stored == null ? null : stored.toString();
         final String parametersHash = resolved == null ? null : EtlParameterContract.hash(resolved);
         final String id = uuid();
         final Timestamp now = now();
@@ -784,7 +812,36 @@ public class EtlScheduleStore {
         try {
             jdbc.update("UPDATE t_etl_schedule_slot SET attempts=attempts+1,next_attempt_at=?,last_error=?,update_time=?"
                             + " WHERE id=? AND status='PENDING' AND run_id IS NULL" + AUTOMATIC,
-                    Timestamp.from(nextAttemptAt), errorCode, now(), slotId);
+                    retryDeadline(nextAttemptAt), errorCode, now(), slotId);
+        } catch (DataAccessException unavailable) {
+            throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+        }
+    }
+
+    /** Round up to the column precision so even a whole-second DATETIME never shortens a backoff. */
+    private Timestamp retryDeadline(Instant requested) {
+        if (retryResolutionNanos == 0) {
+            retryResolutionNanos = jdbc.query("SELECT next_attempt_at FROM t_etl_schedule_slot WHERE 1=0", rows -> {
+                int scale = Math.max(0, rows.getMetaData().getScale(1));
+                int nanos = 1;
+                for (int digit = scale; digit < 9; digit++) { nanos *= 10; }
+                return nanos;
+            });
+        }
+        int remainder = requested.getNano() % retryResolutionNanos;
+        return Timestamp.from(remainder == 0 ? requested : requested.plusNanos(retryResolutionNanos - remainder));
+    }
+
+    /** Count a real admission only. A failed preflight never reaches createRun or consumes a try. */
+    void markAdmissionFailure(SlotRecord slot, String status, String errorCode) {
+        if (!"FAILED".equals(status) && !"BLOCKED".equals(status)) {
+            throw error("ETL_INVALID_ARGUMENT", 400);
+        }
+        try {
+            jdbc.update("UPDATE t_etl_schedule_slot SET status=?,attempts=attempts+1,last_error=?,"
+                            + "next_attempt_at=NULL,update_time=? WHERE id=? AND schedule_id=? AND slot_key=?"
+                            + " AND status='PENDING' AND run_id IS NULL AND attempts=?" + AUTOMATIC,
+                    status, errorCode, now(), slot.id, slot.scheduleId, slot.slotKey, slot.attempts);
         } catch (DataAccessException unavailable) {
             throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
         }
@@ -899,6 +956,7 @@ public class EtlScheduleStore {
                 "createTime", record.createTime == null ? null : record.createTime.toString(),
                 "updateTime", record.updateTime == null ? null : record.updateTime.toString());
         if (record.parameters != null) { result.put("parameters", record.parameters); }
+        if (record.retryPolicy != null) { result.put("retryPolicy", record.retryPolicy); }
         return result;
     }
 
@@ -916,9 +974,19 @@ public class EtlScheduleStore {
             row.getString("last_error"));
 
     private ScheduleRecord scheduleRecord(ResultSet row, String flowName) throws SQLException {
+        String encoded = row.getString("parameters_json");
+        JsonNode parameters = encoded == null ? null : parse(encoded);
+        EtlRetryPolicy retryPolicy = null;
+        if (parameters != null && parameters.has(STORED_RETRY_POLICY)) {
+            try {
+                retryPolicy = EtlRetryPolicy.fromSchedule(parameters.get(STORED_RETRY_POLICY));
+            } catch (EtlGraphContract.ContractException | IllegalArgumentException invalid) {
+                throw error("ETL_SCHEDULE_STORE_UNAVAILABLE", 503);
+            }
+            parameters = parameters.get("parameters");
+        }
         return new ScheduleRecord(row.getString("id"), row.getString("name"), row.getString("flow_id"),
-                row.getString("version_id"), row.getLong("version_no"),
-                row.getString("parameters_json") == null ? null : parse(row.getString("parameters_json")),
+                row.getString("version_id"), row.getLong("version_no"), parameters, retryPolicy,
                 row.getString("parameters_hash"), row.getString("cron_expr"), row.getString("timezone"),
                 row.getInt("enabled") == 1, row.getString("misfire_policy"), row.getLong("misfire_grace_seconds"),
                 row.getInt("max_catchup_slots"), row.getString("overlap_policy"),
@@ -1042,6 +1110,7 @@ public class EtlScheduleStore {
         public final String versionId;
         public final long versionNo;
         public final JsonNode parameters;
+        public final EtlRetryPolicy retryPolicy;
         public final String parametersHash;
         public final String cronExpr;
         public final String timezone;
@@ -1057,7 +1126,7 @@ public class EtlScheduleStore {
         public final String flowName;
 
         ScheduleRecord(String id, String name, String flowId, String versionId, long versionNo, JsonNode parameters,
-                       String parametersHash, String cronExpr, String timezone, boolean enabled, String misfirePolicy,
+                       EtlRetryPolicy retryPolicy, String parametersHash, String cronExpr, String timezone, boolean enabled, String misfirePolicy,
                        long misfireGraceSeconds, int maxCatchupSlots, String overlapPolicy, Instant lastPlannedAt,
                        long createBy, Instant createTime, Instant updateTime, String flowName) {
             this.id = id;
@@ -1066,6 +1135,7 @@ public class EtlScheduleStore {
             this.versionId = versionId;
             this.versionNo = versionNo;
             this.parameters = parameters;
+            this.retryPolicy = retryPolicy;
             this.parametersHash = parametersHash;
             this.cronExpr = cronExpr;
             this.timezone = timezone;

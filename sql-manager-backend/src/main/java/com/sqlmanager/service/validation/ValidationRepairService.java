@@ -77,7 +77,12 @@ public class ValidationRepairService {
     public void recover() {
         try {
             gate.assertOwnershipHeld();
-            ledgerTransaction.execute(status -> jdbc.update("UPDATE t_validation_repair SET status='UNKNOWN',target_state='UNKNOWN',update_time=? WHERE status IN ('APPLYING','COMMITTING','VERIFYING')", Timestamp.valueOf(LocalDateTime.now())));
+            // An interrupted verification leaves the comparison unknown, but a persisted
+            // COMMITTED still proves that the target acknowledged the transaction.
+            ledgerTransaction.execute(status -> jdbc.update("UPDATE t_validation_repair SET status='UNKNOWN',"
+                    + "target_state=CASE WHEN target_state='COMMITTED' THEN 'COMMITTED' ELSE 'UNKNOWN' END,"
+                    + "update_time=? WHERE status IN ('APPLYING','COMMITTING','VERIFYING')",
+                    Timestamp.valueOf(LocalDateTime.now())));
         } catch (RuntimeException failure) {
             gate.failClosed("REPAIR_RECOVERY_FAILED");
             throw failure;
@@ -88,10 +93,8 @@ public class ValidationRepairService {
         gate.assertReady();
         ValidationReport record = reports.selectById(reportId);
         if (record == null) throw problem(404, "reportNotFound");
-        return withScope(record.getTaskId(), scope -> {
-            ValidationReport current = reports.selectById(reportId);
-            ValidationReportView report = current == null ? null : jobs.view(current);
-            requireReport(report, scope);
+        return withScope(record.getTaskId(), reportId, scope -> {
+            requireReport(jobs.view(scope.report), scope);
             protection.assertTaskSafe(scope.task.getId());
             assertIdle(scope);
             try (EtlAdmissionGuard.LegacyLease ignored = admission.enterLegacy()) {
@@ -120,7 +123,7 @@ public class ValidationRepairService {
         Repair observed = required(id, actor);
         if (!"PREVIEWED".equals(observed.status)) return view(observed);
         if (!confirmDedicatedTarget) throw problem(400, "confirmationRequired");
-        return withScope(observed.taskId, scope -> {
+        return withScope(observed.taskId, observed.reportId, scope -> {
             Repair repair = required(id, actor);
             if (!"PREVIEWED".equals(repair.status)) return view(repair);
             protection.assertTaskSafe(scope.task.getId());
@@ -223,7 +226,7 @@ public class ValidationRepairService {
         }
     }
 
-    private <T> T withScope(Long taskId, Function<Scope, T> action) {
+    private <T> T withScope(Long taskId, Long reportId, Function<Scope, T> action) {
         return scopeTransaction.execute(status -> {
             gate.assertReady();
             MigrationTask observed = tasks.selectById(taskId);
@@ -253,9 +256,12 @@ public class ValidationRepairService {
                         || !Objects.equals(current.getSrcSourceId(), source.getId()) || !Objects.equals(current.getDestSourceId(), target.getId())) throw problem(409, "taskChanged");
                 if (!Integer.valueOf(3).equals(task.getStatus()) || task.getExecutionGeneration() == null
                         || Integer.valueOf(1).equals(task.getMigrateMode()) || CheckpointManager.hasUnresolvedFailureCode(task.getFailureCode())) throw problem(409, "taskChanged");
-                if (DestinationIdentityGuard.isSameTarget(source, target) && Objects.equals(task.getSrcTable(), task.getDestTable())
-                        && Objects.equals(namespace(source, task.getSrcSchema()), namespace(target, task.getDestSchema()))) throw problem(422, "unsupported");
-                return action.apply(new Scope(task, current, source, target));
+                ValidationReport report = reports.selectById(reportId);
+                if (report == null || report.getCheckType() == null || !Objects.equals(taskId, report.getTaskId())) throw problem(422, "reportUnsupported");
+                MigrationTask physical = repairTask(task, target);
+                if (DestinationIdentityGuard.isSameTarget(source, target) && Objects.equals(physical.getSrcTable(), physical.getDestTable())
+                        && Objects.equals(namespace(source, physical.getSrcSchema()), namespace(target, physical.getDestSchema()))) throw problem(422, "unsupported");
+                return action.apply(new Scope(physical, task, report, current, source, target));
             }
         });
     }
@@ -281,10 +287,27 @@ public class ValidationRepairService {
         }
     }
 
+    // 只从已锁定的任务推导实际写入表，报告中的名称仅用于核对。
+    private MigrationTask repairTask(MigrationTask task, DataSource target) {
+        String schema = ValidationJobService.writeTargetName(target, task.getDestSchema());
+        String table = ValidationJobService.writeTargetName(target, task.getDestTable());
+        if (Objects.equals(task.getDestSchema(), schema) && Objects.equals(task.getDestTable(), table)) return task;
+        MigrationTask physical = json.convertValue(task, MigrationTask.class);
+        physical.setDestSchema(schema);
+        physical.setDestTable(table);
+        return physical;
+    }
+
     private void requireReport(ValidationReportView report, Scope scope) {
         if (report == null || report.isLegacy() || !"SUCCEEDED".equals(report.getStatus()) || !Integer.valueOf(2).equals(report.getResult())
                 || !Objects.equals(report.getTaskId(), scope.task.getId()) || report.getScope() == null) throw problem(422, "reportUnsupported");
         Map<String, Object> range = report.getScope();
+        if (!(range.get("target") instanceof Map)) throw problem(422, "reportUnsupported");
+        Map<?, ?> target = (Map<?, ?>) range.get("target");
+        if (scope.targetNameChanged() || target.containsKey("configuredTable")) {
+            if (!Objects.equals(target.get("configuredSchema"), scope.configured.getDestSchema())
+                    || !Objects.equals(target.get("configuredTable"), scope.configured.getDestTable())) throw problem(422, "reportUnsupported");
+        }
         if (!Objects.equals(number(range.get("executionGeneration")), scope.task.getExecutionGeneration())
                 || !sameEndpoint(range.get("source"), scope.source, scope.task.getSrcSchema(), scope.task.getSrcTable(), scope.task)
                 || !sameEndpoint(range.get("target"), scope.target, scope.task.getDestSchema(), scope.task.getDestTable(), null)) throw problem(409, "taskChanged");
@@ -305,6 +328,11 @@ public class ValidationRepairService {
         config.put("generation", scope.task.getExecutionGeneration()); config.put("mode", scope.task.getMigrateMode());
         config.put("sourceSchema", scope.task.getSrcSchema()); config.put("sourceTable", scope.task.getSrcTable());
         config.put("targetSchema", scope.task.getDestSchema()); config.put("targetTable", scope.task.getDestTable());
+        // 旧 PREVIEWED 只绑定了配置名；实际名称有变化时让原清单失效。
+        if (scope.targetNameChanged()) {
+            config.put("configuredSchema", scope.configured.getDestSchema());
+            config.put("configuredTable", scope.configured.getDestTable());
+        }
         config.put("where", scope.task.getWhereCondition()); config.put("timeField", scope.task.getTimeField());
         config.put("timeStart", scope.task.getTimeStart()); config.put("timeEnd", scope.task.getTimeEnd());
         config.put("source", endpointConfiguration(scope.source)); config.put("target", endpointConfiguration(scope.target));
@@ -446,8 +474,16 @@ public class ValidationRepairService {
 
     private static final class Scope {
         final MigrationTask task; final MigrationProject project; final DataSource source; final DataSource target;
-        Scope(MigrationTask task, MigrationProject project, DataSource source, DataSource target) {
+        final MigrationTask configured;
+        final ValidationReport report;
+        Scope(MigrationTask task, MigrationTask configured, ValidationReport report, MigrationProject project, DataSource source, DataSource target) {
             this.task = task; this.project = project; this.source = source; this.target = target;
+            this.configured = configured; this.report = report;
+        }
+
+        boolean targetNameChanged() {
+            return !Objects.equals(task.getDestSchema(), configured.getDestSchema())
+                    || !Objects.equals(task.getDestTable(), configured.getDestTable());
         }
     }
     private static final class Repair {

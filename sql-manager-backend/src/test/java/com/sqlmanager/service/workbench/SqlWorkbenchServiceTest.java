@@ -35,6 +35,7 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -106,6 +107,97 @@ class SqlWorkbenchServiceTest {
 
     private String content(ExecuteRequest req, String format) throws Exception {
         return (String) service.export(17L, null, export(req, format)).get("content");
+    }
+
+    private Result<?> convert(String schema, String sql) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("datasourceId", 8L);
+        body.put("schemaName", schema);
+        body.put("sql", sql);
+        return controller.toEtlDraft(body);
+    }
+
+    private void assertDraftRefused(Result<?> response, String key) {
+        assertEquals(400, response.getCode());
+        assertEquals(key, response.getMessageKey());
+        assertNull(response.getData());
+        assertEquals(1, response.getMessageArgs().length);
+        UUID.fromString((String) response.getMessageArgs()[0]);
+    }
+
+    @Test
+    void draftRefusesScopeThatQuerySourcesCannotCarry() {
+        ds.setDbType("POSTGRESQL");
+        assertDraftRefused(convert("Sales", "SELECT * FROM \"Orders\""), "dfWorkbench.etlNamespace");
+        assertDraftRefused(convert("Sales", "SELECT a.id FROM shop.orders a JOIN items b ON a.id=b.id"),
+                "dfWorkbench.etlNamespace");
+        assertDraftRefused(convert("Sales", "WITH x AS (SELECT id FROM orders) SELECT id FROM x"),
+                "dfWorkbench.etlNamespace");
+        assertDraftRefused(convert("Sales", "WITH \"X\" AS (SELECT id FROM shop.orders) SELECT id FROM x"),
+                "dfWorkbench.etlNamespace");
+        assertDraftRefused(convert("Sales", "SELECT current_schema FROM shop.orders"), "dfWorkbench.etlNamespace");
+        ds.setDbType("MYSQL");
+        assertDraftRefused(convert("catalog", "SELECT id FROM orders"), "dfWorkbench.etlNamespace");
+        assertDraftRefused(convert(" ", "SELECT id FROM orders"), "dfWorkbench.etlNamespace");
+        verifyNoInteractions(factory);
+    }
+
+    @Test
+    void draftPreservesTheQueryContractInsteadOfRemovingLimitsOrAcceptingWorkbenchOnlySql() {
+        ds.setDbType("POSTGRESQL");
+        for (String sql : Arrays.asList("SELECT * FROM \"Orders\" LIMIT 50;", "SELECT TOP 50 id FROM orders",
+                "SELECT 1 AS ok;", "SHOW TABLES", "EXPLAIN SELECT id FROM orders", "SELECT * FROM orders OFFSET 3",
+                "SELECT * FROM (SELECT id FROM orders LIMIT 5) recent", "SELECT * FROM orders WHERE id = :low",
+                "SELECT * FROM orders WHERE id = ?", "SELECT * FROM orders UNION SELECT * FROM archive")) {
+            assertDraftRefused(convert("", sql), "dfWorkbench.etlQuery");
+        }
+        assertDraftRefused(convert("Sales", "SELECT * FROM orders LIMIT 50;"), "dfWorkbench.etlQuery");
+        assertDraftRefused(convert("", "UPDATE orders SET id=1 WHERE id=2"), "dfWorkbench.invalid");
+        verifyNoInteractions(factory);
+    }
+
+    @Test
+    void draftRequiresAQueryCapableDialect() {
+        ds.setDbType("ORACLE");
+        assertDraftRefused(convert("", "SELECT id FROM orders"), "dfWorkbench.etlDialect");
+        verifyNoInteractions(factory);
+    }
+
+    @Test
+    void draftRetainsQualifiedPhysicalNamesAndAllowsDefaultNamespace() {
+        ds.setDbType("PostgreSQL");
+        String sql = "SELECT * FROM \"Sales\".\"Orders\"";
+        Result<?> response = convert("", " " + sql + "; ");
+        assertEquals(0, response.getCode());
+        JsonNode config = JSON.valueToTree(response.getData()).at("/nodes/0/config");
+        assertEquals(sql, config.path("querySql").asText());
+        assertEquals("", config.path("schemaName").textValue());
+        assertEquals("QUERY", config.path("sourceMode").asText());
+        assertEquals(8L, config.path("datasourceId").asLong());
+        ds.setDbType("MYSQL");
+        assertEquals(0, convert(null, "SELECT id FROM orders").getCode());
+        assertEquals(0, convert("sample", "SELECT id FROM `sample`.`orders`").getCode());
+        assertEquals(0, convert("", "WITH x AS (SELECT id FROM sample.orders) SELECT id FROM x").getCode());
+        verifyNoInteractions(factory);
+    }
+
+    @Test
+    void draftWithExplicitTablesKeepsTheSameRowsAcrossTheNamespaceBoundary() {
+        ds.setDbType("POSTGRESQL");
+        jdbc.execute("CREATE SCHEMA \"Sales\"");
+        jdbc.execute("CREATE TABLE \"Sales\".\"Orders\"(id INTEGER)");
+        jdbc.execute("CREATE TABLE \"Orders\"(id INTEGER)");
+        jdbc.execute("INSERT INTO \"Sales\".\"Orders\" VALUES (77)");
+        jdbc.execute("INSERT INTO \"Orders\" VALUES (11)");
+        String sql = "WITH x AS (SELECT id FROM \"Sales\".\"Orders\") SELECT id FROM x";
+        Result<?> response = convert("Sales", sql);
+        assertEquals(0, response.getCode());
+        JsonNode config = JSON.valueToTree(response.getData()).at("/nodes/0/config");
+        assertEquals(sql, config.path("querySql").asText());
+        assertEquals("", config.path("schemaName").textValue());
+        assertEquals(77, jdbc.queryForObject(config.path("querySql").asText(), Integer.class));
+        assertEquals(11, jdbc.queryForObject("SELECT id FROM \"Orders\"", Integer.class));
+        verifyNoInteractions(factory);
     }
 
     @Test

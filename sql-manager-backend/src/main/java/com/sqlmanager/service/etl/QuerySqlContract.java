@@ -64,10 +64,25 @@ import java.util.Map;
 import java.util.Set;
 
 /** Fail-closed v1 SQL subset: one SELECT/WITH, standard joins/CTEs, bounded scalar expressions. */
-final class QuerySqlContract {
+public final class QuerySqlContract {
     private QuerySqlContract() { }
 
+    /**
+     * Checks the same SQL subset as publication. Workbench drafts carry neither parameter
+     * declarations nor a session namespace. Return whether the SQL needs the latter.
+     */
+    public static boolean workbenchQueryUsesDefaultNamespace(String sql) {
+        Expressions expressions = new Expressions();
+        Validated validated = validate(sql, expressions);
+        if (!validated.parameterNames.isEmpty()) throw invalid();
+        return expressions.usesDefaultNamespace;
+    }
+
     static Validated validate(String sql) {
+        return validate(sql, new Expressions());
+    }
+
+    private static Validated validate(String sql, Expressions expressions) {
         if (sql == null || sql.trim().isEmpty() || sql.length() > 16_384) throw invalid();
         // Reject dialect-specific escapes, executable comments, hints and multi-statement syntax
         // before parsing. The JDBC driver must see exactly the same tokens as the policy parser.
@@ -89,7 +104,6 @@ final class QuerySqlContract {
         Statement statement = statements.getStatements().get(0);
         if (!(statement instanceof Select)) throw invalid();
         Select select = (Select) statement;
-        Expressions expressions = new Expressions();
         int[] nodes = {0};
         Set<String> ctes = validateWith(select.getWithItemsList(), expressions, nodes, 0, Collections.emptySet());
         validateBody(select.getSelectBody(), expressions, nodes, 0, ctes);
@@ -112,8 +126,8 @@ final class QuerySqlContract {
             if (query.getPivot() != null || query.getUnPivot() != null) throw invalid();
             Set<String> inner = validateWith(query.getWithItemsList(), expressions, nodes, depth + 1, visible);
             validateBody(query.getSelectBody(), expressions, nodes, depth + 1, inner);
-            String cteName = unquoteIdentifier(item.getName());
-            if (!cteName.isEmpty()) visible.add(cteName);
+            // Keep exact spelling: a quoted "X" CTE need not shadow an unquoted physical x.
+            if (!unquoteIdentifier(item.getName()).isEmpty()) visible.add(item.getName());
         }
         return visible;
     }
@@ -205,8 +219,11 @@ final class QuerySqlContract {
                 throw invalid();
             }
             String name = unquoteIdentifier(table.getName());
-            if (schema.isEmpty() && name.startsWith("pg_") && !visibleCtes.contains(name)) {
-                throw invalid();
+            if (schema.isEmpty() && !visibleCtes.contains(table.getName())) {
+                expressions.usesDefaultNamespace = true;
+                if (name.startsWith("pg_") && visibleCtes.stream().noneMatch(cte -> unquoteIdentifier(cte).equals(name))) {
+                    throw invalid();
+                }
             }
             return;
         }
@@ -351,6 +368,7 @@ final class QuerySqlContract {
                 "nullif", "round", "sum", "trim", "upper")));
 
         final List<String> names = new ArrayList<>();
+        boolean usesDefaultNamespace;
         private void reject() { throw invalid(); }
         @Override public void visit(JdbcNamedParameter value) {
             String name = value.getName();
@@ -372,7 +390,12 @@ final class QuerySqlContract {
         @Override public void visit(TimeValue value) { super.visit(value); }
         @Override public void visit(TimestampValue value) { super.visit(value); }
         @Override public void visit(StringValue value) { super.visit(value); }
-        @Override public void visit(Column value) { super.visit(value); }
+        @Override public void visit(Column value) {
+            if (value.getTable() == null && "current_schema".equalsIgnoreCase(value.getColumnName())) {
+                usesDefaultNamespace = true;
+            }
+            super.visit(value);
+        }
         @Override public void visit(Parenthesis value) { super.visit(value); }
         @Override public void visit(SignedExpression value) { super.visit(value); }
         @Override public void visit(Addition value) { super.visit(value); }

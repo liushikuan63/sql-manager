@@ -63,9 +63,9 @@ public class SamplingValidator implements ValidationExecutor {
                 return failedResult(context, start, "validation.unsupportedPrimaryKey");
             }
             String pkCol = context.getPrimaryKeyColumns().get(0);
-            String srcTable = physicalTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
-            String destTable = physicalTable(context.getDestSchema(), context.getDestTable(), context.getDestDbType());
-            String destPk = physicalName(targetKey(context), context.getDestDbType());
+            String srcTable = context.quotedSourceTable();
+            String destTable = context.quotedTargetTable();
+            String destPk = context.quotedTargetKey();
             int batchSize = Math.min(MAX_BATCH_KEYS, PrimaryKeyHashValidator.inParameterLimit(context.getDestDbType()));
 
             // 获取源端总行数
@@ -76,7 +76,7 @@ public class SamplingValidator implements ValidationExecutor {
             // SQL Server、MySQL 和 PostgreSQL 都由各自 JDBC 驱动适配，且排序结果可复现。
             String sampleSql = String.format(
                     "SELECT * FROM %s%s ORDER BY %s",
-                    srcTable, ValidationQueryScope.where(context.getSourcePredicate()), physicalName(pkCol, context.getSrcDbType()));
+                    srcTable, ValidationQueryScope.where(context.getSourcePredicate()), context.quotedSourceKey());
 
             try (Statement srcStmt = context.getSourceConnection().createStatement()) {
                 srcStmt.setMaxRows(sampleSize);
@@ -138,25 +138,6 @@ public class SamplingValidator implements ValidationExecutor {
             log.error("抽样校验失败: taskId={}", context.getTaskId(), e);
             return failedResult(context, start, "validation.executionFailed");
         }
-    }
-
-    // 已检索的物理对象不能套用迁移建表时的大小写折叠或去引号规则。
-    private static String physicalTable(String schema, String table, String dbType) {
-        String name = physicalName(table, dbType);
-        return schema == null || schema.isEmpty() ? name : physicalName(schema, dbType) + "." + name;
-    }
-
-    private static String physicalName(String name, String dbType) {
-        switch (DatabaseProductRegistry.familyOf(dbType)) {
-            case MYSQL: return "`" + name.replace("`", "``") + "`";
-            case SQLSERVER: return "[" + name.replace("]", "]]") + "]";
-            default: return "\"" + name.replace("\"", "\"\"") + "\"";
-        }
-    }
-
-    private static String targetKey(ValidationContext context) {
-        return context.getDestPrimaryKeyColumn() == null
-                ? context.getPrimaryKeyColumns().get(0) : context.getDestPrimaryKeyColumn();
     }
 
     private static final class SampleRow {
@@ -320,7 +301,7 @@ public class SamplingValidator implements ValidationExecutor {
         boolean[] used = new boolean[targets.length];
         String sourceKey = context.getPrimaryKeyColumns().get(0);
         for (int i = 0; i < columns.length; i++) {
-            String name = sourceKey.equals(columns[i]) ? targetKey(context) : columns[i];
+            String name = sourceKey.equals(columns[i]) ? context.targetKey() : columns[i];
             Integer index = exact.get(name);
             if (index == null) index = insensitive.get(name);
             if (index == null || index < 0 || used[index]) {

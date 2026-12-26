@@ -463,11 +463,22 @@ final class EtlChainPlanner {
                     || source.get("tableIdentity").equals(sink.get("tableIdentity"))) throw invalid();
         }
         ObjectNode derived = compile(graph, source);
+        ArrayNode mappings = identityMappings(derived.get("outputFields"));
         if (!same(derived.get("steps"), plan.get("steps")) || !same(derived.get("outputFields"), plan.get("outputFields"))
-                || !same(identityMappings(derived.get("outputFields")), plan.get("mappings"))) throw invalid();
+                || !same(mappings, plan.get("mappings"))) throw invalid();
         if ("JDBC_SOURCE".equals(kind)) {
-            String deleteFlag = EtlJdbcCompiler.applyWriteMode((ObjectNode) source, (ObjectNode) sink,
-                    identityMappings(derived.get("outputFields")), sinkNode.get("config"), sourceNode.get("config"));
+            String deleteFlag;
+            try {
+                deleteFlag = EtlJdbcCompiler.applyWriteMode((ObjectNode) source, (ObjectNode) sink, mappings,
+                        sinkNode.get("config"), sourceNode.get("config"), derived.get("steps"));
+                if (deleteFlag != null) {
+                    ObjectNode output = JsonNodeFactory.instance.objectNode();
+                    output.set("fields", derived.get("outputFields"));
+                    EtlJdbcCompiler.validateRecordMappings(output, (ObjectNode) sink, mappings);
+                }
+            } catch (EtlJdbcCompiler.CompilationException rejected) {
+                throw EtlGraphContract.invalid(rejected.getCode());
+            }
             if (deleteFlag == null ? source.has("deleteFlagColumn")
                     : !deleteFlag.equals(source.path("deleteFlagColumn").asText())) throw invalid();
         }

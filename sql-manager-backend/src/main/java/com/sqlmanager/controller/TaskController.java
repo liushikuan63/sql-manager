@@ -9,6 +9,7 @@ import com.sqlmanager.config.WsEventEndpoint;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationProject;
 import com.sqlmanager.entity.MigrationTask;
+import com.sqlmanager.engine.migration.BatchReader;
 import com.sqlmanager.engine.migration.CheckpointManager;
 import com.sqlmanager.engine.migration.CheckpointReconciliationRequiredException;
 import com.sqlmanager.engine.ddl.DDLGenerator;
@@ -2513,6 +2514,12 @@ public class TaskController {
                 pkColumns.addAll(sourceTableMeta.getPrimaryKey().getColumnNames());
             }
             log.info("源表 {} 采集到 {} 列, 主键: {}", tableFullName, sourceTableMeta.getColumns().size(), pkColumns);
+            if (MigrationMode.migratesData(migrateMode)) {
+                // 预检后主键可能已变更。覆盖建表前先验证当前源表，续传位点仍由执行器校验。
+                context.setSrcDbType(srcDs.getDbType());
+                context.setPrimaryKeyColumns(pkColumns);
+                BatchReader.requireStableDataCursor(context, null);
+            }
 
             // ===== 阶段 4: 构建列映射关系（源列 → 目标列 + 类型转换） =====
             // 先确定本次是否真的会生成目标结构。纯数据迁移、跳过建表或复用已存在表时，

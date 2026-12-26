@@ -5,12 +5,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
-import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
+import com.sqlmanager.engine.migration.BatchReader;
 import com.sqlmanager.entity.DataSource;
 import com.sqlmanager.entity.MigrationTask;
 import com.sqlmanager.mapper.DataSourceMapper;
@@ -171,6 +171,8 @@ public class MigrationPreflightService {
             task.setBatchSize(task.getBatchSize() == null ? 10000 : task.getBatchSize());
             if (task.getMigrateMode() < 1 || task.getMigrateMode() > 3 || task.getBatchSize() < 1 || task.getBatchSize() > 1000000)
                 throw problem(400, "m3.invalidConfiguration", "迁移模式或批次大小无效");
+            if (task.getBatchIntervalMs() < 0)
+                throw problem(400, "m3.invalidConfiguration", "批次间隔必须为非负整数（毫秒）");
             task.setWhereCondition(multiline(task.getWhereCondition(), 1024));
             task.setTimeField(text(task.getTimeField(), 128, false)); task.setTimeStart(text(task.getTimeStart(), 19, false));
             task.setTimeEnd(text(task.getTimeEnd(), 19, false));
@@ -219,7 +221,7 @@ public class MigrationPreflightService {
     }
 
     private void probeSource(Connection connection, MigrationConfiguration.Task task, String predicate, String type) throws SQLException {
-        String sql = "SELECT * FROM " + SqlDialectUtil.quoteTableName(task.getSrcSchema(), task.getSrcTable(), type)
+        String sql = "SELECT * FROM " + BatchReader.quoteSourceTable(task.getSrcSchema(), task.getSrcTable(), type)
                 + " WHERE " + (predicate.isEmpty() ? "1=0" : "(" + predicate + ") AND 1=0");
         try (Statement statement = connection.createStatement()) {
             statement.setQueryTimeout(15);

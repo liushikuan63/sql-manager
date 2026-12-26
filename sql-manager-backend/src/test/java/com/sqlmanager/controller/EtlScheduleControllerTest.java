@@ -62,12 +62,12 @@ class EtlScheduleControllerTest {
     @Test
     void operatorCreatesWithTrustedActorAndDefaults() throws Exception {
         when(store.create(eq(7L), eq("s"), eq(FLOW), eq(VERSION), eq("0 0 2 * * *"), eq("UTC"), isNull(),
-                isNull(), eq(60L), eq(10), isNull(), eq(true))).thenReturn(schedule());
+                isNull(), eq(60L), eq(10), isNull(), eq(true), isNull())).thenReturn(schedule());
         http.perform(operator(post("/etl/schedules")).content(body()))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.data.id").value(SCHEDULE))
                 .andExpect(jsonPath("$.data.enabled").value(true));
-        verify(store).create(7L, "s", FLOW, VERSION, "0 0 2 * * *", "UTC", null, null, 60L, 10, null, true);
+        verify(store).create(7L, "s", FLOW, VERSION, "0 0 2 * * *", "UTC", null, null, 60L, 10, null, true, null);
     }
 
     @Test

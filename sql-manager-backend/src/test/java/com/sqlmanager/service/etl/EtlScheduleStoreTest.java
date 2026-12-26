@@ -67,6 +67,23 @@ class EtlScheduleStoreTest {
     }
 
     @Test
+    void retryDeadlineRoundsUpOnlyWhenItExceedsColumnPrecision() {
+        jdbc.execute("ALTER TABLE t_etl_schedule_slot ALTER COLUMN next_attempt_at TIMESTAMP(0)");
+        String flow = flow("whole-second-deadlines");
+        String version = version(flow, 1, 1, "{\"protocolVersion\":1,\"nodes\":[]}");
+        String schedule = String.valueOf(store.create(7L, "second", flow, version, "0 0 * * * *",
+                "UTC", null, "SKIP", 60, 10, "SKIP", true).get("id"));
+        EtlScheduleStore.SlotRecord slot = store.insertSlotIfAbsent(schedule, schedule + ":2026-12-10T09:00:00Z",
+                clock.instant(), "2026-12-10T09:00:00", "PENDING");
+        String deadline = "SELECT next_attempt_at FROM t_etl_schedule_slot WHERE id=?";
+
+        store.markRetry(slot.id, "ETL_TARGET_BUSY", clock.instant().plusMillis(1001));
+        assertEquals(clock.instant().plusSeconds(2), jdbc.queryForObject(deadline, Timestamp.class, slot.id).toInstant());
+        store.markRetry(slot.id, "ETL_TARGET_BUSY", clock.instant().plusSeconds(3));
+        assertEquals(clock.instant().plusSeconds(3), jdbc.queryForObject(deadline, Timestamp.class, slot.id).toInstant());
+    }
+
+    @Test
     void duplicateSlotKeyIsSingleRowEvenUnderConcurrency() throws Exception {
         String flow = flow("slot-cas");
         String version = version(flow, 1, 1, "{\"protocolVersion\":1,\"nodes\":[]}");

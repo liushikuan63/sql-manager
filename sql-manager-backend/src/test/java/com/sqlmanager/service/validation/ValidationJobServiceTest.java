@@ -30,6 +30,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -143,10 +145,17 @@ class ValidationJobServiceTest {
     @Test
     void deadlineNeverTurnsAnEventuallyReturningQueryIntoSuccess() throws Exception {
         try (Fixture f = new Fixture(false)) {
-            ReflectionTestUtils.setField(f.service, "jobTimeoutMs", 150L); f.service.initialize();
+            // Freeze only the job clock until the driver is blocked inside executeQuery.
+            AtomicLong nanos = new AtomicLong();
+            ReflectionTestUtils.setField(f.service, "nanoTime", (LongSupplier) nanos::get);
+            ReflectionTestUtils.setField(f.service, "jobTimeoutMs", 150L);
+            f.service.initialize();
             Gate gate = f.blockFirstCount();
             ValidationReportView accepted = (ValidationReportView) f.service.submit(1L, async(1)).getData();
             assertTrue(gate.entered.await(2, TimeUnit.SECONDS));
+            assertEquals(150, gate.networkTimeout.get());
+            assertEquals("RUNNING", f.service.detail(accepted.getId()).getStatus());
+            nanos.set(TimeUnit.MILLISECONDS.toNanos(150));
             long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
             while (!"CANCELLING".equals(f.service.detail(accepted.getId()).getStatus()) && System.nanoTime() < until) Thread.sleep(10);
             assertEquals("CANCELLING", f.service.detail(accepted.getId()).getStatus());
@@ -154,6 +163,126 @@ class ValidationJobServiceTest {
             ValidationReportView failed = f.awaitTerminal(accepted.getId());
             assertEquals(3, failed.getResult()); assertEquals("FAILED", failed.getStatus());
             assertEquals("validation.timeout", failed.getErrorKey());
+        }
+    }
+
+    @Test
+    void keySetDoesNotMatchAnOrdinaryTargetColumnWithTheSourceKeyName() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement target = f.targetKeepAlive.createStatement()) {
+                target.execute("CREATE TABLE checked_keys (id INT, \"ID\" INT PRIMARY KEY)");
+                target.execute("INSERT INTO checked_keys VALUES (1, 2)");
+            }
+            f.task(1).setDestTable("checked_keys");
+
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 2));
+
+            assertEquals(0, response.getCode());
+            Long reportId = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            ValidationReportView report = f.service.detail(reportId);
+            assertEquals("SUCCEEDED", report.getStatus());
+            assertEquals(2, report.getResult());
+            assertEquals(2L, report.getDiffCount());
+            assertEquals("MISSING_TARGET_ROW", report.getDetails().get(0).get("diffType"));
+            assertEquals("UNEXPECTED_TARGET_ROW", report.getDetails().get(1).get("diffType"));
+        }
+    }
+
+    @Test
+    void rowCountUsesExactSourceAndTheFoldedPostgresWriteTarget() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement source = f.sourceKeepAlive.createStatement(); Statement target = f.targetKeepAlive.createStatement()) {
+                source.execute("CREATE SCHEMA \"PUBLIC\"");
+                source.execute("CREATE TABLE \"PUBLIC\".\"RECORDS\" (id INT, state VARCHAR(20))");
+                source.execute("INSERT INTO \"PUBLIC\".\"RECORDS\" VALUES (1,'READY'),(2,'READY'),(3,'OTHER')");
+                target.execute("CREATE SCHEMA \"PUBLIC\"");
+                target.execute("CREATE TABLE \"PUBLIC\".\"RECORDS\" (id INT)");
+            }
+            f.task(1).setSrcSchema("PUBLIC");
+            f.task(1).setSrcTable("RECORDS");
+            f.task(1).setDestSchema("PUBLIC");
+            f.task(1).setDestTable("RECORDS");
+            f.task(1).setWhereCondition("state = 'READY'");
+
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 1));
+
+            assertEquals(0, response.getCode());
+            Long reportId = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            ValidationReportView report = f.service.detail(reportId);
+            assertEquals(2L, report.getSrcCount());
+            assertEquals(1L, report.getDestCount());
+            assertEquals(2, report.getResult());
+            Map<?, ?> target = (Map<?, ?>) report.getScope().get("target");
+            assertEquals("public", target.get("schema"));
+            assertEquals("records", target.get("table"));
+            assertEquals("PUBLIC", target.get("configuredSchema"));
+            assertEquals("RECORDS", target.get("configuredTable"));
+            assertEquals("RECORDS", f.task(1).getDestTable());
+        }
+    }
+
+    @Test
+    void keyChecksFoldOnlyTheSchemaForMixedCaseTables() throws Exception {
+        for (int type : java.util.Arrays.asList(2, 3)) {
+            try (Fixture f = new Fixture(true)) {
+                try (Statement target = f.targetKeepAlive.createStatement()) {
+                    target.execute("CREATE SCHEMA \"PUBLIC\"");
+                    target.execute("CREATE TABLE \"PUBLIC\".\"CheckedKeys\" (id INT PRIMARY KEY)");
+                    target.execute("CREATE TABLE public.\"CheckedKeys\" (id INT PRIMARY KEY, state VARCHAR(20))");
+                    target.execute("INSERT INTO public.\"CheckedKeys\" VALUES (1, 'READY')");
+                }
+                f.task(1).setDestSchema("PUBLIC");
+                f.task(1).setDestTable("CheckedKeys");
+                Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", type));
+                assertEquals(0, response.getCode());
+                ValidationReportView report = f.service.detail((Long) ((Map<?, ?>) response.getData()).get("reportId"));
+                assertEquals("SUCCEEDED", report.getStatus());
+                assertEquals(1L, report.getDestCount());
+                Map<?, ?> dest = (Map<?, ?>) report.getScope().get("target");
+                assertEquals("public", dest.get("schema"));
+                assertEquals("CheckedKeys", dest.get("table"));
+                assertEquals("PUBLIC", dest.get("configuredSchema"));
+                assertEquals("CheckedKeys", dest.get("configuredTable"));
+            }
+        }
+    }
+
+    @Test
+    void rowCountKeepsKingbaseUppercaseWriteTarget() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement target = f.targetKeepAlive.createStatement()) {
+                target.execute("CREATE TABLE \"RECORDS\" (id INT)");
+            }
+            f.target.setDbType("KINGBASE");
+            f.task(1).setDestTable("RECORDS");
+
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 1));
+
+            assertEquals(0, response.getCode());
+            Long reportId = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            ValidationReportView report = f.service.detail(reportId);
+            assertEquals(0L, report.getDestCount());
+            assertEquals("RECORDS", ((Map<?, ?>) report.getScope().get("target")).get("table"));
+        }
+    }
+
+    @Test
+    void keySetReadsExactPhysicalTableAndSourceKeyNames() throws Exception {
+        try (Fixture f = new Fixture(true)) {
+            try (Statement source = f.sourceKeepAlive.createStatement(); Statement target = f.targetKeepAlive.createStatement()) {
+                source.execute("CREATE TABLE \"RECORDS\" (id INT, \"ID\" INT PRIMARY KEY)");
+                source.execute("INSERT INTO \"RECORDS\" VALUES (10, 2)");
+                target.execute("CREATE TABLE checked_keys (id INT PRIMARY KEY)");
+                target.execute("INSERT INTO checked_keys VALUES (2)");
+            }
+            f.task(1).setSrcTable("RECORDS");
+            f.task(1).setDestTable("checked_keys");
+
+            Result<?> response = f.service.submit(1L, Collections.singletonMap("checkType", 2));
+
+            assertEquals(0, response.getCode());
+            Long reportId = (Long) ((Map<?, ?>) response.getData()).get("reportId");
+            assertEquals(1, f.service.detail(reportId).getResult());
         }
     }
 

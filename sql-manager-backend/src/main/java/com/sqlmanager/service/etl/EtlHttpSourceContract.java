@@ -7,6 +7,10 @@ final class EtlHttpSourceContract {
     private EtlHttpSourceContract() { }
 
     static void validate(JsonNode sourceNode, JsonNode source, String capability) {
+        validate(sourceNode, source, capability, false);
+    }
+
+    static void validate(JsonNode sourceNode, JsonNode source, String capability, boolean historical) {
         EtlGraphContract.fields(source, "nodeId", "kind", "url", "origin", "policyId", "policyHash",
                 "format", "maxBytes", "maxPages", "fields", "retry",
                 "secretRef", "authType", "authHeader",
@@ -27,8 +31,11 @@ final class EtlHttpSourceContract {
                 || !"http-public-v1".equals(EtlGraphContract.text(source, "policyId", 64, false))
                 || !EtlGraphContract.text(source, "policyHash", 64, false).matches("[0-9a-f]{64}")) throw invalid();
         JsonNode config = sourceNode.get("config");
-        EtlFileSchema.validateHttpConfig(config);
+        EtlFileSchema.validateHttpConfig(config, historical);
+        if (config.has("authType") && !"NONE".equalsIgnoreCase(config.path("authType").asText())
+                && config.path("secretRef").asText().isEmpty()) throw invalid();
         if (!EtlDagPlanner.ROUTE_OUTBOUND_CAPABILITY.equals(capability)) {
+            if (EtlFileSchema.hasHttpV2Options(config)) throw invalid();
             EtlHttpRetryContract.bind(capability, config, source);
         } else if (config.has("retry") != source.has("retry")
                 || (config.has("retry") && !EtlChainPlanner.same(config.get("retry"), source.get("retry")))) {

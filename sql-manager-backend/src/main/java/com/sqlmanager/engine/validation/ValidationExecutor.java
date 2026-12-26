@@ -1,5 +1,6 @@
 package com.sqlmanager.engine.validation;
 
+import com.sqlmanager.common.dialect.DatabaseProductRegistry;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
@@ -53,7 +54,7 @@ public interface ValidationExecutor {
         private String destTable;
         /** 主键列名列表 */
         private List<String> primaryKeyColumns;
-        /** 抽样使用目标元数据的原始单键名；未指定时沿用源键名。 */
+        /** 主键集合与抽样使用目标元数据的原始单键名；旧调用未指定时沿用源键名。 */
         private String destPrimaryKeyColumn;
         /** 抽样数量（仅抽样校验使用） */
         private int sampleSize;
@@ -64,6 +65,40 @@ public interface ValidationExecutor {
         @Builder.Default
         private List<Map<String, Object>> details = new java.util.ArrayList<>();
         private boolean detailsTruncated;
+
+        String targetKey() {
+            return destPrimaryKeyColumn == null ? primaryKeyColumns.get(0) : destPrimaryKeyColumn;
+        }
+
+        String quotedSourceTable() {
+            return physicalTable(srcSchema, srcTable, srcDbType);
+        }
+
+        String quotedTargetTable() {
+            return physicalTable(destSchema, destTable, destDbType);
+        }
+
+        String quotedSourceKey() {
+            return physicalName(primaryKeyColumns.get(0), srcDbType);
+        }
+
+        String quotedTargetKey() {
+            return physicalName(targetKey(), destDbType);
+        }
+
+        // 已检索的物理对象不能套用迁移建表时的大小写折叠或去引号规则。
+        private static String physicalTable(String schema, String table, String dbType) {
+            String name = physicalName(table, dbType);
+            return schema == null || schema.isEmpty() ? name : physicalName(schema, dbType) + "." + name;
+        }
+
+        private static String physicalName(String name, String dbType) {
+            switch (DatabaseProductRegistry.familyOf(dbType)) {
+                case MYSQL: return "`" + name.replace("`", "``") + "`";
+                case SQLSERVER: return "[" + name.replace("]", "]]") + "]";
+                default: return "\"" + name.replace("\"", "\"\"") + "\"";
+            }
+        }
     }
 
     /**

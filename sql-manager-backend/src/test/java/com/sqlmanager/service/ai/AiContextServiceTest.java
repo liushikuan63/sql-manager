@@ -336,6 +336,8 @@ class AiContextServiceTest {
         assertEquals("", current.get("context").asText());
         assertFalse(current.toString().contains(target));
         assertFalse(current.toString().contains(HASH));
+        jdbc.update(insert, RUN, 7L, HASH, target, "RECHECK:00000001", "INSUFFICIENT");
+        assertEquals("INSUFFICIENT", value(resolve(run()), "evidence.recheck"));
         jdbc.update("INSERT INTO t_etl_target_lock VALUES (?,?,?)", RUN, 7L, HASH);
         assertEquals("UNKNOWN", value(resolve(run()), "evidence.recheck"));
     }

@@ -53,8 +53,22 @@ class EtlRunEvidenceServiceTest {
     }
 
     @Test
+    void recheckNeverSamplesBeforeAnOutcomeIsKnownOrAwaitingReconciliation() throws Exception {
+        Map<String, Object> running = run();
+        when(store.getRun(RUN)).thenReturn(running);
+        when(store.getVersion(FLOW, VERSION)).thenReturn(version());
+        for (String status : new String[]{"RUNNING", "COMMITTING"}) {
+            running.put("status", status);
+            assertCode("ETL_EVIDENCE_INSUFFICIENT", 409, () -> service.observe(7L, "early", RUN, "RECHECK"));
+        }
+        verify(adapter, never()).observe(any(), anyInt());
+    }
+
+    @Test
     void anExplicitRecheckFailureIsSurfacedAndNothingIsWritten() throws Exception {
-        when(store.getRun(RUN)).thenReturn(run());
+        Map<String, Object> unknown = run();
+        unknown.put("status", "COMMIT_OUTCOME_UNKNOWN");
+        when(store.getRun(RUN)).thenReturn(unknown);
         when(store.getVersion(FLOW, VERSION)).thenReturn(version());
         when(adapter.observe(any(), anyInt())).thenThrow(new EtlFlowException("ETL_EVIDENCE_UNAVAILABLE", 503));
         assertCode("ETL_EVIDENCE_UNAVAILABLE", 503, () -> service.observe(7L, "recheck-key", RUN, "RECHECK"));

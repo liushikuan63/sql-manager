@@ -110,6 +110,29 @@ class MigrationPreflightServiceTest {
     }
 
     @Test
+    void probeRequiresTheSelectedUppercaseSourceEvenWhenItsLowercaseTwinExists() throws Exception {
+        MigrationConfiguration config = configuration();
+        MigrationConfiguration.Task task = config.getTasks().get(0);
+        task.setSrcSchema("SRC_A");
+        task.setSrcTable("ORDERS");
+        sourceTable.setSchemaName("SRC_A");
+        sourceTable.setTableName("ORDERS");
+        assertFalse(service.inspect(config).isValid());
+
+        try (Connection connection = DriverManager.getConnection(url);
+             java.sql.Statement statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA \"SRC_A\"");
+            statement.execute("CREATE TABLE \"SRC_A\".\"ORDERS\"(id INT PRIMARY KEY, state VARCHAR(20), \"CREATED_AT\" TIMESTAMP)");
+        }
+        sourceTable.getColumns().get(2).setColumnName("CREATED_AT");
+        task.setTimeField("CREATED_AT");
+        task.setTimeStart("2026-01-01 00:00:00");
+        MigrationPreflightService.Report report = service.inspect(config);
+        assertTrue(report.isValid(), report.toString());
+        assertTrue(report.getTables().get(0).getSourcePredicate().contains("\"CREATED_AT\""));
+    }
+
+    @Test
     void explicitDifferentTargetSchemasAllowSameNamedSourceTablesButSameTargetIsRejected() {
         MigrationConfiguration config = configuration();
         MigrationConfiguration.Task second = task("src_b", "dst_b");
@@ -141,6 +164,33 @@ class MigrationPreflightServiceTest {
         MigrationPreflightService.Report rejected = service.inspect(config);
         assertFalse(rejected.isValid());
         assertEquals("missing_time", rejected.getConfiguration().getTasks().get(0).getTimeField());
+    }
+
+    @Test
+    void optionalIntervalDefaultsToZeroAndParticipatesInThePlanWhenPositive() throws Exception {
+        MigrationConfiguration config = configuration();
+        MigrationPreflightService.Report original = service.inspect(config);
+        assertEquals(0, original.getConfiguration().getTasks().get(0).entity(null).getBatchIntervalMs());
+        ObjectMapper json = new ObjectMapper();
+        MigrationConfiguration.Task task = config.getTasks().get(0);
+        json.readerForUpdating(task).readValue("{\"batchIntervalMs\":0}");
+        assertEquals(original.getPlanHash(), service.inspect(config).getPlanHash());
+        json.readerForUpdating(task).readValue("{\"batchIntervalMs\":2147483647}");
+        MigrationPreflightService.Report delayed = service.inspect(config);
+        assertTrue(delayed.isValid());
+        assertNotEquals(original.getPlanHash(), delayed.getPlanHash());
+        assertEquals(Integer.MAX_VALUE, delayed.getConfiguration().getTasks().get(0).entity(null).getBatchIntervalMs());
+        json.readerForUpdating(task).readValue("{\"batchIntervalMs\":-1}");
+        assertEquals(400, assertThrows(MigrationPreflightService.Problem.class, () -> service.normalize(config)).getStatus());
+    }
+
+    @Test
+    void batchIntervalMustBeAnIntegerTokenWithinRange() {
+        ObjectMapper json = new ObjectMapper();
+        for (String invalid : Arrays.asList("null", "false", "1.2", "\"25\"", "2147483648")) {
+            assertThrows(com.fasterxml.jackson.core.JsonProcessingException.class, () ->
+                    json.readValue("{\"batchIntervalMs\":" + invalid + "}", MigrationConfiguration.Task.class), invalid);
+        }
     }
 
     @Test

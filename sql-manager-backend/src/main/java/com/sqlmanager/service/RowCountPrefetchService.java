@@ -2,7 +2,7 @@ package com.sqlmanager.service;
 
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
-import com.sqlmanager.common.util.SqlDialectUtil;
+import com.sqlmanager.engine.migration.BatchReader;
 import com.sqlmanager.engine.validation.ValidationQueryScope;
 import com.sqlmanager.engine.validation.ValidationScopeException;
 import com.sqlmanager.entity.DataSource;
@@ -185,7 +185,7 @@ public class RowCountPrefetchService {
                 // 部分驱动不支持查询超时，忽略
             }
             StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ");
-            sql.append(SqlDialectUtil.quoteTableName(t.getSrcSchema(), t.getSrcTable(), srcDs.getDbType()));
+            sql.append(BatchReader.quoteSourceTable(t.getSrcSchema(), t.getSrcTable(), srcDs.getDbType()));
             if (!predicate.isEmpty()) {
                 sql.append(" WHERE ").append(predicate);
             }

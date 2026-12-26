@@ -56,15 +56,72 @@ class EtlRunReconcileTest {
         assertEquals(3, countSteps(run, "FAILED"));
     }
 
-    @Test void b2_commitDecisionRequiresPermitAndCountGrowth() throws Exception {
+    @Test void b2_unrelatedInsertAfterPermitDoesNotProveOurCommit() throws Exception {
         String run = committingRun();
         store.recordWritePermit(run, 2L);
         store.transitionRun(run, 2L, "COMMITTING", "COMMIT_OUTCOME_UNKNOWN", NONE);
         Evidence e = evidence(run, 2, Instant.parse(runUpdate(run)).plusSeconds(1), 2, 3);
-        Map<String,Object> result = store.reconcileRun(7L, run, 2L, e.recheckId, "TARGET_COMMIT_CONFIRMED", "b2-key");
-        assertEquals("SUCCEEDED", result.get("toStatus"));
-        assertEquals(1, count("t_etl_run_reconcile"));
+        assertCode("ETL_EVIDENCE_INSUFFICIENT", 409, () ->
+                store.reconcileRun(7L, run, 2L, e.recheckId, "TARGET_COMMIT_CONFIRMED", "b2-key"));
+        assertEquals("COMMIT_OUTCOME_UNKNOWN", store.getRun(run).get("status"));
+        assertEquals(3, countSteps(run, "COMMIT_OUTCOME_UNKNOWN"));
+        assertEquals(0, count("t_etl_run_reconcile"));
+        assertEquals(1, count("t_etl_target_lock"));
+    }
+
+    @Test void expiredEvidenceCanBeRefreshedButOnlyTheNewestObservationCanSettle() throws Exception {
+        String run = unknownRun();
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        Evidence original = evidence(run, 2, Instant.now().minusSeconds(901), 2, 2);
+        assertCode("ETL_EVIDENCE_STALE", 409, () -> store.reconcileRun(7L, run, 2L,
+                original.recheckId, "TARGET_NO_WRITE_CONFIRMED", "expired"));
+        EtlRunEvidenceStore evidenceStore = new EtlRunEvidenceStore(jdbc,
+                new DataSourceTransactionManager(jdbc.getDataSource()), JSON);
+        Instant sampled = Instant.parse(runUpdate(run)).plusSeconds(1);
+        Map<String, Object> first = evidenceStore.observe(7L, "refresh-a", run, 2L, hash, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", observation(2, TARGET, sampled));
+        Map<String, Object> second = evidenceStore.observe(7L, "refresh-b", run, 2L, hash, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", observation(2, TARGET, sampled.plusSeconds(1)));
+        assertNotEquals(first.get("id"), second.get("id"));
+        assertEquals("RECHECK", second.get("phase"));
+        assertEquals(4, count("t_etl_run_evidence"));
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_run_evidence WHERE id=? AND phase='RECHECK'",
+                Integer.class, original.recheckId));
+        assertEquals(first, evidenceStore.observe(7L, "refresh-a", run, 2L, hash, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", observation(5, TARGET, sampled.plusSeconds(2))));
+        assertCode("ETL_EVIDENCE_STALE", 409, () -> store.reconcileRun(7L, run, 2L,
+                (String) first.get("id"), "TARGET_NO_WRITE_CONFIRMED", "superseded"));
+        assertEquals(1, count("t_etl_target_lock"));
+        Map<String, Object> settlement = store.reconcileRun(7L, run, 2L, (String) second.get("id"),
+                "TARGET_NO_WRITE_CONFIRMED", "fresh");
+        assertEquals("FAILED", settlement.get("toStatus"));
+        assertEquals(second.get("id"), jdbc.queryForObject("SELECT evidence_id FROM t_etl_run_reconcile", String.class));
         assertEquals(0, count("t_etl_target_lock"));
+    }
+
+    @Test void concurrentRefreshReplaysTheSameKeyWithoutDuplicatingTheObservation() throws Exception {
+        String run = unknownRun();
+        String hash = (String) store.getRun(run).get("snapshotHash");
+        evidence(run, 2, Instant.now().minusSeconds(901), 2, 2);
+        EtlRunEvidenceStore observations = new EtlRunEvidenceStore(jdbc,
+                new DataSourceTransactionManager(jdbc.getDataSource()), JSON);
+        CountDownLatch start = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            java.util.concurrent.Callable<Map<String, Object>> refresh = () -> {
+                start.await();
+                return observations.observe(7L, "same-refresh", run, 2L, hash, TARGET, "RECHECK",
+                        "COUNT_PK_DIGEST", "OBSERVED", observation(2, TARGET, Instant.now()));
+            };
+            Future<Map<String, Object>> first = pool.submit(refresh);
+            Future<Map<String, Object>> second = pool.submit(refresh);
+            start.countDown();
+            assertEquals(first.get(10, TimeUnit.SECONDS), second.get(10, TimeUnit.SECONDS));
+            assertEquals(3, count("t_etl_run_evidence"));
+            assertEquals(1, count("t_etl_target_lock"));
+        } finally {
+            pool.shutdownNow();
+        }
     }
     @Test void b2c_commitWithEqualCountIsInsufficient() throws Exception {
         String run=committingRun(); store.recordWritePermit(run,2L);
@@ -151,12 +208,11 @@ class EtlRunReconcileTest {
 
 
     @Test void b6_concurrentDecisionsHaveExactlyOneWinner() throws Exception {
-        String run=committingRun(); store.recordWritePermit(run,2L);
-        store.transitionRun(run,2L,"COMMITTING","COMMIT_OUTCOME_UNKNOWN",NONE);
-        Evidence e=evidence(run,2,Instant.parse(runUpdate(run)).plusSeconds(1),1,2);
+        String run = unknownRun();
+        Evidence e = evidence(run, 2, Instant.parse(runUpdate(run)).plusSeconds(1), 2, 2);
         CountDownLatch start=new CountDownLatch(1); ExecutorService pool=Executors.newFixedThreadPool(2);
         try {
-            Future<String> a=pool.submit(()->decisionAfter(start,run,e.recheckId,"TARGET_COMMIT_CONFIRMED","b6a"));
+            Future<String> a=pool.submit(()->decisionAfter(start,run,e.recheckId,"TARGET_NO_WRITE_CONFIRMED","b6a"));
             Future<String> b=pool.submit(()->decisionAfter(start,run,e.recheckId,"TARGET_NO_WRITE_CONFIRMED","b6b"));
             start.countDown(); String x=a.get(10,TimeUnit.SECONDS), y=b.get(10,TimeUnit.SECONDS);
             assertEquals(1, java.util.Arrays.asList(x,y).stream().filter("OK"::equals).count());
@@ -199,7 +255,7 @@ class EtlRunReconcileTest {
         assertEquals(1,count("t_etl_target_lock"));
     }
 
-    @Test void b9_confirmedRejectDoesNotBlockStrongPrimaryCommit() throws Exception {
+    @Test void b9_confirmedRejectCannotProvePrimaryCommit() throws Exception {
         ObjectNode snapshot=EtlRejectSnapshotContractTest.snapshot();
         String flow=UUID.randomUUID().toString();
         String flowId=(String)store.create(7L,"create-b9-commit-"+flow,"reject commit","",snapshot.get("definition")).get("id");
@@ -216,9 +272,11 @@ class EtlRunReconcileTest {
         ObjectNode confirmed=EtlRejectArtifactContractTest.value("CONFIRMED",EtlRejectArtifactContractTest.descriptor(plan));
         jdbc.update("INSERT INTO t_etl_run_reject (id,execution_generation,snapshot_hash,plan_hash,observation_json,create_time) VALUES(?,?,?,?,?,?)",
                 run,2L,hash,plan.storageBindingHash(),confirmed.toString(),Timestamp.from(Instant.now()));
-        Map<String,Object> result=store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_COMMIT_CONFIRMED","b9-commit-key");
-        assertEquals("SUCCEEDED",result.get("toStatus"));
-        assertEquals(0,count("t_etl_target_lock"));
+        assertCode("ETL_EVIDENCE_INSUFFICIENT", 409, () ->
+                store.reconcileRun(7L, run, 2L, e.recheckId, "TARGET_COMMIT_CONFIRMED", "b9-commit-key"));
+        assertEquals("COMMIT_OUTCOME_UNKNOWN", store.getRun(run).get("status"));
+        assertEquals(1, count("t_etl_target_lock"));
+        assertEquals(0, count("t_etl_run_reconcile"));
     }
 
 
@@ -239,15 +297,13 @@ class EtlRunReconcileTest {
 
 
     @Test void b11_idempotentReplayReturnsSameIdAndChangedBodyConflicts() throws Exception {
-        String run = committingRun();
-        store.recordWritePermit(run, 2L);
-        store.transitionRun(run,2L,"COMMITTING","COMMIT_OUTCOME_UNKNOWN",NONE);
-        Evidence e = evidence(run, 2, Instant.parse(runUpdate(run)).plusSeconds(1), 1, 2);
-        Map<String,Object> first=store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_COMMIT_CONFIRMED","b11-same-key");
-        Map<String,Object> replay=store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_COMMIT_CONFIRMED","b11-same-key");
+        String run = unknownRun();
+        Evidence e = evidence(run, 2, Instant.parse(runUpdate(run)).plusSeconds(1), 2, 2);
+        Map<String,Object> first=store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_NO_WRITE_CONFIRMED","b11-same-key");
+        Map<String,Object> replay=store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_NO_WRITE_CONFIRMED","b11-same-key");
         assertEquals(first.get("id"),replay.get("id"));
         assertTrue(String.valueOf(first.get("id")).length()>0);
-        assertCode("ETL_IDEMPOTENCY_CONFLICT",409,()->store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_NO_WRITE_CONFIRMED","b11-same-key"));
+        assertCode("ETL_IDEMPOTENCY_CONFLICT",409,()->store.reconcileRun(7L,run,2L,e.recheckId,"TARGET_COMMIT_CONFIRMED","b11-same-key"));
         assertEquals(1,count("t_etl_run_reconcile"));
     }
 

@@ -126,8 +126,15 @@ class EtlScheduleBackfillTest {
     @Test
     void t6DstGapIsSkippedAndOverlapUsesTheEarlierOffset() {
         String gap = schedule("backfill-gap", "0 30 2 * * *", "America/New_York");
-        Map<String, Object> gapResult = service.backfill(7L, gap,
-                "2026-03-07T00:00:00Z", "2026-03-10T00:00:00Z");
+        String from = "2026-03-07T00:00:00Z";
+        String to = "2026-03-10T00:00:00Z";
+        Map<String, Object> preview = service.backfill(7L, gap, from, to, true);
+        assertEquals(3, preview.get("wouldCreate"));
+        assertEquals(0, preview.get("existing"));
+        assertEquals(1, preview.get("skippedGap"));
+        assertEquals(0L, count("t_etl_schedule_slot", gap));
+
+        Map<String, Object> gapResult = service.backfill(7L, gap, from, to);
         assertEquals(3, gapResult.get("considered"));
         assertEquals(3, gapResult.get("created"));
         assertEquals(1, gapResult.get("skippedGap"));
@@ -136,6 +143,11 @@ class EtlScheduleBackfillTest {
         assertEquals(1L, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_schedule_slot"
                 + " WHERE schedule_id=? AND status='PENDING' AND local_planned_at='2026-03-07T02:30:00'",
                 Long.class, gap));
+        Map<String, Object> repeated = service.backfill(7L, gap, from, to, true);
+        assertEquals(0, repeated.get("wouldCreate"));
+        assertEquals(3, repeated.get("existing"));
+        assertEquals(1, repeated.get("skippedGap"));
+        assertEquals(3L, count("t_etl_schedule_slot", gap));
         verifyNoInteractions(runs);
 
         String overlap = schedule("backfill-overlap", "0 30 1 * * *", "America/New_York");

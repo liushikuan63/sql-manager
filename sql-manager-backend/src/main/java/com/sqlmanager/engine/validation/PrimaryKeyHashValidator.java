@@ -1,6 +1,5 @@
 package com.sqlmanager.engine.validation;
 
-import com.sqlmanager.common.util.SqlDialectUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 
@@ -67,13 +66,10 @@ public class PrimaryKeyHashValidator implements ValidationExecutor {
                 return failedResult(start, "validation.unsupportedPrimaryKey");
             }
 
-            String pkCol = context.getPrimaryKeyColumns().get(0);
-            String srcTable = SqlDialectUtil.quoteTableName(
-                    context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
-            String destTable = SqlDialectUtil.quoteTableName(
-                    context.getDestSchema(), context.getDestTable(), context.getDestDbType());
-            String srcPk = SqlDialectUtil.quoteIdentifier(pkCol, context.getSrcDbType());
-            String destPk = SqlDialectUtil.quoteIdentifier(pkCol, context.getDestDbType());
+            String srcTable = context.quotedSourceTable();
+            String destTable = context.quotedTargetTable();
+            String srcPk = context.quotedSourceKey();
+            String destPk = context.quotedTargetKey();
 
             long srcCount = getCount(context.getSourceConnection(), srcTable, context.getSourcePredicate());
             long destCount = getCount(context.getTargetConnection(), destTable, null);

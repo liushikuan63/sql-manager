@@ -265,25 +265,27 @@ public class EtlScheduleService {
         ADMISSION.set(admission);
         try {
             Map<String, Object> accepted = runs.createRun(schedule.createBy, schedule.flowId, schedule.versionId,
-                    key, stripRetryPolicy(schedule.parameters));
+                    key, schedule.parameters);
             Object id = accepted == null ? null : accepted.get("id");
             if (admission.runId == null || !admission.runId.equals(id) || !store.isBound(slot, admission.runId)) {
                 // A replay without a matching durable claim must never attach a manual or stale run.
-                store.markStatus(slot.id, PENDING, BLOCKED, UNRESOLVED);
+                store.markAdmissionFailure(slot, BLOCKED, UNRESOLVED);
             }
         } catch (EtlFlowException failure) {
             boolean retryable = RETRYABLE.contains(failure.getCode());
             int attempts = slot.attempts + 1;
-            EtlRetryPolicy customPolicy = extractRetryPolicy(schedule.parameters);
-            if (customPolicy != null ? customPolicy.shouldRetry(attempts, retryable) : retryable) {
-                long delay = customPolicy == null ? backoffSeconds(attempts)
-                        : Math.max(1L, customPolicy.computeDelayMs(attempts) / 1000L);
-                store.markRetry(slot.id, failure.getCode(), now.plusSeconds(delay));
+            EtlRetryPolicy policy = schedule.retryPolicy;
+            // Existing schedules use uncapped attempts with capped exponential delays.
+            if (retryable && (policy == null || policy.shouldRetry(attempts, true))) {
+                EtlRetryPolicy backoff = policy == null ? DEFAULT_SCHEDULE_RETRY_POLICY : policy;
+                // The scan or the admission itself may already have taken longer than the delay.
+                Instant retryAt = clock.instant().plusMillis(backoff.computeDelayMs(attempts));
+                store.markRetry(slot.id, failure.getCode(), retryAt);
             } else {
-                store.markStatus(slot.id, PENDING, "FAILED", failure.getCode());
+                store.markAdmissionFailure(slot, "FAILED", failure.getCode());
             }
         } catch (RuntimeException failure) {
-            store.markStatus(slot.id, PENDING, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
+            store.markAdmissionFailure(slot, "FAILED", "ETL_SCHEDULE_TRIGGER_FAILED");
         } finally {
             ADMISSION.remove();
         }
@@ -377,9 +379,9 @@ public class EtlScheduleService {
                 String slotKey = schedule.id + (occurrence.gap ? ":LOCAL:" : ":") + (occurrence.gap
                         ? occurrence.local.format(LOCAL) : occurrence.plannedAt.toString());
                 boolean alreadyExists = existingKeys != null && existingKeys.contains(slotKey);
-                if (occurrence.gap) {
-                    skippedGap++;
-                } else if (alreadyExists) {
+                // DST gaps still have durable SKIPPED_DST_GAP rows, just as in the write path.
+                if (occurrence.gap) { skippedGap++; }
+                if (alreadyExists) {
                     existingCount++;
                 } else {
                     wouldCreate++;
@@ -456,69 +458,6 @@ public class EtlScheduleService {
             300_000L,
             true
     );
-
-    private static final com.fasterxml.jackson.databind.ObjectMapper RETRY_MAPPER =
-            new com.fasterxml.jackson.databind.ObjectMapper();
-
-    private static com.fasterxml.jackson.databind.JsonNode stripRetryPolicy(
-            com.fasterxml.jackson.databind.JsonNode parameters) {
-        if (parameters == null || !parameters.isObject() || !parameters.has("retryPolicy")) {
-            return parameters;
-        }
-        com.fasterxml.jackson.databind.node.ObjectNode copy =
-                ((com.fasterxml.jackson.databind.node.ObjectNode) parameters).deepCopy();
-        copy.remove("retryPolicy");
-        return copy;
-    }
-
-    private static EtlRetryPolicy extractRetryPolicy(com.fasterxml.jackson.databind.JsonNode parameters) {
-        if (parameters == null || !parameters.isObject()) {
-            return null;
-        }
-        com.fasterxml.jackson.databind.JsonNode node = parameters.get("retryPolicy");
-        if (node == null || node.isNull()) {
-            return null;
-        }
-        if (node.isTextual()) {
-            String rawJson = node.asText("").trim();
-            if (rawJson.isEmpty()) {
-                return null;
-            }
-            try {
-                node = RETRY_MAPPER.readTree(rawJson);
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-        if (node == null || !node.isObject()) {
-            return null;
-        }
-        Map<String, Object> raw = new java.util.LinkedHashMap<>();
-        if (node.has("maxRetries") && node.get("maxRetries").isNumber()) {
-            raw.put("maxRetries", node.get("maxRetries").asInt());
-        }
-        if (node.has("backoffMode") && node.get("backoffMode").isTextual()) {
-            raw.put("backoffMode", node.get("backoffMode").asText());
-        }
-        if (node.has("initialDelayMs") && node.get("initialDelayMs").isNumber()) {
-            raw.put("initialDelayMs", node.get("initialDelayMs").asLong());
-        }
-        if (node.has("maxDelayMs") && node.get("maxDelayMs").isNumber()) {
-            raw.put("maxDelayMs", node.get("maxDelayMs").asLong());
-        }
-        if (node.has("retryableOnly") && node.get("retryableOnly").isBoolean()) {
-            raw.put("retryableOnly", node.get("retryableOnly").asBoolean());
-        }
-        try {
-            return EtlRetryPolicy.fromMap(raw);
-        } catch (IllegalArgumentException ignored) {
-            return null;
-        }
-    }
-
-    private static long backoffSeconds(int attempts) {
-        return Math.max(1L, DEFAULT_SCHEDULE_RETRY_POLICY.computeDelayMs(attempts) / 1000L);
-    }
 
     private static LocalDateTime nextLocal(CronExpression cron, LocalDateTime after) {
         java.time.ZonedDateTime next = cron.next(after.atZone(ZoneOffset.UTC));

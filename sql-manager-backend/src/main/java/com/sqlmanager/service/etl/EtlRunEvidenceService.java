@@ -10,6 +10,7 @@ import org.springframework.stereotype.Service;
 import java.time.Clock;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * EXP-16A: baseline/recheck evidence for one run. The target is derived from the frozen snapshot
@@ -52,8 +53,7 @@ public class EtlRunEvidenceService {
         if (snapshot == null || hash == null || !hash.equals(version.get("snapshotHash"))) {
             throw error("ETL_EVIDENCE_INVALID", 422);
         }
-        if ("RECHECK".equals(phase) && !java.util.Arrays.asList("RUNNING", "COMMITTING", "COMMIT_OUTCOME_UNKNOWN",
-                "SUCCEEDED", "FAILED", "CANCELLED").contains(run.get("status"))) {
+        if ("RECHECK".equals(phase) && !EtlRunEvidenceStore.canRecheck(run.get("status"))) {
             throw error("ETL_EVIDENCE_INSUFFICIENT", 409);
         }
         JsonNode sinks = snapshot.path("plan").path("sinks");
@@ -62,6 +62,11 @@ public class EtlRunEvidenceService {
         String targetKey = sink.path("tableIdentity").asText();
         int maxRows = snapshot.path("plan").path("budgets").path("maxRows").asInt(10_000);
         long generation = ((Number) run.get("executionGeneration")).longValue();
+        if ("RECHECK".equals(phase)) {
+            Optional<Map<String, Object>> replay = evidence.replayRecheck(actorId, idempotencyKey, runId,
+                    generation, hash, targetKey);
+            if (replay.isPresent()) return replay.get();
+        }
         try {
             EtlTargetEvidenceAdapter.Observation observation = adapter.observe(sink, maxRows);
             return evidence.observe(actorId, idempotencyKey, runId, generation, hash, targetKey, phase,

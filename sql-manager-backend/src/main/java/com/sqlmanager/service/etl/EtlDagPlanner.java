@@ -110,16 +110,21 @@ final class EtlDagPlanner {
     }
 
     static ObjectNode derivePlain(ObjectNode graph, Map<String, JsonNode> frozenSources) {
+        return derivePlain(graph, frozenSources, EtlDagContract.Validation.PUBLICATION);
+    }
+
+    private static ObjectNode derivePlain(ObjectNode graph, Map<String, JsonNode> frozenSources,
+                                          EtlDagContract.Validation validation) {
         for (JsonNode node : graph.get("nodes")) {
             if (EtlSubflowContract.CAPABILITY_KIND.equals(node.get("kind").textValue())) {
                 throw invalid("ETL_SUBFLOW_INVALID");
             }
         }
-        return derive(graph, null, frozenSources);
+        return derive(graph, null, frozenSources, validation);
     }
 
     private static ObjectNode deriveExpanded(EtlSubflowContract.Expansion expansion, ObjectNode outer, Map<String, JsonNode> frozenSources) {
-        ObjectNode result = derive(expansion.graph, expansion, frozenSources);
+        ObjectNode result = derive(expansion.graph, expansion, frozenSources, EtlDagContract.Validation.PUBLICATION);
         ObjectNode plan = JsonNodeFactory.instance.objectNode();
         plan.set("steps", result.get("steps"));
         plan.set("outputFields", result.get("outputFields"));
@@ -128,7 +133,8 @@ final class EtlDagPlanner {
         return plan;
     }
 
-    private static ObjectNode derive(ObjectNode graph, EtlSubflowContract.Expansion expansion, Map<String, JsonNode> frozenSources) {
+    private static ObjectNode derive(ObjectNode graph, EtlSubflowContract.Expansion expansion,
+                                     Map<String, JsonNode> frozenSources, EtlDagContract.Validation validation) {
         // Port-aware parents: LOOKUP splits main/lookup, JOIN splits left/right, and
         // UNION_ALL keeps its existing in0..in7 ordering.
         Map<String, Map<String, String>> parents = new HashMap<String, Map<String, String>>();
@@ -142,13 +148,18 @@ final class EtlDagPlanner {
         Map<String, ArrayNode> sinkFields = new TreeMap<String, ArrayNode>();
         Map<String, String> sinkKinds = new TreeMap<String, String>();
         int maximum = 0;
+        int outboundMaximum = 0;
         for (JsonNode node : graph.get("nodes")) {
             String k = node.get("kind").textValue();
             if ("JDBC_SINK".equals(k) || "FILE_SINK".equals(k)) {
                 maximum = Math.max(maximum, (int) integer(node.get("config"), "maxValueBytes", 1, 1048576));
+            } else if (EtlRouteOutboundContract.isOutboundSink(k)) {
+                outboundMaximum = Math.max(outboundMaximum, (int) integer(node.get("config"), "maxValueBytes", 1024, 1048576));
             }
         }
-        if (maximum == 0) maximum = 1048576;
+        // Old all-outbound snapshots compiled literals with a 1 MiB fallback. Preserve history reads.
+        if (maximum == 0 && validation == EtlDagContract.Validation.HISTORY_READ) maximum = 1048576;
+        maximum = Math.max(maximum, outboundMaximum);
         for (JsonNode node : EtlDagContract.topological(graph)) {
             String id = node.get("id").textValue();
             String kind = node.get("kind").textValue();
@@ -315,7 +326,7 @@ final class EtlDagPlanner {
                     }
                 }
             }
-            derived = derivePlain(graph, frozenSources);
+            derived = derivePlain(graph, frozenSources, validation);
         }
         JsonNode plan = snapshot.get("plan");
         Map<String, JsonNode> sources = new TreeMap<String, JsonNode>();
@@ -570,7 +581,8 @@ final class EtlDagPlanner {
                         || !text(source, "storageIdentity", 64, false).matches("[0-9a-f]{64}")) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
             } else if ("HTTP_SOURCE".equals(sourceKind)) {
                 if (!"HTTP_SOURCE".equals(text(source, "kind", 32, false))) throw invalid("ETL_CHAIN_SCHEMA_INVALID");
-                EtlHttpSourceContract.validate(node, source, ROUTE_OUTBOUND_CAPABILITY);
+                EtlHttpSourceContract.validate(node, source, ROUTE_OUTBOUND_CAPABILITY,
+                        validation == EtlDagContract.Validation.HISTORY_READ);
             } else if ("JDBC_SOURCE".equals(sourceKind)) {
                 fields(source, "nodeId", "kind", "connectionId", "configurationHash", "dialect", "catalog", "schema", "table",
                         "tableIdentity", "serverIdentity", "driverName", "driverVersion", "serverMajorVersion", "columns",

@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.config.RuntimeExecutionGate;
+import com.sqlmanager.controller.EtlScheduleController;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -14,6 +15,8 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -31,6 +34,8 @@ import java.util.concurrent.atomic.AtomicReference;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 class EtlScheduleServiceTest {
     private final ObjectMapper json = new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
@@ -203,6 +208,158 @@ class EtlScheduleServiceTest {
     }
 
     @Test
+    void retryDelayStartsWhenAdmissionFailsEvenIfTheScanTookLongerThanTheBackoff() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[]}");
+        body.putObject("retryPolicy").put("maxRetries", 1).put("initialDelayMs", 1500);
+        postSchedule(body, 201);
+        doAnswer(invocation -> {
+            clock.set("2026-12-10T10:00:13.125Z");
+            throw new EtlFlowException("ETL_WORKER_CAPACITY", 503);
+        }).doThrow(new EtlFlowException("ETL_WORKER_CAPACITY", 503)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        assertEquals(Instant.parse("2026-12-10T10:00:14.625Z"), jdbc.queryForObject(
+                "SELECT next_attempt_at FROM t_etl_schedule_slot", Timestamp.class).toInstant());
+        clock.set("2026-12-10T10:00:14.624Z");
+        service.scanOnce();
+        verify(runs, times(1)).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:14.625Z");
+        service.scanOnce();
+        verify(runs, times(2)).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        assertEquals(1, countWhereStatus("FAILED"));
+    }
+
+    @Test
+    void legacyFormPolicyWorksWithoutAnyFlowParametersAndStopsAfterOneRetry() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[]}");
+        body.putObject("parameters").putObject("retryPolicy").put("maxRetries", 1)
+                .put("backoffMode", "FIXED").put("initialDelayMs", 1500).put("maxDelayMs", 3000);
+        JsonNode created = postSchedule(body, 201);
+        assertFalse(created.has("parameters"));
+        assertTrue(created.path("parametersHash").isNull() || !created.has("parametersHash"));
+        assertEquals(1, created.path("retryPolicy").path("maxRetries").asInt());
+        doThrow(new EtlFlowException("ETL_TARGET_BUSY", 409)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        assertEquals(1, countWhereStatus("PENDING"));
+        EtlScheduleStore reopened = new EtlScheduleStore(jdbc, new DataSourceTransactionManager(jdbc.getDataSource()), json, clock);
+        EtlScheduleService restarted = new EtlScheduleService(reopened, runs, gate, clock);
+        clock.set("2026-12-10T10:00:02.499Z");
+        restarted.scanOnce();
+        assertEquals(1, countWhereStatus("PENDING"));
+        clock.set("2026-12-10T10:00:02.500Z");
+        restarted.scanOnce();
+        assertEquals(1, countWhereStatus("FAILED"));
+        assertEquals(2, jdbc.queryForObject("SELECT attempts FROM t_etl_schedule_slot WHERE next_attempt_at IS NULL"
+                + " AND last_error='ETL_TARGET_BUSY'", Integer.class));
+        clock.set("2026-12-10T10:00:05Z");
+        restarted.scanOnce();
+        verify(runs, times(2)).createRun(eq(7L), anyString(), anyString(), anyString(), isNull());
+    }
+
+    @Test
+    void topLevelPolicyCoexistsWithSameNamedFlowParameterAndFreezesOnlyBusinessValues() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[],\"parameters\":["
+                + "{\"name\":\"retryPolicy\",\"type\":\"STRING\",\"required\":true}]}");
+        ObjectNode values = body.putObject("parameters").put("retryPolicy", "{\"maxRetries\":0}");
+        body.putObject("retryPolicy").put("maxRetries", 3).put("backoffMode", "LINEAR")
+                .put("initialDelayMs", 2000).put("maxDelayMs", 6000);
+        JsonNode created = postSchedule(body, 201);
+        assertEquals(values, created.path("parameters"));
+        assertEquals(EtlParameterContract.hash(values), created.path("parametersHash").asText());
+        assertEquals("LINEAR", created.path("retryPolicy").path("backoffMode").asText());
+        doThrow(new EtlFlowException("ETL_WORKER_CAPACITY", 503)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        for (String time : new String[]{"01", "03", "07", "13"}) {
+            clock.set("2026-12-10T10:00:" + time + "Z");
+            service.scanOnce();
+        }
+        assertEquals(1, countWhereStatus("FAILED"));
+        verify(runs, times(4)).createRun(eq(7L), anyString(), anyString(), anyString(), eq(values));
+    }
+
+    @Test
+    void legacyScalarNamedRetryPolicyIsBusinessDataEvenWhenItContainsJson() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[],\"parameters\":["
+                + "{\"name\":\"retryPolicy\",\"type\":\"STRING\",\"required\":true}]}");
+        ObjectNode values = body.putObject("parameters").put("retryPolicy", "{\"maxRetries\":0}");
+        assertFalse(postSchedule(body, 201).has("retryPolicy"));
+        doThrow(new EtlFlowException("ETL_TARGET_BUSY", 409)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        assertEquals(1, countWhereStatus("PENDING"));
+        verify(runs).createRun(eq(7L), anyString(), anyString(), anyString(), eq(values));
+    }
+
+    @Test
+    void explicitZeroAndPermanentAdmissionErrorsNeverRetry() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[]}");
+        body.putObject("retryPolicy").put("maxRetries", 0);
+        String zero = postSchedule(body, 201).path("id").asText();
+        body.put("name", "permanent");
+        body.putObject("retryPolicy").put("maxRetries", 2);
+        String permanent = postSchedule(body, 201).path("id").asText();
+        doThrow(new EtlFlowException("ETL_TARGET_BUSY", 409)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), startsWith("sched:" + zero + ":"), isNull());
+        doThrow(new EtlFlowException("ETL_PARAMETER_UNKNOWN", 422)).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), startsWith("sched:" + permanent + ":"), isNull());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        assertEquals(2, countWhereStatus("FAILED"));
+        assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_schedule_slot"
+                + " WHERE attempts=1 AND next_attempt_at IS NULL", Integer.class));
+        verify(runs, times(2)).createRun(anyLong(), anyString(), anyString(), anyString(), isNull());
+    }
+
+    @Test
+    void unexpectedAdmissionFailureConsumesOneAttemptAndCannotRetry() {
+        schedule("unexpected", "0 0 10 * * *", "UTC", "SKIP", 10, null);
+        doThrow(new IllegalStateException()).when(runs)
+                .createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        clock.set("2026-12-10T10:00:01Z");
+        service.scanOnce();
+        service.scanOnce();
+        verify(runs, times(1)).createRun(anyLong(), anyString(), anyString(), anyString(), any());
+        assertEquals(1, jdbc.queryForObject("SELECT attempts FROM t_etl_schedule_slot WHERE status='FAILED'"
+                + " AND next_attempt_at IS NULL AND last_error='ETL_SCHEDULE_TRIGGER_FAILED'", Integer.class));
+    }
+
+    @Test
+    void invalidPoliciesAndUnknownBusinessParametersCannotBypassValidation() throws Exception {
+        ObjectNode body = scheduleRequest("{\"protocolVersion\":1,\"nodes\":[]}");
+        for (String invalid : new String[]{"null", "{}", "{\"maxRetries\":11}", "{\"maxRetries\":1.5}",
+                "{\"maxRetries\":2,\"backoffMode\":\"random\"}", "{\"maxRetries\":2,\"typo\":true}",
+                "{\"maxRetries\":2,\"initialDelayMs\":3000,\"maxDelayMs\":1000}"}) {
+            body.set("retryPolicy", json.readTree(invalid));
+            postSchedule(body, 422);
+        }
+        body.putObject("retryPolicy").put("maxRetries", 1);
+        body.putObject("parameters").putObject("retryPolicy").put("maxRetries", 2);
+        postSchedule(body, 422);
+        body.putObject("parameters").put("unknown", true);
+        postSchedule(body, 422);
+        assertEquals(0, count("t_etl_schedule"));
+    }
+
+    private ObjectNode scheduleRequest(String definition) {
+        String flow = flow("retry");
+        return json.createObjectNode().put("name", "retry").put("flowId", flow)
+                .put("versionId", version(flow, 1, 1, definition)).put("cronExpr", "0 0 10 * * *").put("timezone", "UTC");
+    }
+
+    private JsonNode postSchedule(ObjectNode body, int expectedStatus) throws Exception {
+        MockMvc http = MockMvcBuilders.standaloneSetup(new EtlScheduleController(store, service, gate)).build();
+        byte[] response = http.perform(post("/etl/schedules").requestAttr("role", "DBA").requestAttr("userId", 7L)
+                        .contentType("application/json").content(body.toString()))
+                .andExpect(status().is(expectedStatus)).andReturn().getResponse().getContentAsByteArray();
+        return json.readTree(response).path("data");
+    }
+
+    @Test
     void fixedVersionAndParametersArePassedAfterANewVersionIsPublished() {
         clock.set("2026-12-10T09:00:00Z");
         ScheduleFixture fixture = schedule("fixed", "0 0 10 * * *", "UTC", "SKIP", 10,
@@ -278,6 +435,10 @@ class EtlScheduleServiceTest {
         service.scanOnce();
         verify(runs, never()).createRun(anyLong(), eq(legacy.flowId), anyString(), anyString(), any());
         verify(runs, times(1)).createRun(anyLong(), eq(replay.flowId), anyString(), anyString(), any());
+        assertEquals(0, jdbc.queryForObject("SELECT attempts FROM t_etl_schedule_slot WHERE schedule_id=?",
+                Integer.class, legacy.scheduleId));
+        assertEquals(1, jdbc.queryForObject("SELECT attempts FROM t_etl_schedule_slot WHERE schedule_id=?",
+                Integer.class, replay.scheduleId));
         assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM t_etl_schedule_slot WHERE status='BLOCKED'"
                 + " AND run_id IS NULL AND last_error='ETL_DEPENDENCY_UNRESOLVED'", Integer.class));
     }

@@ -220,18 +220,19 @@ public class EtlAlertDispatcher {
         else return false;
         // reconcileRun validated the observations and write permit at settlement. Bind its
         // immutable audit and evidence pair to this exact snapshot, not to today's freshness window.
-        return !jdbc.queryForList("SELECT a.id FROM t_etl_run_reconcile a"
+        return jdbc.queryForList("SELECT e.phase FROM t_etl_run_reconcile a"
                         + " JOIN t_etl_run r ON r.id=a.run_id AND r.execution_generation=a.execution_generation"
                         + " AND r.status=a.to_status AND r.end_time=a.create_time"
                         + " JOIN t_etl_run_evidence e ON e.id=a.evidence_id AND e.run_id=r.id"
                         + " AND e.execution_generation=r.execution_generation AND e.snapshot_hash=r.snapshot_hash"
-                        + " AND e.phase='RECHECK' AND e.verdict_class='OBSERVED' AND e.adapter='COUNT_PK_DIGEST'"
+                        + " AND e.verdict_class='OBSERVED' AND e.adapter='COUNT_PK_DIGEST'"
                         + " JOIN t_etl_run_evidence b ON b.run_id=e.run_id AND b.execution_generation=e.execution_generation"
                         + " AND b.snapshot_hash=e.snapshot_hash AND b.target_key=e.target_key"
                         + " AND b.phase='BASELINE' AND b.verdict_class='OBSERVED' AND b.adapter=e.adapter"
                         + " WHERE r.id=? AND r.execution_generation=? AND r.snapshot_hash=? AND a.actor_id>0"
                         + " AND a.from_status='COMMIT_OUTCOME_UNKNOWN' AND a.to_status=? AND a.decision=?",
-                String.class, row.run, row.generation, row.hash, current, decision).isEmpty();
+                String.class, row.run, row.generation, row.hash, current, decision)
+                .stream().anyMatch(EtlRunEvidenceStore::isRecheck);
     }
 
     private void deliver(Intent row) throws Exception {

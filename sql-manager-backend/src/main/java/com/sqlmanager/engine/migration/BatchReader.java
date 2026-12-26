@@ -2,6 +2,7 @@ package com.sqlmanager.engine.migration;
 
 import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.common.util.JdbcTemporalValues;
+import com.sqlmanager.engine.metadata.JdbcMetadataIdentifiers;
 import com.sqlmanager.engine.validation.ValidationQueryScope;
 import com.sqlmanager.engine.validation.ValidationScopeException;
 import lombok.extern.slf4j.Slf4j;
@@ -263,7 +264,7 @@ public class BatchReader {
      */
     public long countTotalRows(Connection conn, MigrationContext context) throws SQLException {
         StringBuilder sql = new StringBuilder("SELECT COUNT(*) FROM ");
-        sql.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        sql.append(quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
 
         String predicate = sourcePredicate(context);
         if (!predicate.isEmpty()) {
@@ -371,7 +372,7 @@ public class BatchReader {
         StringBuilder inner = new StringBuilder("SELECT ");
         inner.append(hint()); // v3.31：并行提示
         inner.append(columnList);
-        inner.append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        inner.append(" FROM ").append(quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
         if (!conditions.isEmpty()) {
             inner.append(" WHERE ").append(String.join(" AND ", conditions));
         }
@@ -415,7 +416,7 @@ public class BatchReader {
         StringBuilder inner = new StringBuilder("SELECT ");
         inner.append(hint()); // v3.31：并行提示
         inner.append(columnList).append(", ROWID row_id__ FROM ");
-        inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+        inner.append(quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
         String predicate = sourcePredicate(context);
         if (lastRowid != null) {
             inner.append(" WHERE ROWID > ?");
@@ -459,7 +460,7 @@ public class BatchReader {
         StringBuilder inner = new StringBuilder("SELECT ");
         inner.append(hint()).append(indexHint);
         inner.append(columnList).append(", ").append(timeCol).append(" time_val__, ROWID row_id__ FROM ");
-        inner.append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType())).append(" t");
+        inner.append(quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType())).append(" t");
 
         List<String> conds = new ArrayList<>();
         if (!predicate.isEmpty()) conds.add(predicate);
@@ -559,8 +560,10 @@ public class BatchReader {
                 return PkColumnType.UNKNOWN;
             }
             String target = pkCols.get(index);
+            boolean exact = isPostgreSqlFamily(context.getSrcDbType());
             for (com.sqlmanager.engine.metadata.model.ColumnMeta col : context.getSourceTableMeta().getColumns()) {
-                if (col.getColumnName() != null && col.getColumnName().equalsIgnoreCase(target)) {
+                String name = col.getColumnName();
+                if (name != null && (exact ? name.equals(target) : name.equalsIgnoreCase(target))) {
                     return new PkColumnType(
                             col.getJdbcType() != null ? col.getJdbcType() : java.sql.Types.OTHER,
                             col.getOriginalTypeName());
@@ -748,11 +751,18 @@ public class BatchReader {
         }
     }
 
-    private String quoteTable(String schema, String table, String dbType) {
+    /** 源端预检、预统计与实际读取必须引用同一物理表。PG/瀚高目标建表的大小写折叠不适用于源端。 */
+    public static String quoteSourceTable(String schema, String table, String dbType) {
+        if (isPostgreSqlFamily(dbType)) {
+            return JdbcMetadataIdentifiers.quoteActualTable(schema, table, "POSTGRESQL");
+        }
         return SqlDialectUtil.quoteTableName(schema, table, dbType);
     }
 
     private String quoteIdentifier(String name, String dbType) {
+        if (isPostgreSqlFamily(dbType)) {
+            return JdbcMetadataIdentifiers.quoteActual(name, "POSTGRESQL");
+        }
         return SqlDialectUtil.quoteIdentifier(name, dbType);
     }
 
@@ -773,7 +783,7 @@ public class BatchReader {
      * 物理游标；其他方言只能使用元数据确认的单列或复合主键。普通列排序及 OFFSET
      * 在并发写入、删除或执行计划变化时都可能静默重复/漏行，因此不作为降级方案。
      */
-    static void requireStableDataCursor(MigrationContext context, Object checkpoint) throws SQLException {
+    public static void requireStableDataCursor(MigrationContext context, Object checkpoint) throws SQLException {
         if (context == null) {
             throw new SQLException("缺少迁移上下文，无法验证数据读取游标");
         }
@@ -881,6 +891,7 @@ public class BatchReader {
             throw new SQLException("缺少主键游标所需的已读取列值");
         }
         String primaryKey = context.getPrimaryKeyColumns().get(primaryKeyIndex);
+        boolean exact = isPostgreSqlFamily(context.getSrcDbType());
         int foldedIndex = -1;
         for (int i = 0; i < context.getColumnMappings().size(); i++) {
             MigrationContext.ColumnMapping mapping = context.getColumnMappings().get(i);
@@ -891,7 +902,7 @@ public class BatchReader {
             if (sourceColumn.equals(primaryKey)) {
                 return requireRowValue(row, i, primaryKey);
             }
-            if (sourceColumn.equalsIgnoreCase(primaryKey)) {
+            if (!exact && sourceColumn.equalsIgnoreCase(primaryKey)) {
                 if (foldedIndex >= 0) {
                     throw new SQLException("主键列 " + primaryKey
                             + " 只能按大小写不敏感方式匹配多个已读取列，无法保存稳定断点");
@@ -997,7 +1008,7 @@ public class BatchReader {
      * 仅当主键为数字（可安全均分）且窗口/自定义条件可叠加时返回 [min,max]；否则返回 null（不启用分片）。
      */
     public long[] readPkMinMax(Connection conn, MigrationContext context, String pkCol) throws SQLException {
-        String table = quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
+        String table = quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType());
         String quotedPk = quoteIdentifier(pkCol, context.getSrcDbType());
         StringBuilder sql = new StringBuilder("SELECT MIN(").append(quotedPk)
                 .append("), MAX(").append(quotedPk).append(") FROM ").append(table);
@@ -1050,7 +1061,7 @@ public class BatchReader {
         if (!predicate.isEmpty()) conditions.add(predicate);
 
         StringBuilder inner = new StringBuilder("SELECT ").append(columnList)
-                .append(" FROM ").append(quoteTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
+                .append(" FROM ").append(quoteSourceTable(context.getSrcSchema(), context.getSrcTable(), context.getSrcDbType()));
         if (!conditions.isEmpty()) inner.append(" WHERE ").append(String.join(" AND ", conditions));
         inner.append(" ORDER BY ").append(pk);
 

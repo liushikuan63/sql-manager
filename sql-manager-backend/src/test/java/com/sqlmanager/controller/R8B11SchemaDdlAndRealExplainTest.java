@@ -171,11 +171,15 @@ class R8B11SchemaDdlAndRealExplainTest {
             assertNotNull(rows);
             assertFalse(rows.isEmpty(), "Real EXPLAIN must return actual database plan rows");
 
-            // Draft conversion includes sourceMode=QUERY and querySql
+            // The H2 plan above is valid for the workbench but H2 is not an ETL QUERY dialect.
             Map<String, Object> draftReq = new LinkedHashMap<>();
             draftReq.put("datasourceId", 7L);
             draftReq.put("schemaName", "PUBLIC");
             draftReq.put("sql", "SELECT id, title FROM r8b11_items");
+            assertEquals("dfWorkbench.etlDialect", controller.toEtlDraft(draftReq).getMessageKey());
+            ds.setDbType("MYSQL");
+            assertEquals("dfWorkbench.etlNamespace", controller.toEtlDraft(draftReq).getMessageKey());
+            draftReq.put("sql", "SELECT id, title FROM PUBLIC.r8b11_items");
             Result<?> draftRes = controller.toEtlDraft(draftReq);
             assertEquals(0, draftRes.getCode());
             @SuppressWarnings("unchecked")
@@ -185,7 +189,8 @@ class R8B11SchemaDdlAndRealExplainTest {
             @SuppressWarnings("unchecked")
             Map<String, Object> cfg = (Map<String, Object>) nodes.get(0).get("config");
             assertEquals("QUERY", cfg.get("sourceMode"));
-            assertEquals("SELECT id, title FROM r8b11_items", cfg.get("querySql"));
+            assertEquals(draftReq.get("sql"), cfg.get("querySql"));
+            assertEquals("", cfg.get("schemaName"));
         }
     }
 }

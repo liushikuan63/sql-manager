@@ -607,6 +607,21 @@ class EtlJdbcCompilerTest {
     }
 
     @Test
+    void httpOAuthTokenEndpointMustBeAllowedByTheFrozenPolicy() {
+        ObjectNode node = (ObjectNode) httpGraph().at("/nodes/0");
+        ObjectNode config = (ObjectNode) node.get("config");
+        config.put("authType", "OAUTH2").put("secretRef", "secret:global:oauth-cred")
+                .put("oauthTokenUrl", "https://other.example/token")
+                .put("format", "JSON_ARRAY");
+        EtlFlowException rejected = assertThrows(EtlFlowException.class, () -> compiler.inspectHttp(node));
+        assertEquals("ETL_HTTP_ORIGIN_NOT_ALLOWED", rejected.getCode());
+        verifyNoInteractions(mapper, factory, files);
+
+        config.put("oauthTokenUrl", "https://export.example/token");
+        assertEquals("https://export.example/token", compiler.inspectHttp(node).path("oauthTokenUrl").textValue());
+    }
+
+    @Test
     void httpSnapshotFreezesConfiguredPageLimit() {
         ObjectNode draft = httpGraph();
         ((ObjectNode) draft.at("/nodes/0/config")).put("maxPages", 3);
@@ -822,6 +837,122 @@ class EtlJdbcCompilerTest {
         assertFalse(snapshot.toString().contains(sourceDataSource.getHost()));
         ((ObjectNode) snapshot.at("/plan/steps/0/inputFields/1")).put("scale", 3);
         assertThrows(EtlGraphContract.ContractException.class, () -> EtlChainPlanner.validateSnapshot(snapshot));
+    }
+
+    @Test
+    void deleteMarkedChecksTheSourceOfTheKeyAtPublishAndWhenReadingOldSnapshots() {
+        ObjectNode graph = deleteMarkedGraph();
+        ((ArrayNode) graph.at("/nodes/1/config/mappings")).remove(1);
+        ObjectNode snapshot = compiler.compile(graph);
+        assertEquals("is_deleted", snapshot.at("/plan/source/deleteFlagColumn").textValue());
+        assertEquals("is_deleted = TRUE", snapshot.at("/plan/source/whereCondition").textValue());
+        assertEquals(1, snapshot.at("/plan/mappings").size());
+        assertEquals("id", snapshot.at("/plan/mappings/0/target").textValue());
+        assertDoesNotThrow(() -> EtlChainPlanner.validateSnapshot(snapshot));
+
+        ((ObjectNode) graph.at("/nodes/1/config/mappings/0")).put("source", "other_id");
+        rejectedFile("ETL_UPSERT_KEY_UNSUPPORTED", graph);
+
+        // Old compilers froze a consistent definition and step even when the identity output hid a substituted key.
+        ((ObjectNode) snapshot.at("/definition/nodes/1/config/mappings/0")).put("source", "other_id");
+        ((ObjectNode) snapshot.at("/plan/steps/0/config/mappings/0")).put("source", "other_id");
+        assertEquals("ETL_UPSERT_KEY_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlChainPlanner.validateSnapshot(snapshot)).getCode());
+    }
+
+    @Test
+    void deleteMarkedRejectsDuplicateKeysInBothFrozenTables() {
+        ObjectNode snapshot = compiler.compile(deleteMarkedGraph());
+        for (String end : new String[]{"source", "sink"}) {
+            ((ArrayNode) snapshot.at("/plan/" + end + "/primaryKeys")).add("id");
+        }
+        assertEquals("ETL_UPSERT_KEY_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlChainPlanner.validateSnapshot(snapshot)).getCode());
+    }
+
+    @Test
+    void deleteMarkedRechecksTheFrozenTargetType() {
+        ObjectNode snapshot = compiler.compile(deleteMarkedGraph());
+        ObjectNode target = (ObjectNode) snapshot.at("/plan/sink/columns/0");
+        assertEquals("id", target.path("name").asText());
+        target.put("type", "STRING").put("sqlType", Types.VARCHAR).put("typeName", "varchar");
+        assertEquals("ETL_MAPPING_TYPE_MISMATCH", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlChainPlanner.validateSnapshot(snapshot)).getCode());
+    }
+
+    @Test
+    void deleteMarkedRejectsADroppedKeyRecreatedBeforeAFinalIdentityMap() {
+        ObjectNode graph = deleteMarkedGraph();
+        ((ObjectNode) graph.at("/nodes/1/config/mappings/0")).put("source", "other_id").put("target", "other_id");
+        map(graph, "recreate", "other_id", "id", "amount", "amount");
+        map(graph, "final_map", "id", "id", "amount", "amount");
+        ((ObjectNode) graph.at("/edges/1")).put("target", "recreate");
+        edge(graph, "recreate", "out", "final_map", "in");
+        edge(graph, "final_map", "out", "sink", "in");
+        rejectedFile("ETL_UPSERT_KEY_UNSUPPORTED", graph);
+
+        // An UPSERT may intentionally take its target key from a business field of a change event.
+        ObjectNode changes = (ObjectNode) graph.at("/nodes/0/config");
+        changes.remove("deleteFlagColumn");
+        changes.remove("whereCondition");
+        changes.put("watermarkMode", "APPEND_ONLY").putArray("watermarkColumns").add("id");
+        ((ObjectNode) graph.at("/nodes/2/config")).put("writeMode", "UPSERT");
+        ObjectNode upsert = compiler.compile(graph);
+        assertEquals("id", upsert.at("/plan/source/watermarkColumns/0").textValue());
+        assertDoesNotThrow(() -> EtlChainPlanner.validateSnapshot(upsert));
+    }
+
+    @Test
+    void deleteMarkedChecksAllCompositeKeyPartsAndTheFrozenKeyOrder() throws Exception {
+        ObjectNode graph = deleteMarkedGraph();
+        sourceColumns.add(column("tenant_id", Types.BIGINT, "int8", 19, 0, false));
+        targetColumns.add(column("tenant_id", Types.BIGINT, "int8", 19, 0, false));
+        Map<String, Object> id = new LinkedHashMap<>();
+        id.put("KEY_SEQ", 1);
+        id.put("COLUMN_NAME", "id");
+        Map<String, Object> tenant = new LinkedHashMap<>();
+        tenant.put("KEY_SEQ", 2);
+        tenant.put("COLUMN_NAME", "tenant_id");
+        for (Connection jdbc : new Connection[]{source, target}) {
+            when(jdbc.getMetaData().getPrimaryKeys(anyString(), anyString(), anyString()))
+                    .thenAnswer(call -> rows(java.util.Arrays.asList(id, tenant)));
+        }
+        ObjectNode part = ((ArrayNode) graph.at("/nodes/1/config/mappings")).addObject()
+                .put("source", "tenant_id").put("target", "tenant_id");
+        ObjectNode snapshot = compiler.compile(graph);
+        assertDoesNotThrow(() -> EtlChainPlanner.validateSnapshot(snapshot));
+        part.put("source", "other_id");
+        rejectedFile("ETL_UPSERT_KEY_UNSUPPORTED", graph);
+        ((ObjectNode) snapshot.at("/plan/sink")).putArray("primaryKeys").add("tenant_id").add("id");
+        assertEquals("ETL_UPSERT_KEY_UNSUPPORTED", assertThrows(EtlGraphContract.ContractException.class,
+                () -> EtlChainPlanner.validateSnapshot(snapshot)).getCode());
+    }
+
+    @Test
+    void deleteMarkedRejectsKeyReplacementButAllowsNonKeyDefaultsAndKeyChecks() {
+        ObjectNode graph = deleteMarkedGraph();
+        ArrayNode rules = node(graph, "defaults", "NULL_POLICY").putArray("fields");
+        rules.addObject().put("name", "amount").put("action", "DEFAULT").put("value", 0);
+        ObjectNode key = rules.addObject().put("name", "id").put("action", "FAIL");
+        ((ObjectNode) graph.at("/edges/1")).put("target", "defaults");
+        edge(graph, "defaults", "out", "sink", "in");
+        assertDoesNotThrow(() -> EtlChainPlanner.validateSnapshot(compiler.compile(graph)));
+        key.put("action", "DEFAULT").put("value", 0);
+        rejectedFile("ETL_UPSERT_KEY_UNSUPPORTED", graph);
+
+        ((ObjectNode) graph.at("/nodes/3")).put("kind", "TYPE_CAST");
+        rules.removeAll().addObject().put("name", "id").put("type", "INT64").put("nullable", false);
+        rejectedFile("ETL_UPSERT_KEY_UNSUPPORTED", graph);
+    }
+
+    private ObjectNode deleteMarkedGraph() {
+        sourceColumns.add(column("is_deleted", Types.BOOLEAN, "bool", 1, 0, false));
+        sourceColumns.add(column("other_id", Types.BIGINT, "int8", 19, 0, false));
+        ObjectNode graph = graph().put("protocolVersion", 2);
+        ((ObjectNode) graph.at("/nodes/0/config")).put("whereCondition", "is_deleted = TRUE")
+                .put("deleteFlagColumn", "is_deleted");
+        ((ObjectNode) graph.at("/nodes/2/config")).put("writeMode", "DELETE_MARKED");
+        return graph;
     }
 
     @Test

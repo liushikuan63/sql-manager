@@ -152,8 +152,10 @@ final class EtlDagContract {
                 wiredRoutePorts.put(id, new HashSet<>());
                 routes++;
             } else if (EtlRouteOutboundContract.isOutboundSink(kind)) {
-                EtlRouteOutboundContract.validateOutboundSinkConfig(kind, config);
+                EtlRouteOutboundContract.validateOutboundSinkConfig(kind, config, validation == Validation.HISTORY_READ);
                 outboundSinks++;
+            } else if (routeOutbound && "HTTP_SOURCE".equals(kind)) {
+                EtlFileSchema.validateHttpConfig(config, validation == Validation.HISTORY_READ);
             } else if (routeOutbound && "JDBC_SINK".equals(kind) && validation != Validation.HISTORY_READ) {
                 // The DAG writer is insert-only, unlike the incremental chain writer.
                 EtlGraphContract.config(kind, config);

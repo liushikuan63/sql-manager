@@ -218,6 +218,12 @@ public final class EtlLineage {
             if (nodeId.isEmpty() || kind.isEmpty() || input == null || output == null) { return null; }
             Map<String, String> ports = parents.get(nodeId);
             if (ports == null) { return null; }
+            if ("UNION_ALL".equals(kind)) {
+                if (!unionEdges(edges, nodeId, ports, sources, outputs, input, output)) { return null; }
+                outputs.put(nodeId, output);
+                previous = nodeId;
+                continue;
+            }
             String mainPort = mainPort(kind);
             String secondaryPort = secondaryPort(kind);
             String parentMain = ports.get(mainPort);
@@ -261,6 +267,34 @@ public final class EtlLineage {
         if (sinkStage == null) { return null; }
         edges.addAll(sinkStage);
         return new ArrayList<Edge>(edges);
+    }
+
+    // The planner freezes one shared schema from in0, but rows can arrive through every port.
+    // Repeated ports from the same producer represent one field dependency, regardless of row count.
+    private static boolean unionEdges(Set<Edge> edges, String nodeId, Map<String, String> ports,
+                                      Map<String, JsonNode> sources, Map<String, ArrayNode> outputs,
+                                      ArrayNode input, ArrayNode output) {
+        if (ports.size() < 2 || ports.size() > EtlDagContract.MAX_SOURCES
+                || input.size() == 0 || !EtlChainPlanner.same(input, output)) { return false; }
+        Set<String> names = new LinkedHashSet<String>();
+        for (JsonNode field : input) {
+            String name = field.path("name").asText("");
+            if (name.isEmpty() || !names.add(name)) { return false; }
+        }
+        for (int index = 0; index < ports.size(); index++) {
+            String parent = ports.get("in" + index);
+            if (parent == null) { return false; }
+            JsonNode source = sources.get(parent);
+            JsonNode produced = source == null ? outputs.get(parent) : fields(source);
+            if (source != null && "JDBC_SOURCE".equals(source.path("kind").asText())) {
+                produced = EtlChainPlanner.jdbcFields(source);
+            }
+            if (!EtlChainPlanner.same(input, produced)) { return false; }
+            for (String name : names) {
+                edges.add(new Edge(parent, name, nodeId, name, PASSTHROUGH));
+            }
+        }
+        return true;
     }
 
     private static boolean stepEdges(Set<Edge> edges, String kind, JsonNode step, String nodeId,
@@ -338,7 +372,7 @@ public final class EtlLineage {
             }
             return covers(output, resolved);
         }
-        if (PASS_THROUGH_STEPS.contains(kind) || "UNION_ALL".equals(kind)) {
+        if (PASS_THROUGH_STEPS.contains(kind)) {
             for (JsonNode field : output) {
                 String name = field.path("name").asText("");
                 if (name.isEmpty() || byName(input, name) == null) { return false; }
@@ -560,7 +594,6 @@ public final class EtlLineage {
     private static String mainPort(String kind) {
         if ("LOOKUP".equals(kind)) { return "main"; }
         if ("JOIN".equals(kind)) { return "left"; }
-        if ("UNION_ALL".equals(kind)) { return "in0"; }
         return "in";
     }
 

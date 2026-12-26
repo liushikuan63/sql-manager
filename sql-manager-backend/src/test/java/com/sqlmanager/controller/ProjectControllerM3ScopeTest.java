@@ -13,6 +13,10 @@ import com.sqlmanager.mapper.DataSourceMapper;
 import com.sqlmanager.mapper.MigrationProjectMapper;
 import com.sqlmanager.mapper.MigrationTaskMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.ArgumentCaptor;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.sql.Connection;
@@ -22,6 +26,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -29,6 +34,53 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.*;
 
 class ProjectControllerM3ScopeTest {
+    @Test
+    void createsTasksUsingLegacyBatchSizeStringsAndPerTableIntervals() {
+        Fixture f = new Fixture();
+        Map<String, Object> first = f.task();
+        first.put("batchSize", "1000000");
+        first.put("batchIntervalMs", Integer.MAX_VALUE);
+        Map<String, Object> second = f.task();
+        second.put("srcTable", "items");
+        second.put("destTable", "items");
+
+        Result<?> result = f.controller.batchCreateTasks(9L, Arrays.asList(first, second));
+
+        assertEquals(0, result.getCode());
+        ArgumentCaptor<MigrationTask> inserted = ArgumentCaptor.forClass(MigrationTask.class);
+        verify(f.tasks, times(2)).insert(inserted.capture());
+        assertEquals(1000000, inserted.getAllValues().get(0).getBatchSize());
+        assertEquals(Integer.MAX_VALUE, inserted.getAllValues().get(0).getBatchIntervalMs());
+        assertEquals(10000, inserted.getAllValues().get(1).getBatchSize());
+        assertEquals(0, inserted.getAllValues().get(1).getBatchIntervalMs());
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidBatchFields")
+    void rejectsInvalidBatchSettingsBeforeWritingAnyTask(String field, Object value) {
+        Fixture f = new Fixture();
+        Map<String, Object> second = f.task();
+        second.put("srcTable", "items");
+        second.put("destTable", "items");
+        second.put(field, value);
+
+        Result<?> result = f.controller.batchCreateTasks(9L, Arrays.asList(f.task(), second));
+
+        assertEquals(400, result.getCode());
+        assertEquals("m3.invalidConfiguration", result.getMessageKey());
+        verify(f.tasks, never()).insert(any());
+        verifyNoInteractions(f.connections);
+    }
+
+    private static Stream<Arguments> invalidBatchFields() {
+        return Stream.of(Arguments.of("batchSize", null), Arguments.of("batchSize", 0),
+                Arguments.of("batchSize", "-1"), Arguments.of("batchSize", 1000001),
+                Arguments.of("batchSize", 1.5), Arguments.of("batchIntervalMs", null),
+                Arguments.of("batchIntervalMs", -1), Arguments.of("batchIntervalMs", 2147483648L),
+                Arguments.of("batchIntervalMs", 0.5), Arguments.of("batchIntervalMs", "20"),
+                Arguments.of("batchIntervalMs", false));
+    }
+
     @Test
     void sourceConnectionFailureCannotCreateAnUnverifiedTask() throws Exception {
         Fixture f = new Fixture();
@@ -100,7 +152,7 @@ class ProjectControllerM3ScopeTest {
         Result<?> result = f.controller.fillMissingTasks(9L);
 
         assertEquals(0, result.getCode());
-        org.mockito.ArgumentCaptor<MigrationTask> inserted = org.mockito.ArgumentCaptor.forClass(MigrationTask.class);
+        ArgumentCaptor<MigrationTask> inserted = ArgumentCaptor.forClass(MigrationTask.class);
         verify(f.tasks).insert(inserted.capture());
         assertEquals("other", inserted.getValue().getSrcSchema());
         assertEquals("mapped", inserted.getValue().getDestSchema());

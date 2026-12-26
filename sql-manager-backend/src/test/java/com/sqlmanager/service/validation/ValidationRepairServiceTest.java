@@ -408,11 +408,16 @@ class ValidationRepairServiceTest {
         for (String status : Arrays.asList("APPLYING", "COMMITTING", "VERIFYING")) {
             try (Fixture f = new Fixture()) {
                 ValidationRepairView preview = f.preview();
-                f.jdbc.update("UPDATE t_validation_repair SET status=? WHERE id=?", status, preview.getId());
+                String targetState = "VERIFYING".equals(status) ? "COMMITTED"
+                        : "COMMITTING".equals(status) ? "UNCONFIRMED" : "UNTOUCHED";
+                f.jdbc.update("UPDATE t_validation_repair SET status=?,target_state=? WHERE id=?",
+                        status, targetState, preview.getId());
 
                 f.service.recover();
 
-                assertEquals("UNKNOWN", f.service.detail(preview.getId(), 7L).getStatus());
+                ValidationRepairView recovered = f.service.detail(preview.getId(), 7L);
+                assertEquals("UNKNOWN", recovered.getStatus());
+                assertEquals("VERIFYING".equals(status) ? "COMMITTED" : "UNKNOWN", recovered.getTargetState());
                 assertEquals("UNKNOWN", f.service.apply(preview.getId(), 7L, true).getStatus());
                 f.jdbc.update("UPDATE t_migration_project SET deleted=1 WHERE id=11");
                 f.jdbc.update("UPDATE t_migration_task SET deleted=1 WHERE id=1");
@@ -436,6 +441,89 @@ class ValidationRepairServiceTest {
             expectProblem(503, "unavailable", () -> f.protection.assertTaskSafe(1L));
             EtlFlowException refused = assertThrows(EtlFlowException.class, f.admission::checkWorkerMayWrite);
             assertEquals(503, refused.getStatus());
+        }
+    }
+
+    @Test
+    void foldedCountReportRepairsOnlyTheActualWriteTarget() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.selectUppercaseTwin();
+            f.report.setCheckType(1);
+            f.setReportStatus("SUCCEEDED", "items");
+
+            ValidationRepairView preview = f.preview();
+            ValidationRepairView result = f.service.apply(preview.getId(), 7L, true);
+
+            assertEquals("SUCCEEDED", result.getStatus());
+            assertEquals(Arrays.asList(0L, 1L, 9007199254740993L), f.keys());
+            assertEquals(0, f.targetJdbc.queryForObject("SELECT COUNT(*) FROM \"ITEMS\"", Integer.class));
+            assertEquals("ITEMS", f.task.getDestTable());
+        }
+    }
+
+    @Test
+    void unchangedTargetKeepsPreexistingReportRepairable() throws Exception {
+        for (int type : Arrays.asList(1, 2, 3)) {
+            try (Fixture f = new Fixture()) {
+                f.report.setCheckType(type);
+                ValidationRepairView preview = f.preview();
+                assertEquals("SUCCEEDED", f.service.apply(preview.getId(), 7L, true).getStatus());
+                assertEquals(Arrays.asList(0L, 1L, 9007199254740993L), f.keys());
+            }
+        }
+    }
+
+    @Test
+    void changingOnlyConfiguredCaseInvalidatesCountPreview() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.selectUppercaseTwin();
+            f.report.setCheckType(1);
+            f.setReportStatus("SUCCEEDED", "items");
+            ValidationRepairView preview = f.preview();
+
+            f.task.setDestTable("items");
+
+            expectProblem(422, "reportUnsupported", f::preview);
+            assertEquals("INVALIDATED", f.service.apply(preview.getId(), 7L, true).getStatus());
+            assertEquals(0, f.targetCommits.get());
+        }
+    }
+
+    @Test
+    void preexistingCountReportCannotRepairAnUppercaseTwinOfTheActualWriteTarget() throws Exception {
+        try (Fixture f = new Fixture()) {
+            f.selectUppercaseTwin();
+            f.report.setCheckType(1);
+
+            expectProblem(422, "reportUnsupported", f::preview);
+            assertEquals(0, f.jdbc.queryForObject("SELECT COUNT(*) FROM t_validation_repair", Integer.class));
+        }
+    }
+
+    @Test
+    void legacyPreviewsCannotWriteTheUppercaseTwin() throws Exception {
+        for (int type : Arrays.asList(1, 2, 3)) {
+            try (Fixture f = new Fixture()) {
+                f.selectUppercaseTwin();
+                f.report.setCheckType(type);
+                expectProblem(422, "reportUnsupported", f::preview);
+                // 原版本在此夹具上生成的仅配置名哈希。按当时的大写目标构建持久化清单。
+                ValidationRepairManifest old = new ValidationRepairSnapshot(f.metadata, f.json).inspect(
+                        f.sourceKeepAlive, f.targetKeepAlive, f.task, f.source, f.target);
+                old.setReportId(41L);
+                old.setConfigurationHash("84a4b7441f3d068af4d60c4014b3e80b9bc278198d45e420a1873a05559a8bdb");
+                String id = java.util.UUID.randomUUID().toString();
+                f.jdbc.update("INSERT INTO t_validation_repair(id,report_id,task_id,execution_generation,create_by,"
+                        + "status,target_state,manifest,create_time,update_time) VALUES(?,41,1,0,7,'PREVIEWED',"
+                        + "'UNTOUCHED',?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)", id, f.json.writeValueAsString(old));
+
+                ValidationRepairView result = f.service.apply(id, 7L, true);
+                assertEquals("INVALIDATED", result.getStatus());
+                assertEquals("UNTOUCHED", result.getTargetState());
+                assertEquals(0, f.targetCommits.get());
+                assertEquals(Arrays.asList(1L, 2L), f.keys());
+                assertEquals(0, f.targetJdbc.queryForObject("SELECT COUNT(*) FROM \"ITEMS\"", Integer.class));
+            }
         }
     }
 
@@ -558,14 +646,30 @@ class ValidationRepairServiceTest {
         List<Long> keys() { return targetJdbc.queryForList("SELECT id FROM items ORDER BY id", Long.class); }
         String persistedStatus(String id) { return jdbc.queryForObject("SELECT status FROM t_validation_repair WHERE id=?", String.class, id); }
 
+        void selectUppercaseTwin() throws Exception {
+            task.setDestTable("ITEMS");
+            targetJdbc.execute("CREATE TABLE \"ITEMS\"(id BIGINT PRIMARY KEY,name VARCHAR(100),amount DECIMAL(30,6),enabled BOOLEAN)");
+            setReportStatus("SUCCEEDED");
+        }
+
         void setReportStatus(String status) throws Exception {
+            setReportStatus(status, task.getDestTable());
+        }
+
+        void setReportStatus(String status, String targetTable) throws Exception {
             ValidationEnvelope envelope = new ValidationEnvelope();
             envelope.setStatus(status);
             Map<String, Object> src = scopeEndpoint(source);
             src.put("whereCondition", task.getWhereCondition()); src.put("timeField", task.getTimeField());
             src.put("timeStart", task.getTimeStart()); src.put("timeEnd", task.getTimeEnd());
             envelope.getScope().put("source", src);
-            envelope.getScope().put("target", scopeEndpoint(target));
+            Map<String, Object> dest = scopeEndpoint(target);
+            dest.put("table", targetTable);
+            if (!targetTable.equals(task.getDestTable())) {
+                dest.put("configuredSchema", task.getDestSchema());
+                dest.put("configuredTable", task.getDestTable());
+            }
+            envelope.getScope().put("target", dest);
             envelope.getScope().put("executionGeneration", task.getExecutionGeneration());
             Map<String, Object> untrustedDetail = new LinkedHashMap<>();
             untrustedDetail.put("sql", "DELETE FROM items");

@@ -38,7 +38,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *       ii.  DataConverter.convertRow()  → 逐行类型转换
  *       iii. BatchWriter.writeBatch()    → 批量写入目标端
  *       iv.  CheckpointManager.save()    → 保存位点（内存 + DB 双写）
- *       v.   Thread.sleep(batchIntervalMs) → 批次间隔，降低库压力
+ *       v.   awaitNextBatch → 按任务下限和自适应间隔中的较大值等待，支持中途取消
  *       vi.  更新 migratedRows → 前端可实时查询进度
  *    d. 循环终止条件：本批行数 < batchSize 或 cancelled=true
  *
@@ -662,6 +662,7 @@ public class MigrationExecutor {
                 batchNumber++;
                 BatchReader.BatchResult r = readBatchWithRetry(
                         br, source, template, lastPk, true, lo, hi);
+                if (r == null) break;
                 java.util.List<Object[]> rows = r.getRows();
                 boolean sourceExhausted = !r.isHasMore();
                 if (rows.isEmpty()) {
@@ -735,6 +736,10 @@ public class MigrationExecutor {
                     break;
                 }
                 if (template.isCancelled()) break;
+                // 各分片按自己的读批节奏等待，共享当前自适应值，不重复上报全局耗时。
+                long adaptiveInterval = adaptiveIntervalEnabled && adaptiveIntervalTracker != null
+                        ? adaptiveIntervalTracker.getCurrentIntervalMs() : 0L;
+                if (!awaitNextBatch(template, adaptiveInterval)) break;
             }
             if (template.isCancelled()) {
                 log.info("分片因任务停止或兄弟分片失败而退出，保留可续传断点: taskId={}, shard={}",
@@ -882,7 +887,11 @@ public class MigrationExecutor {
             // 1) 并发上限
             if (sem != null) {
                 long waitStartMs = System.currentTimeMillis();
-                while (!context.isCancelled() && !sem.tryAcquire(500, TimeUnit.MILLISECONDS)) {
+                while (!context.isCancelled()) {
+                    if (sem.tryAcquire(500, TimeUnit.MILLISECONDS)) {
+                        permitAcquired = true;
+                        break;
+                    }
                     // v3.29：等待许可期间若并发已锁死在最低（且等不到许可=有任务饿死），
                     // 触发底部恢复，给排队任务释放读许可；否则全部普通任务永远在信号量上排队
                     if (adaptiveConcurrencyEnabled && sem.getMaxPermits() <= adaptiveConcurrencyMin
@@ -894,14 +903,15 @@ public class MigrationExecutor {
                         }
                     }
                 }
-                if (context.isCancelled()) {
-                    return false;
-                }
-                permitAcquired = true;
+            }
+            if (context.isCancelled()) {
+                if (permitAcquired) sem.release();
+                return false;
             }
             // 2) 速率节流：按 LOB/普通表独立节奏预留槽位并有限等待
             if (rate > 0) {
-                long interval = computeSourceRateIntervalNanos(rate);
+                // 按本次请求行数预留时间，普通表和 LOB 表的批大小可独立变化。
+                long interval = TimeUnit.SECONDS.toNanos(Math.max(1, context.effectiveReadBatchSize())) / rate;
                 long waitNanos;
                 synchronized (lock) {
                     long now = System.nanoTime();
@@ -992,6 +1002,7 @@ public class MigrationExecutor {
      * 空闲回收/网络抖动整任务失败。
      *
      * @param shardMode true=分片并行读（readBatchShard，lo/hi 必有值）；false=主键/ROWID 游标读（readBatch）
+     * @return 读批结果；等待读许可时中断或取消返回 null，不视为源已耗尽
      */
     private BatchReader.BatchResult readBatchWithRetry(BatchReader br, SourceConnectionHandle source,
                                                        MigrationContext ctx,
@@ -1001,11 +1012,19 @@ public class MigrationExecutor {
         int connRetryAttempt = 0;
         int snapshotRetryAttempt = 0;
         while (true) {
-            executionGate.assertOwnershipHeld();
+            if (!acquireSourceReadGate(ctx)) return null;
             try {
-                return shardMode
-                        ? br.readBatchShard(source.connection, ctx, lastPk, lo, hi)
-                        : br.readBatch(source.connection, ctx, lastPk);
+                // 每次尝试都受同一读闸限制，重试退避与重连期间不占许可。
+                long started = System.nanoTime();
+                try {
+                    executionGate.assertOwnershipHeld();
+                    return shardMode
+                            ? br.readBatchShard(source.connection, ctx, lastPk, lo, hi)
+                            : br.readBatch(source.connection, ctx, lastPk);
+                } finally {
+                    source.readElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
+                    releaseSourceReadGate(ctx);
+                }
             } catch (SQLException e) {
                 boolean isTimeout = (e instanceof java.sql.SQLTimeoutException)
                         || (e.getMessage() != null && e.getMessage().contains("ORA-01013"));
@@ -1021,8 +1040,9 @@ public class MigrationExecutor {
                     attempt++;
                     // v3.27：ORA-01013 超时后自动降低读批大小到一半（保底到 minAdaptiveReadBatchSize），
                     // 使后续批次更小、更快完成，避免大表连续超时
-                    if (ctx.isAdaptiveReadBatchEnabled()) {
-                        int before = ctx.getCurrentReadBatchSize();
+                    // 分片共享上下文，不能在其他分片判定游标耗尽时变更读批大小。
+                    if (!shardMode && ctx.isAdaptiveReadBatchEnabled()) {
+                        int before = ctx.effectiveReadBatchSize();
                         if (before > ctx.getMinAdaptiveReadBatchSize()) {
                             int reduced = Math.max(ctx.getMinAdaptiveReadBatchSize(), before / 2);
                             ctx.setCurrentReadBatchSize(reduced);
@@ -1052,8 +1072,8 @@ public class MigrationExecutor {
                     }
                     snapshotRetryAttempt++;
                     // 降低读批大小到一半（保底到 1），缩短单批查询窗口、减少 undo 需求
-                    if (ctx.isAdaptiveReadBatchEnabled()) {
-                        int before = ctx.getCurrentReadBatchSize();
+                    if (!shardMode && ctx.isAdaptiveReadBatchEnabled()) {
+                        int before = ctx.effectiveReadBatchSize();
                         int reduced = Math.max(ctx.getMinAdaptiveReadBatchSize(), before / 2);
                         if (reduced < before) {
                             ctx.setCurrentReadBatchSize(reduced);
@@ -1150,6 +1170,7 @@ public class MigrationExecutor {
     static final class SourceConnectionHandle {
         Connection connection;
         final boolean sharedContext;
+        long readElapsedMs;
 
         SourceConnectionHandle(Connection connection, boolean sharedContext) {
             this.connection = connection;
@@ -1407,16 +1428,23 @@ public class MigrationExecutor {
      * @param batchSizeBefore 本次读批请求大小（调整前的值，用于日志对比）
      */
     private void adaptReadBatchSize(MigrationContext ctx, int actualRows, long elapsedMs, int batchSizeBefore) {
-        int max = ctx.getMaxAdaptiveReadBatchSize();
+        int max = ctx.isLobTable() ? Math.min(ctx.getMaxAdaptiveReadBatchSize(), ctx.getLobReadBatchSize())
+                : ctx.getMaxAdaptiveReadBatchSize();
         int min = ctx.getMinAdaptiveReadBatchSize();
-        int current = ctx.getCurrentReadBatchSize();
+        int current = ctx.effectiveReadBatchSize();
+        if (actualRows < batchSizeBefore || current != batchSizeBefore) {
+            // 尾批或重试已降档，不能用它判断下一批应该升档。
+            ctx.setConsecutiveFastBatches(0);
+            ctx.setConsecutiveSlowBatches(0);
+            return;
+        }
 
         if (elapsedMs < ctx.getAdaptiveFastThresholdMs()) {
             // 快速：连续 N 次快速 → 升档
             ctx.setConsecutiveFastBatches(ctx.getConsecutiveFastBatches() + 1);
             ctx.setConsecutiveSlowBatches(0);
             if (ctx.getConsecutiveFastBatches() >= ctx.getAdaptiveFastThresholdCount() && current < max) {
-                int next = Math.min(max, (int) (current * 1.5));
+                int next = Math.min(max, Math.max(current + 1, (int) (current * 1.5)));
                 ctx.setCurrentReadBatchSize(next);
                 ctx.setConsecutiveFastBatches(0);
                 log.info("自适应升档读批大小: {} → {} (耗时{}ms, 连续{}次快速): taskId={}",
@@ -1458,14 +1486,19 @@ public class MigrationExecutor {
     private void adaptWriteBatchSize(MigrationContext ctx, int writeBatchRows, long elapsedMs) {
         int max = ctx.getMaxAdaptiveWriteBatchSize();
         int min = ctx.getMinAdaptiveWriteBatchSize();
-        int current = ctx.getCurrentWriteBatchSize();
+        int current = ctx.effectiveWriteBatchSize();
+        if (writeBatchRows < current) {
+            ctx.setConsecutiveWriteFastBatches(0);
+            ctx.setConsecutiveWriteSlowBatches(0);
+            return;
+        }
 
         if (elapsedMs < ctx.getAdaptiveWriteFastThresholdMs()) {
             // 快速：连续 N 次快速 → 升档
             ctx.setConsecutiveWriteFastBatches(ctx.getConsecutiveWriteFastBatches() + 1);
             ctx.setConsecutiveWriteSlowBatches(0);
             if (ctx.getConsecutiveWriteFastBatches() >= ctx.getAdaptiveWriteFastThresholdCount() && current < max) {
-                int next = Math.min(max, (int) (current * 1.5));
+                int next = Math.min(max, Math.max(current + 1, (int) (current * 1.5)));
                 ctx.setCurrentWriteBatchSize(next);
                 ctx.setConsecutiveWriteFastBatches(0);
                 log.info("自适应升档写批大小: {} → {} (耗时{}ms, 连续{}次快速): taskId={}",
@@ -1745,6 +1778,24 @@ public class MigrationExecutor {
     /** 全局自适应批次间隔跟踪器（v3.28），所有任务共享，反映整体库负载 */
     private AdaptiveBatchIntervalTracker adaptiveIntervalTracker;
 
+    /** 任务配置是两次读取之间的最小等待时间。长间隔也需及时响应暂停或取消。 */
+    private boolean awaitNextBatch(MigrationContext context, long adaptiveInterval) {
+        long effectiveInterval = Math.max(context.getBatchIntervalMs(), adaptiveInterval);
+        if (effectiveInterval <= 0) return !context.isCancelled();
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveInterval);
+        try {
+            while (!context.isCancelled()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) return true;
+                TimeUnit.NANOSECONDS.sleep(Math.min(remaining, SOURCE_RATE_POLL_NANOS));
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            log.info("批次间隔被中断: taskId={}", context.getTaskId());
+        }
+        return false;
+    }
+
     private boolean isConnectionResetError(Throwable t) {
         while (t != null) {
             if (t instanceof javax.net.ssl.SSLException) return true;
@@ -1757,12 +1808,6 @@ public class MigrationExecutor {
             t = t.getCause();
         }
         return false;
-    }
-
-    /** v3.17：源读速率节流间隔计算（批大小 / 每秒行数 → 纳秒间隔），rate<=0 时调用方已判断不进入 */
-    private long computeSourceRateIntervalNanos(int rate) {
-        double batch = 1000.0;
-        return (long) (batch / rate * 1_000_000_000.0);
     }
 
     /**
@@ -1796,7 +1841,8 @@ public class MigrationExecutor {
             // 数据执行器只接受已验证的稳定游标。该检查位于身份列会话、源表 COUNT 和任何目标写入之前：
             // Oracle/达梦可用 ROWID；其他源库无主键时失败关闭，结构-only 流程不会进入本方法。
             BatchReader.requireStableDataCursor(context, null);
-            if (timeCursorEnabled && timeBoundaryConfigured) {
+            // 与 BatchReader.isTimeCursorEligible 保持一致：并行提示下按 ROWID 排序，断点也按 ROWID 校验。
+            if (timeCursorEnabled && timeBoundaryConfigured && parallelHint <= 0) {
                 boolean isOra = context.getSrcDbType() != null
                         && ("ORACLE".equalsIgnoreCase(context.getSrcDbType()) || "DAMENG".equalsIgnoreCase(context.getSrcDbType()));
                 if (isOra && context.getTimeField() != null && !context.getTimeField().isEmpty()) {
@@ -2000,23 +2046,12 @@ public class MigrationExecutor {
                 context.setCurrentBatchNumber(batchNumber);
 
                 // 3a. 读取一小批数据（v3.15: 读批次 readBatchSize 默认 1000，薄扫源库避免 ORA-01013）
-                // v3.17 源库读限流：先获取读闸（并发信号量 + 全局速率节流），避免 16/32 并发把源库瞬时打满
-                if (!acquireSourceReadGate(context)) {
-                    break; // 任务已取消/暂停，退出读批循环
-                }
-                BatchReader.BatchResult batchResult;
-                long readStartMs = System.currentTimeMillis();
                 int readBatchSizeBefore = context.effectiveReadBatchSize();
-                try {
-                    // v3.25：读批 ORA-01013 单批重试（瞬时源库高负载时自动重试同一位点）
-                    // v3.27：重试时自动降低读批大小，避免连续超时
-                    batchResult = readBatchWithRetry(batchReader,
-                            new SourceConnectionHandle(context.getSourceConnection(), true),
-                            context, lastPkValue, false, 0, 0);
-                } finally {
-                    releaseSourceReadGate(context);
-                }
-                long readElapsedMs = System.currentTimeMillis() - readStartMs;
+                SourceConnectionHandle source = new SourceConnectionHandle(context.getSourceConnection(), true);
+                BatchReader.BatchResult batchResult = readBatchWithRetry(
+                        batchReader, source, context, lastPkValue, false, 0, 0);
+                if (batchResult == null) break;
+                long readElapsedMs = source.readElapsedMs;
 
                 List<Object[]> rows = batchResult.getRows();
                 boolean sourceExhausted = !batchResult.isHasMore();
@@ -2033,11 +2068,6 @@ public class MigrationExecutor {
                     if (tracker != null) {
                         tracker.reportReadTime(readElapsedMs);
                     }
-                }
-                // 若本次实际读取行数少于请求的读批大小（源快读尽），重置计数器避免干扰
-                if (rows.size() < readBatchSizeBefore) {
-                    context.setConsecutiveFastBatches(0);
-                    context.setConsecutiveSlowBatches(0);
                 }
 
                 if (rows.isEmpty()) {
@@ -2064,14 +2094,11 @@ public class MigrationExecutor {
                 }
 
                 // 3c. 聚合写批判定：读小批累积到写批阈值或源已读尽，一次性批量写（v3.15）
-                // v3.18：LOB 表走流式写——按"逐读批立即 flush"（阈值 = effectiveReadBatchSize），
-                // 既缩短 LOB locator 存活期保证流式读有效，又把 pendingRows 内存峰控制在单读批规模；
-                // 非 LOB 表沿用 effectiveWriteBatchSize（lob-write-batch-size / batchSize）
-                int flushThreshold = context.isLobTable() ? context.effectiveReadBatchSize() : context.effectiveWriteBatchSize();
+                // LOB locator 必须随本批立即写入，不能用升档后的下一批大小判断是否刷新。
                 boolean shouldFlush = !pendingRows.isEmpty()
-                        && (pendingRows.size() >= flushThreshold || sourceExhausted);
-                // v3.28：记录本写批耗时（无论是否flush，用于自适应间隔）
-                long batchElapsed = 0L;
+                        && (context.isLobTable() || pendingRows.size() >= context.effectiveWriteBatchSize() || sourceExhausted);
+                // 调节写批和间隔时只统计目标写入、重试与提交，避免将聚合期间的主动限速当成慢写。
+                long writeElapsedMs = 0L;
                 if (shouldFlush) {
                     // 3c-1. 聚合批量写入目标端（单次写入 writeBatchSize 行，兼顾目标库吞吐与低提交频率）
                     int writeBatchRows = pendingRows.size();
@@ -2081,7 +2108,9 @@ public class MigrationExecutor {
                     try {
                         // v3.25：写批 I/O/SSL 连接重置自动重试（runWrite 内部完成 writeBatch + commit，
                         // 重置类异常重开目标连接重写同批；业务类异常原样抛出保持既有失败信息）
+                        long writeStarted = System.nanoTime();
                         writeBatchWithRetry(context, pendingRows, batchTag);
+                        writeElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - writeStarted);
                     } catch (SQLException e) {
                         if (!(e instanceof CommitOutcomeUnknownException)) {
                             try {
@@ -2121,20 +2150,14 @@ public class MigrationExecutor {
                         }
                     }
 
-                    // 记录本写批统计（供前端计算实时速率）
-                    batchElapsed = System.currentTimeMillis() - flushStartMs;
+                    // 前端速率和日志仍使用从首批进入缓冲到断点完成的实际耗时。
+                    long batchElapsed = System.currentTimeMillis() - flushStartMs;
                     context.setLastBatchRows(writeBatchRows);
                     context.setLastBatchMs(Math.max(batchElapsed, 1));
 
                     // v3.28：自适应写批大小调整——根据实际写批耗时动态升降档
-                    if (context.isAdaptiveWriteBatchEnabled()) {
-                        adaptWriteBatchSize(context, writeBatchRows, batchElapsed);
-                    }
-                    // 若本次实际写入行数少于请求的写批大小（源快读尽），重置计数器避免干扰
-                    int flushThresholdBefore = context.effectiveWriteBatchSize();
-                    if (writeBatchRows < flushThresholdBefore) {
-                        context.setConsecutiveWriteFastBatches(0);
-                        context.setConsecutiveWriteSlowBatches(0);
+                    if (context.isAdaptiveWriteBatchEnabled() && !context.isLobTable()) {
+                        adaptWriteBatchSize(context, writeBatchRows, writeElapsedMs);
                     }
 
                     log.debug("写入批次 {} 完成: 写入{}行, 累计{}/{}行 ({})",
@@ -2160,35 +2183,11 @@ public class MigrationExecutor {
                 // 源读尽时最后一次 flush 会把它覆盖为真实累计值（=total），完成校验不受干扰。
                 context.setMigratedRows(accumulatedRows + pendingRows.size());
 
-                // 3f. 批次间隔（降低对源/目标库的压力）：以读小批为粒度，间隔更短更温和
-                // v3.28：自适应批次间隔——启用后根据整体跟踪，依据本批读/写耗时动态调整全局间隔
-                long effectiveInterval = context.getBatchIntervalMs();
-                if (adaptiveIntervalEnabled && adaptiveIntervalTracker != null && !sourceExhausted) {
-                    effectiveInterval = adaptiveIntervalTracker.reportBatch(readElapsedMs, batchElapsed);
-                    if (effectiveInterval > 0) {
-                        try {
-                            Thread.sleep(effectiveInterval);
-                        } catch (InterruptedException ie) {
-                            Thread.currentThread().interrupt();
-                            log.info("批次间隔被中断: taskId={}", taskId);
-                            break;
-                        }
-                    }
-                } else if (effectiveInterval > 0 && !sourceExhausted) {
-                    // 固定间隔（原始逻辑不变）
-                    try {
-                        Thread.sleep(effectiveInterval);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        log.info("批次间隔被中断: taskId={}", taskId);
-                        break;
-                    }
-                }
-
-                // 判断是否还有更多数据
-                if (sourceExhausted) {
-                    break;
-                }
+                // 3f. 仅在还要读取下一批（包括满批后的探空）时等待。
+                if (sourceExhausted || context.isCancelled()) break;
+                long adaptiveInterval = adaptiveIntervalEnabled && adaptiveIntervalTracker != null
+                        ? adaptiveIntervalTracker.reportBatch(readElapsedMs, writeElapsedMs) : 0L;
+                if (!awaitNextBatch(context, adaptiveInterval)) break;
             }
 
             // Step 4: 收尾
@@ -2322,8 +2321,8 @@ public class MigrationExecutor {
 
     /**
      * 判断 Oracle/达梦任务的持久断点是否与当前时间范围模式兼容。
-     * 有边界时只接受有效 TS2；无边界整表迁移只接受 ROWID。模式切换必须从头读取，
-     * 不能把时间排序位点与 ROWID 排序位点相互转换后继续。
+     * 仅在实际启用时间游标时接受有效 TS2。使用 ROWID 时即使有时间边界也只能续传 ROWID。
+     * 模式切换后必须从头读取，不能把时间排序位点与 ROWID 排序位点相互转换后继续。
      */
     static boolean requiresTimeCursorCheckpointReset(Object checkpoint, String sourceDbType,
                                                      boolean timeCursorIndexed, String timeCursorIndexName,

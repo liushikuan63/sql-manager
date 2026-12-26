@@ -17,7 +17,7 @@ import static org.mockito.Mockito.mock;
 
 /** One invocation per fresh dedicated PostgreSQL16/MySQL8 container; no production databases. */
 class ManagementSchemaV6DatabaseIT {
-    @Test void previousFiveMigratesResumesPreservesBothJsonAndOldBinaryRefusesSix() throws Exception {
+    @Test void previousFiveResumesThroughSevenPreservesBothJsonAndOldBinaryRefusesUpgrade() throws Exception {
         String engine = System.getenv("ETL_REJECT_DB_ENGINE");
         assertTrue("postgresql".equals(engine) || "mysql".equals(engine));
         assertEquals("etl-reject-storage-01a25237-r1",System.getenv("ETL_REJECT_RUN_LABEL"));
@@ -55,7 +55,9 @@ class ManagementSchemaV6DatabaseIT {
             assertEquals(5,version(jdbc)); assertTrue(rejectTable(ds,engine));
             assertThrows(IllegalStateException.class,() -> manager(ds,false).prepareSqlInitialization());
             ManagementSchemaManager resumed = manager(ds,true); resumed.prepareSqlInitialization(); script(ds,engine); resumed.validateAndRecord();
-            assertEquals(6,version(jdbc)); assertEquals(6,jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version",Integer.class));
+            // Resuming the v6 reject-table step also completes the v7 compatibility baseline.
+            assertEquals(7, version(jdbc));
+            assertEquals(7, jdbc.queryForObject("SELECT minimum_runtime_version FROM t_management_schema_version", Integer.class));
             assertEquals(summaries,jdbc.queryForList("SELECT * FROM t_etl_run_result"));
             assertEquals(diagnosticRows,jdbc.queryForList("SELECT * FROM t_etl_run_diagnostics"));
             assertEquals(summary,jdbc.queryForObject("SELECT summary_json FROM t_etl_run_result",String.class));

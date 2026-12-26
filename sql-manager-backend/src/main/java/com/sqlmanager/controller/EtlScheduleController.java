@@ -68,7 +68,7 @@ public class EtlScheduleController {
         long actor = actor(request);
         ObjectNode body = EtlGraphContract.readObject(request.getInputStream());
         EtlGraphContract.fields(body, "name", "flowId", "versionId", "cronExpr", "timezone", "parameters",
-                "misfirePolicy", "misfireGraceSeconds", "maxCatchupSlots", "overlapPolicy", "enabled");
+                "misfirePolicy", "misfireGraceSeconds", "maxCatchupSlots", "overlapPolicy", "enabled", "retryPolicy");
         String name = EtlGraphContract.text(body, "name", 120, false);
         String flowId = EtlGraphContract.text(body, "flowId", 36, false);
         String versionId = EtlGraphContract.text(body, "versionId", 36, false);
@@ -85,7 +85,7 @@ public class EtlScheduleController {
                 ? EtlGraphContract.text(body, "overlapPolicy", 16, false) : null;
         boolean enabled = !body.has("enabled") || enabled(body);
         Map<String, Object> created = store.create(actor, name, flowId, versionId, cronExpr, timezone, parameters,
-                misfirePolicy, misfireGraceSeconds, maxCatchupSlots, overlapPolicy, enabled);
+                misfirePolicy, misfireGraceSeconds, maxCatchupSlots, overlapPolicy, enabled, body.get("retryPolicy"));
         return ResponseEntity.status(201).body(Result.success(created));
     }
 

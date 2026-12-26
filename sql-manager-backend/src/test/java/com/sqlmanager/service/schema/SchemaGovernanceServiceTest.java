@@ -1,6 +1,9 @@
 package com.sqlmanager.service.schema;
 
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
+import com.sqlmanager.engine.ddl.PostgreSQLDDLGenerator;
+import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.PostgreSQLMetadataExtractor;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
@@ -10,10 +13,13 @@ import com.sqlmanager.engine.metadata.model.TableMeta;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.mockito.InOrder;
+import org.mockito.Mockito;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.Arrays;
 import java.util.Collections;
@@ -23,10 +29,105 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class SchemaGovernanceServiceTest {
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void missingTableUsesActualTargetNamespaceAndPreservesPostgresPhysicalNames() throws Exception {
+        try (Connection db = DriverManager.getConnection("jdbc:h2:mem:;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE");
+             Statement sql = db.createStatement()) {
+            sql.execute("CREATE SCHEMA desired");
+            sql.execute("CREATE SCHEMA \"ACTUAL\"");
+            sql.execute("CREATE SCHEMA actual");
+            sql.execute("CREATE TABLE desired.\"ORDERS\" (\"ID\" BIGINT PRIMARY KEY)");
+            sql.execute("COMMENT ON COLUMN desired.\"ORDERS\".\"ID\" IS 'reference'");
+            DataSource ds = new DataSource();
+            ds.setDbType("POSTGRESQL");
+            ds.setDbName("not_a_schema");
+            SchemaGovernanceService service = serviceFor(ds, new SingleConnectionDataSource(db, true).getConnection());
+            SchemaGovernanceService.SchemaDiffRequest request = new SchemaGovernanceService.SchemaDiffRequest();
+            request.setSourceDatasourceId(1L);
+            request.setSourceSchema("desired");
+            request.setTargetDatasourceId(1L);
+            request.setTargetSchema("ACTUAL");
+            Map<String, Object> diff = service.diffSchemas(request);
+            String ddl = (String) diff.get("combinedDdl");
+            assertTrue(ddl.startsWith("CREATE TABLE \"ACTUAL\".\"ORDERS\""), ddl);
+            assertTrue(ddl.contains("COMMENT ON COLUMN \"ACTUAL\".\"ORDERS\".\"ID\""), ddl);
+            service.applyDdl(1L, "ACTUAL", (List<String>) diff.get("ddlStatements"), false, null, 1L);
+            sql.execute("SELECT \"ID\" FROM \"ACTUAL\".\"ORDERS\"");
+            assertEquals(Collections.emptyList(), service.diffSchemas(request).get("tables"));
+            assertEquals(1, service.generateDictionary(1L, "", "JSON").get("tableCount"));
+            assertEquals(0, service.generateDictionary(1L, "actual", "JSON").get("tableCount"));
+        }
+    }
+
+    @Test
+    void blankPostgresSchemaUsesConnectionDefaultForDictionaryAndEr() throws Exception {
+        try (Connection db = DriverManager.getConnection("jdbc:h2:mem:;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE");
+             Statement sql = db.createStatement()) {
+            sql.execute("CREATE TABLE customers (id BIGINT PRIMARY KEY)");
+            sql.execute("CREATE TABLE orders (customer_id BIGINT REFERENCES customers(id))");
+            DataSource ds = new DataSource();
+            ds.setDbType("POSTGRESQL");
+            ds.setDbName("not_a_schema");
+            SchemaGovernanceService service = serviceFor(ds, new SingleConnectionDataSource(db, true).getConnection());
+            assertEquals(2, service.generateDictionary(1L, "", "JSON").get("tableCount"));
+            assertEquals(1, service.extractErGraph(1L, "").get("relationCount"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"MYSQL,false", "POSTGRESQL,false", "POSTGRESQL,true"})
+    void neverRunsDdlWhenNamespaceSelectionIsIgnoredOrRejected(String dialect, boolean rejected) throws Exception {
+        DataSource ds = new DataSource();
+        ds.setDbType(dialect);
+        Connection db = mock(Connection.class);
+        when(db.getCatalog()).thenReturn("original");
+        when(db.getSchema()).thenReturn("original");
+        when(db.createStatement()).thenReturn(mock(Statement.class));
+        if (rejected) doThrow(new SQLException()).when(db).setSchema("selected");
+        SchemaGovernanceService service = serviceFor(ds, db);
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () ->
+                service.applyDdl(1L, "selected", Collections.singletonList("CREATE TABLE orders (id INT)"), false, null, 1L));
+        assertEquals("DDL_NAMESPACE_UNAVAILABLE", error.getMessage());
+        verify(db, never()).createStatement();
+    }
+
+    @Test
+    void mysqlSelectsAndChecksTheCatalogBeforeRunningDdl() throws Exception {
+        DataSource ds = new DataSource();
+        ds.setDbType("MYSQL");
+        Connection db = mock(Connection.class);
+        when(db.getCatalog()).thenReturn("selected");
+        Statement sql = mock(Statement.class);
+        when(db.createStatement()).thenReturn(sql);
+        String ddl = "CREATE TABLE orders (id INT)";
+        serviceFor(ds, db).applyDdl(1L, "selected", Collections.singletonList(ddl), false, null, 1L);
+        InOrder sequence = Mockito.inOrder(db, sql);
+        sequence.verify(db).setCatalog("selected");
+        sequence.verify(db).getCatalog();
+        sequence.verify(sql).execute(ddl);
+    }
+
+    private SchemaGovernanceService serviceFor(DataSource ds, Connection connection) throws Exception {
+        DataSourceMapper mapper = mock(DataSourceMapper.class);
+        when(mapper.selectById(1L)).thenReturn(ds);
+        JdbcConnectionFactory connections = mock(JdbcConnectionFactory.class);
+        when(connections.getConnection(ds)).thenReturn(connection);
+        MetadataExtractorFactory metadata = mock(MetadataExtractorFactory.class);
+        when(metadata.getExtractor("POSTGRESQL")).thenReturn(new PostgreSQLMetadataExtractor());
+        when(metadata.getExtractor("MYSQL")).thenReturn(mock(MetadataExtractor.class));
+        DDLGeneratorFactory generators = mock(DDLGeneratorFactory.class);
+        when(generators.getGenerator("POSTGRESQL")).thenReturn(new PostgreSQLDDLGenerator());
+        return new SchemaGovernanceService(mapper, connections, metadata, generators);
+    }
 
     @Test
     void computesTableAndColumnDiffAndIncrementalDdl() {
@@ -152,6 +253,19 @@ class SchemaGovernanceServiceTest {
                 "ALTER TABLE orders ALTER COLUMN qty TYPE timestamp(6)",
                 "ALTER TABLE orders ADD COLUMN eta time(2)",
                 "ALTER TABLE orders ALTER COLUMN qty TYPE numeric(10,3)")).get("destructive"));
+    }
+
+    @Test
+    void ddlReviewSkipsLeadingCommentsButRejectsEmptyAndNestedPlaceholders() {
+        SchemaGovernanceService service = new SchemaGovernanceService(null, null, null, null);
+        for (String commentOnly : Arrays.asList("-- review\r\n; /* only */", "/* outer /* inner */ still comment */",
+                " # review", "/* unfinished", " ; ; ")) {
+            Map<String, Object> dry = service.dryRunDdl(1L, "public", Collections.singletonList(commentOnly));
+            assertEquals(true, dry.get("reviewRequired"), commentOnly);
+            assertTrue(dry.get("warnings").toString().contains("DDL_REVIEW_REQUIRED"));
+        }
+        String sql = "/* review */ -- approved\r\nCOMMENT ON TABLE t IS '-- keep this; /*and this*/'";
+        assertTrue(!service.dryRunDdl(1L, "public", Collections.singletonList(sql)).containsKey("reviewRequired"));
     }
 
     @Test

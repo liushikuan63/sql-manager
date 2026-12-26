@@ -98,6 +98,11 @@ public final class EtlGraphContract {
         // Query is a distinct source, never an optional predicate on a TABLE or a DAG node.
         for (JsonNode node : definition.path("nodes")) {
             JsonNode config = node.path("config");
+            if ("HTTP_SOURCE".equals(node.path("kind").asText()) && EtlFileSchema.hasHttpV2Options(config)
+                    && (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) != EtlChainContract.PROTOCOL_VERSION
+                    || !EtlDagContract.applies(definition) || EtlRejectSnapshotContract.applies(definition))) {
+                throw invalid("ETL_UNKNOWN_FIELD");
+            }
             if (!"JDBC_SOURCE".equals(node.path("kind").asText()) || !config.has("sourceMode")) continue;
             if (integer(definition, "protocolVersion", 1, Integer.MAX_VALUE) != EtlChainContract.PROTOCOL_VERSION
                     || EtlDagContract.applies(definition) || EtlRejectSnapshotContract.applies(definition)) {

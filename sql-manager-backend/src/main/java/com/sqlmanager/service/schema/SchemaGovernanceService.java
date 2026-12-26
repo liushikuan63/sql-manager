@@ -1,9 +1,12 @@
 package com.sqlmanager.service.schema;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sqlmanager.common.dialect.DatabaseDialectFamily;
+import com.sqlmanager.common.dialect.DatabaseProductRegistry;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
 import com.sqlmanager.engine.ddl.DDLGenerator;
 import com.sqlmanager.engine.ddl.DDLGeneratorFactory;
+import com.sqlmanager.engine.ddl.PostgreSQLDDLGenerator;
 import com.sqlmanager.engine.metadata.MetadataExtractor;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
@@ -29,11 +32,13 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
@@ -129,18 +134,25 @@ public class SchemaGovernanceService {
         DataSource srcDs = requireDataSource(req.getSourceDatasourceId());
         DataSource dstDs = requireDataSource(req.getTargetDatasourceId());
 
-        List<TableMeta> srcTables = loadFullTables(srcDs, req.getSourceSchema());
+        List<TableMeta> srcTables;
+        String sourceSchema;
+        try (Connection source = connectionFactory.getConnection(srcDs)) {
+            sourceSchema = effectiveNamespace(source, srcDs, req.getSourceSchema());
+            srcTables = loadFullTables(source, srcDs, sourceSchema);
+        }
         DDLGenerator generator = safeGenerator(dstDs.getDbType());
         Map<String, Object> diff;
+        String targetSchema;
         try (Connection target = connectionFactory.getConnection(dstDs)) {
-            List<TableMeta> dstTables = loadFullTables(target, dstDs, req.getTargetSchema());
+            targetSchema = effectiveNamespace(target, dstDs, req.getTargetSchema());
+            List<TableMeta> dstTables = loadFullTables(target, dstDs, targetSchema);
             diff = computeSchemaDiff(srcTables, dstTables, dstDs.getDbType(), generator, target,
-                    isPostgres(srcDs.getDbType()));
+                    isPostgres(srcDs.getDbType()), targetSchema);
         }
         diff.put("sourceDatasourceName", srcDs.getName());
         diff.put("targetDatasourceName", dstDs.getName());
-        diff.put("sourceSchema", req.getSourceSchema());
-        diff.put("targetSchema", req.getTargetSchema());
+        diff.put("sourceSchema", sourceSchema);
+        diff.put("targetSchema", targetSchema);
         return diff;
     }
 
@@ -149,12 +161,12 @@ public class SchemaGovernanceService {
      */
     public Map<String, Object> computeSchemaDiff(List<TableMeta> srcTables, List<TableMeta> dstTables,
                                                  String targetDbType, DDLGenerator generator) {
-        return computeSchemaDiff(srcTables, dstTables, targetDbType, generator, null, isPostgres(targetDbType));
+        return computeSchemaDiff(srcTables, dstTables, targetDbType, generator, null, isPostgres(targetDbType), null);
     }
 
     private Map<String, Object> computeSchemaDiff(List<TableMeta> srcTables, List<TableMeta> dstTables,
                                                    String targetDbType, DDLGenerator generator, Connection target,
-                                                   boolean postgresSource) {
+                                                   boolean postgresSource, String targetSchema) {
         boolean blocked = false;
         boolean isPg = isPostgres(targetDbType);
         Map<String, TableMeta> srcMap = indexTables(srcTables, isPg);
@@ -172,9 +184,7 @@ public class SchemaGovernanceService {
             TableMeta dst = dstMap.get(key);
             if (dst == null) {
                 addedCount++;
-                String createDdl = generator != null
-                        ? generator.generateCreateTable(src)
-                        : buildFallbackCreateTable(src);
+                String createDdl = createTargetTable(src, targetSchema, generator);
                 ddlStatements.add(createDdl);
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("tableName", src.getTableName());
@@ -226,14 +236,22 @@ public class SchemaGovernanceService {
         result.put("droppedTableCount", droppedCount);
         result.put("modifiedTableCount", modifiedCount);
         result.put("tables", tableDiffs);
-        result.put("ddlStatements", ddlStatements);
+        // Keep review suggestions in the preview only. The UI sends ddlStatements to apply.
         result.put("combinedDdl", String.join("\n\n", ddlStatements));
+        int previewCount = ddlStatements.size();
+        ddlStatements.removeIf(sql -> sql.startsWith("-- REVIEW BEFORE EXECUTE:") || !hasSqlToken(sql));
+        result.put("reviewOnlyCount", previewCount - ddlStatements.size());
+        result.put("ddlStatements", ddlStatements);
         return result;
     }
 
     public Map<String, Object> generateDictionary(Long datasourceId, String schemaName, String format) throws Exception {
         DataSource ds = requireDataSource(datasourceId);
-        List<TableMeta> tables = loadFullTables(ds, schemaName);
+        List<TableMeta> tables;
+        try (Connection conn = connectionFactory.getConnection(ds)) {
+            schemaName = effectiveNamespace(conn, ds, schemaName);
+            tables = loadFullTables(conn, ds, schemaName);
+        }
         String fmt = format == null ? "JSON" : format.trim().toUpperCase(Locale.ROOT);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("datasourceId", ds.getId());
@@ -294,23 +312,37 @@ public class SchemaGovernanceService {
 
     public Map<String, Object> extractErGraph(Long datasourceId, String schemaName) throws Exception {
         DataSource ds = requireDataSource(datasourceId);
-        List<TableMeta> tables = loadFullTables(ds, schemaName);
+        List<TableMeta> tables;
         List<ForeignKeyEdge> fks = new ArrayList<>();
+        int omitted = 0;
         try (Connection conn = connectionFactory.getConnection(ds)) {
+            schemaName = effectiveNamespace(conn, ds, schemaName);
+            tables = loadFullTables(conn, ds, schemaName);
             DatabaseMetaData meta = conn.getMetaData();
-            String catalog = conn.getCatalog();
+            boolean useCatalog = usesCatalog(ds);
+            String catalog = useCatalog ? schemaName : conn.getCatalog();
+            String schema = useCatalog ? null : schemaName;
+            Set<String> localTables = new HashSet<>();
+            for (TableMeta t : tables) localTables.add(t.getTableName());
             for (TableMeta t : tables) {
-                try (ResultSet rs = meta.getImportedKeys(catalog, schemaName, t.getTableName())) {
+                try (ResultSet rs = meta.getImportedKeys(catalog, schema, t.getTableName())) {
                     while (rs.next()) {
+                        // ER nodes are keyed by table name within this one schema. A foreign
+                        // parent with the same table name must never resolve to a local node.
                         String fkName = rs.getString("FK_NAME");
                         String fkCol = rs.getString("FKCOLUMN_NAME");
                         String pkTable = rs.getString("PKTABLE_NAME");
                         String pkCol = rs.getString("PKCOLUMN_NAME");
-                        if (pkTable != null && fkCol != null) {
-                            fks.add(new ForeignKeyEdge(
-                                    fkName == null ? t.getTableName() + "_" + fkCol : fkName,
-                                    t.getTableName(), fkCol, pkTable, pkCol));
+                        if (!localTables.contains(pkTable) || fkCol == null || pkCol == null
+                                || !t.getTableName().equals(rs.getString("FKTABLE_NAME"))
+                                || !matchesNamespace(catalog, schema, rs.getString("PKTABLE_CAT"), rs.getString("PKTABLE_SCHEM"))
+                                || !matchesNamespace(catalog, schema, rs.getString("FKTABLE_CAT"), rs.getString("FKTABLE_SCHEM"))) {
+                            omitted++;
+                            continue;
                         }
+                        fks.add(new ForeignKeyEdge(
+                                fkName == null ? t.getTableName() + "_" + fkCol : fkName,
+                                t.getTableName(), fkCol, pkTable, pkCol));
                     }
                 } catch (Exception ignored) {
                     // Some drivers/tables do not expose imported keys
@@ -318,6 +350,7 @@ public class SchemaGovernanceService {
             }
         }
         Map<String, Object> graph = buildErGraph(tables, fks);
+        graph.put("omittedRelationCount", omitted);
         graph.put("datasourceId", ds.getId());
         graph.put("datasourceName", ds.getName());
         graph.put("schemaName", schemaName);
@@ -396,7 +429,8 @@ public class SchemaGovernanceService {
                 ch.put("changeType", "ADDED");
                 ch.put("afterType", sType);
                 colChanges.add(ch);
-                alterDdls.add("ALTER TABLE " + qTable + " ADD COLUMN " + quote(generator, sc.getColumnName())
+                String name = isPg ? quoteActual(sc.getColumnName(), "POSTGRESQL") : quote(generator, sc.getColumnName());
+                alterDdls.add("ALTER TABLE " + qTable + " ADD COLUMN " + name
                         + " " + sType + (sc.isNullable() ? "" : " NOT NULL") + ";");
             } else {
                 String dType = diffColumnType(dc, pgTemporal);
@@ -475,16 +509,49 @@ public class SchemaGovernanceService {
         }
     }
 
-    private List<TableMeta> loadFullTables(DataSource ds, String schemaName) throws Exception {
-        try (Connection conn = connectionFactory.getConnection(ds)) {
-            return loadFullTables(conn, ds, schemaName);
+    private static boolean matchesNamespace(String catalog, String schema, String reportedCatalog, String reportedSchema) {
+        if (schema == null) {
+            // MySQL drivers can report a database as a catalog or as a schema.
+            String database = reportedCatalog == null || reportedCatalog.isEmpty() ? reportedSchema : reportedCatalog;
+            return catalog != null && catalog.equals(database);
         }
+        return schema.equals(reportedSchema) && (catalog == null || reportedCatalog == null
+                || reportedCatalog.isEmpty() || catalog.equals(reportedCatalog));
     }
 
-    private List<TableMeta> loadFullTables(Connection conn, DataSource ds, String schemaName) throws Exception {
+    private static boolean usesCatalog(DataSource ds) {
+        return DatabaseProductRegistry.familyOf(ds.getDbType()) == DatabaseDialectFamily.MYSQL
+                || "MARIADB".equalsIgnoreCase(ds.getDbType());
+    }
+
+    /** PostgreSQL 的库名不是默认 schema。让采集、预览与应用都使用同一物理命名空间。 */
+    private static String effectiveNamespace(Connection conn, DataSource ds, String requested) throws SQLException {
+        if (requested != null && !requested.trim().isEmpty()) return requested.trim();
+        String name;
+        if (usesCatalog(ds)) name = conn.getCatalog();
+        else if (isPostgres(ds.getDbType())) name = conn.getSchema();
+        else return ds.getDbName();
+        if (name == null || name.isEmpty()) throw new IllegalArgumentException("DDL_NAMESPACE_UNAVAILABLE");
+        return name;
+    }
+
+    private static void selectDdlNamespace(Connection conn, DataSource ds, String name) {
+        if (name.isEmpty()) return;
+        boolean catalog = usesCatalog(ds);
+        try {
+            if (catalog) conn.setCatalog(name);
+            else conn.setSchema(name);
+            // 部分驱动忽略切换请求。执行前回读，防止在连接默认库上执行未限定名的 DDL。
+            if (name.equals(catalog ? conn.getCatalog() : conn.getSchema())) return;
+        } catch (SQLException | UnsupportedOperationException | AbstractMethodError ignored) {
+            // 与静默忽略选择使用同一错误码，不回传驱动内部信息。
+        }
+        throw new IllegalArgumentException("DDL_NAMESPACE_UNAVAILABLE");
+    }
+
+    private List<TableMeta> loadFullTables(Connection conn, DataSource ds, String effectiveSchema) throws Exception {
         MetadataExtractor extractor = metadataExtractorFactory.getExtractor(ds.getDbType());
         List<TableMeta> result = new ArrayList<>();
-        String effectiveSchema = (schemaName == null || schemaName.trim().isEmpty()) ? ds.getDbName() : schemaName.trim();
         List<TableMeta> summaries = extractor.extractTables(conn, effectiveSchema);
         for (TableMeta t : summaries) {
             TableMeta full = extractor.extractFullTable(conn, effectiveSchema, t.getTableName());
@@ -541,6 +608,10 @@ public class SchemaGovernanceService {
         String normalizedSchema = schemaName == null ? "" : schemaName.trim();
         DataSource targetDs = requireDataSource(datasourceId);
         Map<String, Object> inspection = inspectDdlStatements(statements, isPostgres(targetDs.getDbType()));
+        // Validate the entire batch before consuming a token, persisting a baseline or running any SQL.
+        if (Boolean.TRUE.equals(inspection.get("reviewRequired"))) {
+            throw new IllegalArgumentException("DDL_REVIEW_REQUIRED");
+        }
         boolean destructive = Boolean.TRUE.equals(inspection.get("destructive"));
         if (destructive && !confirmDestructive) {
             throw new IllegalArgumentException("DESTRUCTIVE_DDL_CONFIRM_REQUIRED");
@@ -564,31 +635,18 @@ public class SchemaGovernanceService {
             pendingTokens.remove(confirmToken.trim());
         }
 
-        // 1. Capture pre-execution schema baseline snapshot
-        List<TableMeta> preSnapshot;
-        try {
-            preSnapshot = loadFullTables(targetDs, normalizedSchema);
-        } catch (Exception ex) {
-            log.warn("Pre-DDL metadata snapshot fell back to empty table list: {}", ex.getClass().getSimpleName());
-            preSnapshot = Collections.emptyList();
-        }
         String baselineId = UUID.randomUUID().toString();
-        String snapshotJson = JSON.writeValueAsString(preSnapshot);
-        String ddlJoined = String.join(";\n", statements);
-        persistBaseline(baselineId, datasourceId, normalizedSchema, snapshotJson, ddlJoined,
-                operatorId == null ? 0L : operatorId);
-
-        // 2. Execute DDL statements on real target JDBC connection
         int executedCount = 0;
         List<String> executedStatements = new ArrayList<>();
         try (Connection conn = connectionFactory.getConnection(targetDs)) {
-            if (!normalizedSchema.isEmpty()) {
-                try {
-                    conn.setSchema(normalizedSchema);
-                } catch (Exception ignored) {
-                    // Some JDBC drivers do not support setSchema
-                }
-            }
+            selectDdlNamespace(conn, targetDs, normalizedSchema);
+            // 先核对目标，再用同一连接取基线与执行，避免把切换失败的 SQL 归入目标库历史。
+            String namespace = effectiveNamespace(conn, targetDs, normalizedSchema);
+            List<TableMeta> preSnapshot = metadataExtractorFactory == null ? Collections.emptyList()
+                    : loadFullTables(conn, targetDs, namespace);
+            persistBaseline(baselineId, datasourceId, namespace == null ? "" : namespace,
+                    JSON.writeValueAsString(preSnapshot), String.join(";\n", statements),
+                    operatorId == null ? 0L : operatorId);
             for (int i = 0; i < statements.size(); i++) {
                 String sql = statements.get(i);
                 try (Statement stmt = conn.createStatement()) {
@@ -682,11 +740,36 @@ public class SchemaGovernanceService {
         return inspectDdlStatements(statements, true);
     }
 
+    // Stop at the first SQL token. Comments and semicolons alone cannot execute DDL.
+    private static boolean hasSqlToken(String sql) {
+        if (sql == null) return false;
+        int depth = 0;
+        for (int i = 0; i < sql.length(); i++) {
+            char ch = sql.charAt(i);
+            if (sql.startsWith("/*", i)) {
+                depth++;
+                i++;
+            } else if (depth > 0) {
+                if (sql.startsWith("*/", i)) {
+                    depth--;
+                    i++;
+                }
+            } else if (sql.startsWith("--", i) || ch == '#') {
+                while (i < sql.length() && sql.charAt(i) != '\n' && sql.charAt(i) != '\r') i++;
+            } else if (!Character.isWhitespace(ch) && ch != ';') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static Map<String, Object> inspectDdlStatements(List<String> statements, boolean postgres) {
         List<String> warnings = new ArrayList<>();
         boolean temporalReview = false;
         boolean otherDestructive = false;
+        boolean reviewRequired = false;
         for (String sql : statements) {
+            if (!hasSqlToken(sql)) reviewRequired = true;
             String normalized = sql == null ? "" : sql.replaceAll("\\s+", " ").trim();
             String upper = normalized.toUpperCase(Locale.ROOT);
             if (upper.contains("ALTER COLUMN ") && upper.contains("SET NOT NULL")) {
@@ -706,6 +789,10 @@ public class SchemaGovernanceService {
         }
         Map<String, Object> map = new LinkedHashMap<>();
         map.put("statementCount", statements.size());
+        if (reviewRequired) {
+            map.put("reviewRequired", true);
+            warnings.add("DDL_REVIEW_REQUIRED");
+        }
         map.put("destructive", temporalReview || otherDestructive);
         if (temporalReview) {
             map.put("temporalPrecisionReview", true);
@@ -861,13 +948,22 @@ public class SchemaGovernanceService {
         return base;
     }
 
-    private static String buildFallbackCreateTable(TableMeta t) {
+    private static String createTargetTable(TableMeta source, String targetSchema, DDLGenerator generator) {
+        // 源元数据可能被复用。目标库为空时也必须按用户选定的命名空间创建，不能从源表推断。
+        if (generator instanceof PostgreSQLDDLGenerator) {
+            return ((PostgreSQLDDLGenerator) generator).generatePhysicalCreateTable(source, targetSchema);
+        }
+        TableMeta t = TableMeta.builder().schemaName(targetSchema).tableName(source.getTableName())
+                .comment(source.getComment()).columns(source.getColumns()).primaryKey(source.getPrimaryKey())
+                .indexes(source.getIndexes()).constraints(source.getConstraints()).estimatedRowCount(source.getEstimatedRowCount())
+                .build();
+        if (generator != null) return generator.generateCreateTable(t);
         StringBuilder sb = new StringBuilder();
-        sb.append("CREATE TABLE \"").append(t.getTableName()).append("\" (\n");
+        sb.append("CREATE TABLE ").append(quoteActualTable(targetSchema, t.getTableName(), "POSTGRESQL")).append(" (\n");
         if (t.getColumns() != null) {
             for (int i = 0; i < t.getColumns().size(); i++) {
                 ColumnMeta c = t.getColumns().get(i);
-                sb.append("  \"").append(c.getColumnName()).append("\" ").append(formatColType(c));
+                sb.append("  ").append(quoteActual(c.getColumnName(), "POSTGRESQL")).append(" ").append(formatColType(c));
                 if (!c.isNullable()) sb.append(" NOT NULL");
                 if (i < t.getColumns().size() - 1) sb.append(",");
                 sb.append("\n");

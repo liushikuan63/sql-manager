@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sqlmanager.common.result.Result;
 import com.sqlmanager.common.security.JdbcConnectionFactory;
+import com.sqlmanager.common.util.SqlDialectUtil;
 import com.sqlmanager.engine.metadata.MetadataExtractorFactory;
 import com.sqlmanager.engine.metadata.model.ColumnMeta;
 import com.sqlmanager.engine.metadata.model.TableMeta;
@@ -26,6 +27,7 @@ import java.sql.Types;
 import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.*;
+import java.util.function.LongSupplier;
 
 /** Single-instance, bounded validation jobs. The report row is the durable job record.
  * JSON equality in every update is a portable CAS: cancellation cannot be overwritten by a stale worker.
@@ -57,6 +59,7 @@ public class ValidationJobService {
     private ThreadPoolExecutor workers;
     private ThreadPoolExecutor cancellations;
     private ScheduledExecutorService deadlineScanner;
+    private LongSupplier nanoTime = System::nanoTime;
     private volatile boolean accepting;
 
     @EventListener(ApplicationReadyEvent.class)
@@ -150,7 +153,7 @@ public class ValidationJobService {
         try { record.setDiffDetail(writeEnvelope(envelope)); }
         catch (ValidationScopeException oversized) { return failure(422, oversized.getMessageKey(), null); }
         Job job = new Job(record, envelope, snapshot, source, target, predicate, request,
-                new ValidationControl(jobTimeoutMs, queryTimeoutSeconds));
+                new ValidationControl(jobTimeoutMs, queryTimeoutSeconds, nanoTime));
         Job existing = byTask.putIfAbsent(taskId, job);
         if (existing != null) return failure(409, "validation.alreadyRunning", view(existing.record));
         try {
@@ -258,21 +261,22 @@ public class ValidationJobService {
         TableMeta source = metadata.getExtractor(job.source.getDbType()).extractFullTable(
                 context.getSourceConnection(), job.task.getSrcSchema(), job.task.getSrcTable());
         TableMeta target = metadata.getExtractor(job.target.getDbType()).extractFullTable(
-                context.getTargetConnection(), job.task.getDestSchema(), job.task.getDestTable());
+                context.getTargetConnection(), writeTargetName(job.target, job.task.getDestSchema()),
+                writeTargetName(job.target, job.task.getDestTable()));
         if (source == null || source.getPrimaryKey() == null || source.getPrimaryKey().getColumnNames().size() != 1
                 || target == null || target.getPrimaryKey() == null || target.getPrimaryKey().getColumnNames().size() != 1
                 || !source.getPrimaryKey().getColumnNames().get(0).equalsIgnoreCase(target.getPrimaryKey().getColumnNames().get(0))) {
             throw new ValidationScopeException("validation.unsupportedPrimaryKey");
         }
         context.setPrimaryKeyColumns(new ArrayList<>(source.getPrimaryKey().getColumnNames()));
+        // Bind both strategies to the exact objects whose keys the metadata extractors resolved.
+        // A case variant of the source key can be an unrelated column on the target.
+        if (source.getSchemaName() != null) context.setSrcSchema(source.getSchemaName());
+        if (target.getSchemaName() != null) context.setDestSchema(target.getSchemaName());
+        if (source.getTableName() != null) context.setSrcTable(source.getTableName());
+        if (target.getTableName() != null) context.setDestTable(target.getTableName());
+        context.setDestPrimaryKeyColumn(target.getPrimaryKey().getColumnNames().get(0));
         if (job.request.checkType == 3) {
-            // Metadata may have resolved an omitted schema, and the two physical key names
-            // need not have identical case. Never infer the target key from the source spelling.
-            if (source.getSchemaName() != null) context.setSrcSchema(source.getSchemaName());
-            if (target.getSchemaName() != null) context.setDestSchema(target.getSchemaName());
-            if (source.getTableName() != null) context.setSrcTable(source.getTableName());
-            if (target.getTableName() != null) context.setDestTable(target.getTableName());
-            context.setDestPrimaryKeyColumn(target.getPrimaryKey().getColumnNames().get(0));
             if (source.getColumns() == null || target.getColumns() == null) throw new ValidationScopeException("validation.unsupportedColumns");
             int[] indexes = SamplingValidator.targetColumnIndexes(context,
                     source.getColumns().stream().map(ColumnMeta::getColumnName).toArray(String[]::new),
@@ -458,12 +462,28 @@ public class ValidationJobService {
         return view;
     }
 
+    static String writeTargetName(DataSource target, String name) {
+        // 与 BatchWriter 共用方言规则，包括 KINGBASE 保留大小写的例外。
+        String quoted = SqlDialectUtil.quoteIdentifier(name, target.getDbType());
+        if (quoted == null || quoted.isEmpty()) return quoted;
+        String physical = quoted.substring(1, quoted.length() - 1);
+        return quoted.charAt(0) == '[' ? physical.replace("]]", "]") : physical;
+    }
+
     private ValidationEnvelope envelope(MigrationTask task, DataSource source, DataSource target, Request request) {
         ValidationEnvelope envelope = new ValidationEnvelope(); envelope.setStatus("QUEUED");
         Map<String, Object> src = endpoint(source, task.getSrcSchema(), task.getSrcTable());
         src.put("whereCondition", task.getWhereCondition()); src.put("timeField", task.getTimeField());
         src.put("timeStart", task.getTimeStart()); src.put("timeEnd", task.getTimeEnd());
-        Map<String, Object> dest = endpoint(target, task.getDestSchema(), task.getDestTable()); dest.put("mode", "FULL_TARGET_TABLE");
+        // 所有策略绑定 BatchWriter 的实际目标。原始配置仍用于检测排队期间的任务变更。
+        String schema = writeTargetName(target, task.getDestSchema());
+        String table = writeTargetName(target, task.getDestTable());
+        Map<String, Object> dest = endpoint(target, schema, table);
+        if (!Objects.equals(schema, task.getDestSchema()) || !Objects.equals(table, task.getDestTable())) {
+            dest.put("configuredSchema", task.getDestSchema());
+            dest.put("configuredTable", task.getDestTable());
+        }
+        dest.put("mode", "FULL_TARGET_TABLE");
         envelope.getScope().put("source", src); envelope.getScope().put("target", dest);
         envelope.getScope().put("consistency", "LIVE_READS_NO_SHARED_SNAPSHOT");
         envelope.getScope().put("dedicatedTargetAssumption", true);

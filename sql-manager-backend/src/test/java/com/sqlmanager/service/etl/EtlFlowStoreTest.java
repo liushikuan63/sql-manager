@@ -301,6 +301,22 @@ class EtlFlowStoreTest {
     }
 
     @Test
+    void httpDraftValidatesEmbeddedJsonAndOAuthEndpointBeforePersistence() {
+        ObjectNode draft = httpGraph("https://etl.example.com/data");
+        ObjectNode config = (ObjectNode) draft.at("/nodes/0/config");
+        config.put("method", "POST").put("requestBody", "{\"filter\":{\"access_token\":null}}");
+        assertCode("ETL_UNSAFE_JSON", 400, () -> store.create(7L, "bad-body", "Unsafe", "", draft));
+        config.put("requestBody", "{\"limit\":0}").put("oauthTokenUrl", "http://127.0.0.1/token");
+        assertCode("ETL_UNSAFE_JSON", 400, () -> store.create(7L, "bad-auth", "Unsafe", "", draft));
+        assertEquals(0, count("t_etl_request"));
+        assertEquals(0, count("t_etl_flow"));
+
+        config.put("oauthTokenUrl", "https://etl.example.com/oauth");
+        store.create(7L, "safe-body", "Safe", "", draft);
+        assertEquals(1, count("t_etl_flow"));
+    }
+
+    @Test
     void httpUrlValuesStillRejectCredentialsPrivateAddressesAndNonStrings() {
         for (String url : Arrays.asList("https://user:must-not-persist@etl.example.com/data", "http://127.0.0.1/data",
                 "jdbc:postgresql://etl.example.com/db", "https://etl.example.com/data?token=must-not-persist",
@@ -1098,6 +1114,54 @@ class EtlFlowStoreTest {
         assertCode("ETL_IDEMPOTENCY_CONFLICT", 409, () -> store.cloneFlow(8L, original, 2L, "Changed", "copy-key"));
         assertEquals(2, count("t_etl_flow"));
         assertEquals(0, count("t_etl_run"));
+    }
+
+    @Test
+    void oldCursorCanBeRestoredForRepairButCannotRunOrBeRepublishedUnchanged() throws Exception {
+        ObjectNode valid = EtlHttpSourceV2BindingTest.cursorSnapshot();
+        String flow = id(store.create(7L, "cursor", "Cursor", "", valid.get("definition")));
+        String version = id(store.publish(7L, flow, 1L, "publish", draft -> valid));
+        ObjectNode legacy = installLegacyCursor(version, valid);
+        assertJsonEquals(legacy, store.getVersion(flow, version).get("snapshot"));
+        assertCode("ETL_SNAPSHOT_CORRUPT", 503, () -> store.createRun(7L, flow, version, "run", () -> { }));
+        Map<String, Object> restored = store.restoreVersion(7L, flow, version, 1L, "restore");
+        assertJsonEquals(legacy.get("definition"), restored.get("definition"));
+        assertCode("ETL_INVALID_SNAPSHOT", 422, () -> store.publish(7L, flow, 2L, "invalid", draft -> legacy));
+        store.updateDraft(7L, flow, 2L, "Cursor", "", valid.get("definition"));
+        assertEquals(2L, number(store.publish(7L, flow, 3L, "fixed", draft -> valid), "versionNo"));
+        assertJsonEquals(legacy, store.getVersion(flow, version).get("snapshot"));
+        assertEquals(0, count("t_etl_run"));
+    }
+
+    @Test
+    void historicalCursorLineageChecksTheOriginalVersionAndRunIdentity() throws Exception {
+        ObjectNode valid = EtlHttpSourceV2BindingTest.cursorSnapshot();
+        String flow = id(store.create(7L, "cursor", "Cursor", "", valid.get("definition")));
+        String version = id(store.publish(7L, flow, 1L, "publish", draft -> valid));
+        String run = id(store.createRun(7L, flow, version, "run", () -> { }));
+        installLegacyCursor(version, valid);
+        String hash = (String) store.getVersion(flow, version).get("snapshotHash");
+        EtlLineageStore.Query query = EtlLineageStore.Query.parse("", "down", 1, 50);
+        // A run still bound to the newer definition must not see another snapshot's lineage.
+        assertCode("ETL_SNAPSHOT_CORRUPT", 503, () -> store.runLineage(run, query));
+        assertEquals(1, jdbc.update("UPDATE t_etl_run SET snapshot_hash=? WHERE id=?", hash, run));
+        assertAll(
+                () -> assertEquals(hash, store.flowLineage(flow, version, query).get("snapshotHash")),
+                () -> assertEquals(hash, store.flowLineage(flow, null, query).get("snapshotHash")),
+                () -> assertEquals(hash, store.runLineage(run, query).get("snapshotHash")));
+        assertEquals(false, store.runLineage(run, query).get("committed"));
+    }
+
+    private ObjectNode installLegacyCursor(String version, ObjectNode valid) throws Exception {
+        ObjectNode legacy = valid.deepCopy();
+        ((ObjectNode) legacy.at("/definition/nodes/0/config")).put("recordsPath", "$");
+        ((ObjectNode) legacy.at("/plan/sources/0")).put("recordsPath", "$");
+        String encoded = json.writeValueAsString(legacy);
+        String hash = EtlJdbcCompiler.hash(encoded);
+        assertEquals(1, jdbc.update("UPDATE t_etl_flow_version SET snapshot_json=?,snapshot_hash=? WHERE id=?",
+                encoded, hash, version));
+        assertTrue(jdbc.update("UPDATE t_etl_lineage_edge SET snapshot_hash=? WHERE version_id=?", hash, version) > 0);
+        return legacy;
     }
 
     @Test

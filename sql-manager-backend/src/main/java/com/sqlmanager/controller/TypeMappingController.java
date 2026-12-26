@@ -7,13 +7,19 @@ import com.sqlmanager.engine.typemapping.TypeMappingEngine;
 import com.sqlmanager.engine.typemapping.TypeRuleSnapshot;
 import com.sqlmanager.entity.TypeMapping;
 import com.sqlmanager.mapper.TypeMappingMapper;
+import com.sqlmanager.service.audit.OperationEventService;
 import io.swagger.annotations.Api;
 import io.swagger.annotations.ApiOperation;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.transaction.annotation.Isolation;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -36,6 +42,9 @@ public class TypeMappingController {
 
     @Autowired
     private TypeMappingEngine typeMappingEngine;
+
+    @Autowired
+    private OperationEventService audit;
 
     @ApiOperation("分页查询映射规则")
     @GetMapping
@@ -115,7 +124,8 @@ public class TypeMappingController {
 
     @ApiOperation("新增自定义映射规则")
     @PostMapping
-    public Result<?> create(@RequestBody TypeMapping mapping) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result<?> create(@RequestBody TypeMapping mapping, @RequestAttribute("userId") Long actorId) {
         ValidationError validationError = validateAndNormalize(mapping);
         if (validationError != null) {
             return Result.localizedFail(400, validationError.fallbackMessage, validationError.messageKey);
@@ -124,14 +134,18 @@ public class TypeMappingController {
         if (mapping.getPriority() == null) {
             mapping.setPriority(DEFAULT_CUSTOM_PRIORITY);
         }
-        typeMappingMapper.insert(mapping);
-        typeMappingEngine.reloadRules();
+        if (typeMappingMapper.insert(mapping) != 1) {
+            throw new IllegalStateException("Type mapping insert failed");
+        }
+        auditAndRefresh(actorId, "TYPE_MAPPING_CREATE", mapping.getId());
         return Result.success();
     }
 
     @ApiOperation("更新映射规则")
     @PutMapping("/{id}")
-    public Result<?> update(@PathVariable Long id, @RequestBody TypeMapping mapping) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result<?> update(@PathVariable Long id, @RequestBody TypeMapping mapping,
+                            @RequestAttribute("userId") Long actorId) {
         // 系统内置规则不可修改
         TypeMapping existing = typeMappingMapper.selectById(id);
         if (existing == null) {
@@ -146,14 +160,17 @@ public class TypeMappingController {
         }
         mapping.setIsSystem(0);
         mapping.setId(id);
-        typeMappingMapper.updateById(mapping);
-        typeMappingEngine.reloadRules();
+        if (typeMappingMapper.updateById(mapping) != 1) {
+            return Result.localizedFail(404, "映射规则不存在", "error.typeMapping.ruleNotFound");
+        }
+        auditAndRefresh(actorId, "TYPE_MAPPING_UPDATE", id);
         return Result.success();
     }
 
     @ApiOperation("删除映射规则")
     @DeleteMapping("/{id}")
-    public Result<?> delete(@PathVariable Long id) {
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public Result<?> delete(@PathVariable Long id, @RequestAttribute("userId") Long actorId) {
         TypeMapping existing = typeMappingMapper.selectById(id);
         if (existing == null) {
             return Result.localizedFail(404, "映射规则不存在", "error.typeMapping.ruleNotFound");
@@ -161,9 +178,22 @@ public class TypeMappingController {
         if (Integer.valueOf(1).equals(existing.getIsSystem())) {
             return Result.localizedFail(403, "系统内置规则不可删除", "error.typeMapping.systemProtected");
         }
-        typeMappingMapper.deleteById(id);
-        typeMappingEngine.reloadRules();
+        if (typeMappingMapper.deleteById(id) != 1) {
+            return Result.localizedFail(404, "映射规则不存在", "error.typeMapping.ruleNotFound");
+        }
+        auditAndRefresh(actorId, "TYPE_MAPPING_DELETE", id);
         return Result.success();
+    }
+
+    private void auditAndRefresh(Long actorId, String action, Long id) {
+        audit.append(actorId, action, "TYPE_MAPPING", id.toString(), Collections.emptyMap());
+        // 规则快照在所有线程间共享，只有业务和审计都提交后才可对迁移可见。
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                typeMappingEngine.reloadRules();
+            }
+        });
     }
 
     private boolean isComplete(TypeMapping mapping) {

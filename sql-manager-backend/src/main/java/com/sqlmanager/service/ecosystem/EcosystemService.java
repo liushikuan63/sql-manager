@@ -105,16 +105,17 @@ public class EcosystemService {
     }
 
     public Map<String, Object> getCapabilities() {
+        // Report the published DAG contract. The worker also has standalone connector helpers.
         Map<String, Object> caps = new LinkedHashMap<String, Object>();
-        caps.put("capabilityVersion", "file-dag-v9");
-        caps.put("fileFormats", Arrays.asList("CSV", "JSON", "NDJSON", "XLSX"));
+        caps.put("capabilityVersion", "file-dag-v7");
+        caps.put("fileFormats", Arrays.asList("CSV", "JSON_ARRAY", "NDJSON", "XLSX"));
         caps.put("parquetSupported", false);
-        caps.put("storageSchemes", Arrays.asList("LOCAL", "S3", "OSS", "MINIO", "SFTP", "HTTP", "HTTPS"));
-        caps.put("nonRelationalConnectors", Arrays.asList("ELASTICSEARCH", "REDIS", "MONGODB"));
+        caps.put("storageSchemes", Arrays.asList("HTTP", "HTTPS"));
+        caps.put("nonRelationalConnectors", Arrays.asList("ELASTICSEARCH", "REDIS"));
         Map<String, Object> spill = new LinkedHashMap<String, Object>();
-        spill.put("enabled", true);
-        spill.put("operators", Arrays.asList("SORT", "DEDUP", "GROUP_BY"));
-        spill.put("defaultMaxSpillBytes", 1073741824L);
+        spill.put("enabled", false);
+        spill.put("operators", Collections.emptyList());
+        spill.put("defaultMaxSpillBytes", 0L);
         caps.put("externalSpill", spill);
         caps.put("rejectReplaySupported", true);
         caps.put("rejectReplayMode", "PATCHED_ONLY_NO_SOURCE_RESCAN");

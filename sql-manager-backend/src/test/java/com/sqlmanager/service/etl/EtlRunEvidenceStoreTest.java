@@ -1,6 +1,7 @@
 package com.sqlmanager.service.etl;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -12,6 +13,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -19,6 +21,9 @@ import java.util.UUID;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
 
 /** EXP-16A A6/A7: append-only evidence with an idempotent replay and a conflict on any other value. */
 class EtlRunEvidenceStoreTest {
@@ -38,6 +43,10 @@ class EtlRunEvidenceStoreTest {
         dataSource.setURL("jdbc:h2:mem:evidence-" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=10000");
         new ResourceDatabasePopulator(new ClassPathResource("sql/schema-h2.sql")).execute(dataSource);
         jdbc = new JdbcTemplate(dataSource);
+        jdbc.update("INSERT INTO t_etl_run (id,flow_id,version_id,version_no,protocol_version,snapshot_hash,"
+                + "status,execution_generation,create_by,create_time,update_time)"
+                + " VALUES (?,?,?,1,1,?,'COMMIT_OUTCOME_UNKNOWN',1,7,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                RUN, UUID.randomUUID().toString(), UUID.randomUUID().toString(), HASH);
         store = new EtlRunEvidenceStore(jdbc, new DataSourceTransactionManager(dataSource), new ObjectMapper(),
                 Clock.fixed(Instant.parse("2026-12-11T00:00:00Z"), ZoneOffset.UTC));
     }
@@ -65,6 +74,42 @@ class EtlRunEvidenceStoreTest {
         assertEquals("OBSERVED", rows.get(0).get("verdictClass"));
         assertEquals(2, ((com.fasterxml.jackson.databind.JsonNode) rows.get(0).get("observation")).path("count").asInt());
         assertEquals(TARGET, rows.get(0).get("targetKey"));
+    }
+
+    @Test
+    void anIdempotentRecheckRetryDoesNotNeedTheTargetToBeAvailable() {
+        Map<String, Object> saved = store.observe(7L, "retry", RUN, 1L, HASH, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", OBSERVATION);
+        EtlFlowStore flows = mock(EtlFlowStore.class);
+        EtlTargetEvidenceAdapter adapter = mock(EtlTargetEvidenceAdapter.class);
+        Map<String, Object> run = new HashMap<>();
+        run.put("flowId", "flow");
+        run.put("versionId", "version");
+        run.put("status", "COMMIT_OUTCOME_UNKNOWN");
+        run.put("snapshotHash", HASH);
+        run.put("executionGeneration", 1L);
+        ObjectNode snapshot = new ObjectMapper().createObjectNode();
+        snapshot.putObject("plan").putObject("sink").put("tableIdentity", TARGET);
+        Map<String, Object> version = new HashMap<>();
+        version.put("snapshotHash", HASH);
+        version.put("snapshot", snapshot);
+        when(flows.getRun(RUN)).thenReturn(run);
+        when(flows.getVersion("flow", "version")).thenReturn(version);
+        EtlRunEvidenceService service = new EtlRunEvidenceService(flows, store, adapter, Clock.systemUTC());
+        assertEquals(saved, service.observe(7L, "retry", RUN, "RECHECK"));
+        verifyNoInteractions(adapter);
+        assertEquals(1, store.list(RUN).size());
+    }
+
+    @Test
+    void aSlowerOlderSampleCannotSupersedeANewerRecheck() {
+        Map<String, Object> newer = store.observe(7L, "newer", RUN, 1L, HASH, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", OBSERVATION);
+        String older = OBSERVATION.replace("2026-12-11T00:00:00Z", "2026-12-10T23:59:59Z");
+        assertCode("ETL_EVIDENCE_STALE", 409, () -> store.observe(7L, "older", RUN, 1L, HASH, TARGET,
+                "RECHECK", "COUNT_PK_DIGEST", "OBSERVED", older));
+        assertEquals(1, store.list(RUN).size());
+        assertEquals(newer, store.list(RUN).get(0));
     }
 
     @Test

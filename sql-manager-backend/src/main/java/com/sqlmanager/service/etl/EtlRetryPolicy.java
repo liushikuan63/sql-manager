@@ -1,10 +1,12 @@
 package com.sqlmanager.service.etl;
 
+import com.fasterxml.jackson.databind.JsonNode;
+
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * P6 configurable ETL run retry policy with fixed or exponential backoff.
+ * Backoff for attempts to admit a scheduled run. Once admitted, the run owns its lifecycle.
  */
 public final class EtlRetryPolicy {
 
@@ -14,6 +16,7 @@ public final class EtlRetryPolicy {
 
     public enum BackoffMode {
         FIXED,
+        LINEAR,
         EXPONENTIAL
     }
 
@@ -44,6 +47,24 @@ public final class EtlRetryPolicy {
 
     public static EtlRetryPolicy disabled() {
         return new EtlRetryPolicy(0, BackoffMode.EXPONENTIAL, DEFAULT_INITIAL_DELAY_MS, DEFAULT_MAX_DELAY_MS, true);
+    }
+
+    /** Reject malformed schedule controls instead of falling back to the uncapped system retry count. */
+    static EtlRetryPolicy fromSchedule(JsonNode node) {
+        EtlGraphContract.fields(node, "maxRetries", "backoffMode", "initialDelayMs", "maxDelayMs", "retryableOnly");
+        int retries = (int) EtlGraphContract.integer(node, "maxRetries", 0, MAX_ALLOWED_RETRIES);
+        BackoffMode mode = node.has("backoffMode")
+                ? BackoffMode.valueOf(EtlGraphContract.text(node, "backoffMode", 16, false).trim().toUpperCase(Locale.ROOT))
+                : BackoffMode.EXPONENTIAL;
+        long initialDelay = node.has("initialDelayMs")
+                ? EtlGraphContract.integer(node, "initialDelayMs", 1000, 3_600_000) : DEFAULT_INITIAL_DELAY_MS;
+        long maxDelay = node.has("maxDelayMs")
+                ? EtlGraphContract.integer(node, "maxDelayMs", initialDelay, 86_400_000)
+                : Math.max(initialDelay, DEFAULT_MAX_DELAY_MS);
+        if (node.has("retryableOnly") && !node.get("retryableOnly").booleanValue()) {
+            throw new IllegalArgumentException("Scheduled admission retries are limited to recoverable errors");
+        }
+        return new EtlRetryPolicy(retries, mode, initialDelay, maxDelay, true);
     }
 
     public static EtlRetryPolicy fromMap(Map<String, Object> raw) {
@@ -109,11 +130,7 @@ public final class EtlRetryPolicy {
         if (backoffMode == BackoffMode.FIXED) {
             return Math.min(initialDelayMs, maxDelayMs);
         }
-        int shift = Math.min(retryAttempt - 1, 20);
-        long delay = initialDelayMs * (1L << shift);
-        if (delay < 0 || delay > maxDelayMs) {
-            return maxDelayMs;
-        }
-        return delay;
+        long multiplier = backoffMode == BackoffMode.LINEAR ? retryAttempt : 1L << Math.min(retryAttempt - 1, 20);
+        return initialDelayMs > maxDelayMs / multiplier ? maxDelayMs : initialDelayMs * multiplier;
     }
 }

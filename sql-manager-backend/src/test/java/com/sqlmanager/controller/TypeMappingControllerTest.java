@@ -6,10 +6,14 @@ import com.sqlmanager.engine.typemapping.TypeMappingEngine;
 import com.sqlmanager.engine.typemapping.TypeRuleSnapshot;
 import com.sqlmanager.entity.TypeMapping;
 import com.sqlmanager.mapper.TypeMappingMapper;
+import com.sqlmanager.service.audit.OperationEventService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.Arrays;
 
@@ -33,6 +37,7 @@ class TypeMappingControllerTest {
         controller = new TypeMappingController();
         ReflectionTestUtils.setField(controller, "typeMappingEngine", engine);
         ReflectionTestUtils.setField(controller, "typeMappingMapper", mapper);
+        ReflectionTestUtils.setField(controller, "audit", mock(OperationEventService.class));
     }
 
     @Test
@@ -67,7 +72,13 @@ class TypeMappingControllerTest {
         mapping.setSrcType("VARCHAR(n)");
         mapping.setDestType("NVARCHAR(n)");
 
-        Result<?> result = controller.create(mapping);
+        when(mapper.insert(mapping)).thenAnswer(invocation -> {
+            mapping.setId(42L);
+            return 1;
+        });
+        TransactionTemplate transaction = new TransactionTemplate(new DataSourceTransactionManager(
+                new DriverManagerDataSource("jdbc:h2:mem:")));
+        Result<?> result = transaction.execute(status -> controller.create(mapping, 1L));
 
         assertEquals(0, result.getCode());
         ArgumentCaptor<TypeMapping> saved = ArgumentCaptor.forClass(TypeMapping.class);
@@ -103,7 +114,7 @@ class TypeMappingControllerTest {
             mapping.setDestType(invalidDestination[1]);
             mapping.setPriority(400);
 
-            Result<?> result = controller.create(mapping);
+            Result<?> result = controller.create(mapping, 1L);
 
             assertEquals(400, result.getCode(), invalidDestination[1] + " should not be persisted");
         }

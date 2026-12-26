@@ -6,14 +6,12 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
-import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class P7EcosystemServiceTest {
 
@@ -21,14 +19,20 @@ class P7EcosystemServiceTest {
     Path tempDir;
 
     @Test
-    void capabilitiesExposeFileFormatsStorageNoSqlAndSpill() {
+    void capabilitiesOnlyAdvertisePublishableFormatsAndOutboundConnectors() {
         EcosystemService service = new EcosystemService(tempDir.toString());
         Map<String, Object> caps = service.getCapabilities();
-        assertEquals("file-dag-v9", caps.get("capabilityVersion"));
-        assertTrue(((List<?>) caps.get("fileFormats")).contains("XLSX"));
-        assertTrue(((List<?>) caps.get("storageSchemes")).contains("S3"));
-        assertTrue(((List<?>) caps.get("nonRelationalConnectors")).contains("ELASTICSEARCH"));
+        assertEquals("file-dag-v7", caps.get("capabilityVersion"));
+        assertEquals(Arrays.asList("CSV", "JSON_ARRAY", "NDJSON", "XLSX"), caps.get("fileFormats"));
+        assertEquals(Boolean.FALSE, caps.get("parquetSupported"));
+        assertEquals(Arrays.asList("HTTP", "HTTPS"), caps.get("storageSchemes"));
+        assertEquals(Arrays.asList("ELASTICSEARCH", "REDIS"), caps.get("nonRelationalConnectors"));
+        Map<?, ?> spill = (Map<?, ?>) caps.get("externalSpill");
+        assertEquals(Boolean.FALSE, spill.get("enabled"));
+        assertEquals(Collections.emptyList(), spill.get("operators"));
+        assertEquals(0L, spill.get("defaultMaxSpillBytes"));
         assertEquals(Boolean.TRUE, caps.get("rejectReplaySupported"));
+        assertEquals("PATCHED_ONLY_NO_SOURCE_RESCAN", caps.get("rejectReplayMode"));
     }
 
     @Test

@@ -267,6 +267,7 @@ public class ProjectController {
         List<String> sourceTables = new ArrayList<>();
         List<String> requestedSchemas = new ArrayList<>();
         List<String> destinationTables = new ArrayList<>();
+        List<MigrationTask> created = new ArrayList<>();
         for (Map<String, Object> taskMap : taskList) {
             if (taskMap == null) {
                 return Result.localizedFail(400, "任务配置不能为空",
@@ -282,6 +283,23 @@ public class ProjectController {
                 return Result.localizedFail(400, "目标表不能为空",
                         "project.task.destinationRequired");
             }
+            // Validate every task before connecting to the source. Only the legacy batch size accepts strings.
+            MigrationTask task = new MigrationTask();
+            try {
+                int size = Integer.parseInt(Objects.toString(taskMap.getOrDefault("batchSize", defaultBatchSize)));
+                Object interval = taskMap.getOrDefault("batchIntervalMs", 0);
+                if (size < 1 || size > 1000000 || !(interval instanceof Number)) {
+                    throw new IllegalArgumentException();
+                }
+                int millis = Integer.parseInt(interval.toString());
+                if (millis < 0) throw new IllegalArgumentException();
+                task.setBatchSize(size);
+                task.setBatchIntervalMs(millis);
+            } catch (IllegalArgumentException invalid) {
+                return Result.localizedFail(400, "批次大小须为 1–1000000 的整数，批次间隔须为 0–2147483647 的整数（毫秒）",
+                        "m3.invalidConfiguration");
+            }
+            created.add(task);
             sourceTables.add(srcTable);
             requestedSchemas.add(Objects.toString(taskMap.get("destSchema"), "").trim());
             destinationTables.add(destTable);
@@ -346,7 +364,6 @@ public class ProjectController {
                 }
                 destinationSchemas.add(destSchema);
             }
-        List<MigrationTask> created = new ArrayList<>();
         DataSource srcDs = filterSource != null ? filterSource : dataSourceMapper.selectById(project.getSrcSourceId());
         if (srcDs == null) return Result.localizedFail(404, "源数据源不存在", "m3.sourceMissing");
         // The whole batch is checked before its first insert. Metadata failure cannot
@@ -356,7 +373,7 @@ public class ProjectController {
             MetadataExtractor extractor = metadataExtractorFactory.getExtractor(srcDs.getDbType());
             for (int taskIndex = 0; taskIndex < taskList.size(); taskIndex++) {
                 Map<String, Object> taskMap = taskList.get(taskIndex);
-                MigrationTask task = new MigrationTask();
+                MigrationTask task = created.get(taskIndex);
                 task.setProjectId(projectId);
                 String srcSchema = Objects.toString(taskMap.get("srcSchema"), "").trim();
                 String srcTable = sourceTables.get(taskIndex);
@@ -366,13 +383,11 @@ public class ProjectController {
                 task.setDestTable(destinationTables.get(taskIndex));
                 task.setMigrateMode(migrationModes.get(taskIndex));
                 task.setWhereCondition(whereConditions.get(taskIndex));
-                task.setBatchSize(Integer.parseInt(taskMap.getOrDefault("batchSize", String.valueOf(defaultBatchSize)).toString()));
                 task.setTimeStart(scopeString(taskMap, "timeStart"));
                 task.setTimeEnd(scopeString(taskMap, "timeEnd"));
                 task.setTimeField(scopeString(taskMap, "timeField"));
                 MigrationScopeValidator.validate(task, extractor.extractFullTable(srcConn, srcSchema, srcTable), srcDs.getDbType());
                 task.setStatus(1); // 待执行
-                created.add(task);
             }
         } catch (IllegalArgumentException | ValidationScopeException invalid) {
             return Result.localizedFail(422, "源表或过滤/时间范围无效，任务未创建", "m3.invalidScope");

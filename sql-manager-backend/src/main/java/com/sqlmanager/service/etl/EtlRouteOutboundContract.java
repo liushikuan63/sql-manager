@@ -123,34 +123,42 @@ final class EtlRouteOutboundContract {
     }
 
     static void validateOutboundSinkConfig(String kind, JsonNode config) {
+        validateOutboundSinkConfig(kind, config, false);
+    }
+
+    static void validateOutboundSinkConfig(String kind, JsonNode config, boolean historyRead) {
         if (config == null || !config.isObject()) {
             throw invalid("ETL_OUTBOUND_SINK_INVALID");
         }
         switch (kind) {
             case KAFKA_SINK:
+                validateBridge(text(config, "bootstrapServers", 512, false), historyRead, kind);
                 validateKafka(config);
-                return;
+                break;
             case RABBITMQ_SINK:
+                validateBridge(text(config, "host", 512, false), historyRead, kind);
                 validateRabbitMq(config);
-                return;
+                break;
             case ROCKETMQ_SINK:
+                validateBridge(text(config, "namesrvAddr", 512, false), historyRead, kind);
                 validateRocketMq(config);
-                return;
+                break;
             case HTTP_SINK:
                 validateHttp(config);
-                return;
+                break;
             case ELASTICSEARCH_SINK:
                 validateElasticsearch(config);
-                return;
+                break;
             case REDIS_SINK:
                 validateRedis(config);
-                return;
+                break;
             case OBJECT_STORAGE_SINK:
                 validateObjectStorage(config);
-                return;
+                break;
             default:
                 throw invalid("ETL_OPERATOR_UNAVAILABLE");
         }
+        validateCommonOutbound(config, historyRead);
     }
 
     static void outboundSinkDefaults(String kind, ObjectNode config) {
@@ -164,7 +172,7 @@ final class EtlRouteOutboundContract {
                 if (!config.has("acks")) config.put("acks", "all");
                 break;
             case RABBITMQ_SINK:
-                if (!config.has("port")) config.put("port", 5672);
+                if (!config.has("port") && !config.path("host").asText().contains("://")) config.put("port", 5672);
                 if (!config.has("virtualHost")) config.put("virtualHost", "/");
                 if (!config.has("deliveryMode")) config.put("deliveryMode", "PERSISTENT");
                 break;
@@ -173,7 +181,10 @@ final class EtlRouteOutboundContract {
                 break;
             case HTTP_SINK:
                 if (!config.has("method")) config.put("method", "POST");
-                if (!config.has("batchMode")) config.put("batchMode", "JSON_ARRAY");
+                if (!config.has("batchMode")) {
+                    // Before batchMode was honored, a one-row batch was sent as a JSON object.
+                    config.put("batchMode", config.path("batchSize").asInt() == 1 ? "SINGLE_RECORD" : "JSON_ARRAY");
+                }
                 if (!config.has("retryCount")) config.put("retryCount", 2);
                 break;
             case REDIS_SINK:
@@ -185,16 +196,43 @@ final class EtlRouteOutboundContract {
         }
     }
 
+    private static void validateBridge(String address, boolean historyRead, String kind) {
+        // Old snapshots store native broker addresses. Preserve their original reservation keys for history only.
+        if (historyRead && !address.contains("://")) {
+            if (RABBITMQ_SINK.equals(kind)) {
+                if (!address.trim().matches("[A-Za-z0-9._:-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+                return;
+            }
+            for (String endpoint : address.trim().split(KAFKA_SINK.equals(kind) ? "," : "[;,]")) {
+                if (!endpoint.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
+            }
+            return;
+        }
+        try {
+            URI uri = URI.create(address);
+            if ((address.startsWith("http://") || address.startsWith("https://")) && uri.getHost() != null
+                    && uri.getRawUserInfo() == null && uri.getRawQuery() == null && uri.getRawFragment() == null
+                    && !uri.getRawAuthority().endsWith(":") && uri.getPort() != 0 && uri.getPort() <= 65535) return;
+        } catch (IllegalArgumentException malformed) {
+            // Surface a stable validation code without embedding the configured URL.
+        }
+        throw invalid("ETL_MQ_HTTP_BRIDGE_REQUIRED");
+    }
+
+    private static String bridgeTarget(String address) {
+        if (!address.contains("://")) return address.trim();
+        URI uri = URI.create(address);
+        int port = uri.getPort();
+        int defaultPort = "https".equals(uri.getScheme()) ? 443 : 80;
+        String path = uri.getRawPath();
+        return uri.getScheme() + "://" + uri.getHost().toLowerCase(Locale.ROOT)
+                + (port < 0 || port == defaultPort ? "" : ":" + port)
+                + (path.endsWith("/") ? path.substring(0, path.length() - 1) : path);
+    }
+
     private static void validateKafka(JsonNode config) {
         fields(config, "bootstrapServers", "topic", "keyField", "format", "acks", "headers",
                 "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-        String brokers = text(config, "bootstrapServers", 512, false).trim();
-        if (brokers.isEmpty()) throw invalid("ETL_OUTBOUND_SINK_INVALID");
-        for (String endpoint : brokers.split(",")) {
-            if (!endpoint.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) {
-                throw invalid("ETL_OUTBOUND_SINK_INVALID");
-            }
-        }
         String topic = text(config, "topic", 249, false);
         if (!topic.matches("[A-Za-z0-9._-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         if (config.has("keyField")) text(config, "keyField", 128, true);
@@ -206,14 +244,11 @@ final class EtlRouteOutboundContract {
             String acks = text(config, "acks", 8, false);
             if (!"all".equals(acks) && !"1".equals(acks) && !"0".equals(acks)) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         }
-        validateCommonOutbound(config);
     }
 
     private static void validateRabbitMq(JsonNode config) {
         fields(config, "host", "port", "virtualHost", "exchange", "routingKey", "routingKeyField",
                 "deliveryMode", "headers", "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-        String host = text(config, "host", 255, false).trim();
-        if (!host.matches("[A-Za-z0-9._:-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         optionalInteger(config, "port", 1, 65535);
         if (config.has("virtualHost")) text(config, "virtualHost", 128, false);
         String exchange = text(config, "exchange", 255, true);
@@ -226,19 +261,11 @@ final class EtlRouteOutboundContract {
             String mode = text(config, "deliveryMode", 16, false);
             if (!"PERSISTENT".equals(mode) && !"TRANSIENT".equals(mode)) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         }
-        validateCommonOutbound(config);
     }
 
     private static void validateRocketMq(JsonNode config) {
         fields(config, "namesrvAddr", "topic", "tag", "tagField", "keyField", "producerGroup",
                 "headers", "secretRef", "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
-        String namesrv = text(config, "namesrvAddr", 512, false).trim();
-        if (namesrv.isEmpty()) throw invalid("ETL_OUTBOUND_SINK_INVALID");
-        for (String endpoint : namesrv.split("[;,]")) {
-            if (!endpoint.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) {
-                throw invalid("ETL_OUTBOUND_SINK_INVALID");
-            }
-        }
         String topic = text(config, "topic", 255, false);
         if (!topic.matches("[A-Za-z0-9._%-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         if (config.has("tag")) text(config, "tag", 128, true);
@@ -248,7 +275,6 @@ final class EtlRouteOutboundContract {
             String group = text(config, "producerGroup", 128, false);
             if (!group.matches("[A-Za-z0-9._%-]+")) throw invalid("ETL_OUTBOUND_SINK_INVALID");
         }
-        validateCommonOutbound(config);
     }
 
     private static void validateHttp(JsonNode config) {
@@ -277,7 +303,6 @@ final class EtlRouteOutboundContract {
             }
         }
         optionalInteger(config, "retryCount", 0, 5);
-        validateCommonOutbound(config);
     }
 
     private static void validateElasticsearch(JsonNode config) {
@@ -291,7 +316,6 @@ final class EtlRouteOutboundContract {
         if (config.has("idField")) {
             text(config, "idField", 128, true);
         }
-        validateCommonOutbound(config);
     }
 
     private static void validateRedis(JsonNode config) {
@@ -307,7 +331,6 @@ final class EtlRouteOutboundContract {
         }
         text(config, "keyField", 128, false);
         optionalInteger(config, "ttlSeconds", 0, 2592000);
-        validateCommonOutbound(config);
     }
 
     private static void validateObjectStorage(JsonNode config) {
@@ -315,7 +338,6 @@ final class EtlRouteOutboundContract {
                 "batchSize", "maxRows", "timeoutSeconds", "maxValueBytes");
         String rawUri = text(config, "uri", 2048, false).trim();
         validateHttpSchemeUrl(rawUri.replace("{batch}", "1"));
-        validateCommonOutbound(config);
     }
 
     private static void validateHttpSchemeUrl(String url) {
@@ -330,7 +352,7 @@ final class EtlRouteOutboundContract {
         }
     }
 
-    private static void validateCommonOutbound(JsonNode config) {
+    private static void validateCommonOutbound(JsonNode config, boolean historyRead) {
         if (config.has("secretRef")) {
             String secretRef = text(config, "secretRef", 128, true);
             if (!secretRef.isEmpty() && !isValidSecretRef(secretRef)) {
@@ -352,9 +374,10 @@ final class EtlRouteOutboundContract {
                 }
             }
         }
-        optionalInteger(config, "batchSize", 1, 1000);
+        // Older v7 publications admitted larger values than the worker can execute.
+        optionalInteger(config, "batchSize", 1, historyRead ? 1000 : 500);
         optionalInteger(config, "maxRows", 1, 100000);
-        optionalInteger(config, "timeoutSeconds", 1, 600);
+        optionalInteger(config, "timeoutSeconds", 1, historyRead ? 600 : 300);
         optionalInteger(config, "maxValueBytes", 1024, 1048576);
     }
 
@@ -390,18 +413,19 @@ final class EtlRouteOutboundContract {
         String descriptor;
         switch (kind) {
             case KAFKA_SINK:
-                descriptor = "KAFKA|" + config.path("bootstrapServers").asText("").trim()
+                descriptor = "KAFKA|" + bridgeTarget(config.path("bootstrapServers").asText(""))
                         + "|" + config.path("topic").asText("").trim();
                 break;
             case RABBITMQ_SINK:
-                descriptor = "RABBITMQ|" + config.path("host").asText("").trim()
-                        + ":" + config.path("port").asInt(5672)
+                String host = config.path("host").asText("");
+                descriptor = "RABBITMQ|" + bridgeTarget(host)
+                        + (host.contains("://") ? "" : ":" + config.path("port").asInt(5672))
                         + "|" + config.path("virtualHost").asText("/")
                         + "|" + config.path("exchange").asText("")
                         + "|" + config.path("routingKey").asText("");
                 break;
             case ROCKETMQ_SINK:
-                descriptor = "ROCKETMQ|" + config.path("namesrvAddr").asText("").trim()
+                descriptor = "ROCKETMQ|" + bridgeTarget(config.path("namesrvAddr").asText(""))
                         + "|" + config.path("topic").asText("").trim()
                         + "|" + config.path("tag").asText("");
                 break;
