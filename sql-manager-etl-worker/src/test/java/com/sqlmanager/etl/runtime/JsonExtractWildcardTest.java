@@ -4,8 +4,11 @@ import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.core.TypedRecord;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.util.List;
 
 import static com.sqlmanager.etl.runtime.TransformOperatorsP5.extractJsonPath;
@@ -21,7 +24,7 @@ class JsonExtractWildcardTest {
                 "[{\"v\":\"two\"},{\"v\":false},{\"v\":{\"k\":1}}]", "$[*].v", "NULL", null));
     }
 
-    @Test void wildcardProjectionsKeepDistinctDecimalsAndScaleWithoutChangingScalarReads() throws Exception {
+    @Test void scalarAndWildcardProjectionsKeepDistinctDecimalsAndScale() throws Exception {
         String doc = "{\"items\":[{\"id\":9007199254740992.0},{\"id\":9007199254740993.0},"
                 + "{\"id\":0.123456789012345678900}]}";
         String expected = "[9007199254740992.0,9007199254740993.0,0.123456789012345678900]";
@@ -30,8 +33,60 @@ class JsonExtractWildcardTest {
         assertEquals(expected, chain("ids", "STRING", 1024).apply(input).get(2));
         assertEquals(expected, extractJsonPath(doc, "$.items[*].id", "REJECT", null));
         assertEquals(expected, extractJsonPath(expected, "$[*]", "REJECT", null));
-        assertEquals("9.007199254740992E15", extractJsonPath(doc, "$.items[1].id", "REJECT", null));
-        assertEquals("0.12345678901234568", extractJsonPath(doc, "$.items[2].id", "REJECT", null));
+        assertEquals("9007199254740993.0", extractJsonPath(doc, "$.items[1].id", "REJECT", null));
+        assertEquals("0.123456789012345678900", extractJsonPath(doc, "$.items[2].id", "REJECT", null));
+        assertEquals("9007199254740993.0", chain("ids", "STRING", 1024, "$.items[1].id", 65536).apply(input).get(2));
+    }
+
+    @Test void unnestKeepsExactNumbersInScalarsAndNestedObjects() throws Exception {
+        String doc = "[9007199254740993.0,{\"price\":0.123456789012345678900},null]";
+        TypedRecord input = new TypedRecord(RecordSnapshotSupport.schema(RecordSnapshotSupport.fields(fields())),
+                List.of(doc, 9L));
+        ObjectNode step = WorkerJson.JSON.createObjectNode().put("nodeId", "expand").put("kind", "UNNEST");
+        step.putObject("config").put("sourceField", "doc").put("targetField", "item");
+        step.set("inputFields", fields());
+        ArrayNode output = fields();
+        output.addObject().put("name", "item").put("type", "STRING").put("nullable", true).put("maxLength", 1024);
+        step.set("outputFields", output);
+        TransformChain chain = TransformChain.compile(fields(), WorkerJson.JSON.createArrayNode().add(step), 65536);
+        List<TypedRecord> rows = chain.applyExpanded(input, new NodeMetrics());
+        assertEquals(3, rows.size());
+        assertEquals("9007199254740993.0", rows.get(0).get("item"));
+        assertEquals("{\"price\":0.123456789012345678900}", rows.get(1).get("item"));
+        assertNull(rows.get(2).get("item"));
+    }
+
+    @Test void decimalExtractionAndUnnestPreserveFullPrecisionAndTrailingZeros() throws Exception {
+        String amount = "90071992547409931234.123456789012345600";
+        TypedRecord input = new TypedRecord(RecordSnapshotSupport.schema(RecordSnapshotSupport.fields(fields())),
+                List.of("[" + amount + ",null]", 9L));
+        TransformChain extract = decimalChain("JSON_EXTRACT", 38, 18);
+        assertEquals(new BigDecimal(amount), extract.apply(input).get("amount"));
+        TransformChain unnest = decimalChain("UNNEST", 38, 18);
+        List<TypedRecord> rows = unnest.applyExpanded(input, new NodeMetrics());
+        assertEquals(2, rows.size());
+        assertEquals(new BigDecimal(amount), rows.getFirst().get("amount"));
+        assertNull(rows.getLast().get("amount"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"JSON_EXTRACT", "UNNEST"})
+    void decimalFieldsEnforceP5BoundsAndKeepLegacyDefaults(String kind) throws Exception {
+        var schema = RecordSnapshotSupport.schema(RecordSnapshotSupport.fields(fields()));
+        TransformChain defaults = decimalChain(kind, null, null);
+        TypedRecord legacy = new TypedRecord(schema, List.of("[12345678901234.5600]", 9L));
+        assertEquals(new BigDecimal("12345678901234.5600"), defaults.applyExpanded(legacy, null).getFirst().get("amount"));
+        TransformChain integer = decimalChain(kind, 1, 0);
+        TypedRecord digit = new TypedRecord(schema, List.of("[9]", 9L));
+        assertEquals(new BigDecimal("9"), integer.applyExpanded(digit, null).getFirst().get("amount"));
+        for (String value : List.of("[10]", "[9.0]")) {
+            TypedRecord invalid = new TypedRecord(schema, List.of(value, 9L));
+            assertEquals("TRANSFORM_VALUE_INVALID", assertThrows(IllegalArgumentException.class,
+                    () -> integer.applyExpanded(invalid, null)).getMessage());
+        }
+        assertThrows(IOException.class, () -> decimalChain(kind, 39, 18));
+        assertThrows(IOException.class, () -> decimalChain(kind, 38, 19));
+        assertThrows(IOException.class, () -> decimalChain(kind, 2, 3));
     }
 
     @Test void nestedArraysKeepEmptyAndMissingSlotsRatherThanFlatteningOrApplyingDefaults() {
@@ -138,6 +193,23 @@ class JsonExtractWildcardTest {
         input.addObject().put("name", "doc").put("type", "STRING").put("nullable", false).put("maxLength", 1024);
         input.addObject().put("name", "numeric").put("type", "INT64").put("nullable", false);
         return input;
+    }
+
+    private static TransformChain decimalChain(String kind, Integer precision, Integer scale) throws IOException {
+        ObjectNode step = WorkerJson.JSON.createObjectNode().put("nodeId", "amounts").put("kind", kind);
+        ObjectNode config = step.putObject("config").put("sourceField", "doc");
+        ObjectNode rule = "JSON_EXTRACT".equals(kind)
+                ? config.putArray("extractions").addObject().put("path", "$[0]").put("type", "DECIMAL")
+                : config.put("targetType", "DECIMAL");
+        rule.put("targetField", "amount");
+        if (precision != null) rule.put("precision", precision);
+        if (scale != null) rule.put("scale", scale);
+        ArrayNode output = fields();
+        output.addObject().put("name", "amount").put("type", "DECIMAL").put("nullable", true)
+                .put("precision", precision == null ? 18 : precision).put("scale", scale == null ? 4 : scale);
+        step.set("inputFields", fields());
+        step.set("outputFields", output);
+        return TransformChain.compile(fields(), WorkerJson.JSON.createArrayNode().add(step), 65536);
     }
 
     private static TransformChain chain(String target, String type, int maxLength) throws IOException {

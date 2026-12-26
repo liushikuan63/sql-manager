@@ -3,7 +3,6 @@ package com.sqlmanager.etl.runtime;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.ObjectReader;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import com.sqlmanager.etl.core.FieldDefinition;
@@ -11,6 +10,7 @@ import com.sqlmanager.etl.core.RecordSchema;
 import com.sqlmanager.etl.core.TypedRecord;
 import com.sqlmanager.etl.core.ValueType;
 
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -26,7 +26,10 @@ import java.util.regex.Pattern;
  * P5 high-value transform operators: MASK, EXPRESSION, JSON_EXTRACT, and UNNEST.
  */
 public final class TransformOperatorsP5 {
-    private static final ObjectMapper MAPPER = new ObjectMapper();
+    // Scalar paths, wildcard projections and UNNEST must read the same value and scale.
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
+            .setNodeFactory(JsonNodeFactory.withExactBigDecimals(true));
     public static final int DEFAULT_MAX_UNNEST = 1000;
     public static final int MAX_UNNEST_LIMIT = 10_000;
 
@@ -87,10 +90,6 @@ public final class TransformOperatorsP5 {
 
     // ---------------------------------------------------------------- JSON_EXTRACT
 
-    // Avoid rounding projected numbers through double without changing scalar or UNNEST reads.
-    private static final ObjectReader PROJECTION_READER = MAPPER.reader()
-            .with(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS)
-            .with(JsonNodeFactory.withExactBigDecimals(true));
     private static final Pattern ARRAY_WILDCARD = Pattern.compile("\\[[\\x00-\\x20]*\\*[\\x00-\\x20]*]");
     private static final Pattern PROJECTION_STEP = Pattern.compile("[^\\[\\]*]*(?:\\[\\s*(\\*|[0-9]+)\\s*])?");
 
@@ -116,7 +115,7 @@ public final class TransformOperatorsP5 {
             return handleJsonError(onError, defaultValue, "JSON_INPUT_EMPTY");
         }
         try {
-            JsonNode root = path.wildcard() ? PROJECTION_READER.readTree(jsonText) : MAPPER.readTree(jsonText);
+            JsonNode root = MAPPER.readTree(jsonText);
             JsonNode current = navigate(root, path.steps(), 0);
             if (current == null || current.isMissingNode() || current.isNull()) {
                 return "DEFAULT".equalsIgnoreCase(onError) ? defaultValue : null;
@@ -270,20 +269,30 @@ public final class TransformOperatorsP5 {
             case STRING -> value.toString();
             case INT64 -> {
                 if (value instanceof Long l) yield l;
-                if (value instanceof Number n) yield n.longValue();
+                if (value instanceof Number n) yield exactLong(n);
                 yield Long.parseLong(value.toString().trim());
             }
             case DECIMAL -> {
-                if (value instanceof java.math.BigDecimal bd) yield bd;
-                yield new java.math.BigDecimal(value.toString().trim());
+                if (value instanceof BigDecimal bd) yield bd;
+                yield new BigDecimal(value.toString().trim());
             }
             case BOOLEAN -> {
                 if (value instanceof Boolean b) yield b;
-                String s = value.toString().trim().toLowerCase(Locale.ROOT);
-                yield "true".equals(s) || "1".equals(s);
+                String text = value instanceof Number n ? Long.toString(exactLong(n))
+                        : value.toString().trim().toLowerCase(Locale.ROOT);
+                yield switch (text) {
+                    case "true", "1" -> true;
+                    case "false", "0" -> false;
+                    default -> throw new IllegalArgumentException("INVALID_BOOLEAN");
+                };
             }
             default -> value;
         };
+    }
+
+    private static long exactLong(Number number) {
+        BigDecimal decimal = number instanceof BigDecimal bd ? bd : new BigDecimal(number.toString());
+        return decimal.signum() == 0 ? 0L : decimal.longValueExact();
     }
 
     /** Utility to build a field map for schema inspection. */

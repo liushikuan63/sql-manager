@@ -29,6 +29,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -36,6 +37,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * P3: Outbound sink executor supporting HTTP_SINK, KAFKA_SINK, RABBITMQ_SINK, and ROCKETMQ_SINK.
@@ -69,8 +71,13 @@ final class OutboundSinkExecutor {
     ExecutionResult execute(String nodeId, String sinkKind, JsonNode config, RecordSchema schema,
                             RecordSource source, JdbcBudgets budgets, ExecutionHooks hooks,
                             long started, NodeMetrics metrics, Map<String, String> secrets) {
-        JsonNode runtimeConfig = applySecrets(sinkKind, config, secrets);
-        int batchSize = runtimeConfig.has("batchSize") ? Math.max(1, Math.min(500, runtimeConfig.get("batchSize").asInt(100))) : 100;
+        // Legacy snapshots may omit defaults. Give every transport the same validated limits as the source.
+        ObjectNode runtimeConfig = applySecrets(sinkKind, config, secrets).deepCopy();
+        runtimeConfig.put("batchSize", budgets.batchSize());
+        runtimeConfig.put("timeoutSeconds", Math.min(300, budgets.timeoutSeconds()));
+        // Acknowledgements and cancellation checks must track each individual HTTP delivery.
+        boolean singleRecord = "HTTP_SINK".equals(sinkKind) && "SINGLE_RECORD".equals(runtimeConfig.path("batchMode").asText());
+        int batchSize = singleRecord ? 1 : budgets.batchSize();
         String keyField = runtimeConfig.has("keyField") && !runtimeConfig.get("keyField").isNull()
                 ? runtimeConfig.get("keyField").asText("") : "";
         int keyIndex = -1;
@@ -379,18 +386,29 @@ final class OutboundSinkExecutor {
             throw new IOException("HTTP_SINK_INVALID_SCHEME");
         }
         validateOutboundHttpHost(uri);
-        String method = config.path("method").asText("POST").toUpperCase();
+        String fallback = config.path("batchSize").asInt(100) == 1 ? "SINGLE_RECORD" : "JSON_ARRAY";
+        switch (config.path("batchMode").asText(fallback)) {
+            case "SINGLE_RECORD" -> {
+                for (OutboundTransport.Message message : batch) {
+                    sendHttpBody(config, uri, message.payload(), ContentType.APPLICATION_JSON);
+                }
+            }
+            case "NDJSON" -> {
+                String body = batch.stream().map(OutboundTransport.Message::payload).collect(Collectors.joining("\n", "", "\n"));
+                sendHttpBody(config, uri, body, ContentType.create("application/x-ndjson", StandardCharsets.UTF_8));
+            }
+            case "JSON_ARRAY" -> {
+                String body = batch.stream().map(OutboundTransport.Message::payload).collect(Collectors.joining(",", "[", "]"));
+                sendHttpBody(config, uri, body, ContentType.APPLICATION_JSON);
+            }
+            default -> throw new IOException("HTTP_SINK_INVALID_BATCH_MODE");
+        }
+    }
+
+    private static void sendHttpBody(JsonNode config, URI uri, String body, ContentType contentType) throws IOException {
+        String method = config.path("method").asText("POST").toUpperCase(Locale.ROOT);
         int timeoutSeconds = Math.max(1, Math.min(300, config.path("timeoutSeconds").asInt(30)));
         int retryCount = Math.max(0, Math.min(5, config.path("retryCount").asInt(2)));
-
-        ArrayNode bodyArray = WorkerJson.JSON.createArrayNode();
-        for (OutboundTransport.Message msg : batch) {
-            bodyArray.add(WorkerJson.JSON.readTree(msg.payload()));
-        }
-        String body = bodyArray.size() == 1 && config.path("batchSize").asInt(100) == 1
-                ? bodyArray.get(0).toString()
-                : bodyArray.toString();
-
         RequestConfig reqCfg = RequestConfig.custom()
                 .setConnectTimeout(Timeout.ofSeconds(timeoutSeconds))
                 .setResponseTimeout(Timeout.ofSeconds(timeoutSeconds))
@@ -398,8 +416,10 @@ final class OutboundSinkExecutor {
 
         IOException lastError = null;
         for (int attempt = 0; attempt <= retryCount; attempt++) {
+            int status = 0;
             try (CloseableHttpClient client = HttpClients.custom()
                     .disableRedirectHandling()
+                    .disableAutomaticRetries()
                     .setDefaultRequestConfig(reqCfg)
                     .build()) {
                 HttpUriRequestBase request = switch (method) {
@@ -407,7 +427,7 @@ final class OutboundSinkExecutor {
                     case "PATCH" -> new HttpPatch(uri);
                     default -> new HttpPost(uri);
                 };
-                request.setEntity(new StringEntity(body, ContentType.APPLICATION_JSON));
+                request.setEntity(new StringEntity(body, contentType));
                 if (config.has("headers") && config.get("headers").isObject()) {
                     Iterator<Map.Entry<String, JsonNode>> it = config.get("headers").fields();
                     while (it.hasNext()) {
@@ -415,20 +435,18 @@ final class OutboundSinkExecutor {
                         request.setHeader(entry.getKey(), entry.getValue().asText(""));
                     }
                 }
-                int status = client.execute(request, response -> {
+                status = client.execute(request, response -> {
                     int code = response.getCode();
                     if (response.getEntity() != null) EntityUtils.consumeQuietly(response.getEntity());
                     return code;
                 });
-                if (status >= 200 && status < 300) {
-                    return;
-                }
-                lastError = new IOException("HTTP_SINK_STATUS_" + status);
-                if (status >= 400 && status < 500 && status != 429) {
-                    throw lastError; // Do not retry client errors except 429
-                }
             } catch (IOException ex) {
                 lastError = ex;
+            }
+            if (status >= 200 && status < 300) return;
+            if (status != 0) {
+                lastError = new IOException("HTTP_SINK_STATUS_" + status);
+                if (status < 500 && status != 429) throw lastError;
             }
             if (attempt < retryCount) {
                 try {
@@ -457,19 +475,25 @@ final class OutboundSinkExecutor {
             if (msg.key() != null) rec.put("key", msg.key());
             rec.set("value", WorkerJson.JSON.readTree(msg.payload()));
         }
-        String respBody = postJson(base + "/topics/" + topic, restPayload.toString(), timeoutSeconds,
+        JsonNode ack = postJson(base + "/topics/" + topic, restPayload.toString(), timeoutSeconds,
                 "application/vnd.kafka.json.v2+json", config.path("_resolvedAuthHeader").asText(""));
-        if (!respBody.isBlank()) {
-            JsonNode root = WorkerJson.JSON.readTree(respBody);
-            JsonNode offsets = root.path("offsets");
-            if (offsets.isArray()) {
-                for (JsonNode off : offsets) {
-                    if (off.has("error_code") && !off.get("error_code").isNull() && off.get("error_code").asInt(0) != 0) {
-                        throw new IOException("ETL_MQ_ACK_REJECTED: Kafka REST Proxy returned error_code=" + off.get("error_code").asInt());
-                    }
-                }
+        JsonNode offsets = ack.path("offsets");
+        if (!offsets.isArray() || offsets.size() != batch.size()) {
+            throw new IOException("ETL_MQ_ACK_REJECTED: incomplete Kafka REST Proxy acknowledgments");
+        }
+        for (JsonNode entry : offsets) {
+            JsonNode partition = entry.path("partition");
+            JsonNode offset = entry.path("offset");
+            if ((entry.hasNonNull("error_code") && entry.path("error_code").asInt(-1) != 0)
+                    || !partition.isIntegralNumber() || !partition.canConvertToInt() || partition.intValue() < 0
+                    || !offset.isIntegralNumber() || !offset.canConvertToLong() || offset.longValue() < 0) {
+                throw new IOException("ETL_MQ_ACK_REJECTED: invalid Kafka REST Proxy offset");
             }
         }
+    }
+
+    private static String pathSegment(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static void sendRabbitMq(JsonNode config, List<OutboundTransport.Message> batch) throws IOException {
@@ -482,21 +506,18 @@ final class OutboundSinkExecutor {
             throw new IOException("ETL_MQ_HTTP_BRIDGE_REQUIRED: RABBITMQ_SINK requires an http(s):// RabbitMQ Management HTTP API endpoint; raw TCP framing is disabled");
         }
         String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
-        String encodedVhost = "/".equals(vhost) ? "%2F" : vhost;
-        String url = base + "/api/exchanges/" + encodedVhost + "/" + exchange + "/publish";
+        String exchangeName = exchange.isEmpty() ? "amq.default" : exchange;
+        String url = base + "/api/exchanges/" + pathSegment(vhost) + "/" + pathSegment(exchangeName) + "/publish";
         for (OutboundTransport.Message msg : batch) {
             ObjectNode body = WorkerJson.JSON.createObjectNode();
             body.putObject("properties");
             body.put("routing_key", routingKey);
             body.put("payload", msg.payload());
             body.put("payload_encoding", "string");
-            String respBody = postJson(url, body.toString(), timeoutSeconds, "application/json",
+            JsonNode ack = postJson(url, body.toString(), timeoutSeconds, "application/json",
                     config.path("_resolvedAuthHeader").asText(""));
-            if (!respBody.isBlank()) {
-                JsonNode root = WorkerJson.JSON.readTree(respBody);
-                if (root.has("routed") && !root.get("routed").asBoolean(true)) {
-                    throw new IOException("ETL_MQ_ACK_REJECTED: RabbitMQ publish returned routed=false");
-                }
+            if (!ack.path("routed").booleanValue()) {
+                throw new IOException("ETL_MQ_ACK_REJECTED: RabbitMQ publish was not routed");
             }
         }
     }
@@ -519,20 +540,16 @@ final class OutboundSinkExecutor {
             if (msg.key() != null) m.put("key", msg.key());
             m.put("body", msg.payload());
         }
-        String respBody = postJson(base + "/topics/" + topic + "/messages", body.toString(), timeoutSeconds,
+        JsonNode ack = postJson(base + "/topics/" + pathSegment(topic) + "/messages", body.toString(), timeoutSeconds,
                 "application/json", config.path("_resolvedAuthHeader").asText(""));
-        if (!respBody.isBlank()) {
-            JsonNode root = WorkerJson.JSON.readTree(respBody);
-            if (root.has("success") && !root.get("success").asBoolean(true)) {
-                throw new IOException("ETL_MQ_ACK_REJECTED: RocketMQ HTTP bridge returned success=false");
-            }
-            if (root.has("error") && !root.get("error").isNull() && !root.get("error").asText("").isBlank()) {
-                throw new IOException("ETL_MQ_ACK_REJECTED: RocketMQ HTTP bridge error=" + root.get("error").asText());
-            }
+        JsonNode error = ack.path("error");
+        if (!ack.path("success").booleanValue()
+                || (ack.hasNonNull("error") && (!error.isTextual() || !error.textValue().isBlank()))) {
+            throw new IOException("ETL_MQ_ACK_REJECTED: RocketMQ HTTP bridge did not confirm publication");
         }
     }
 
-    private static String postJson(String url, String jsonBody, int timeoutSeconds, String mime, String authHeader) throws IOException {
+    private static JsonNode postJson(String url, String jsonBody, int timeoutSeconds, String mime, String authHeader) throws IOException {
         URI uri = URI.create(url);
         validateOutboundHttpHost(uri);
         RequestConfig reqCfg = RequestConfig.custom()
@@ -541,6 +558,7 @@ final class OutboundSinkExecutor {
                 .build();
         try (CloseableHttpClient client = HttpClients.custom()
                 .disableRedirectHandling()
+                .disableAutomaticRetries()
                 .setDefaultRequestConfig(reqCfg)
                 .build()) {
             HttpPost post = new HttpPost(uri);
@@ -550,12 +568,14 @@ final class OutboundSinkExecutor {
             post.setEntity(new StringEntity(jsonBody, ContentType.create(mime, StandardCharsets.UTF_8)));
             return client.execute(post, response -> {
                 int code = response.getCode();
-                String respStr = response.getEntity() != null
-                        ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8) : "";
                 if (code < 200 || code >= 300) {
                     throw new IOException("OUTBOUND_HTTP_STATUS_" + code);
                 }
-                return respStr;
+                JsonNode ack = response.getEntity() == null ? null : WorkerJson.JSON.readTree(response.getEntity().getContent());
+                if (ack == null || !ack.isObject()) {
+                    throw new IOException("ETL_MQ_ACK_REJECTED: missing HTTP bridge acknowledgment");
+                }
+                return ack;
             });
         }
     }

@@ -330,9 +330,8 @@ final class FileDagSnapshotPlan {
                 if (!target.isTextual() || !targetKey.equals(target.textValue())) throw WorkerJson.invalid();
                 JsonNode sinkCfg = WorkerJson.object(entry, "config");
                 if (sinkCfg.has("tableCreation")) throw WorkerJson.invalid();
-                int batchSize = (int) SnapshotPlan.optionalInteger(sinkCfg, "batchSize", 100, 1, 500);
-                int timeoutSeconds = (int) SnapshotPlan.optionalInteger(sinkCfg, "timeoutSeconds", 30, 1, 300);
-                JdbcBudgets budgets = new JdbcBudgets(batchSize, 100_000L, timeoutSeconds, 65_536, JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
+                JdbcBudgets budgets = outboundBudgets(entryKind, sinkCfg);
+                if (!budgets.equals(outboundBudgets(entryKind, sinkNode.get("config")))) throw WorkerJson.invalid();
                 FileDagProgram projected = program.project(nodeId);
                 Map<String, FileSnapshotPlan> inputs = new TreeMap<>();
                 Map<String, DagSource> dagSources = parseDagSources(plan, projected, capability, declaredConns,
@@ -433,6 +432,16 @@ final class FileDagSnapshotPlan {
             }
         }
         return result;
+    }
+
+    // A v7 definition can omit defaults that the backend freezes into plan.sinks[].config.
+    private static JdbcBudgets outboundBudgets(String kind, JsonNode config) throws IOException {
+        boolean http = "HTTP_SINK".equals(kind);
+        int batchSize = (int) SnapshotPlan.optionalInteger(config, "batchSize", http ? 50 : 100, 1, 500);
+        long maxRows = SnapshotPlan.optionalInteger(config, "maxRows", 10_000, 1, JdbcBudgets.LEGACY_MAX_ROWS);
+        int timeout = (int) SnapshotPlan.optionalInteger(config, "timeoutSeconds", http ? 30 : 60, 1, 300);
+        int maxValueBytes = (int) SnapshotPlan.optionalInteger(config, "maxValueBytes", 65_536, 1024, 1_048_576);
+        return new JdbcBudgets(batchSize, maxRows, timeout, maxValueBytes, JdbcBudgets.DEFAULT_BATCH_BYTES, 200);
     }
 
     // v7 preserves the draft in definition but freezes EtlChainContract.sinkDefaults in budgets.

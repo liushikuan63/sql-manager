@@ -1,11 +1,14 @@
 package com.sqlmanager.etl.runtime;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.sqlmanager.etl.connector.file.FileRecordSource;
 import com.sqlmanager.etl.connector.file.RecordFileLimits;
 import com.sqlmanager.etl.connector.http.HttpEndpointPolicy;
 import com.sqlmanager.etl.connector.http.HttpRecordSource;
+import com.sqlmanager.etl.connector.http.HttpSourceV2Executor;
 import com.sqlmanager.etl.connector.jdbc.ExecutionHooks;
 import com.sqlmanager.etl.connector.jdbc.RecordSource;
 import com.sqlmanager.etl.core.RecordSchema;
@@ -13,13 +16,29 @@ import com.sqlmanager.etl.runtime.RecordSnapshotSupport.FieldSpec;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 /** One immutable HTTP input contract shared by JDBC and file-output capabilities. */
 final class HttpSourcePlan {
+    private static final List<String> FROZEN_OPTIONS = List.of("secretRef", "authType", "authHeader",
+            "method", "requestBody", "paginationMode", "pageParam", "sizeParam", "startPage", "pageSize",
+            "cursorParam", "nextCursorPath", "recordsPath", "oauthTokenUrl");
+    private static final Set<String> RESERVED_HEADERS = Set.of("host", "content-length", "transfer-encoding",
+            "connection", "cookie", "proxy-authorization", "content-type", "accept-encoding");
+
+    private static final Set<String> SENSITIVE_BODY_KEYS = Set.of("password", "passwd", "pwd", "secret", "clientsecret",
+            "credentials", "credential", "username", "token", "accesstoken", "refreshtoken", "apikey", "accesskey",
+            "secretkey", "privatekey", "url", "jdbcurl", "connectionurl", "connectionstring", "authorization",
+            "cookie", "session", "sessionid", "bearer");
+
     final String nodeId;
     final String url;
     final String origin;
@@ -58,32 +77,87 @@ final class HttpSourcePlan {
         format = FileRecordSource.Format.valueOf(WorkerJson.text(source, "format", 32, false));
         fields = List.copyOf(RecordSnapshotSupport.fields(WorkerJson.array(source, "fields", 1, 256)));
         schema = RecordSnapshotSupport.schema(fields);
-        secretRef = source.has("secretRef") && !source.get("secretRef").isNull()
-                ? WorkerJson.text(source, "secretRef", 256, true) : "";
-        authType = source.has("authType") && !source.get("authType").isNull()
-                ? WorkerJson.text(source, "authType", 32, true) : "";
-        authHeader = source.has("authHeader") && !source.get("authHeader").isNull()
-                ? WorkerJson.text(source, "authHeader", 64, true) : "";
-        method = source.has("method") && !source.get("method").isNull()
-                ? WorkerJson.text(source, "method", 16, false).toUpperCase(java.util.Locale.ROOT) : "GET";
-        requestBody = source.has("requestBody") && !source.get("requestBody").isNull()
-                ? WorkerJson.text(source, "requestBody", 65536, true) : null;
-        paginationMode = source.has("paginationMode") && !source.get("paginationMode").isNull()
-                ? WorkerJson.text(source, "paginationMode", 32, false).toUpperCase(java.util.Locale.ROOT) : "NONE";
-        pageParam = source.has("pageParam") && !source.get("pageParam").isNull()
-                ? WorkerJson.text(source, "pageParam", 64, true) : "page";
-        sizeParam = source.has("sizeParam") && !source.get("sizeParam").isNull()
-                ? WorkerJson.text(source, "sizeParam", 64, true) : "size";
-        startPage = (int) SnapshotPlan.optionalInteger(source, "startPage", 1, 0, 100000);
-        pageSize = (int) SnapshotPlan.optionalInteger(source, "pageSize", 0, 0, 10000);
-        cursorParam = source.has("cursorParam") && !source.get("cursorParam").isNull()
-                ? WorkerJson.text(source, "cursorParam", 64, true) : "cursor";
-        nextCursorPath = source.has("nextCursorPath") && !source.get("nextCursorPath").isNull()
-                ? WorkerJson.text(source, "nextCursorPath", 256, true) : "";
-        recordsPath = source.has("recordsPath") && !source.get("recordsPath").isNull()
-                ? WorkerJson.text(source, "recordsPath", 256, true) : "";
-        oauthTokenUrl = source.has("oauthTokenUrl") && !source.get("oauthTokenUrl").isNull()
-                ? WorkerJson.text(source, "oauthTokenUrl", 4096, true) : "";
+        secretRef = source.has("secretRef") ? WorkerJson.text(source, "secretRef", 128, true) : "";
+        authType = source.has("authType") ? WorkerJson.text(source, "authType", 16, false).toUpperCase(Locale.ROOT) : "";
+        authHeader = source.has("authHeader") ? WorkerJson.text(source, "authHeader", 64, true) : "";
+        method = source.has("method") ? WorkerJson.text(source, "method", 16, false).toUpperCase(Locale.ROOT) : "GET";
+        requestBody = source.has("requestBody") ? WorkerJson.text(source, "requestBody", 65536, false) : null;
+        paginationMode = source.has("paginationMode")
+                ? WorkerJson.text(source, "paginationMode", 32, false).toUpperCase(Locale.ROOT) : "NONE";
+        boolean offset = "OFFSET".equals(paginationMode);
+        pageParam = source.has("pageParam") ? WorkerJson.text(source, "pageParam", 64, false) : (offset ? "offset" : "page");
+        sizeParam = source.has("sizeParam") ? WorkerJson.text(source, "sizeParam", 64, false) : (offset ? "limit" : "size");
+        startPage = (int) SnapshotPlan.optionalInteger(source, "startPage", offset ? 0 : 1, 0, 100000);
+        pageSize = source.has("pageSize") ? (int) WorkerJson.integer(source, "pageSize", 1, 10000) : 0;
+        cursorParam = source.has("cursorParam") ? WorkerJson.text(source, "cursorParam", 64, false) : "cursor";
+        nextCursorPath = source.has("nextCursorPath") ? WorkerJson.text(source, "nextCursorPath", 256, false) : "";
+        recordsPath = source.has("recordsPath") ? WorkerJson.text(source, "recordsPath", 256, true) : "";
+        oauthTokenUrl = source.has("oauthTokenUrl") ? WorkerJson.text(source, "oauthTokenUrl", 4096, false) : "";
+        validateOptions(source);
+    }
+
+    static void allowedDagConfig(JsonNode config) throws IOException {
+        WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry",
+                "secretRef", "authType", "authHeader", "method", "requestBody", "paginationMode", "pageParam",
+                "sizeParam", "startPage", "pageSize", "cursorParam", "nextCursorPath", "recordsPath", "oauthTokenUrl");
+    }
+
+    private void validateOptions(JsonNode source) throws IOException {
+        if (!Set.of("GET", "POST").contains(method) || requestBody != null && !"POST".equals(method)
+                || usesV2() && (format != FileRecordSource.Format.JSON_ARRAY || source.has("retry"))) throw WorkerJson.invalid();
+        if (requestBody != null) validateRequestBody();
+        validateAuth(source);
+        validatePagination(source);
+    }
+
+    /** Match the publishing contract even when both copies of a frozen JSON string are malformed. */
+    private void validateRequestBody() throws IOException {
+        try (JsonParser parser = WorkerJson.JSON.getFactory().createParser(requestBody)) {
+            int depth = 0;
+            int roots = 0;
+            for (JsonToken token; (token = parser.nextToken()) != null; ) {
+                if (depth == 0 && ++roots != 1) throw WorkerJson.invalid();
+                if (token.isStructStart() && ++depth > 32) throw WorkerJson.invalid();
+                if (token.isStructEnd()) depth--;
+                if (token == JsonToken.FIELD_NAME) {
+                    String key = parser.currentName().replaceAll("[^a-zA-Z0-9]", "").toLowerCase(Locale.ROOT);
+                    if (SENSITIVE_BODY_KEYS.contains(key)) throw WorkerJson.invalid();
+                }
+            }
+            if (roots != 1) throw WorkerJson.invalid();
+        }
+    }
+
+    private void validateAuth(JsonNode source) throws IOException {
+        if (!Set.of("", "NONE", "BASIC", "BEARER", "API_KEY", "OAUTH2").contains(authType)
+                || !secretRef.isEmpty() && (!secretRef.matches("[A-Za-z0-9._:/@-]+") || "NONE".equals(authType))
+                || secretRef.isEmpty() && !authType.isEmpty() && !"NONE".equals(authType)
+                || "OAUTH2".equals(authType) != source.has("oauthTokenUrl")) throw WorkerJson.invalid();
+        if (!authHeader.isEmpty() && (!authType.isEmpty() && !"API_KEY".equals(authType)
+                || !authHeader.matches("[A-Za-z0-9_.-]+") || RESERVED_HEADERS.contains(authHeader.toLowerCase(Locale.ROOT)))) {
+            throw WorkerJson.invalid();
+        }
+        if (!oauthTokenUrl.isEmpty()) HttpEndpointPolicy.canonicalUrl(oauthTokenUrl);
+    }
+
+    private void validatePagination(JsonNode source) throws IOException {
+        HttpSourceV2Executor.PaginationMode mode = HttpSourceV2Executor.PaginationMode.valueOf(paginationMode);
+        if (mode != HttpSourceV2Executor.PaginationMode.OFFSET && mode != HttpSourceV2Executor.PaginationMode.PAGE_NUMBER
+                && (source.has("pageParam") || source.has("sizeParam") || source.has("startPage") || source.has("pageSize"))) {
+            throw WorkerJson.invalid();
+        }
+        boolean rootArray = recordsPath.isEmpty() || "$".equals(recordsPath);
+        if (!rootArray && !validPath(recordsPath)) throw WorkerJson.invalid();
+        if (mode == HttpSourceV2Executor.PaginationMode.CURSOR) {
+            if (rootArray || !validPath(nextCursorPath)) throw WorkerJson.invalid();
+        } else if (source.has("cursorParam") || source.has("nextCursorPath")) throw WorkerJson.invalid();
+        if (!pageParam.matches("[A-Za-z0-9_.-]+") || !sizeParam.matches("[A-Za-z0-9_.-]+")
+                || !cursorParam.matches("[A-Za-z0-9_.-]+") || pageSize > 0 && pageParam.equals(sizeParam)
+                || source.has("sizeParam") && pageSize == 0) throw WorkerJson.invalid();
+    }
+
+    private static boolean validPath(String path) {
+        return path.matches("(\\$\\.)?[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*");
     }
 
     static HttpSourcePlan parse(JsonNode source, JsonNode sourceNode, String capability) throws IOException {
@@ -100,26 +174,25 @@ final class HttpSourcePlan {
             }
             JsonNode config = WorkerJson.object(sourceNode, "config");
             if (dagV7) {
-                WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry",
-                        "secretRef", "authType", "authHeader",
-                        "method", "requestBody", "paginationMode", "pageParam", "sizeParam",
-                        "startPage", "pageSize", "cursorParam", "nextCursorPath", "recordsPath", "oauthTokenUrl");
+                allowedDagConfig(config);
+                if ("XLSX".equals(config.path("format").asText())) throw WorkerJson.invalid();
             } else {
                 WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry",
                         "secretRef", "authType", "authHeader");
             }
+            // A missing option and an explicit value (including zero) are different frozen contracts.
+            for (String key : FROZEN_OPTIONS) {
+                if (source.path(key).isNull() || !source.path(key).equals(config.path(key))) throw WorkerJson.invalid();
+            }
             int maxRetries;
             if (dagV7) {
-                if (source.has("retry") != config.has("retry")) throw WorkerJson.invalid();
+                if (!source.path("retry").equals(config.path("retry"))) throw WorkerJson.invalid();
+                maxRetries = 0;
                 if (source.has("retry")) {
-                    JsonNode r1 = WorkerJson.object(source, "retry");
-                    JsonNode r2 = WorkerJson.object(config, "retry");
-                    WorkerJson.fields(r1, "policyId", "maxRetries");
-                    WorkerJson.fields(r2, "policyId", "maxRetries");
-                    maxRetries = (int) WorkerJson.integer(r1, "maxRetries", 0, 3);
-                    if (maxRetries != (int) WorkerJson.integer(r2, "maxRetries", 0, 3)) throw WorkerJson.invalid();
-                } else {
-                    maxRetries = 0;
+                    JsonNode retry = WorkerJson.object(source, "retry");
+                    WorkerJson.fields(retry, "policyId", "maxRetries");
+                    if (!"http-status-retry-v1".equals(WorkerJson.text(retry, "policyId", 64, false))) throw WorkerJson.invalid();
+                    maxRetries = (int) WorkerJson.integer(retry, "maxRetries", 0, 3);
                 }
             } else {
                 maxRetries = HttpRetryContract.maxRetries(source, capability);
@@ -127,6 +200,8 @@ final class HttpSourcePlan {
             }
             String url = WorkerJson.text(source, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false);
             if (!"HTTP_SOURCE".equals(WorkerJson.text(sourceNode, "kind", 32, false))
+                    || source.has("kind") && !"HTTP_SOURCE".equals(WorkerJson.text(source, "kind", 32, false))
+                    || !dagV7 && "OAUTH2".equalsIgnoreCase(source.path("authType").asText())
                     || !SnapshotPlan.nodeId(source, "nodeId").equals(SnapshotPlan.nodeId(sourceNode, "id"))
                     || !url.equals(HttpEndpointPolicy.canonicalUrl(url))
                     || !url.equals(HttpEndpointPolicy.canonicalUrl(WorkerJson.text(config, "url", HttpEndpointPolicy.MAX_URL_LENGTH, false)))
@@ -159,6 +234,7 @@ final class HttpSourcePlan {
                 previous = current;
             }
             if (!origins.contains(origin) || !WorkerJson.sameHash(policyHash, WorkerJson.snapshotHash(allowed))) throw WorkerJson.invalid();
+            if (!oauthTokenUrl.isEmpty() && !origins.contains(HttpEndpointPolicy.canonicalOrigin(oauthTokenUrl))) throw WorkerJson.invalid();
             return new HttpEndpointPolicy(new LinkedHashSet<>(origins), InetAddress::getAllByName);
         } catch (IOException | RuntimeException failure) {
             throw WorkerJson.invalid();
@@ -167,119 +243,56 @@ final class HttpSourcePlan {
 
     RecordSource source(HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos,
                         long maxRows, int maxValueBytes, int timeoutSeconds) {
-        return source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds, java.util.Map.of());
+        return source(policy, hooks, startedNanos, maxRows, maxValueBytes, timeoutSeconds, Map.of());
     }
 
     RecordSource source(HttpEndpointPolicy policy, ExecutionHooks hooks, long startedNanos,
-                        long maxRows, int maxValueBytes, int timeoutSeconds, java.util.Map<String, String> secrets) {
+                        long maxRows, int maxValueBytes, int timeoutSeconds, Map<String, String> secrets) {
         RecordFileLimits limits = new RecordFileLimits(RecordFileLimits.MAX_BYTES, maxRows,
                 maxValueBytes, RecordFileLimits.MAX_RECORD_BYTES);
         long deadlineNanos = startedNanos + TimeUnit.SECONDS.toNanos(timeoutSeconds);
-        java.util.Map<String, String> headers = "OAUTH2".equalsIgnoreCase(authType)
-                ? java.util.Map.of() : resolveAuthHeaders(secrets);
+        String secret = secretRef.isEmpty() || secrets == null ? null : secrets.get(secretRef);
+        if (!secretRef.isEmpty() && (secret == null || secret.isBlank() || secret.chars().anyMatch(Character::isISOControl))) {
+            throw new IllegalArgumentException("HTTP_SOURCE_SECRET_MISSING");
+        }
+        if (policy == null || hooks == null) throw new IllegalArgumentException("HTTP_ARGUMENT");
+        boolean oauth = "OAUTH2".equals(authType);
+        Map<String, String> headers = oauth ? Map.of() : resolveAuthHeaders(secret);
         if (usesV2()) {
-            String rawSecret = (secretRef != null && !secretRef.isEmpty() && secrets != null)
-                    ? secrets.get(secretRef) : null;
-            return checkedSource(v2RecordSource(policy, headers, rawSecret, maxRows, timeoutSeconds));
+            HttpSourceV2Executor.RequestSpec spec = new HttpSourceV2Executor.RequestSpec(url, method, headers, requestBody,
+                    oauth ? HttpSourceV2Executor.AuthType.OAUTH2 : HttpSourceV2Executor.AuthType.NONE,
+                    oauth ? secret : null, null, null, null, null,
+                    HttpSourceV2Executor.PaginationMode.valueOf(paginationMode), pageParam, sizeParam, startPage, pageSize,
+                    cursorParam, nextCursorPath, maxPages, recordsPath, timeoutSeconds, oauthTokenUrl);
+            return checkedSource(new RecordSource() {
+                @Override public void read(RowConsumer consumer) throws Exception {
+                    new HttpSourceV2Executor().read(spec, policy, schema, limits, maxBytes, deadlineNanos, hooks, consumer);
+                }
+                @Override public void close() { /* read owns the HTTP client and closes it before returning. */ }
+            });
         }
         return checkedSource(new HttpRecordSource(url, schema, limits, format, maxBytes, maxPages, maxRetries,
                 policy, hooks, deadlineNanos, headers));
     }
 
     boolean usesV2() {
-        return "POST".equalsIgnoreCase(method)
-                || "OAUTH2".equalsIgnoreCase(authType)
-                || (paginationMode != null && !"NONE".equalsIgnoreCase(paginationMode))
-                || (recordsPath != null && !recordsPath.isBlank());
+        return "POST".equals(method) || "OAUTH2".equals(authType) || !"NONE".equals(paginationMode) || !recordsPath.isEmpty();
     }
 
-    private RecordSource v2RecordSource(HttpEndpointPolicy policy, java.util.Map<String, String> headers,
-                                        String rawSecret, long maxRows, int timeoutSeconds) {
-        return new RecordSource() {
-            @Override
-            public void read(RowConsumer consumer) throws Exception {
-                com.sqlmanager.etl.connector.http.HttpSourceV2Executor executor =
-                        new com.sqlmanager.etl.connector.http.HttpSourceV2Executor();
-                com.sqlmanager.etl.connector.http.HttpSourceV2Executor.PaginationMode pMode =
-                        com.sqlmanager.etl.connector.http.HttpSourceV2Executor.PaginationMode.valueOf(
-                                paginationMode == null || paginationMode.isBlank() ? "NONE" : paginationMode);
-                com.sqlmanager.etl.connector.http.HttpSourceV2Executor.AuthType v2Auth;
-                String apiKeyName = null;
-                String apiKeyLocation = null;
-                if ("OAUTH2".equalsIgnoreCase(authType)) {
-                    v2Auth = com.sqlmanager.etl.connector.http.HttpSourceV2Executor.AuthType.OAUTH2;
-                } else if ("API_KEY_QUERY".equalsIgnoreCase(authType)) {
-                    v2Auth = com.sqlmanager.etl.connector.http.HttpSourceV2Executor.AuthType.API_KEY;
-                    apiKeyName = authHeader != null && !authHeader.isBlank() ? authHeader : "api_key";
-                    apiKeyLocation = "QUERY";
-                } else if ("API_KEY".equalsIgnoreCase(authType) && authHeader != null && authHeader.startsWith("query:")) {
-                    v2Auth = com.sqlmanager.etl.connector.http.HttpSourceV2Executor.AuthType.API_KEY;
-                    apiKeyName = authHeader.substring("query:".length());
-                    apiKeyLocation = "QUERY";
-                } else {
-                    v2Auth = com.sqlmanager.etl.connector.http.HttpSourceV2Executor.AuthType.NONE;
-                }
-                com.sqlmanager.etl.connector.http.HttpSourceV2Executor.RequestSpec spec =
-                        new com.sqlmanager.etl.connector.http.HttpSourceV2Executor.RequestSpec(
-                                url, method, headers, requestBody,
-                                v2Auth, rawSecret, null, null, apiKeyName, apiKeyLocation,
-                                pMode, pageParam, sizeParam, startPage, pageSize,
-                                cursorParam, nextCursorPath, maxPages, recordsPath, timeoutSeconds,
-                                oauthTokenUrl);
-                List<java.util.Map<String, Object>> rows = executor.fetchAll(spec, policy);
-                long count = 0;
-                for (java.util.Map<String, Object> rowMap : rows) {
-                    if (++count > maxRows) {
-                        throw new RecordSource.LimitExceeded(com.sqlmanager.etl.connector.jdbc.FailureCode.ROW_LIMIT_EXCEEDED);
-                    }
-                    List<Object> values = new ArrayList<>(schema.size());
-                    for (int i = 0; i < schema.size(); i++) {
-                        com.sqlmanager.etl.core.FieldDefinition fd = schema.field(i);
-                        values.add(coerceV2Value(fd, rowMap.get(fd.name())));
-                    }
-                    consumer.accept(new com.sqlmanager.etl.core.TypedRecord(schema, values));
-                }
-            }
-
-            @Override
-            public void close() {
-                // HttpSourceV2Executor closes its HTTP client per fetchAll call.
-            }
-        };
-    }
-
-    private static Object coerceV2Value(com.sqlmanager.etl.core.FieldDefinition fd, Object raw) {
-        if (raw == null) return null;
-        return switch (fd.type().name()) {
-            case "STRING" -> String.valueOf(raw);
-            case "INT64" -> raw instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(raw).trim());
-            case "BOOLEAN" -> raw instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(raw).trim());
-            case "DECIMAL" -> raw instanceof java.math.BigDecimal bd ? bd : new java.math.BigDecimal(String.valueOf(raw).trim());
-            case "DATE" -> raw instanceof java.time.LocalDate d ? d : java.time.LocalDate.parse(String.valueOf(raw).trim());
-            case "TIMESTAMP_UTC", "TIMESTAMP" -> raw instanceof java.time.Instant inst ? inst : java.time.Instant.parse(String.valueOf(raw).trim());
-            case "BINARY", "BYTES" -> raw instanceof byte[] b ? b : java.util.Base64.getDecoder().decode(String.valueOf(raw).trim());
-            default -> raw;
-        };
-    }
-
-    private java.util.Map<String, String> resolveAuthHeaders(java.util.Map<String, String> secrets) {
-        if (secretRef == null || secretRef.isEmpty() || secrets == null) return java.util.Map.of();
-        String secretValue = secrets.get(secretRef);
-        if (secretValue == null || secretValue.isEmpty()) return java.util.Map.of();
-        String type = authType == null ? "" : authType.trim().toUpperCase(java.util.Locale.ROOT);
-        if ("API_KEY".equals(type) || (authHeader != null && !authHeader.isBlank())) {
-            String headerName = (authHeader == null || authHeader.isBlank()) ? "X-API-Key" : authHeader.trim();
-            return java.util.Map.of(headerName, secretValue);
+    private Map<String, String> resolveAuthHeaders(String secretValue) {
+        if (secretValue == null) return Map.of();
+        if ("API_KEY".equals(authType) || !authHeader.isEmpty()) {
+            String headerName = authHeader.isEmpty() ? "X-API-Key" : authHeader;
+            return Map.of(headerName, secretValue);
         }
-        if ("BASIC".equals(type)) {
+        if ("BASIC".equals(authType)) {
             String encoded = secretValue.regionMatches(true, 0, "Basic ", 0, 6)
                     ? secretValue
-                    : "Basic " + java.util.Base64.getEncoder().encodeToString(
-                            secretValue.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            return java.util.Map.of("Authorization", encoded);
+                    : "Basic " + Base64.getEncoder().encodeToString(secretValue.getBytes(StandardCharsets.UTF_8));
+            return Map.of("Authorization", encoded);
         }
         String value = secretValue.contains(" ") ? secretValue : "Bearer " + secretValue;
-        return java.util.Map.of("Authorization", value);
+        return Map.of("Authorization", value);
     }
 
     RecordSource checkedSource(RecordSource delegate) {

@@ -91,6 +91,42 @@ public class R8B10NoSqlAndMqSafetyTest {
     }
 
     @Test
+    public void mqSinksRequireCompleteHttpBridgeAcknowledgments() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/topics/orders", ex -> replyJson(ex, 200, "{\"offsets\":[{\"partition\":0,\"offset\":10}]}"));
+        server.createContext("/api/exchanges", ex -> replyJson(ex, 200, "{}"));
+        server.createContext("/topics/events/messages", ex -> replyJson(ex, 200, ""));
+        server.createContext("/ok/api/exchanges", ex -> {
+            String path = ex.getRequestURI().getRawPath();
+            boolean expected = "/ok/api/exchanges/%2Forders%20eu/emails%2Fsent/publish".equals(path)
+                    || "/ok/api/exchanges/%2F/amq.default/publish".equals(path);
+            replyJson(ex, expected ? 200 : 404, "{\"routed\":true}");
+        });
+        server.createContext("/ok/topics/events/messages", ex -> replyJson(ex, 200, "{\"success\":true}"));
+        server.start();
+        try {
+            String base = "http://127.0.0.1:" + server.getAddress().getPort();
+            OutboundTransport transport = OutboundSinkExecutor.DEFAULT_TRANSPORT;
+            OutboundTransport.Message row = new OutboundTransport.Message("k1", "{\"id\":1}");
+            ObjectNode kafka = WorkerJson.JSON.createObjectNode().put("bootstrapServers", base).put("topic", "orders");
+            ObjectNode rabbit = WorkerJson.JSON.createObjectNode().put("host", base).put("exchange", "ex");
+            ObjectNode rocket = WorkerJson.JSON.createObjectNode().put("namesrvAddr", base).put("topic", "events");
+            assertAll(
+                () -> assertThrows(IOException.class, () -> transport.sendBatch("KAFKA_SINK", kafka, List.of(row, row))),
+                () -> assertThrows(IOException.class, () -> transport.sendBatch("RABBITMQ_SINK", rabbit, List.of(row))),
+                () -> assertThrows(IOException.class, () -> transport.sendBatch("ROCKETMQ_SINK", rocket, List.of(row)))
+            );
+            rabbit.put("host", base + "/ok").put("virtualHost", "/orders eu").put("exchange", "emails/sent");
+            transport.sendBatch("RABBITMQ_SINK", rabbit, List.of(row));
+            rabbit.put("virtualHost", "/").put("exchange", "").put("routingKey", "queue");
+            transport.sendBatch("RABBITMQ_SINK", rabbit, List.of(row));
+            transport.sendBatch("ROCKETMQ_SINK", rocket.put("namesrvAddr", base + "/ok"), List.of(row));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
     public void nonRelationalSourcesAndMongoDbSinkWorkEndToEnd() throws Exception {
         HttpServer http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         List<Map<String, Object>> mongoStored = new ArrayList<>();

@@ -167,14 +167,9 @@ class SourceChainSnapshotPlanTest {
         object(frame, bindingConfig(frame, "write")).put("writeMode", "DELETE_MARKED");
         assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)), "missing flag");
 
-        ObjectNode flagged = frame.deepCopy();
-        ObjectNode frozenSource = object(flagged, "/snapshot/plan/source");
-        column((ArrayNode) frozenSource.get("columns"), "deleted", java.sql.Types.BOOLEAN, "BOOLEAN", 1, 0, true, "BOOLEAN");
-        frozenSource.put("deleteFlagColumn", "deleted");
-        object(flagged, bindingConfig(flagged, "read")).put("deleteFlagColumn", "deleted");
-        ArrayNode fields = defaultFields().deepCopy();
-        fields.addObject().put("name", "deleted").put("type", "BOOLEAN").put("nullable", true);
-        object(flagged, "/snapshot/plan/steps/0").set("inputFields", fields.deepCopy());
+        ObjectNode renamed = withDeleteFlag(frame);
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(renamed)), "renamed primary key");
+        ObjectNode flagged = identityDeleteFrame(frame);
         WorkerStart accepted = WorkerStart.parse(rehash(flagged));
         assertNotNull(accepted.jdbcChainPlan);
         assertEquals(RecordJdbcPlan.WriteMode.DELETE_MARKED, accepted.jdbcChainPlan.records.writeMode());
@@ -183,6 +178,96 @@ class SourceChainSnapshotPlanTest {
         ObjectNode wrongCapability = flagged.deepCopy();
         object(wrongCapability, "/snapshot").put("capabilityVersion", "jdbc-chain-v5-watermark-v1");
         assertThrows(IOException.class, () -> WorkerStart.parse(rehash(wrongCapability)));
+    }
+
+    private static ObjectNode withDeleteFlag(ObjectNode frame) {
+        ObjectNode flagged = frame.deepCopy();
+        ObjectNode frozenSource = object(flagged, "/snapshot/plan/source");
+        column((ArrayNode) frozenSource.get("columns"), "deleted", java.sql.Types.BOOLEAN, "BOOLEAN", 1, 0, true, "BOOLEAN");
+        frozenSource.put("deleteFlagColumn", "deleted");
+        object(flagged, bindingConfig(flagged, "read")).put("deleteFlagColumn", "deleted");
+        ArrayNode fields = defaultFields().deepCopy();
+        fields.addObject().put("name", "deleted").put("type", "BOOLEAN").put("nullable", true);
+        object(flagged, "/snapshot/plan/steps/0").set("inputFields", fields.deepCopy());
+        return flagged;
+    }
+
+    private static ObjectNode identityDeleteFrame(ObjectNode frame) {
+        ObjectNode flagged = withDeleteFlag(frame);
+        object(flagged, "/snapshot/plan/source/columns/0").put("name", "row_id");
+        object(flagged, "/snapshot/plan/source").putArray("primaryKeys").add("row_id");
+        object(flagged, "/snapshot/plan/steps/0/inputFields/0").put("name", "row_id");
+        setKeySource(flagged, "row_id");
+        return flagged;
+    }
+
+    private static void setKeySource(ObjectNode frame, String source) {
+        object(frame, bindingConfig(frame, "project") + "/mappings/0").put("source", source);
+        object(frame, "/snapshot/plan/steps/0/config/mappings/0").put("source", source);
+    }
+
+    private static ObjectNode deleteFrame() {
+        ObjectNode frame = jdbcFrame();
+        object(frame, "/snapshot").put("capabilityVersion", "jdbc-chain-v6-upsert-v1");
+        object(frame, "/snapshot/plan/budgets").put("writeMode", "DELETE_MARKED");
+        object(frame, bindingConfig(frame, "write")).put("writeMode", "DELETE_MARKED");
+        return identityDeleteFrame(frame);
+    }
+
+    @Test void deleteMarkedValidatesTheSecondKeyAndItsOrder() throws Exception {
+        ObjectNode frame = deleteFrame();
+        ObjectNode plan = object(frame, "/snapshot/plan");
+        column((ArrayNode) plan.at("/source/columns"), "tenant", java.sql.Types.BIGINT, "BIGINT", 19, 0, false, "INT64");
+        column((ArrayNode) plan.at("/sink/columns"), "tenant", java.sql.Types.BIGINT, "int8", 19, 0, false, "INT64");
+        for (String side : List.of("source", "sink")) {
+            ((ArrayNode) plan.at("/" + side + "/primaryKeys")).add("tenant");
+        }
+        for (String fields : List.of("/steps/0/inputFields", "/steps/0/outputFields", "/steps/1/inputFields",
+                "/steps/1/outputFields", "/outputFields")) {
+            ((ArrayNode) plan.at(fields)).addObject().put("name", "tenant").put("type", "INT64").put("nullable", false);
+        }
+        for (String path : List.of(bindingConfig(frame, "project"), "/snapshot/plan/steps/0/config", "/snapshot/plan")) {
+            ((ArrayNode) frame.at(path + "/mappings")).addObject().put("source", "tenant").put("target", "tenant");
+        }
+        assertNotNull(WorkerStart.parse(rehash(frame)));
+        ObjectNode reversed = frame.deepCopy();
+        object(reversed, "/snapshot/plan/sink").putArray("primaryKeys").add("tenant").add("row_id");
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(reversed)));
+        object(frame, bindingConfig(frame, "project") + "/mappings/2").put("source", "row_id");
+        object(plan, "/steps/0/config/mappings/2").put("source", "row_id");
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+    }
+
+    @Test void deleteMarkedAllowsKeyAssertionsButNoKeyDefaultsOrCasts() throws Exception {
+        ObjectNode frame = deleteFrame();
+        ObjectNode node = object(frame, "/snapshot/definition/nodes/1");
+        ObjectNode step = object(frame, "/snapshot/plan/steps/1");
+        for (ObjectNode view : List.of(node, step)) {
+            ArrayNode rules = view.put("kind", "NULL_POLICY").putObject("config").putArray("fields");
+            rules.addObject().put("name", "total").put("action", "DEFAULT").put("value", 0);
+            rules.addObject().put("name", "row_id").put("action", "FAIL");
+        }
+        assertNotNull(WorkerStart.parse(rehash(frame)));
+        for (ObjectNode view : List.of(node, step)) {
+            object(view, "/config/fields/1").put("action", "DEFAULT").put("value", 0);
+        }
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+        for (ObjectNode view : List.of(node, step)) {
+            view.put("kind", "TYPE_CAST").putObject("config").putArray("fields").addObject()
+                    .put("name", "row_id").put("type", "INT64").put("nullable", false);
+        }
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(frame)));
+    }
+
+    @Test void deleteMarkedChecksActualInputEvenWhenBothSnapshotsAgreeOnTheMap() throws Exception {
+        ObjectNode flagged = deleteFrame();
+        column((ArrayNode) flagged.at("/snapshot/plan/source/columns"), "replacement",
+                java.sql.Types.BIGINT, "BIGINT", 19, 0, false, "INT64");
+        ((ArrayNode) flagged.at("/snapshot/plan/steps/0/inputFields")).addObject()
+                .put("name", "replacement").put("type", "INT64").put("nullable", false);
+        assertNotNull(WorkerStart.parse(rehash(flagged)));
+        setKeySource(flagged, "replacement");
+        assertThrows(IOException.class, () -> WorkerStart.parse(rehash(flagged)));
     }
 
     @Test void jdbcChainRejectsUnsignedUnsupportedColumnsAndUnboundPredicates() {

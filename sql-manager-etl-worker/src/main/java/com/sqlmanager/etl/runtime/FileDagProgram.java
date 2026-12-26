@@ -192,8 +192,7 @@ final class FileDagProgram {
                 }
                 case "HTTP_SOURCE" -> {
                     if (!routeOutbound) throw WorkerJson.invalid();
-                    WorkerJson.allowed(config, "url", "format", "fields", "maxBytes", "maxPages", "retry",
-                            "secretRef", "authType", "authHeader");
+                    HttpSourcePlan.allowedDagConfig(config);
                     FileRecordSource.Format.valueOf(WorkerJson.text(config, "format", 32, false));
                     RecordSnapshotSupport.fields(WorkerJson.array(config, "fields", 1, 256));
                     sources.put(id, node);
@@ -388,12 +387,11 @@ final class FileDagProgram {
         if (ordered.size() != declarations.size()) throw WorkerJson.invalid();
         ArrayNode steps = WorkerJson.array(plan, "steps", routeOutbound ? 0 : 1, 30);
         int index = 0;
-        int maximum = 65536;
+        // Compile the shared v7 steps against the largest sink budget. Each projection enforces its own.
+        int maximum = routeOutbound ? 0 : 65536;
         for (JsonNode sinkNode : sinkNodes.values()) {
-            String sk = sinkNode.get("kind").textValue();
-            if ("JDBC_SINK".equals(sk) || "FILE_SINK".equals(sk)) {
-                maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"), "maxValueBytes", 65536, 1024, 1048576));
-            }
+            maximum = Math.max(maximum, (int) SnapshotPlan.optionalInteger(sinkNode.get("config"),
+                    "maxValueBytes", 65536, 1024, 1048576));
         }
         Map<String, JsonNode> planSourcesById = new HashMap<>();
         for (JsonNode ps : WorkerJson.array(plan, "sources", 1, 8)) {

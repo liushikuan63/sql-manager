@@ -1,5 +1,7 @@
 package com.sqlmanager.etl.runtime;
 
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.sqlmanager.etl.connector.http.HttpSourceV2Executor;
 import com.sqlmanager.etl.connector.jdbc.JdbcDialect;
 import com.sqlmanager.etl.core.FieldDefinition;
@@ -8,6 +10,8 @@ import com.sqlmanager.etl.core.TypedRecord;
 import com.sqlmanager.etl.core.ValueType;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.net.InetSocketAddress;
@@ -65,6 +69,74 @@ class P5TransformsAndConnectorsTest {
         assertEquals("ALICE", SafeExpressionEvaluator.compile("UPPER(TRIM(name))").evaluate(row));
         assertEquals("HIGH", SafeExpressionEvaluator.compile("price * qty > 50 ? 'HIGH' : 'LOW'").evaluate(row));
         assertThrows(IllegalArgumentException.class, () -> SafeExpressionEvaluator.compile("EXEC('rm -rf')"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"9223372036854775807 + 1", "-9223372036854775809", "1.5", "5 / 2",
+            "9223372036854775807 / 3", "ROUND(42, 4294967296)", "ROUND(42, 0.5)"})
+    void rejectsLossyIntegerExpressions(String expression) {
+        assertEquals("TRANSFORM_VALUE_INVALID", assertThrows(IllegalArgumentException.class,
+                () -> expressionResult(expression, "INT64")).getMessage());
+    }
+
+    @Test
+    void expressionKeepsExactIntegerBoundariesAndExplicitRounding() throws Exception {
+        assertEquals(Long.MAX_VALUE, expressionResult("9223372036854775807 / 1", "INT64"));
+        assertEquals(Long.MIN_VALUE, expressionResult("-9223372036854775808.00", "INT64"));
+        assertEquals(3L, expressionResult("ROUND(5 / 2)", "INT64"));
+        assertEquals(1L, expressionResult("ROUND(2 / 3)", "INT64"));
+        assertNull(expressionResult("NULL", "INT64"));
+    }
+
+    @Test
+    void decimalExpressionsKeepLegacyRepeatingQuotientsAndExactTerminatingResults() throws Exception {
+        assertEquals(new BigDecimal("0.3333333333333333"), expressionResult("1 / 3", "DECIMAL"));
+        assertEquals(new BigDecimal("0.6666666666666667"), expressionResult("2 / 3", "DECIMAL"));
+        assertEquals(new BigDecimal("0.6667"), expressionResult("ROUND(2 / 3, 4)", "DECIMAL"));
+        assertEquals(new BigDecimal("9223372036854775807"), expressionResult("9223372036854775807 / 1", "DECIMAL"));
+        assertEquals(new BigDecimal("0.123456789012345678"), expressionResult("0.246913578024691356 / 2", "DECIMAL"));
+        assertEquals("TRANSFORM_VALUE_INVALID", assertThrows(IllegalArgumentException.class,
+                () -> expressionResult("1 / 0", "DECIMAL")).getMessage());
+    }
+
+    @Test
+    void substringValidatesIntegerArgumentsAndCapsLengthBeforeAddition() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> expressionResult("SUBSTR(name, 4294967296)", "STRING"));
+        assertThrows(IllegalArgumentException.class, () -> expressionResult("SUBSTR(name, 0, 1.5)", "STRING"));
+        assertEquals("bc", expressionResult("SUBSTR(name, 1, 2147483647)", "STRING"));
+    }
+
+    @Test
+    void expressionDistinguishesFalseFromInvalidBooleans() throws Exception {
+        assertEquals(Boolean.FALSE, expressionResult("FALSE", "BOOLEAN"));
+        assertEquals(Boolean.FALSE, expressionResult("' 0 '", "BOOLEAN"));
+        assertEquals(Boolean.TRUE, expressionResult("'TrUe'", "BOOLEAN"));
+        assertEquals(Boolean.TRUE, expressionResult("1.00", "BOOLEAN"));
+        assertNull(expressionResult("NULL", "BOOLEAN"));
+        for (String invalid : List.of("'unknown'", "''", "2", "0.1")) {
+            assertEquals("TRANSFORM_VALUE_INVALID", assertThrows(IllegalArgumentException.class,
+                    () -> expressionResult(invalid, "BOOLEAN")).getMessage());
+        }
+    }
+
+    private static Object expressionResult(String expression, String type) throws Exception {
+        ArrayNode input = WorkerJson.JSON.createArrayNode();
+        input.addObject().put("name", "name").put("type", "STRING").put("nullable", false).put("maxLength", 64);
+        ArrayNode output = input.deepCopy();
+        ObjectNode target = output.addObject().put("name", "result").put("type", type).put("nullable", true);
+        if ("STRING".equals(type)) target.put("maxLength", 256);
+        ObjectNode step = WorkerJson.JSON.createObjectNode().put("nodeId", "derive").put("kind", "EXPRESSION");
+        ObjectNode rule = step.putObject("config").putArray("rules").addObject().put("targetField", "result")
+                .put("expression", expression).put("type", type);
+        if ("DECIMAL".equals(type)) {
+            rule.put("precision", 38).put("scale", 18);
+            target.put("precision", 38).put("scale", 18);
+        }
+        step.set("inputFields", input);
+        step.set("outputFields", output);
+        TransformChain chain = TransformChain.compile(input, WorkerJson.JSON.createArrayNode().add(step), 65536);
+        RecordSchema schema = RecordSnapshotSupport.schema(RecordSnapshotSupport.fields(input));
+        return chain.apply(new TypedRecord(schema, List.of("abc"))).get("result");
     }
 
     @Test

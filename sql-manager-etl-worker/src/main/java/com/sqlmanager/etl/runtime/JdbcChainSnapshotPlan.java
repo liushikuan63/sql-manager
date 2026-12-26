@@ -75,7 +75,10 @@ final class JdbcChainSnapshotPlan {
                 if (writeMode != RecordJdbcPlan.WriteMode.INSERT) throw WorkerJson.invalid();
                 query.checkBudget(budgets);
             } else if (writeMode == RecordJdbcPlan.WriteMode.DELETE_MARKED) {
-                if (source.deleteFlagColumn == null) throw WorkerJson.invalid();
+                if (source.deleteFlagColumn == null || !source.jdbc.primaryKey().equals(sink.jdbc.primaryKey())) {
+                    throw WorkerJson.invalid();
+                }
+                validateDeleteKeys(source.jdbc.primaryKey(), plan.get("steps"));
             } else if (source.deleteFlagColumn != null) {
                 throw WorkerJson.invalid();
             }
@@ -98,6 +101,37 @@ final class JdbcChainSnapshotPlan {
                     sink.jdbc, mappings, budgets, writeMode), actual, predicate, transform, query);
         } catch (IOException | RuntimeException failure) {
             throw WorkerJson.invalid();
+        }
+    }
+
+    // A frozen v6 snapshot can predate the compiler guard. Final identity mappings alone
+    // cannot prove that a previous projection did not substitute a different row's key.
+    private static void validateDeleteKeys(List<String> keys, JsonNode steps) throws IOException {
+        for (JsonNode step : steps) {
+            JsonNode config = step.get("config");
+            switch (step.get("kind").textValue()) {
+                case "FILTER" -> { }
+                case "MAP" -> {
+                    for (String key : keys) {
+                        boolean preserved = false;
+                        for (JsonNode mapping : config.get("mappings")) {
+                            if (key.equals(mapping.path("target").textValue())) {
+                                preserved = key.equals(mapping.path("source").textValue());
+                                break;
+                            }
+                        }
+                        if (!preserved) throw WorkerJson.invalid();
+                    }
+                }
+                case "TYPE_CAST", "NULL_POLICY" -> {
+                    for (JsonNode field : config.get("fields")) {
+                        if (keys.contains(field.path("name").asText()) && !"FAIL".equals(field.path("action").asText())) {
+                            throw WorkerJson.invalid();
+                        }
+                    }
+                }
+                default -> throw WorkerJson.invalid();
+            }
         }
     }
 

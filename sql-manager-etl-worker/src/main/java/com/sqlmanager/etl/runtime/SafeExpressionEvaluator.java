@@ -26,11 +26,15 @@ public final class SafeExpressionEvaluator {
     }
 
     public static SafeExpressionEvaluator compile(String expression) {
+        return compile(expression, MathContext.DECIMAL128);
+    }
+
+    static SafeExpressionEvaluator compile(String expression, MathContext repeatingDivision) {
         if (expression == null || expression.isBlank() || expression.length() > MAX_EXPRESSION_LENGTH) {
             throw new IllegalArgumentException("EXPRESSION_INVALID");
         }
         List<Token> tokens = tokenize(expression);
-        Parser parser = new Parser(tokens);
+        Parser parser = new Parser(tokens, repeatingDivision);
         Node ast = parser.parseExpression(0);
         if (!parser.isAtEnd()) {
             throw new IllegalArgumentException("EXPRESSION_SYNTAX_ERROR");
@@ -152,10 +156,14 @@ public final class SafeExpressionEvaluator {
 
     private static final class Parser {
         private final List<Token> tokens;
+        private final MathContext repeatingDivision;
         private int pos;
         private int nodeCount;
 
-        Parser(List<Token> tokens) { this.tokens = tokens; }
+        Parser(List<Token> tokens, MathContext repeatingDivision) {
+            this.tokens = tokens;
+            this.repeatingDivision = repeatingDivision;
+        }
 
         boolean isAtEnd() { return peek().type == TokenType.EOF; }
         Token peek() { return tokens.get(pos); }
@@ -264,6 +272,7 @@ public final class SafeExpressionEvaluator {
 
         private Node parseMultiplicative(int depth) {
             Node left = parseUnary(depth);
+            MathContext divisionContext = repeatingDivision;
             while (peek().type == TokenType.STAR || peek().type == TokenType.SLASH || peek().type == TokenType.PERCENT) {
                 TokenType op = advance().type;
                 Node l = left;
@@ -277,7 +286,12 @@ public final class SafeExpressionEvaluator {
                         case STAR -> ld.multiply(rd);
                         case SLASH -> {
                             if (rd.signum() == 0) throw new ArithmeticException("DIVISION_BY_ZERO");
-                            yield ld.divide(rd, MathContext.DECIMAL64);
+                            // Keep terminating quotients exact even when they exceed the fallback precision.
+                            try {
+                                yield ld.divide(rd);
+                            } catch (ArithmeticException repeating) {
+                                yield ld.divide(rd, divisionContext);
+                            }
                         }
                         case PERCENT -> {
                             if (rd.signum() == 0) throw new ArithmeticException("DIVISION_BY_ZERO");
@@ -393,11 +407,11 @@ public final class SafeExpressionEvaluator {
                     Object v = args.get(0).eval(rec);
                     if (v == null) return null;
                     String str = v.toString();
-                    int start = Math.max(0, toDecimal(args.get(1).eval(rec)).intValue());
+                    int start = Math.max(0, toDecimal(args.get(1).eval(rec)).intValueExact());
                     if (start >= str.length()) return "";
                     if (args.size() == 2) return str.substring(start);
-                    int len = Math.max(0, toDecimal(args.get(2).eval(rec)).intValue());
-                    return str.substring(start, Math.min(str.length(), start + len));
+                    int len = Math.max(0, toDecimal(args.get(2).eval(rec)).intValueExact());
+                    return str.substring(start, start + Math.min(str.length() - start, len));
                 };
             }
             case "ABS" -> {
@@ -409,7 +423,7 @@ public final class SafeExpressionEvaluator {
                 yield rec -> {
                     Object v = args.get(0).eval(rec);
                     if (v == null) return null;
-                    int scale = args.size() == 2 ? toDecimal(args.get(1).eval(rec)).intValue() : 0;
+                    int scale = args.size() == 2 ? toDecimal(args.get(1).eval(rec)).intValueExact() : 0;
                     return toDecimal(v).setScale(scale, RoundingMode.HALF_UP);
                 };
             }

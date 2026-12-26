@@ -16,6 +16,7 @@ import com.sqlmanager.etl.core.ValueType;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -1889,16 +1890,15 @@ final class TransformChain {
             WorkerJson.allowed(r, "targetField", "expression", "type", "maxLength", "precision", "scale");
             String target = WorkerJson.identifier(r, "targetField", false);
             String expr = WorkerJson.text(r, "expression", SafeExpressionEvaluator.MAX_EXPRESSION_LENGTH, false);
-            SafeExpressionEvaluator evaluator = SafeExpressionEvaluator.compile(expr);
             ValueType type = ValueType.valueOf(WorkerJson.text(r, "type", 32, false).toUpperCase(Locale.ROOT));
+            // Frozen DECIMAL rules rely on DECIMAL64 for recurring quotients such as 1/3.
+            // Applying it to INT64 would round Long.MAX_VALUE / 3 to a whole number.
+            MathContext repeatingDivision = type == ValueType.DECIMAL ? MathContext.DECIMAL64 : MathContext.DECIMAL128;
+            SafeExpressionEvaluator evaluator = SafeExpressionEvaluator.compile(expr, repeatingDivision);
             Integer idx = nameToIdx.get(target);
             if (idx == null) {
                 int maxLen = (int) SnapshotPlan.optionalInteger(r, "maxLength", 256, 1, 65536);
-                int prec = (int) SnapshotPlan.optionalInteger(r, "precision", 18, 1, 38);
-                int scale = (int) SnapshotPlan.optionalInteger(r, "scale", 4, 0, 18);
-                FieldDefinition fd = new FieldDefinition(target, type, true,
-                        type == ValueType.DECIMAL ? prec : null, type == ValueType.DECIMAL ? scale : null);
-                outSpecs.add(p5FieldSpec(fd, maxLen));
+                outSpecs.add(p5FieldSpec(target, type, r, maxLen));
                 idx = outSpecs.size() - 1;
                 nameToIdx.put(target, idx);
             }
@@ -1932,7 +1932,8 @@ final class TransformChain {
                            String onError, String defaultValue) { }
         List<ExtractRule> rules = new ArrayList<>();
         for (JsonNode e : extNode) {
-            WorkerJson.allowed(e, "sourceField", "path", "targetField", "type", "onError", "defaultValue", "maxLength");
+            WorkerJson.allowed(e, "sourceField", "path", "targetField", "type", "onError", "defaultValue",
+                    "maxLength", "precision", "scale");
             String srcField = e.has("sourceField") && !e.get("sourceField").isNull()
                     ? WorkerJson.identifier(e, "sourceField", false) : defaultSource;
             if (srcField == null || !nameToIdx.containsKey(srcField)) throw invalid();
@@ -1953,9 +1954,7 @@ final class TransformChain {
             }
             if (targetIdx == null) {
                 int maxLen = (int) SnapshotPlan.optionalInteger(e, "maxLength", 1024, 1, 65536);
-                FieldDefinition fd = new FieldDefinition(target, type, true,
-                        type == ValueType.DECIMAL ? 18 : null, type == ValueType.DECIMAL ? 4 : null);
-                outSpecs.add(p5FieldSpec(fd, maxLen));
+                outSpecs.add(p5FieldSpec(target, type, e, maxLen));
                 targetIdx = outSpecs.size() - 1;
                 nameToIdx.put(target, targetIdx);
             }
@@ -1978,7 +1977,7 @@ final class TransformChain {
 
     private static Stage unnestStage(List<RecordSnapshotSupport.FieldSpec> input, JsonNode config) throws IOException {
         WorkerJson.allowed(config, "sourceField", "targetField", "indexField", "delimiter",
-                "keepEmpty", "maxExpandPerRow", "targetType", "maxLength");
+                "keepEmpty", "maxExpandPerRow", "targetType", "maxLength", "precision", "scale");
         Set<String> existingNames = new HashSet<>();
         for (RecordSnapshotSupport.FieldSpec spec : input) existingNames.add(spec.field().name());
         String sourceField = WorkerJson.identifier(config, "sourceField", false);
@@ -1999,13 +1998,11 @@ final class TransformChain {
 
         List<RecordSnapshotSupport.FieldSpec> outSpecs = new ArrayList<>(input);
         if (existingNames.add(targetField)) {
-            FieldDefinition fd = new FieldDefinition(targetField, targetType, true,
-                    targetType == ValueType.DECIMAL ? 18 : null, targetType == ValueType.DECIMAL ? 4 : null);
-            outSpecs.add(p5FieldSpec(fd, maxLen));
+            outSpecs.add(p5FieldSpec(targetField, targetType, config, maxLen));
         }
         if (indexField != null && existingNames.add(indexField)) {
-            FieldDefinition fd = new FieldDefinition(indexField, ValueType.INT64, true, null, null);
-            outSpecs.add(p5FieldSpec(fd, 0));
+            outSpecs.add(new RecordSnapshotSupport.FieldSpec(
+                    new FieldDefinition(indexField, ValueType.INT64, true), 0, -1));
         }
         RecordSchema outSchema = RecordSnapshotSupport.schema(outSpecs);
         return new Stage(outSchema, outSpecs, null, null, null,
@@ -2013,10 +2010,15 @@ final class TransformChain {
                         indexField, delimiter, keepEmpty, maxExpand));
     }
 
-    private static RecordSnapshotSupport.FieldSpec p5FieldSpec(FieldDefinition fd, int maxLen) {
-        ValueType t = fd.type();
-        int ml = (t == ValueType.STRING || t == ValueType.BINARY) ? maxLen : 0;
-        int frac = (t == ValueType.TIME || t == ValueType.LOCAL_DATETIME || t == ValueType.INSTANT) ? 3 : -1;
+    private static RecordSnapshotSupport.FieldSpec p5FieldSpec(String name, ValueType type, JsonNode config,
+                                                               int maxLen) throws IOException {
+        // Match EtlChainPlanner.p5Field. FieldDefinition also enforces scale <= precision for DECIMAL.
+        int precision = (int) SnapshotPlan.optionalInteger(config, "precision", 18, 1, 38);
+        int scale = (int) SnapshotPlan.optionalInteger(config, "scale", 4, 0, 18);
+        FieldDefinition fd = type == ValueType.DECIMAL
+                ? FieldDefinition.decimal(name, true, precision, scale) : new FieldDefinition(name, type, true);
+        int ml = (type == ValueType.STRING || type == ValueType.BINARY) ? maxLen : 0;
+        int frac = (type == ValueType.TIME || type == ValueType.LOCAL_DATETIME || type == ValueType.INSTANT) ? 3 : -1;
         return new RecordSnapshotSupport.FieldSpec(fd, ml, frac);
     }
     private record BoundStage(String nodeId, String kind, Stage stage) { }
